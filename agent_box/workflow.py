@@ -390,9 +390,10 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
                 raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
             if final_review["started"]:
                 saved["review_progress"] = stage
-        for key in ("human_acceptance", "review"):
-            saved.pop(key, None)
-        # Retire acceptance before publishing a new round; result ingestion uses
+        else:
+            saved.pop("human_acceptance", None)
+        saved.pop("review", None)
+        # Retire the previous verdict before publishing a new round; result ingestion uses
         # this same lock so a late verdict cannot slip between these writes.
         save_evidence(root, task, saved)
         previous = dict(state)

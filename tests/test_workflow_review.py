@@ -1400,6 +1400,20 @@ class FinalReviewTests(WorkflowCase):
                          approved["human_acceptance"])
         self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
 
+    def test_prior_human_approval_survives_a_failed_final_round(self):
+        """An explicit acceptance survives later review attempts on the same scope."""
+        self.run_workflow("validate", "1", "--", "true")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *a, **k: answer())):
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
+        approved = self.run_workflow("approve", "1", "--reason", "Accepted this exact scope.")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(timeout)), \
+             self.assertRaises(workflow.ProviderFailures):
+            self.run_workflow("review", "1", "--managed")
+        self.assertEqual(workflow.read_evidence(self.root, self.task).get("human_acceptance"),
+                         approved["human_acceptance"])
+        self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+
     def test_reconciling_an_applied_receipt_repeats_only_the_current_next_stage(self):
         """Recovering lost output should name the final stage without replaying a verdict."""
         install_profiles(self.config)
