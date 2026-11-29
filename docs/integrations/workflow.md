@@ -267,8 +267,9 @@ In the global configuration, open **Workflow → Review** and turn on **Final
 review** in the **Models** group. On first enable the menu selects the second
 candidate if available. Open a candidate in **Models** or **Models by tier** and choose
 **Use as final reviewer** to change the selection. Reordering the list keeps
-the selected reviewer. Projects and task tiers can still change the ordinary
-list while using the saved final reviewer.
+the selected reviewer. The selection must appear in at least one global
+reviewer list. Projects and task tiers can still change the ordinary list
+while using the saved final reviewer.
 
 Every required review starts with ordinary routing and fallbacks. A PASS by
 another reviewer advances the task to the final reviewer. If the final
@@ -284,6 +285,8 @@ identifies the selection used for that round. A Claude or Codex bot configured
 for a pull request can perform the initial review. The selected final
 reviewer then runs through the local workflow. Before requesting a GitHub
 merge, agent-box checks the PR's current merge base against the final verdict.
+After GitHub merges, workflow checks the merged scope before using a verdict
+recorded before the merge to complete the task.
 
 ### Verdicts and acceptance
 

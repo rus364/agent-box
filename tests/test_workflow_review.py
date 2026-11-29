@@ -1296,6 +1296,7 @@ class FinalReviewTests(WorkflowCase):
             self.run_workflow("review", "1", "--managed")
             opened = self.run_workflow("review", "1")
             self.assertEqual(opened["launch"], "native")
+            self.config.workflow.review.models.append(replacement)
             self.config.workflow.review.final_reviewer = replacement
             result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
                                        "--model", self.final["model"], "--effort", "high")
@@ -1306,6 +1307,38 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual((inspected["stage"], inspected["reviewer"]), ("final", replacement))
             history = self.run_workflow("review-result", "1", "--round", opened["round"])
             self.assertNotIn("stage", history["final_review"])
+
+    def test_approval_recorded_during_a_native_round_survives_reconciliation(self):
+        """An already-open round cannot retire the user's newer explicit acceptance."""
+        install_profiles(self.config)
+        self.run_workflow("validate", "1", "--", "true")
+        with routing_session("claude"):
+            self.native_round()
+            approved = self.run_workflow("approve", "1", "--reason", "Accepted this exact head.")
+            self.assertEqual(self.native_result()["reconciliation"]["status"], "applied")
+        self.assertEqual(workflow.read_evidence(self.root, self.task).get("human_acceptance"),
+                         approved["human_acceptance"])
+        self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+
+    def test_an_opening_round_answer_from_the_former_final_keeps_the_stage(self):
+        """A fallback or opener that was final at dispatch can lock the stage after a model change."""
+        settings = self.config.workflow.review
+        replacement = candidate("codex", "another-final-model", "medium")
+        settings.models = [self.final, replacement]
+        install_profiles(self.config)
+        self.report.write_text("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
+        with routing_session("codex"):
+            self.assertEqual(self.native_round()["final_review"]["stage"], "initial")
+            settings.final_reviewer = replacement.copy()
+            result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
+                                       "--model", self.final["model"], "--effort", "high")
+            self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]),
+                             ("final", "final"))
+            self.fix()
+            self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["reviewer"], replacement)
+            with patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
+                self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+                self.assertEqual(run.call_args.args[0]["model"], replacement["model"])
 
     def test_final_provider_failure_retains_stage_without_ordinary_fallback(self):
         """A technical failure of the required reviewer cannot send the round to a different model."""

@@ -47,6 +47,8 @@ def reconcile(*, force=False):
                 return []
             config.migrate_config()
             saved = config.load_config()
+            if problem := saved.workflow.review.final_selection_error():
+                raise AgentBoxError(problem)
             report = runtime.apply_config(saved)
             migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
             return (["applied updated agent-box package"] if not force else []) + report

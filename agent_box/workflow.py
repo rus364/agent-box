@@ -576,7 +576,6 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             # If the evidence write succeeded before a state-write failure,
                             # retry finalizes that transaction without applying it twice.
                             if saved.get("review") != accepted or saved.get("review_progress") != progress:
-                                saved.pop("human_acceptance", None)
                                 saved["review"] = accepted
                                 if progress is not None:
                                     saved["review_progress"] = progress
@@ -679,14 +678,14 @@ def round_stage(descriptor, route):
 
 def review_progress(review, saved, descriptor, verdict):
     current = final_review_status(review, {**saved, "review": verdict})
-    if current:
-        return "initial" if current["stage"] == "initial" else "final"
-    final = descriptor.get("final_reviewer")
-    if final is None:
-        return saved.get("review_progress")
-    final_stage = (descriptor["review_stage"] == "final" or round_stage(descriptor, verdict["route"]) == "final"
-                   or verdict["verdict"] == "PASS")
-    return "final" if final_stage else "initial"
+    if saved.get("review_progress") == "final" or current and current["stage"] != "initial":
+        return "final"
+    if descriptor.get("final_reviewer"):
+        if (descriptor["review_stage"] == "final" or round_stage(descriptor, verdict["route"]) == "final"
+                or verdict["verdict"] == "PASS"):
+            return "final"
+        return "initial"
+    return "initial" if current else saved.get("review_progress")
 
 
 def final_review_status(review, saved):

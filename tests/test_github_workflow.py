@@ -252,12 +252,13 @@ class LandingFreshnessTests(LandingCase):
                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "headRefOid": gw.head_sha(self.root),
                    "headRefName": "ab/7-parent", "baseRefName": "main", "statusCheckRollup": []}
         self.live_pr_fork = self.saved["base_head"]
+        self.merged_pr_parent = self.merged_pr_fork = self.saved["base_head"]
         #: What the reviews endpoint returns; approvals are read from there, not from the PR view.
         self.reviews = []
         self.merged = {**self.pr, "state": "MERGED", "mergedAt": "2026-01-01T00:00:00Z",
                        "mergeCommit": {"oid": "merged"}}
 
-    def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False):
+    def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False):
         from contextlib import ExitStack
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -269,15 +270,17 @@ class LandingFreshnessTests(LandingCase):
             return value
 
         # `merged` is the repeat of a merge GitHub already completed: the only view is the merged PR.
-        views = iter((self.merged,) if merged else (self.pr, self.merged))
+        views = iter((self.merged,) if merged else (self.pr, self.pr if queued else self.merged))
 
         def view(*args):
             value = next(views)
             return event("result" if value["state"] == "MERGED" else "view", value)
 
         def gh_command(root, *args, **kwargs):
+            if args[:1] == ("api",) and "/git/commits/" in args[1]:
+                return self.merged_pr_parent
             if args[:1] == ("api",) and "/compare/" in args[1]:
-                return self.live_pr_fork
+                return self.merged_pr_fork if f"/compare/{self.merged_pr_parent}..." in args[1] else self.live_pr_fork
             if args[:3] == ("api", "--paginate", "--slurp"):
                 return []
 
@@ -371,6 +374,30 @@ class LandingFreshnessTests(LandingCase):
         inspected = self.run_land(action="inspect")
         self.assertEqual(inspected["review"]["route"], "local final reviewer")
         self.assertIn("This head requires a PASS from the configured final reviewer", inspected["blockers"])
+
+    def test_merge_queue_cannot_finish_after_the_actual_merged_fork_changes(self):
+        """A checked fork at enqueue time cannot prove the fork GitHub eventually merged."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        absorbed = self.pr["headRefOid"]
+        self.advance()
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+        final = candidate("codex", "custom-final", "high")
+        settings = self.config.workflow.review
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
+        saved.update(validation={"exit": 0}, review={"verdict": "PASS", "route": final})
+        workflow.save_evidence(self.root, self.parent, saved)
+        self.assertEqual(self.run_land(queued=True)["state"], "OPEN")
+        self.merged_pr_parent = self.merged_pr_fork = absorbed
+        for already_merged in (True, False):
+            with self.subTest(already_merged=already_merged):
+                with self.assertRaisesRegex(AgentBoxError, "merged PR merge base differs"):
+                    self.run_land(merged=already_merged)
+                self.adapter.set_state.assert_not_called()
 
     def test_inspecting_a_merged_pull_request_reports_instead_of_completing_it(self):
         """The step ab-land prescribes first must not write the tracker or release branches."""

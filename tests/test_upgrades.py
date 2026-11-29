@@ -65,6 +65,19 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertTrue(upgrades.reconcile())
         self.assertNotEqual(self.marker.read_bytes(), original)
 
+    def test_explicit_apply_rejects_an_unlisted_final_reviewer_before_writing_integrations(self):
+        """Hand-editing the current schema cannot bypass the final reviewer picker."""
+        settings = config.Config()
+        settings.workflow.review.final_review = True
+        settings.workflow.review.final_reviewer = config.model_entry({"provider": "codex", "model": "unlisted"})
+        config.save_config(settings)
+        before = self.file.read_bytes()
+        with self.assertRaisesRegex(AgentBoxError, "global reviewer lists"):
+            upgrades.reconcile(force=True)
+        self.apply.assert_not_called()
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.file.read_bytes(), before)
+
     def test_concurrent_first_launches_apply_only_once(self):
         """The lock covers migration, integration writes and the success marker together."""
         def apply(saved):

@@ -738,6 +738,26 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(saved.config.workflow.review.models, [])
         self.assertEqual(saved.config.workflow.review.final_reviewer, final)
 
+    def test_removing_one_copy_keeps_the_selected_reviewer_in_another_list(self):
+        """A candidate's identity survives removal from a single tier or ordinary list."""
+        import curses
+        from agent_box.config import model_entry
+        config = Config()
+        final = model_entry({"provider": "codex", "model": "thorough", "effort": "high"})
+        settings = config.workflow.review
+        settings.final_review = True
+        settings.final_reviewer = final.copy()
+        settings.models = [final]
+        settings.tiers["2"] = [final]
+        keys = [*select("workflow"), "\n", *select("review", ("workflow",)), "\n",
+                *select("models", ("workflow", "review")), "\n", "\n",
+                curses.KEY_END, curses.KEY_UP, "\n", "\x1b", "\x1b", "\x1b",
+                curses.KEY_END, curses.KEY_UP, "\n", "\x1b"]
+        saved, _ = self.edit(config, keys)
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved.config.workflow.review.models, [])
+        self.assertEqual(saved.config.workflow.review.final_reviewer, final)
+
     def test_scout_speed_selects_standard_inherit_and_can_cancel(self):
         """The speed picker has three distinct choices and cancellation preserves the candidate."""
         import curses

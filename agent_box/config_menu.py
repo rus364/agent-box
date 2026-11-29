@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import AGENT_EFFORTS, AGENT_PROVIDERS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry
+from .config import AGENT_EFFORTS, AGENT_PROVIDERS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models, workflow_behavior
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
@@ -561,10 +561,8 @@ def needed_tools(draft):
 def validate(config):
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
               + validate_connections(config))
-    review = config.workflow.review
-    if not errors and review.final_review and not any(
-            review.final_reviewer in models for models in (review.models, *review.tiers.values())):
-        errors.append("workflow.review.final_reviewer: choose a candidate in the global reviewer lists or turn off Final review")
+    if not errors and (problem := config.workflow.review.final_selection_error()):
+        errors.append(problem)
     if config.agents.claude.telegram_channel:
         from .channel import missing_requirements, setup_instructions
         missing = missing_requirements()
@@ -1233,9 +1231,12 @@ def edit(config, *, project=None):
             elif action == 5:
                 del models[index]
                 changed = True
-            if not project_mode and (action == 6 or was_final and (action == 5 or spec != final)):
-                review["final_reviewer"] = model_entry({} if action == 5 else spec)
-                changed = True
+            if not project_mode:
+                if action == 6 or was_final and spec != final:
+                    review["final_reviewer"] = model_entry(spec)
+                    changed = True
+                elif action == 5 and was_final and not reviewer_list_contains(final, review["models"], review["tiers"]):
+                    review["final_reviewer"] = model_entry({})
 
     def keep_tools(notice):
         """Forwarded configuration keeps its tool group ticked, whichever action took the tick away.

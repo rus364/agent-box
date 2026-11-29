@@ -44,6 +44,28 @@ class ScoutLimitValidationTests(unittest.TestCase):
         self.assertEqual(Config.from_dict({"workflow": {"scout": {"limit": 16}}}).workflow.validate(), [])
 
 
+class FinalReviewerConfigTests(unittest.TestCase):
+    def test_reviewer_membership_uses_global_lists_before_project_overrides(self):
+        """A project may replace ordinary candidates but cannot restore a missing global selection."""
+        from agent_box.config import effective_config, model_entry
+        from agent_box.errors import AgentBoxError
+        final = model_entry({"provider": "codex", "model": "global-final", "effort": "high"})
+        ordinary = model_entry({"provider": "claude", "model": "project-reviewer"})
+        config = Config()
+        settings = config.workflow.review
+        settings.final_review = True
+        settings.final_reviewer = final
+        settings.tiers["2"] = [final]
+        with patch("agent_box.project_config.load", return_value={"workflow": {"review": {"models": [ordinary]}}}):
+            effective = effective_config(base=config)
+            self.assertEqual(effective.workflow.review.models, [ordinary])
+            self.assertEqual(effective.workflow.review.final_reviewer, final)
+        settings.tiers["2"].clear()
+        with patch("agent_box.project_config.load", return_value={"workflow": {"review": {"models": [final]}}}):
+            with self.assertRaisesRegex(AgentBoxError, "global reviewer lists"):
+                effective_config(base=config)
+
+
 class ReserveValidationTests(unittest.TestCase):
     def test_reserve_defaults_to_five_and_round_trips_whole_percentages(self):
         """The default keeps subscription headroom, while zero restores the plain exhaustion rule."""

@@ -107,13 +107,7 @@ def acceptance_blockers(root, config, tasks, pr, saved, base, *, approved, integ
     from .workflow import diff_stats, review_blockers
 
     reasons = []
-    accepted = approved
-    if approved and pr["state"] == "MERGED":
-        # GitHub binds reviews to commits, not to local evidence. Only an
-        # approval observed before merge can be associated with that scope.
-        accepted = (bool(saved.get("scope"))
-                    and saved.get("github_approval") == approval_scope(pr, saved["scope"]))
-    if not accepted:
+    if not github_approval_matches(pr, saved, approved):
         files, lines = diff_stats(root, base, config.workflow.review)
         reasons = review_blockers(config.workflow.review, tasks, files, lines, saved, integrated=integrated)
         if reasons and approved:
@@ -149,6 +143,40 @@ def human_approval(root, repo, pr):
 def approval_scope(pr, fingerprint):
     return {"scope": fingerprint, "head": pr["headRefOid"], "url": pr["url"],
             "branch": pr["headRefName"], "base": pr["baseRefName"]}
+
+
+def github_approval_matches(pr, saved, approved):
+    # A merged PR needs the scope captured when the approval was observed.
+    return approved and (pr["state"] != "MERGED" or bool(saved.get("scope"))
+                         and saved.get("github_approval") == approval_scope(pr, saved["scope"]))
+
+
+def final_fork_blockers(root, repo, pr, review, saved, *, approved):
+    from .workflow import final_review_status, human_accepted
+
+    final = final_review_status(review, saved)
+    if (not final or final["stage"] != "complete" or human_accepted(saved)
+            or github_approval_matches(pr, saved, approved)):
+        return []
+    merged = pr["state"] == "MERGED"
+    if merged and saved["base_head"] == saved["head"]:
+        # The reviewer recovered the complete implementation after integration.
+        return []
+    target = pr["baseRefName"]
+    if merged:
+        # The target is now ahead of the merged work. The first parent of the
+        # merge result supplies its destination history, also after squash or rebase.
+        target = gh(root, "api", f"repos/{repo}/git/commits/{pr['mergeCommit']['oid']}",
+                    "--jq", ".parents[0].sha")
+        if not re.fullmatch(r"[0-9a-f]{40,64}", target):
+            return ["GitHub did not report the destination parent of the merge result"]
+    fork = gh(root, "api", f"repos/{repo}/compare/{quote(target, safe='')}...{pr['headRefOid']}?per_page=1",
+              "--jq", ".merge_base_commit.sha")
+    if fork == saved.get("base_head"):
+        return []
+    scope = "merged PR" if merged else "current PR"
+    return [f"GitHub's {scope} merge base differs from the reviewed base. "
+            "Bring the local base up to date, then validate and review the new scope."]
 
 
 def operate(args, root, config, adapter, task):
@@ -202,7 +230,7 @@ def closing_references(adapter, body):
 
 
 def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
-    from .workflow import (delta_review, evidence, final_review_status, human_accepted, integrated_parent,
+    from .workflow import (delta_review, evidence, final_review_status, integrated_parent,
                            review_route, save_evidence, scope)
     if not (config.credentials.github.token or config.credentials.github.config):
         raise AgentBoxError("Enable the GitHub integration in agent-box config before workflow GitHub actions")
@@ -274,10 +302,12 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
             # A merged PR proves integration, not acceptance of the merged head.
             saved = evidence(root, task, scope(root, info["base"]), info["base"])
             delta = delta_review(root, config, task, tasks)
+            approved = human_approval(root, repo, pr)
             reasons += acceptance_blockers(
                 root, config, tasks, pr, {**saved, "delta_review": delta},
-                info["base"], approved=human_approval(root, repo, pr),
+                info["base"], approved=approved,
                 integrated=integrated_parent(root, task, parent, info["base"]))
+            reasons += final_fork_blockers(root, repo, pr, config.workflow.review, saved, approved=approved)
         _current_head(root, pr)
         if args.action == "inspect":
             final = final_review_status(config.workflow.review, saved)
@@ -310,13 +340,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         root, config, tasks, pr, {**saved, "delta_review": delta}, info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
     final = final_review_status(config.workflow.review, saved)
-    if final and final["stage"] == "complete" and not approved and not human_accepted(saved):
-        target = quote(pr["baseRefName"], safe="")
-        fork = gh(root, "api", f"repos/{repo}/compare/{target}...{pr['headRefOid']}?per_page=1",
-                  "--jq", ".merge_base_commit.sha")
-        if fork != saved.get("base_head"):
-            reasons.append("GitHub's current PR merge base differs from the reviewed base. "
-                           "Bring the local base up to date, then validate and review the new scope.")
+    reasons += final_fork_blockers(root, repo, pr, config.workflow.review, saved, approved=approved)
     if args.action == "inspect":
         return {"pr": pr, "threads": feedback, "comments": [c for page in comments for c in page],
                 "blockers": reasons,
@@ -346,6 +370,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         root, config, tasks, pr, {**current, "delta_review": delta_review(root, config, task, tasks)},
         info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
+    reasons += final_fork_blockers(root, repo, merged, config.workflow.review, current, approved=approved)
     if reasons:
         raise AgentBoxError("Cannot complete merged task: " + "; ".join(reasons))
     adapter.set_state(task, "Done")

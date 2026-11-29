@@ -877,6 +877,11 @@ def model_tiers(data=None):
             **{tier: value for tier, value in data.items() if tier not in known}}
 
 
+def reviewer_list_contains(candidate, models, tiers):
+    lists = (models, *(tiers.values() if isinstance(tiers, dict) else ()))
+    return any(isinstance(items, list) and candidate in items for items in lists)
+
+
 @dataclass
 class WorkerConfig:
     #: Off makes the coordinator do this work in its own session while the
@@ -928,6 +933,11 @@ class ReviewConfig:
     github_model: str = ""
     github_effort: str = ""
     wait_seconds: int = 3600
+
+    def final_selection_error(self):
+        if self.final_review and not reviewer_list_contains(self.final_reviewer, self.models, self.tiers):
+            return "workflow.review.final_reviewer: choose a candidate in the global reviewer lists or turn off Final review"
+        return None
 
     def to_dict(self):
         from dataclasses import asdict
@@ -1654,6 +1664,9 @@ def effective_config(base=None, *, include_project=True) -> Config:
         # A nested launch starts from this session's flags and adds its own.
         base._launch = launch
         return base
+    if problem := source.workflow.review.final_selection_error():
+        from .errors import AgentBoxError
+        raise AgentBoxError(problem)
     result = project_config.apply(base, project_config.load())
     if hasattr(base, "_network_policy"):
         result.box.network = copy.deepcopy(base._network_policy)
