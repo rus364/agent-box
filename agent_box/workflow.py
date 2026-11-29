@@ -56,7 +56,7 @@ REVIEW_HANDOFF_MAX_BYTES = 32768
 REVIEW_READING_MAX_BYTES = 262144
 REVIEW_FAILURE_LIMIT = 2
 REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "task.md", "parent.md", "full.diff",
-                         "changed-paths.txt", "diff-index.txt", "diff-text.txt", "author-report.md",
+                         "changed-paths.txt", "diff-index.txt", "diff-text.txt", "diff-lines.txt", "author-report.md",
                          "recorded-validation.json",
                          *INSTRUCTION_FILES)
 
@@ -1536,12 +1536,13 @@ def write_review_evidence(root, task_id, delegation, boundaries,
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }
-        from .review_navigation import escaped_patch, index_paths
+        from .review_navigation import index_paths, patch_view
         patch = contents["full.diff"]
         if index := index_paths(contents["changed-paths.txt"], patch):
             contents["diff-index.txt"] = index
-        if view := escaped_patch(patch):
-            contents["diff-text.txt"] = view
+        if view := patch_view(patch):
+            name, data = view
+            contents[name] = data
         instructions = repository_instruction_evidence(root, reading=True)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
@@ -1656,12 +1657,16 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "commentary and the final report; preserve source quotations.\n"
         "Start with bounded reads of diff-index.txt when the manifest lists it. Otherwise use changed-paths.txt. "
         "The index's patch= column gives a file's exact section in full.diff. The hunks= column gives "
-        "patch-line:head-line+count. If the manifest lists diff-text.txt, use it for text reads at the same "
-        "line numbers. It doubles literal backslashes and displays control and invalid UTF-8 bytes as \\xNN, "
-        "with LF and tabs preserved. Jump to relevant ranges and inspect the source context needed to assess them. "
+        "patch-line:head-line+count. For text reads, use diff-lines.txt if listed. Its rows start with the "
+        "original patch line number and display byte offset, separated by a colon and followed by a tab. "
+        "Locate the line's offset-zero row with Grep and read up to four rows at a time. "
+        "Otherwise use diff-text.txt at the same line numbers if listed, or full.diff. In both text views, "
+        "literal backslashes are doubled and control and invalid UTF-8 bytes display as \\xNN, with LF and "
+        "tabs preserved. Inspect the source context needed to assess the relevant ranges. "
         "For an empty head range, read the patch section to see deleted code. "
         "When locations are absent, use git diff for selected paths and the recorded range, or locate their "
         "diff --git or Submodule headers in the saved patch view and read bounded ranges. "
+        "In diff-lines.txt, headers follow the line and offset prefix. "
         "Keep all changed paths in scope, including renames. "
         "If the checked-out source differs, inspect source at the recorded head commit. "
         "Use targeted source and test reads and reuse evidence already read instead of repeating broad reads. "

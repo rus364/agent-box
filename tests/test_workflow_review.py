@@ -789,7 +789,7 @@ class ReviewWorkflowTests(WorkflowCase):
             self.assertIn(r"first = 'caf\xe9'\x0d", shown)
             self.assertIn(r"second = 'caf\xe8'", shown)
             self.assertIn(r"# literal \\xe9", shown)
-            self.assertIn("use it for text reads at the same line numbers", prompt)
+            self.assertIn("use diff-text.txt at the same line numbers", prompt)
             self.assertEqual(raw.count(b"\n"), escaped.count(b"\n"))
             self.assertEqual(codecs.escape_decode(escaped)[0], raw)
             self.assertEqual(artifacts["diff-text.txt"]["sha256"], hashlib.sha256(escaped).hexdigest())
@@ -805,6 +805,40 @@ class ReviewWorkflowTests(WorkflowCase):
         with patch.object(workflow, "run", side_effect=managed_runner(provider)):
             self.run_workflow("review", "1", "--managed")
         self.assertTrue(all(not path.exists() for path in view_paths))
+
+    def test_minified_patch_line_can_be_read_in_bounded_fragments_at_its_original_number(self):
+        """A 180 kB source line still needs byte-bounded navigation in a text-only reviewer."""
+        content = "value = '" + ("é字\\n" * 26_000) + "';\n"
+        (self.root / "minified.js").write_text(content, encoding="utf-8")
+        gw.git(self.root, "add", "minified.js")
+        gw.git(self.root, "commit", "-m", "add minified JavaScript fixture")
+
+        prompt = self.delegation_input(self.native_round()).read_text()
+        manifest, _ = package(payload_of(prompt))
+        artifacts = manifest["artifacts"]
+        self.assertIn("Locate the line's offset-zero row with Grep", prompt)
+        self.assertNotIn("diff-text.txt", artifacts)
+        raw = Path(artifacts["full.diff"]["path"]).read_bytes()
+        index = Path(artifacts["diff-index.txt"]["path"]).read_text()
+        row = next(row for row in index.splitlines() if "\tminified.js\t" in row)
+        hunk_line = int(row.partition("\thunks=")[2].split(":")[0])
+        source_line = hunk_line + 1
+        rows = Path(artifacts["diff-lines.txt"]["path"]).read_bytes().splitlines()
+        fragments = []
+        length = 0
+        for row in rows:
+            prefix, fragment = row.split(b"\t", 1)
+            line, offset = map(int, prefix.split(b":"))
+            self.assertLessEqual(len(fragment), 1024)
+            self.assertTrue(fragment.decode("utf-8"))
+            if line == source_line:
+                self.assertEqual(offset, length)
+                fragments.append(fragment)
+                length += len(fragment)
+        self.assertGreater(len(fragments), 100)
+        original_line = raw.split(b"\n")[source_line - 1]
+        self.assertEqual(original_line, b"+" + content.removesuffix("\n").encode())
+        self.assertEqual(codecs.escape_decode(b"".join(fragments))[0], original_line)
 
     def test_forced_text_diff_with_null_bytes_keeps_searchable_headers_without_an_index(self):
         """Git attributes may put NULs in a text patch even when all bytes decode as UTF-8."""

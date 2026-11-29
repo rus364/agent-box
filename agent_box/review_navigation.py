@@ -6,13 +6,15 @@ import io
 import re
 from itertools import islice
 
-from .text_delivery import PAGE_BYTES
+from .text_delivery import PAGE_BYTES, chunks
 
 _MIN_PATCH_BYTES = 4 * PAGE_BYTES
 _MAX_INDEX_BYTES = 16 * PAGE_BYTES
 _MAX_HUNKS_PER_PATH = 32
 _TEXT_CHUNK_BYTES = 65536
+_LINE_FRAGMENT_BYTES = PAGE_BYTES // 4
 _TEXT_CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
+_LONG_LINE = re.compile(rb"^[^\n]{%d}" % (PAGE_BYTES + 1), re.MULTILINE)
 _FILE = re.compile(rb"^diff --git ", re.MULTILINE)
 _HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
@@ -21,7 +23,7 @@ def _patch_chunks(patch: bytes):
     return (patch[start:start + _TEXT_CHUNK_BYTES] for start in range(0, len(patch), _TEXT_CHUNK_BYTES))
 
 
-def escaped_patch(patch: bytes) -> bytes | None:
+def _escaped_patch(patch: bytes) -> bytes | None:
     """Keep LF offsets when a text reader cannot show the original patch bytes."""
     if not _TEXT_CONTROL.search(patch):
         try:
@@ -38,6 +40,22 @@ def escaped_patch(patch: bytes) -> bytes | None:
     for chunk in codecs.iterdecode(escaped, "utf-8", errors="backslashreplace"):
         view.write(chunk.encode("utf-8"))
     return view.getvalue()
+
+
+def patch_view(patch: bytes) -> tuple[str, bytes] | None:
+    """Let line-based readers open a bounded fragment of an overlong patch line."""
+    escaped = _escaped_patch(patch)
+    visible = escaped if escaped is not None else patch
+    if not _LONG_LINE.search(visible):
+        return ("diff-text.txt", escaped) if escaped is not None else None
+
+    if escaped is None:
+        visible = visible.replace(b"\\", b"\\\\")
+    view = io.BytesIO()
+    for number, line in enumerate(io.BytesIO(visible), 1):
+        for offset, fragment in chunks(line.removesuffix(b"\n"), _LINE_FRAGMENT_BYTES):
+            view.write(b"%d:%d\t" % (number, offset) + fragment + b"\n")
+    return "diff-lines.txt", view.getvalue()
 
 
 def index_paths(paths: bytes, patch: bytes) -> bytes | None:
