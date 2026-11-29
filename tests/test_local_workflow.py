@@ -17,6 +17,53 @@ from workflow_fixtures import BINDING, LandingCase, answer, candidate, repositor
 
 
 class LocalLandTests(LandingCase):
+
+    def staged_pass(self):
+        review = self.config.workflow.review
+        final = candidate("codex", "final-model", "high")
+        review.policy, review.final_review = "always", True
+        review.models, review.final_reviewer = [final], final.copy()
+        evidence = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
+        return {**evidence, "validation": {"exit": 0}, "review": {"verdict": "PASS", "route": final}}
+
+    def test_staged_merge_requires_the_expected_destination_when_git_advances_it(self):
+        """A concurrent fast-forward to an ancestor changes the scope without causing a merge conflict."""
+        from agent_box import local_workflow
+
+        middle = gw.head_sha(self.root)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "head reviewed on the old base")
+        head = gw.head_sha(self.root)
+        saved = self.staged_pass()
+        constraints = local_workflow._constraints
+
+        def check_and_move(root, task):
+            result = constraints(root, task)
+            gw.git(self.root, "update-ref", "refs/heads/main", middle, saved["base_head"])
+            return result
+
+        with patch.object(local_workflow, "_constraints", side_effect=check_and_move), \
+             self.assertRaisesRegex(AgentBoxError, "from the checked scope"):
+            self.operate("merge", saved=saved)
+        self.assertEqual(gw.local_branch_head(self.root, "main"), middle)
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
+        self.adapter.set_state.assert_not_called()
+
+        self.assertEqual(self.operate("merge", saved=self.staged_pass())["state"], "Done")
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual(gw.head_sha(self.root), head)
+        self.assertEqual(gw.worktree_changes(self.root), [])
+
+    def test_staged_merge_leaves_a_base_checked_out_elsewhere_untouched(self):
+        """A guarded Git ref update must preserve the existing worktree protection."""
+        checkout = Path(self.temporary.name) / "other-checkout"
+        gw.git(self.root, "worktree", "add", checkout, "main")
+        saved = self.staged_pass()
+        with self.assertRaisesRegex(AgentBoxError, "worktree"):
+            self.operate("merge", saved=saved)
+        self.assertEqual(gw.head_sha(checkout), saved["base_head"])
+        self.assertEqual(gw.worktree_changes(checkout), [])
+        self.adapter.set_state.assert_not_called()
+
     def test_merge_fast_forwards_exact_task_head_without_push_or_github(self):
         task_head = gw.git(self.root, "rev-parse", "ab/7-parent")
         with patch("agent_box.github_workflow.gh") as github, \
@@ -632,7 +679,7 @@ class LocalPushTests(LandingCase):
     def test_symbolic_replacement_during_publication_is_preserved(self):
         """OID CAS must not replace a new symref whose target still has the old OID."""
         self.config.workflow.auto_push = True
-        original = gw._update_tracking_ref
+        original = gw._update_direct_ref
         gw.git(self.root, "branch", "unrelated", "main")
         before = gw.local_branch_head(self.root, "unrelated")
 
@@ -640,7 +687,7 @@ class LocalPushTests(LandingCase):
             gw.git(root, "symbolic-ref", target, "refs/heads/unrelated")
             return original(root, target, head, old)
 
-        with patch.object(gw, "_update_tracking_ref", side_effect=race):
+        with patch.object(gw, "_update_direct_ref", side_effect=race):
             result = self.operate("merge")
         self.assertEqual(result["publication"]["tracking"]["status"], "failed")
         self.assertEqual(gw.git(self.root, "symbolic-ref", "refs/remotes/origin/main"), "refs/heads/unrelated")

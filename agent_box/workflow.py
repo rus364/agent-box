@@ -576,6 +576,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             # If the evidence write succeeded before a state-write failure,
                             # retry finalizes that transaction without applying it twice.
                             if saved.get("review") != accepted or saved.get("review_progress") != progress:
+                                if not config.workflow.review.final_review or config.workflow.review.policy == "off":
+                                    saved.pop("human_acceptance", None)
                                 saved["review"] = accepted
                                 if progress is not None:
                                     saved["review_progress"] = progress

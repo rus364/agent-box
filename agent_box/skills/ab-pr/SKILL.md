@@ -17,4 +17,4 @@ With a GitHub Projects tracker write no closing keywords (`Closes`, `Fixes`, `Re
 
 Run `workflow pr PARENT --title TITLE --body-file FILE [--draft]`. It resolves the parent branch from Git and the base from origin's default branch, then safely pushes only the parent. Existing matching PRs are reused; later commands find the PR on GitHub by head and base, so nothing records its number. Do not force-push, retarget, overwrite a user's PR body or bypass repository policy.
 
-Report the PR link and continue with ab-land. With `github_provider` codex or claude the parent's final review now belongs to this pull request: run `workflow review PARENT` per ab-review once it exists. Otherwise the parent is reviewed locally with ab-review.
+Report the PR link and continue with ab-land. Use the current `review.route` and optional `final_review.stage` from `workflow inspect PARENT` to run ab-review. A configured PR bot can supply the opening verdict. When inspect advances to the local final reviewer, continue there.

@@ -157,12 +157,9 @@ def github_approval_matches(pr, saved, approved):
                          and saved.get("github_approval") == approval_scope(pr, saved["scope"]))
 
 
-def staged_fork_blockers(root, repo, pr, review, saved, *, approved):
-    from .workflow import human_accepted
-
+def staged_fork_blockers(root, repo, pr, review, saved):
     fork = saved.get("base_head")
-    if (not review.final_review or review.policy == "off" or not fork or human_accepted(saved)
-            or github_approval_matches(pr, saved, approved)):
+    if not review.final_review or review.policy == "off" or not fork:
         return []
     merged = pr["state"] == "MERGED"
     if merged and fork == saved.get("head"):
@@ -329,7 +326,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
                 root, config, tasks, pr, {**saved, "delta_review": delta},
                 info["base"], approved=approved,
                 integrated=integrated_parent(root, task, parent, info["base"]))
-            reasons += staged_fork_blockers(root, repo, pr, config.workflow.review, saved, approved=approved)
+            reasons += staged_fork_blockers(root, repo, pr, config.workflow.review, saved)
         _current_head(root, pr)
         if args.action == "inspect":
             final = final_review_status(config.workflow.review, saved)
@@ -362,7 +359,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         root, config, tasks, pr, {**saved, "delta_review": delta}, info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
     final = final_review_status(config.workflow.review, saved)
-    reasons += staged_fork_blockers(root, repo, pr, config.workflow.review, saved, approved=approved)
+    reasons += staged_fork_blockers(root, repo, pr, config.workflow.review, saved)
     if args.action == "inspect":
         return {"pr": pr, "threads": feedback, "comments": [c for page in comments for c in page],
                 "blockers": reasons,
@@ -394,7 +391,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         root, config, tasks, pr, {**current, "delta_review": delta_review(root, config, task, tasks)},
         info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
-    reasons += staged_fork_blockers(root, repo, merged, config.workflow.review, current, approved=approved)
+    reasons += staged_fork_blockers(root, repo, merged, config.workflow.review, current)
     if reasons:
         raise AgentBoxError("Cannot complete merged task: " + "; ".join(reasons))
     adapter.set_state(task, "Done")

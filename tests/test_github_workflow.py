@@ -421,6 +421,35 @@ class LandingFreshnessTests(LandingCase):
                     self.run_land(merged=already_merged)
                 self.adapter.set_state.assert_not_called()
 
+    def test_staged_human_approvals_only_apply_to_their_checked_fork(self):
+        """A human approval changes the verdict requirement for one scope, including after a queued merge."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        middle = self.pr["headRefOid"]
+        self.advance()
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+        review = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        review.policy, review.final_review = "always", True
+        review.models, review.final_reviewer = [final], final.copy()
+        self.dispatch(["validate", "7", "--", "true"])
+        saved = workflow.read_evidence(self.root, self.parent)
+        for source in ("workflow", "github"):
+            with self.subTest(source=source):
+                workflow.save_evidence(self.root, self.parent, saved)
+                self.reviews = []
+                if source == "workflow":
+                    self.dispatch(["approve", "7", "--reason", "Accepted this exact scope."])
+                else:
+                    self.reviews = [approval(head)]
+                self.assertEqual(self.run_land(queued=True)["state"], "OPEN")
+                self.merged_pr_parent = self.merged_pr_fork = middle
+                with self.assertRaisesRegex(AgentBoxError, "merged PR merge base differs"):
+                    self.run_land(merged=True)
+                self.adapter.set_state.assert_not_called()
+
     def test_merged_final_pass_remains_usable_after_fetching_the_integrated_base(self):
         """The merged result can prove an original valid scope that the local diff no longer shows."""
         from agent_box import git_workflow as gw

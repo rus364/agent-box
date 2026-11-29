@@ -674,6 +674,18 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(saved["review"]["verdict"], "PASS")
         self.assertNotIn("human_acceptance", saved)
 
+    def test_in_flight_verdict_keeps_ordinary_approval_retirement_with_final_review_off(self):
+        """The optional final stage cannot change how a single round applies its verdict."""
+        self.config.workflow.review.policy = "always"
+        self.run_workflow("validate", "1", "--", "true")
+        self.native_round()
+        self.run_workflow("approve", "1", "--reason", "Accepted this head while review was open.")
+        result = self.native_result("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
+        self.assertEqual(result["reconciliation"]["status"], "applied")
+        self.assertNotIn("human_acceptance", workflow.read_evidence(self.root, self.task))
+        with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
+            self.run_workflow("finish", "1")
+
     def test_native_and_managed_rounds_share_one_neutral_complete_handoff(self):
         """A post-fix verdict gets the updated diff, not the first review's story."""
         self.task.description = (

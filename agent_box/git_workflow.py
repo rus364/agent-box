@@ -471,7 +471,7 @@ def _tracking_snapshot(root, base, url):
     return {"ref": target, "old": "0" * len(head_sha(root))}
 
 
-def _update_tracking_ref(root, target, head, old):
+def _update_direct_ref(root, target, head, old):
     """Inspect symrefs under Git's ref lock: OID CAS alone resolves symbolic refs."""
     with subprocess.Popen(["git", "update-ref", "--no-deref", "--stdin"], cwd=root,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -481,16 +481,19 @@ def _update_tracking_ref(root, target, head, old):
             output = b""
             while not output.endswith(b"prepare: ok\n"):
                 if not select.select([process.stdout], [], [], 10)[0]:
-                    raise AgentBoxError("Tracking ref transaction timed out")
+                    raise AgentBoxError("Git ref transaction timed out")
                 chunk = os.read(process.stdout.fileno(), 4096)
                 if not chunk:
-                    raise AgentBoxError("Tracking ref changed or could not be locked")
+                    raise AgentBoxError("Git ref changed or could not be locked")
                 output += chunk
             if _run(["git", "symbolic-ref", "-q", target], cwd=root).returncode != 1:
-                raise AgentBoxError("Remote-tracking ref is symbolic or unreadable")
+                raise AgentBoxError("Git ref is symbolic or unreadable")
+            if target.startswith("refs/heads/") and (
+                    f"branch {target}" in git(root, "worktree", "list", "--porcelain").splitlines()):
+                raise AgentBoxError("Local base is checked out in another worktree")
             process.communicate(b"commit\n", timeout=10)
             if process.returncode:
-                raise AgentBoxError("Tracking ref transaction failed")
+                raise AgentBoxError("Git ref transaction failed")
         finally:
             if process.poll() is None:
                 try:
@@ -504,12 +507,25 @@ def _update_tracking_ref(root, target, head, old):
                         process.wait()
 
 
+def advance_local_base(root, base, head, old):
+    """Advance the reviewed ref while the checkout still contains the task tree."""
+    require_clean(root)
+    ref = f"refs/heads/{base}"
+    git(root, "check-ref-format", ref)
+    if not _is_ancestor(root, old, head):
+        raise AgentBoxError("Local base is not an ancestor of the reviewed head")
+    try:
+        _update_direct_ref(root, ref, head, old)
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+        raise AgentBoxError(f"Cannot fast-forward {base} from the checked scope: {exc}") from None
+
+
 def _sync_tracking(root, base, url, head, snapshot):
     try:
         if _tracking_target(root, base, url) != snapshot["ref"]:
             raise AgentBoxError("Fetch mapping changed during publication")
         target = snapshot["ref"]
-        _update_tracking_ref(root, target, head, snapshot["old"])
+        _update_direct_ref(root, target, head, snapshot["old"])
         return {"status": "updated", "ref": target, "head": head}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
         return {"status": "failed", "reason": "Published successfully; local tracking update failed or its configuration/ref changed"}
