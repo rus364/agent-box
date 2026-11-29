@@ -549,7 +549,7 @@ def _sync_tracking(root, base, url, head, snapshot):
         return {"status": "failed", "reason": "Published successfully; local tracking update failed or its configuration/ref changed"}
 
 
-def push_local_base(root, base, accepted_head):
+def push_local_base(root, base, accepted_head, *, reviewed_fork=None):
     """Publish only the accepted fast-forward result, with no mutable source ref."""
     require_clean(root)
     git(root, "check-ref-format", f"refs/heads/{base}")
@@ -568,13 +568,23 @@ def push_local_base(root, base, accepted_head):
     if (state is None or state.default_branch != base or state.branch_symbolic or not state.branch_sha
             or state.default_branch_sha != state.branch_sha):
         raise AgentBoxError("Cannot establish origin's live default/base and published head")
-    if not _is_ancestor(root, state.branch_sha, accepted_head):
+    if reviewed_fork is None:
+        fast_forward = _is_ancestor(root, state.branch_sha, accepted_head)
+    else:
+        if state.branch_sha not in (reviewed_fork, accepted_head):
+            raise AgentBoxError("Origin's base differs from the reviewed fork; align the local and remote bases")
+        # An explicit expected-old lease pins the remote advertisement. Check
+        # the immutable ancestry without replace refs before using it.
+        fast_forward = _run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
+                             state.branch_sha, accepted_head], cwd=root).returncode == 0
+    if not fast_forward:
         raise AgentBoxError("Remote base is unknown or diverged; refusing automatic repair")
     if local_branch_head(root, base) != accepted_head or push_destination(root) != url:
         raise AgentBoxError("Local base or origin destination changed before publication")
     if state.branch_sha != accepted_head:
+        lease = [f"--force-with-lease=refs/heads/{base}:{reviewed_fork}"] if reviewed_fork is not None else []
         git(root, *_url_push_config_args(root, url), "push", "--no-force", "--no-mirror",
-            "--no-follow-tags", "--recurse-submodules=no", "--", url,
+            "--no-follow-tags", "--recurse-submodules=no", *lease, "--", url,
             f"{accepted_head}:refs/heads/{base}", timeout=120)
     published = _query_origin(root, base, url)
     if (published is None or published.default_branch != base or published.branch_symbolic

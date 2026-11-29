@@ -18,11 +18,11 @@ def _constraints(adapter, task):
     return reasons, tasks
 
 
-def _publish(root, config, task, base, task_head):
+def _publish(root, config, task, base, task_head, reviewed_fork=None):
     if not config.workflow.auto_push:
         return {"status": "disabled", "pushed": False}
     try:
-        return {"status": "published", **gw.push_local_base(root, base, task_head)}
+        return {"status": "published", **gw.push_local_base(root, base, task_head, reviewed_fork=reviewed_fork)}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(
             f"Local merge succeeded, but base publication failed: {exc}. "
@@ -102,7 +102,7 @@ def operate(args, root, config, adapter, task):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
     if staged and gw.local_branch_head(root, base) != (base_head if integrated else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
-    publication = _publish(root, config, task, base, task_head)
+    publication = _publish(root, config, task, base, task_head, saved.get("base_head") if staged else None)
     adapter.set_state(task, "Done")
     return after_done({"task": task.id, "state": "Done",
                        "merge": {"base": base, "head": task_head}, "publication": publication},

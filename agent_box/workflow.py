@@ -554,7 +554,9 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     base = review_base(root, config, current_task, parent, info, base)
                     head = gw.head_sha(root)
                     fork = gw.base_commit(root, base)
-                    if descriptor.get("cloud") and descriptor.get("final_reviewer"):
+                    settings = config.workflow.review
+                    if descriptor.get("cloud") and (descriptor.get("final_reviewer")
+                                                     or settings.final_review and settings.policy != "off"):
                         from .github_review import current_round_fork
                         if current_round_fork(root, descriptor) != fork:
                             fork = None
@@ -1076,7 +1078,8 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
     if saved.get("validation", {}).get("exit") != 0:
         return f"Validate this head with agent-box workflow validate {task.id} -- COMMAND ARGS"
     final = final_review_status(config.workflow.review, saved)
-    cloud = not merged_recovery and cloud_opening_round(config, task, parent, final)
+    cloud = (not merged_recovery and not (final and human_accepted(saved))
+             and cloud_opening_round(config, task, parent, final))
     if blockers and not cloud:
         return (f"Obtain acceptance for this head with ab-review: agent-box workflow review {task.id} [--native]; "
                 "choose the backend from execution.reviewer, for_this_session when present")
@@ -1949,7 +1952,8 @@ def finish(root, config, adapter, task_id):
         if saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError("Run workflow validate against this exact scope before completion")
         final = final_review_status(config.workflow.review, saved)
-        route = base == info["base"] and cloud_opening_round(config, task, parent, final)
+        route = (base == info["base"] and not (final and human_accepted(saved))
+                 and cloud_opening_round(config, task, parent, final))
         # The opening bot needs a PR. A local final round can gate this transition.
         if not route:
             files, lines = diff_stats(root, base, config.workflow.review)

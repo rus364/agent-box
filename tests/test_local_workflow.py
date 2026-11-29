@@ -637,6 +637,60 @@ class LocalPushTests(LandingCase):
         self.assertEqual(refs, "refs/heads/main")
         github.assert_not_called()
 
+    def test_staged_publication_refuses_changes_hidden_by_an_unpublished_local_base(self):
+        """The unpublished preceding commit is outside the locally validated scope."""
+        older = self.remote_head()
+        local_base = gw.head_sha(self.root)
+        gw.git(self.root, "branch", "-f", "main", local_base)
+        (self.root / "later.py").write_text("value = 2\n")
+        gw.git(self.root, "add", "later.py")
+        gw.git(self.root, "commit", "-m", "one file above a local-only change")
+        head = gw.head_sha(self.root)
+        self.config.workflow.auto_push = True
+        review = self.config.workflow.review
+        final = candidate("codex", "final-model", "high")
+        review.policy, review.max_files, review.final_review = "auto", 2, True
+        review.models, review.final_reviewer = [final], final.copy()
+        saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
+        saved["validation"] = {"exit": 0}
+        self.assertEqual(len(workflow.diff_stats(self.root, "main", review)[0]), 1)
+        self.assertEqual(len(workflow.diff_stats(self.root, None, review, span=f"{older}..{head}")[0]), 2)
+        with self.assertRaisesRegex(AgentBoxError, "Origin's base differs from the reviewed fork"):
+            self.operate("merge", saved=saved)
+        self.assertEqual(self.remote_head(), older)
+        self.adapter.set_state.assert_not_called()
+
+        gw.git(self.root, "push", "origin", f"{local_base}:refs/heads/main")
+        result = self.operate("merge", saved=saved)
+        self.assertEqual(result["publication"]["status"], "published")
+        self.assertEqual(self.remote_head(), head)
+
+    def test_staged_publication_pins_the_remote_ref_after_the_preflight_read(self):
+        """An intermediate ancestor appearing before Git advertises origin still changes the scope."""
+        origin = Path(self.temporary.name) / "origin.git"
+        older, middle = self.remote_head(), gw.head_sha(self.root)
+        gw.git(self.root, "push", "origin", f"{middle}:refs/heads/competing-work")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "exact reviewed head")
+        self.config.workflow.auto_push = True
+        review = self.config.workflow.review
+        final = candidate("codex", "final-model", "high")
+        review.policy, review.final_review = "always", True
+        review.models, review.final_reviewer = [final], final.copy()
+        saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
+        saved.update(validation={"exit": 0}, review={"verdict": "PASS", "route": final})
+        run = gw.git
+
+        def advance_before_push(root, *args, **kwargs):
+            if "push" in args:
+                run(origin, "update-ref", "refs/heads/main", middle, older)
+            return run(root, *args, **kwargs)
+
+        with patch.object(gw, "git", side_effect=advance_before_push), \
+             self.assertRaisesRegex(AgentBoxError, "base publication failed"):
+            self.operate("merge", saved=saved)
+        self.assertEqual(self.remote_head(), middle)
+        self.adapter.set_state.assert_not_called()
+
     def test_fetch_mapping_and_rewrites_select_only_corresponding_tracking_ref(self):
         """A custom fetch mapping, including URL rewrites, is the tracking authority."""
         self.config.workflow.auto_push = True

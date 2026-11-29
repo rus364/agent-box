@@ -478,7 +478,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                     datetime.timezone.utc)
             note = "the request this round published is not in the pull request"
         if report is not None:
-            if descriptor.get("final_reviewer") and pr_fork(root, repo, pr) != base_head:
+            if (descriptor.get("final_reviewer") or settings.final_review and settings.policy != "off") and (
+                    pr_fork(root, repo, pr) != base_head):
                 raise AgentBoxError(fork_mismatch(pr))
             store_review_result(root, binding, task, descriptor,
                                 {"route": {**descriptor["cloud"]["route"], "answer": url},
@@ -510,7 +511,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     body = (request["body"] if request is not None
             else request_body(provider, head, base_head, descriptions, review_context, brief,
                               config.workflow.languages().engineering, behavior_version=config.workflow.behavior_version))
-    route = next((value for text, value in published.items() if value is not None and same(body, text)), None)
+    route = (next((value for text, value in published.items() if value is not None and same(body, text)), None)
+             if request is not None else None)
     if route is None:
         configured_reviewer(root, settings)
     if request is None and len(body) > COMMENT_LIMIT:

@@ -115,6 +115,7 @@ class CloudReviewTests(LandingCase):
         self.comments = []
         self.reviews = []
         self.inline = []
+        self.post_error = None
         self.commit_action("uses: anthropics/claude-code-action@v1\n")
 
     def commit_action(self, source=None):
@@ -143,6 +144,8 @@ class CloudReviewTests(LandingCase):
         def command(*args, **kwargs):
             # The body file lives in a temporary directory that is gone by the assertion.
             if args[1:3] == ("pr", "comment"):
+                if self.post_error:
+                    raise AgentBoxError(self.post_error)
                 self.requests.append(Path(args[-1]).read_text())
             if args[1] == "api" and "/compare/" in args[2]:
                 return self.live_fork
@@ -627,6 +630,61 @@ class CloudReviewTests(LandingCase):
         self.assertIsNone(self.published())
         result = self.review()
         self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("opus", "high"))
+
+    def test_resending_a_never_published_request_checks_current_pins(self):
+        """The files written before a failed post cannot turn a later post into polling."""
+        import os
+        settings = self.config.workflow.review
+        settings.github_model, settings.wait_seconds = "opus", 1
+        self.commit_action("uses: anthropics/claude-code-action@v1\n  claude_args: '--model opus'\n")
+        self.post_error = "fixture comment send failed"
+        with self.assertRaisesRegex(AgentBoxError, "comment send failed"):
+            self.review()
+        self.post_error = None
+        round_id = workflow.read_review_state(self.root, BINDING, self.parent)["pending"]
+        handoff = workflow.review_evidence_path(self.root, "7", round_id) / "handoff.txt"
+        os.utime(handoff, (1, 1))
+        with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
+            self.review()
+        settings.github_model = "different"
+        with self.assertRaisesRegex(AgentBoxError, "claude_args with --model different"):
+            self.review()
+        self.assertIsNone(self.published())
+
+    def test_reconciling_an_ordinary_cloud_receipt_in_staged_mode_checks_the_live_fork(self):
+        """A saved verdict can advance the newly enabled stage only for the same PR scope."""
+        from agent_box import github_workflow as github
+
+        opened = self.review()
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        self.answer(CLAUDE_PASS)
+        with patch.object(workflow, "review_result", return_value={}):
+            self.review()
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.final_review = True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        changed_fork = gw.git(self.root, "rev-parse", "HEAD~1")
+        with patch.object(github.gw, "github_origin", return_value="o/r"), \
+             patch.object(github, "find_pr", return_value=9), patch.object(github, "view", return_value=self.pr), \
+             patch.object(github, "pr_fork", return_value=changed_fork):
+            result = self.dispatch(["review-result", "7", f"--round={opened['round']}", "--reconcile"])
+        self.assertEqual(result["reconciliation"]["status"], "stale")
+        self.assertNotIn("review_progress", workflow.read_evidence(self.root, self.parent))
+
+    def test_explicit_staged_approval_does_not_instruct_an_extra_cloud_round(self):
+        """The next-step hints agree with exact-scope acceptance before the opening verdict."""
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.final_review = True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        with patch("agent_box.github_workflow.completed_pr_fork", return_value=None):
+            self.dispatch(["approve", "7", "--reason", "Accept this exact scope."])
+            inspected = self.dispatch(["inspect", "7"])
+            finished = self.dispatch(["finish", "7"])
+        self.assertFalse(inspected["review"]["required"])
+        self.assertNotIn("then review", inspected["next_step"])
+        self.assertNotIn("then review", finished["next"])
 
     def test_a_codex_review_in_another_state_is_not_its_answer(self):
         """Codex answers by commenting; an approval or a dismissal judges nothing we asked about."""

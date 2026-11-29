@@ -281,6 +281,8 @@ recorded scope. Both stages share the same verdict and failure budgets.
 Incremental acceptance is disabled while final review is enabled.
 Local landing and subtask integration fast-forward from the exact validated
 base. If the base ref moves, validate and review the current scope as required.
+Automatic local publication requires the same fork on origin and fast-forwards
+it to the accepted head. A retry can confirm an origin already at that head.
 A local retry can use an earlier verdict when the Git reflog proves its guarded
 fast-forward. If the branches were integrated elsewhere, review the complete
 implementation in the integrated scope or record explicit human acceptance.
