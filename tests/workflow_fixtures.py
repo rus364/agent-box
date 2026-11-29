@@ -195,17 +195,14 @@ class WorkflowCase(unittest.TestCase):
         return workflow.dispatch(workflow.parser().parse_args(list(argv)))
 
     def native_round(self, *flags):
-        result = self.run_workflow("review", "1", "--native", *flags)
-        self.last_native_round = result.get("round")
-        return result
+        return self.run_workflow("review", "1", "--native", *flags)
 
     def delegation_input(self, opened):
         """The handoff a native or managed round published."""
         return workflow.review_evidence_path(self.root, "1", opened["round"]) / "handoff.txt"
 
-    def native_result(self, text="Verdict: PASS\n\nReviewed.\n", *flags):
+    def native_result(self, text="Verdict: PASS\n\nReviewed.\n", *flags, round_id=None):
         self.report.write_text(text)
-        round_id = getattr(self, "last_native_round", None)
         return self.run_workflow("review", "1", "--result", str(self.report),
                                  "--provider", "claude", "--model", "m",
                                  *([f"--round={round_id}"] if round_id else []), *flags)

@@ -1211,9 +1211,9 @@ class FinalReviewTests(WorkflowCase):
         settings.final_review = False
         install_profiles(self.config)
         with routing_session("claude"):
-            self.native_round()
+            opened = self.native_round()
             settings.final_review = True
-            first = self.native_result()
+            first = self.native_result(round_id=opened["round"])
             self.assertEqual(first["final_review"]["stage"], "final")
             gw.git(self.root, "rm", "work.py", "other.py")
             gw.git(self.root, "commit", "-m", "smaller follow-up")
@@ -1330,9 +1330,9 @@ class FinalReviewTests(WorkflowCase):
         """The descriptor may remember the desired reviewer but only applied PASS advances the stage."""
         install_profiles(self.config)
         with routing_session("claude"):
-            self.native_round()
+            opened = self.native_round()
             self.fix()
-            result = self.native_result()
+            result = self.native_result(round_id=opened["round"])
             self.assertEqual(result["reconciliation"]["status"], "stale")
             self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "initial")
 
@@ -1417,9 +1417,9 @@ class FinalReviewTests(WorkflowCase):
         install_profiles(self.config)
         self.run_workflow("validate", "1", "--", "true")
         with routing_session("claude"):
-            self.native_round()
+            opened = self.native_round()
             approved = self.run_workflow("approve", "1", "--reason", "Accepted this exact head.")
-            self.assertEqual(self.native_result()["reconciliation"]["status"], "applied")
+            self.assertEqual(self.native_result(round_id=opened["round"])["reconciliation"]["status"], "applied")
         self.assertEqual(workflow.read_evidence(self.root, self.task).get("human_acceptance"),
                          approved["human_acceptance"])
         self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
@@ -1446,8 +1446,8 @@ class FinalReviewTests(WorkflowCase):
         """Recovering lost output should name the final stage without replaying a verdict."""
         install_profiles(self.config)
         with routing_session("claude"):
-            self.native_round()
-            original = self.native_result()
+            opened = self.native_round()
+            original = self.native_result(round_id=opened["round"])
             reconcile = ("review-result", "1", f"--round={original['round']}", "--reconcile")
             repeated = self.run_workflow(*reconcile)
             self.assertEqual(repeated["final_review"]["stage"], "final")

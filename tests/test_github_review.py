@@ -289,11 +289,12 @@ class CloudReviewTests(LandingCase):
 
         def respond_before_reservation(*args, **kwargs):
             self.dispatch(["review", "7", "--result", str(report), "--provider", "codex",
-                           "--model", "custom-final", "--effort", "high"])
+                           "--model", "custom-final", "--effort", "high", f"--round={opened['round']}"])
             return original_start(*args, **kwargs)
 
         with routing_session("codex"):
-            self.assertEqual(self.review("--native")["launch"], "native")
+            opened = self.review("--native")
+            self.assertEqual(opened["launch"], "native")
             with patch.object(workflow, "start_review", side_effect=respond_before_reservation):
                 with self.assertRaisesRegex(AgentBoxError, "Review stage changed before launch"):
                     self.review()
