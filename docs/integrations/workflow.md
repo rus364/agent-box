@@ -284,9 +284,11 @@ Incremental acceptance is disabled while final review is enabled.
 identifies the selection used for that round. A Claude or Codex bot configured
 for a pull request can perform the initial review. The selected final
 reviewer then runs through the local workflow. Before requesting a GitHub
-merge, agent-box checks the PR's current merge base against the final verdict.
-After GitHub merges, workflow checks the merged scope before using a verdict
-recorded before the merge to complete the task.
+merge, agent-box compares the PR's current merge base with the locally
+validated scope, including when the review policy exempts the diff. GitHub's
+merge request pins the PR head. If the destination changes the fork during
+the merge or queue, the post-merge check keeps the task in review until the
+merged scope has its own acceptance.
 
 ### Verdicts and acceptance
 

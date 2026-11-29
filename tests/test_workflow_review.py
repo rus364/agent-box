@@ -1245,6 +1245,34 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(self.run_workflow("finish", "1")["state"], "Done")
         self.assertEqual(run.call_count, 2)
 
+    def test_integrated_subtask_final_round_reviews_the_complete_implementation(self):
+        """If the parent absorbed the child, an empty diff cannot be the scope of its final review."""
+        base = "ab/7-parent"
+        gw.git(self.root, "branch", base, "main")
+        self.task.parent = "7"
+        parent = Task("7", "1", "Parent", state="In progress", assignees=["1"])
+        self.adapter.get.side_effect = {"1": self.task, "7": parent}.__getitem__
+        resolve = (parent, {"branch": base, "base": "main"}, {"branch": "ab/1-task"}, base)
+
+        def review(route, role, root, prompt, **kwargs):
+            if route["model"] == self.final["model"]:
+                self.assertIn("review the complete implementation", payload_of(prompt)["scope_note"])
+            return answer()
+
+        with routing_session("claude"), patch.object(workflow, "resolve", return_value=resolve), \
+             patch.object(workflow, "run", side_effect=managed_runner(review)) as run:
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
+            gw.git(self.root, "branch", "-f", base, "HEAD")
+            self.run_workflow("validate", "1", "--", "true")
+            inspected = self.run_workflow("inspect", "1")["review"]
+            self.assertEqual(inspected["files"], 0)
+            self.assertIn("already integrated scope requires acceptance of the original work", inspected["reasons"])
+            with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+                self.run_workflow("finish", "1")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+            self.assertEqual(self.run_workflow("finish", "1")["state"], "Done")
+        self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["m", self.final["model"]])
+
     def test_stale_initial_verdict_cannot_advance_a_new_head(self):
         """The descriptor may remember the desired reviewer but only applied PASS advances the stage."""
         install_profiles(self.config)

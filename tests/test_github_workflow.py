@@ -375,6 +375,28 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual(inspected["review"]["route"], "local final reviewer")
         self.assertIn("This head requires a PASS from the configured final reviewer", inspected["blockers"])
 
+    def test_staged_auto_cannot_exempt_a_pr_with_a_larger_diff_than_the_local_scope(self):
+        """An unpushed target commit could hide an extra file that triggers final review remotely."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        self.advance()
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+        final = candidate("codex", "custom-final", "high")
+        settings = self.config.workflow.review
+        settings.policy, settings.max_files, settings.final_review = "auto", 2, True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        self.dispatch(["validate", "7", "--", "true"])
+        self.assertEqual(len(workflow.diff_stats(self.root, "main", settings)[0]), 1)
+        self.assertEqual(len(workflow.diff_stats(self.root, None, settings, span=f"{self.live_pr_fork}..{head}")[0]), 2)
+        with self.assertRaisesRegex(AgentBoxError, "current PR merge base differs"):
+            self.run_land()
+        self.command.assert_called_once_with(self.root, "api", f"repos/o/r/compare/main...{head}?per_page=1",
+                                             "--jq", ".merge_base_commit.sha")
+        self.adapter.set_state.assert_not_called()
+
     def test_merge_queue_cannot_finish_after_the_actual_merged_fork_changes(self):
         """A checked fork at enqueue time cannot prove the fork GitHub eventually merged."""
         from agent_box import git_workflow as gw
@@ -412,6 +434,25 @@ class LandingFreshnessTests(LandingCase):
         gw.git(self.root, "branch", "-f", "main", "HEAD")
         self.assertEqual(self.run_land(merged=True)["state"], "Done")
         self.command.assert_any_call(self.root, "api", "repos/o/r/git/commits/merged", "--jq", ".parents[0].sha")
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
+    def test_merged_auto_exemption_can_be_recovered_if_the_original_fork_matches(self):
+        """A PR that legitimately needed no review keeps that outcome after fetching the merged branch."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        final = candidate("codex", "custom-final", "high")
+        settings = self.config.workflow.review
+        settings.policy, settings.max_files, settings.final_review = "auto", 100, True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        workflow.save_evidence(self.root, self.parent, {**self.saved, "review": {"verdict": "SKIPPED"}})
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        self.merged_pr_fork = self.pr["headRefOid"]
+        with self.assertRaisesRegex(AgentBoxError, "merged PR merge base differs"):
+            self.run_land(merged=True)
+        self.adapter.set_state.assert_not_called()
+        self.merged_pr_fork = self.saved["base_head"]
+        self.assertEqual(self.run_land(merged=True)["state"], "Done")
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
     def test_inspecting_a_merged_pull_request_reports_instead_of_completing_it(self):

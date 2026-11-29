@@ -829,6 +829,13 @@ def integrated_parent(root, task, parent, base):
             and gw.base_commit(root, base) == gw.head_sha(root))
 
 
+def integrated_review_scope(task, parent, saved, final):
+    """An absorbed diff needs recovery instructions; a never-moved subtask does not."""
+    head, fork = saved.get("head"), saved.get("base_head")
+    return bool(head and head == fork
+                and (task.id == parent.id or final and not unmoved_child(saved, head, parent.id)))
+
+
 def review_blockers(config, tasks, files, lines, saved, *, integrated=False):
     """Why this head still needs acceptance; an absorbed diff needs it whatever the policy.
 
@@ -1124,7 +1131,8 @@ def inspect(root, binding, adapter, task, config, authors=None):
     saved = evidence(root, task, fingerprint, base)
     files, lines = diff_stats(root, base, config.workflow.review)
     reasons = review_reasons(config.workflow.review, tasks, files, lines)
-    integrated = integrated_parent(root, task, parent, base)
+    final = final_review_status(config.workflow.review, saved)
+    integrated = integrated_review_scope(task, parent, saved, final)
     if integrated:
         reasons.append("already integrated scope requires acceptance of the original work")
     delta = delta_review(root, config, task, tasks)
@@ -1134,7 +1142,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
                   human_accepted=human_accepted(saved), delta=delta)
     if accepted:
         review["outcome"] = f"accepted by the delta threshold of round {delta['round']}; not a PASS"
-    if final := final_review_status(config.workflow.review, saved):
+    if final:
         review["final_review"] = final
         review["required"] = bool(reasons or final["started"]) and final["stage"] != "complete"
         if final["stage"] != "initial":
@@ -2287,7 +2295,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     final_reviewer = final["reviewer"] if final and final["stage"] == "final" else None
     required = review_required(settings, tasks, files, lines) or bool(final and final["started"])
     review_context = ""
-    integrated = integrated_parent(root, task, parent, base)
+    integrated = integrated_review_scope(task, parent, saved, final)
     if required and not integrated and delta_accepted(
             {"delta_review": (delta := delta_review(root, config, task, tasks))}):
         return {"task": task.id, "scope": fingerprint, "delta": delta,
