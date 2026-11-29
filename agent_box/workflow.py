@@ -1523,9 +1523,7 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     written = set(descriptions)
     try:
-        # A gitlink is one inventory row. Inline submodule diffs emit headers
-        # for child paths which are outside the superproject's inventory.
-        diff = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--submodule=short")
+        diff = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames")
         span = boundaries["diff_range"]
         contents = {
             **{name: value.encode() for name, value in descriptions.items()},

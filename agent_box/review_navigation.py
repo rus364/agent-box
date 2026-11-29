@@ -19,8 +19,13 @@ def index_paths(paths: bytes, patch: bytes) -> bytes | None:
             or len(paths) >= _MAX_INDEX_BYTES):
         return None
 
+    # An inline or log submodule block does not have one patch section per
+    # inventory row. Keep its complete patch available through the fallback.
+    if patch.startswith(b"Submodule ") or b"\nSubmodule " in patch:
+        return None
+
     # Multiline byte matching uses LF boundaries without allocating a copy of
-    # every line in a large patch. Ignore unrecognized section layouts.
+    # every line in a large patch.
     rows = paths.removesuffix(b"\n").split(b"\n")
     starts = [match.start() for match in islice(_FILE.finditer(patch), len(rows) + 1)]
     if len(starts) != len(rows) or starts[0] != 0:

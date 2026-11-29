@@ -170,9 +170,9 @@ with existing-only branch switching. It never recreates lost work from base.
   or one `subtask-N.md` per subtask for a parent, the full diff, the changed
   paths, recorded validation, repository instructions and the brief as
   `author-report.md`. The diff and path inventory retain Git's original bytes.
-  The patch records submodule commit changes in short format. For large
-  patches, an optional bounded index locates files and hunks in the saved
-  patch. The handoff omits checkmarks,
+  For large patches, an optional bounded index locates files and hunks in the
+  saved patch. Inline and log submodule blocks keep their original patch and
+  use the path inventory for navigation. The handoff omits checkmarks,
   comments, history and earlier verdicts. Each description starts with the task's
   number, ID and URL. The prompt states the round's own boundary — read-only,
   unable to run the suite — so recorded validation is read as the only run.
