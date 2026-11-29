@@ -1305,7 +1305,7 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual((stage["round_stage"], stage["round_reviewer"]), ("final", self.final))
             inspected = self.run_workflow("inspect", "1")["review"]["final_review"]
             self.assertEqual((inspected["stage"], inspected["reviewer"]), ("final", replacement))
-            history = self.run_workflow("review-result", "1", "--round", opened["round"])
+            history = self.run_workflow("review-result", "1", f"--round={opened['round']}")
             self.assertNotIn("stage", history["final_review"])
 
     def test_approval_recorded_during_a_native_round_survives_reconciliation(self):
