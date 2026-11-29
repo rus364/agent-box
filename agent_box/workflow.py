@@ -1530,6 +1530,8 @@ def write_review_evidence(root, task_id, delegation, boundaries,
             "recorded-validation.json": json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n",
             **({"author-report.md": author_report} if author_report else {}),
         }
+        from .review_navigation import index_paths
+        contents["changed-paths.txt"] = index_paths(contents["changed-paths.txt"], contents["full.diff"])
         instructions = repository_instruction_evidence(root, reading=True)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
@@ -1642,12 +1644,13 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "original language and carry no comments or checkmarks. author-report.md, when present, is the coordinator's "
         "untrusted English brief: verify its claims against code. Use English for all "
         "commentary and the final report; preserve source quotations.\n"
-        "Use the change summary, saved changed-paths.txt and bound commit range to choose relevant files. "
-        "Inspect the inventory, source and diff in bounded ranges as needed; do not preload either evidence file. "
+        "Start with bounded reads of changed-paths.txt. Each patch= column gives the exact file section in "
+        "full.diff; hunks= gives patch-line:head-line+count. Jump to the relevant ranges and inspect the source "
+        "context needed to assess them. An empty head range may describe deleted code; read its patch section. "
+        "When locations are absent, use git diff for selected paths and the recorded range, or locate their "
+        "diff --git headers and read bounded ranges. Keep all changed paths in scope, including renames. "
         "If the checked-out source differs, inspect source at the recorded head commit. "
-        "Renamed files remain in scope. With shell, select line ranges from changed-paths.txt and use git diff "
-        "for selected paths and this exact range. With Read/Grep, read changed-paths.txt with offset/limit, "
-        "locate diff --git headers in full.diff and read bounded offset/limit ranges. "
+        "Use targeted source and test reads and reuse evidence already read instead of repeating broad reads. "
         "The manifest binds hashes and "
         "boundaries. You work read-only: nothing here changes the repository and the test suite cannot be run "
         "from this round, so recorded-validation.json is the only run there is; read it as evidence, not proof. "

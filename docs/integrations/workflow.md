@@ -520,11 +520,13 @@ round's hashed files and refuses changed or missing pages before a managed launc
 and when a result is recorded. Required reading has a fixed 262,144-byte bound
 that `text_max_bytes` does not change; above it the round refuses before it is
 reserved and the user decides how to reduce the scope.
-The complete `changed-paths.txt` inventory and `full.diff` remain separate evidence,
-including all renamed paths. Inspect the inventory in bounded line ranges with
-shell or Read/Grep, then use Git for selected paths or Grep plus bounded Read
-ranges in the saved diff. Path/source/diff inspection is chosen during work; it is
-outside the initial assignment budget and is never replaced with a summary.
+The complete `changed-paths.txt` inventory and `full.diff` remain separate
+hashed evidence. For a large patch, inventory rows include the exact line range
+of each file in `full.diff` and a preview of hunk locations in
+`patch-line:head-line+count` form. This locates changed code without scanning the
+patch. Renames keep both paths, and binary or metadata-only changes still have a
+patch range. With no locations, use the recorded Git range and selected paths
+or locate the patch headers. Read exact source and diff ranges on demand.
 
 Oversized supplemental notes and captured managed reports get one summary using
 `workflow.scout.models` and its existing ordered fallback route. This synchronous

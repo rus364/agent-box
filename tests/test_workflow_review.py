@@ -697,6 +697,7 @@ class ReviewWorkflowTests(WorkflowCase):
             "## Goal\nCurrent goal.\n\n## Context\nPrevious verdict found an obsolete problem.\n\n"
             "## Acceptance\n- [ ] Current behavior works.\n")
         (self.root / "change.py").write_text("value = 1\n")
+        (self.root / "context.py").write_text("# adjacent context\n" * 1600)
         gw.git(self.root, "add", ".")
         gw.git(self.root, "commit", "-m", "current implementation")
         first = self.native_round("--brief", str(self.review_brief))
@@ -714,6 +715,8 @@ class ReviewWorkflowTests(WorkflowCase):
         prompt = self.delegation_input(second).read_text()
         payload = payload_of(prompt)
         manifest, _ = package(payload)
+        native_index = Path(manifest["artifacts"]["changed-paths.txt"]["path"]).read_text()
+        self.assertIn("context.py\tpatch=", native_index)
         self.assertEqual(Path(manifest["artifacts"]["task.md"]["path"]), Path(payload["task_description"]))
         self.assertEqual(Path(payload["task_description"]).read_text(),
                          "# Task (id 1): Task\n\n" + self.task.description.strip() + "\n")
@@ -735,6 +738,9 @@ class ReviewWorkflowTests(WorkflowCase):
         seen = []
 
         def provider(route, role, root, managed_prompt, **kwargs):
+            managed_manifest, _ = package(payload_of(managed_prompt))
+            managed_index = Path(managed_manifest["artifacts"]["changed-paths.txt"]["path"]).read_text()
+            self.assertEqual(managed_index, native_index)
             seen.append(managed_prompt)
             return answer()
 
@@ -1629,6 +1635,10 @@ class ReviewerInputTests(unittest.TestCase):
             large_manifest, _ = package(payload_of(large))
             large_path = Path(large_manifest["artifacts"]["full.diff"]["path"])
             self.assertGreater(len(large_path.read_text()), 100000)
+            locations = Path(large_manifest["artifacts"]["changed-paths.txt"]["path"]).read_text()
+            self.assertIn("large.py", locations)
+            self.assertIn("\tpatch=", locations)
+            self.assertIn("\thunks=", locations)
             workflow.cleanup_review_evidence(large_path.parent)
             workflow.cleanup_review_evidence(manifest_path.parent)
             self.assertFalse(large_path.exists())

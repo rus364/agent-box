@@ -169,8 +169,9 @@ with existing-only branch switching. It never recreates lost work from base.
   SHA-256) of temporary read-only files: `task.md`, `parent.md` for a subtask
   or one `subtask-N.md` per subtask for a parent, the full diff, the changed
   paths, recorded validation, repository instructions and the brief as
-  `author-report.md`. Checkmarks are cleared; comments, history and earlier
-  verdicts are never included. Each description is headed with the task's
+  `author-report.md`. The large-patch inventory indexes locations in the saved
+  patch, derived from Git's file and hunk headers. The handoff omits checkmarks,
+  comments, history and earlier verdicts. Each description starts with the task's
   number, ID and URL. The prompt states the round's own boundary — read-only,
   unable to run the suite — so recorded validation is read as the only run.
   Only `task.md` and the brief are inlined; the related descriptions,
@@ -178,7 +179,7 @@ with existing-only branch switching. It never recreates lost work from base.
   those hashed files. Inlining them was rejected: the assignment grew with
   every subtask and the delivery limit refused exactly the final parent review.
   Artifacts are removed once the result is recorded or the managed run fails;
-  oversized index metadata fails closed.
+  oversized handoff metadata fails closed.
 - **What the reviewer judges.** Only what the repository shows. Requirements
   about tracker state or operator actions are closed by the coordinator and
   listed as limitations, never findings or INCONCLUSIVE. A reviewer that
