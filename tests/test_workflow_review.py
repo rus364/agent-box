@@ -789,7 +789,7 @@ class ReviewWorkflowTests(WorkflowCase):
             self.assertIn(r"first = 'caf\xe9'\x0d", shown)
             self.assertIn(r"second = 'caf\xe8'", shown)
             self.assertIn(r"# literal \\xe9", shown)
-            self.assertIn("use diff-text.txt at the same line numbers", prompt)
+            self.assertIn("diff-text.txt at the same line numbers", prompt)
             self.assertEqual(raw.count(b"\n"), escaped.count(b"\n"))
             self.assertEqual(codecs.escape_decode(escaped)[0], raw)
             self.assertEqual(artifacts["diff-text.txt"]["sha256"], hashlib.sha256(escaped).hexdigest())
@@ -1777,6 +1777,49 @@ class ReviewerInputTests(unittest.TestCase):
             workflow.cleanup_review_evidence(large_path.parent)
             workflow.cleanup_review_evidence(manifest_path.parent)
             self.assertFalse(large_path.exists())
+
+    def test_deep_unicode_rename_keeps_bounded_inventory_and_index_rows(self):
+        """Quoting a long rename must not hide either path or its patch range from text readers."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            leaves = root.joinpath(*["é" * 72] * 8)
+            leaves.mkdir(parents=True)
+            (leaves / "old.py").write_text("original\n")
+            gw.git(root, "add", ".")
+            gw.git(root, "commit", "-m", "add deep source file")
+            gw.git(root, "switch", "-c", "ab/1-review")
+            (leaves / "old.py").rename(leaves / "new.py")
+            (root / "large.py").write_text("text data\n" * 1800)
+            gw.git(root, "add", ".")
+            gw.git(root, "commit", "-m", "rename deep source file")
+
+            task = Task("1", "1", "Review")
+            prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", committed_scope(root),
+                                               "", "deep-rename", behavior_version="v2",
+                                               text_settings=WorkflowConfig(text_max_bytes=1048576))
+            self.assertIn("diff-index-lines.txt or changed-paths-lines.txt", prompt)
+            manifest, _ = package(payload_of(prompt))
+            artifacts = manifest["artifacts"]
+            for name in ("changed-paths", "diff-index"):
+                with self.subTest(name=name):
+                    original = Path(artifacts[f"{name}.txt"]["path"]).read_bytes().splitlines()
+                    rename_line, expected = next((number, row) for number, row in enumerate(original, 1)
+                                                 if row.startswith(b"R100\t"))
+                    self.assertGreater(len(expected), 4096)
+                    if name == "diff-index":
+                        self.assertIn(b"\tpatch=", expected)
+                    rows = Path(artifacts[f"{name}-lines.txt"]["path"]).read_bytes().splitlines()
+                    recovered = bytearray()
+                    for row in rows:
+                        prefix, fragment = row.split(b"\t", 1)
+                        line, offset = map(int, prefix.split(b":"))
+                        self.assertLessEqual(len(fragment), 1024)
+                        if line == rename_line:
+                            self.assertEqual(offset, len(recovered))
+                            recovered.extend(fragment)
+                    self.assertEqual(recovered, expected)
+            workflow.cleanup_review_evidence(Path(artifacts["full.diff"]["path"]).parent)
+            self.assertFalse(Path(artifacts["diff-index-lines.txt"]["path"]).exists())
 
     def test_submodule_summaries_keep_the_full_patch_without_an_index(self):
         """A child file's header cannot substitute for the enclosing submodule in the index."""

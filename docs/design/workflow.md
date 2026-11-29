@@ -173,8 +173,9 @@ with existing-only branch switching. It never recreates lost work from base.
   with color disabled and path quoting enabled for text-only readers.
   Patches with control bytes such as NUL or CR, or with invalid UTF-8, get a
   reversible text view with the same line numbers.
-  A patch with overlong display lines instead gets numbered fragments of at
-  most 1,024 display bytes each. The original patch remains available.
+  Overlong lines in the patch, path inventory, or index get a numbered
+  view with fragments of at most 1,024 display bytes. The original files
+  remain available.
   For large patches, an optional bounded index locates files and hunks in the
   saved patch. Inline and log submodule blocks keep their original patch and
   use the path inventory for navigation. The handoff omits checkmarks,
@@ -239,7 +240,7 @@ with existing-only branch switching. It never recreates lost work from base.
 ### Navigation measurements
 
 The local native and managed entry points build the same review package. A
-four-file integration fixture delivered a 13,718-byte handoff, one 77-byte
+four-file integration fixture delivered a 13,758-byte handoff, one 77-byte
 required page and a separate 32,612-byte patch through both routes. Packaging
 took 12–15 ms locally. Native result ingestion records the verdict without
 provider usage or reviewer wall time.

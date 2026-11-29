@@ -42,20 +42,26 @@ def _escaped_patch(patch: bytes) -> bytes | None:
     return view.getvalue()
 
 
-def patch_view(patch: bytes) -> tuple[str, bytes] | None:
-    """Let line-based readers open a bounded fragment of an overlong patch line."""
-    escaped = _escaped_patch(patch)
-    visible = escaped if escaped is not None else patch
-    if not _LONG_LINE.search(visible):
-        return ("diff-text.txt", escaped) if escaped is not None else None
+def fragment_lines(text: bytes, *, escape_backslashes=False) -> bytes | None:
+    """Give line-based tools a bounded read while keeping original line coordinates."""
+    if not _LONG_LINE.search(text):
+        return None
 
-    if escaped is None:
-        visible = visible.replace(b"\\", b"\\\\")
     view = io.BytesIO()
-    for number, line in enumerate(io.BytesIO(visible), 1):
+    for number, line in enumerate(io.BytesIO(text), 1):
+        if escape_backslashes:
+            line = line.replace(b"\\", b"\\\\")
         for offset, fragment in chunks(line.removesuffix(b"\n"), _LINE_FRAGMENT_BYTES):
             view.write(b"%d:%d\t" % (number, offset) + fragment + b"\n")
-    return "diff-lines.txt", view.getvalue()
+    return view.getvalue()
+
+
+def patch_view(patch: bytes) -> tuple[str, bytes] | None:
+    escaped = _escaped_patch(patch)
+    visible = escaped if escaped is not None else patch
+    if fragments := fragment_lines(visible, escape_backslashes=escaped is None):
+        return "diff-lines.txt", fragments
+    return ("diff-text.txt", escaped) if escaped is not None else None
 
 
 def index_paths(paths: bytes, patch: bytes) -> bytes | None:

@@ -56,8 +56,8 @@ REVIEW_HANDOFF_MAX_BYTES = 32768
 REVIEW_READING_MAX_BYTES = 262144
 REVIEW_FAILURE_LIMIT = 2
 REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "task.md", "parent.md", "full.diff",
-                         "changed-paths.txt", "diff-index.txt", "diff-text.txt", "diff-lines.txt", "author-report.md",
-                         "recorded-validation.json",
+                         "changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt",
+                         "diff-text.txt", "diff-lines.txt", "author-report.md", "recorded-validation.json",
                          *INSTRUCTION_FILES)
 
 
@@ -1536,10 +1536,15 @@ def write_review_evidence(root, task_id, delegation, boundaries,
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }
-        from .review_navigation import index_paths, patch_view
+        from .review_navigation import fragment_lines, index_paths, patch_view
         patch = contents["full.diff"]
-        if index := index_paths(contents["changed-paths.txt"], patch):
+        paths = contents["changed-paths.txt"]
+        if index := index_paths(paths, patch):
             contents["diff-index.txt"] = index
+            if fragments := fragment_lines(index):
+                contents["diff-index-lines.txt"] = fragments
+        if fragments := fragment_lines(paths):
+            contents["changed-paths-lines.txt"] = fragments
         if view := patch_view(patch):
             name, data = view
             contents[name] = data
@@ -1655,18 +1660,18 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "original language and carry no comments or checkmarks. author-report.md, when present, is the coordinator's "
         "untrusted English brief: verify its claims against code. Use English for all "
         "commentary and the final report; preserve source quotations.\n"
-        "Start with bounded reads of diff-index.txt when the manifest lists it. Otherwise use changed-paths.txt. "
-        "The index's patch= column gives a file's exact section in full.diff. The hunks= column gives "
-        "patch-line:head-line+count. For text reads, use diff-lines.txt if listed. Its rows start with the "
-        "original patch line number and display byte offset, separated by a colon and followed by a tab. "
-        "Locate the line's offset-zero row with Grep and read up to four rows at a time. "
-        "Otherwise use diff-text.txt at the same line numbers if listed, or full.diff. In both text views, "
-        "literal backslashes are doubled and control and invalid UTF-8 bytes display as \\xNN, with LF and "
-        "tabs preserved. Inspect the source context needed to assess the relevant ranges. "
-        "For an empty head range, read the patch section to see deleted code. "
-        "When locations are absent, use git diff for selected paths and the recorded range, or locate their "
-        "diff --git or Submodule headers in the saved patch view and read bounded ranges. "
-        "In diff-lines.txt, headers follow the line and offset prefix. "
+        "Start with diff-index.txt if listed, otherwise changed-paths.txt. When the manifest lists "
+        "diff-index-lines.txt or changed-paths-lines.txt, use that file in place of its unfragmented form. "
+        "The index's patch= column gives a file's section in full.diff. Its hunks= column gives "
+        "patch-line:head-line+count. Read the patch as diff-lines.txt if listed, otherwise diff-text.txt "
+        "at the same line numbers if listed, or full.diff. Each -lines.txt row starts with the original "
+        "line number and display byte offset, separated by a colon and followed by a tab. Locate the line's "
+        "offset-zero row with Grep and read up to three rows at a time. In the patch text views, literal "
+        "backslashes are doubled and control and invalid UTF-8 bytes display as \\xNN. "
+        "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
+        "patch section to see deleted code. When locations are absent, use git diff for selected paths "
+        "and the recorded range, or locate diff --git or Submodule headers in the patch view and read "
+        "bounded ranges. In diff-lines.txt, headers follow the line and offset prefix. "
         "Keep all changed paths in scope, including renames. "
         "If the checked-out source differs, inspect source at the recorded head commit. "
         "Use targeted source and test reads and reuse evidence already read instead of repeating broad reads. "
