@@ -195,7 +195,9 @@ class WorkflowCase(unittest.TestCase):
         return workflow.dispatch(workflow.parser().parse_args(list(argv)))
 
     def native_round(self, *flags):
-        return self.run_workflow("review", "1", "--native", *flags)
+        result = self.run_workflow("review", "1", "--native", *flags)
+        self.last_native_round = result.get("round")
+        return result
 
     def delegation_input(self, opened):
         """The handoff a native or managed round published."""
@@ -203,8 +205,10 @@ class WorkflowCase(unittest.TestCase):
 
     def native_result(self, text="Verdict: PASS\n\nReviewed.\n", *flags):
         self.report.write_text(text)
+        round_id = getattr(self, "last_native_round", None)
         return self.run_workflow("review", "1", "--result", str(self.report),
-                                 "--provider", "claude", "--model", "m", *flags)
+                                 "--provider", "claude", "--model", "m",
+                                 *([f"--round={round_id}"] if round_id else []), *flags)
 
 
 class LandingCase(unittest.TestCase):

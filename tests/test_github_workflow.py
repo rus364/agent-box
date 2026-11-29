@@ -5,9 +5,9 @@ from agent_box.tracker.core import Task
 from workflow_fixtures import LandingCase
 
 
-def approval(commit, *, login="maintainer", kind="User"):
+def approval(commit, *, login="maintainer", kind="User", ident=1):
     """One entry of the reviews endpoint: a person's APPROVED review of that commit."""
-    return {"user": {"login": login, "type": kind}, "state": "APPROVED", "commit_id": commit}
+    return {"id": ident, "user": {"login": login, "type": kind}, "state": "APPROVED", "commit_id": commit}
 
 
 class MergeAcceptanceTests(unittest.TestCase):
@@ -206,17 +206,17 @@ class MergeAcceptanceTests(unittest.TestCase):
         from agent_box import github_review, github_workflow
         person = {"login": "maintainer", "type": "User"}
         cases = (([], False),
-                 ([{"user": {"login": "claude", "type": "Bot"}, "state": "APPROVED", "commit_id": "new"}], False),
-                 ([{"user": person, "state": "APPROVED", "commit_id": "old"}], False),
+                 ([approval("new", login="claude", kind="Bot")], False),
+                 ([approval("old")], False),
                  ([{"user": person, "state": "COMMENTED", "commit_id": "new"}], False),
-                 ([{"user": person, "state": "APPROVED", "commit_id": "new"}], True),
-                 ([{"user": person, "state": "APPROVED", "commit_id": "new"},
+                 ([approval("new")], True),
+                 ([approval("new"),
                    {"user": person, "state": "CHANGES_REQUESTED", "commit_id": "new"}], False))
         for reviews, approved in cases:
             with self.subTest(reviews=reviews):
                 with patch.object(github_review, "paginate", return_value=reviews) as read:
-                    self.assertIs(github_workflow.human_approval(
-                        Path("/tmp"), "o/r", {"number": 9, "headRefOid": "new"}), approved)
+                    self.assertEqual(github_workflow.human_approval(
+                        Path("/tmp"), "o/r", {"number": 9, "headRefOid": "new"}), ["1"] if approved else [])
                 self.assertIn("pulls/9/reviews", read.call_args.args[-1])
 
     def test_a_delta_below_the_triggers_accepts_a_pull_request_like_a_local_pass(self):
@@ -461,9 +461,41 @@ class LandingFreshnessTests(LandingCase):
         saved = {**self.saved, "review": {"verdict": "PASS", "route": final}}
         workflow.save_evidence(self.root, self.parent, saved)
         gw.git(self.root, "branch", "-f", "main", "HEAD")
+        inspected = self.dispatch(["inspect", "7"])
+        self.assertIsNone(inspected["review"]["required"])
+        self.assertEqual(inspected["review"]["route"], "check GitHub merge scope")
+        self.assertIn("workflow land 7 inspect", inspected["next_step"])
+        self.assertEqual(workflow.read_evidence(self.root, self.parent)["scope"], saved["scope"])
         self.assertEqual(self.run_land(merged=True)["state"], "Done")
         self.command.assert_any_call(self.root, "api", "repos/o/r/git/commits/merged", "--jq", ".parents[0].sha")
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
+    def test_new_github_approval_is_needed_after_revalidating_a_changed_fork(self):
+        """A pending PR can keep the same GitHub approval ID while its diff changes."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        middle = self.pr["headRefOid"]
+        self.advance()
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        self.reviews = [approval(head)]
+        self.dispatch(["validate", "7", "--", "true"])
+        self.assertEqual(self.run_land(queued=True)["state"], "OPEN")
+
+        gw.git(self.root, "branch", "-f", "main", middle)
+        self.live_pr_fork = self.merged_pr_parent = self.merged_pr_fork = middle
+        self.dispatch(["validate", "7", "--", "true"])
+        with self.assertRaisesRegex(AgentBoxError, "approval belongs to another scope"):
+            self.run_land()
+        self.adapter.set_state.assert_not_called()
+        self.assertFalse(any(call.args[1:3] == ("pr", "merge") for call in self.command.call_args_list))
+        self.reviews.append(approval(head, ident=2))
+        self.assertEqual(self.run_land()["state"], "Done")
 
     def test_merged_auto_exemption_can_be_recovered_if_the_original_fork_matches(self):
         """A PR that legitimately needed no review keeps that outcome after fetching the merged branch."""

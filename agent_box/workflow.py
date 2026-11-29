@@ -252,7 +252,7 @@ def evidence_path(root, task):
 
 
 # Progress selects the next reviewer after a fix. Approval still belongs to one scope.
-DURABLE_EVIDENCE = ("child_start", "child_begin", "branch_root", "review_progress")
+DURABLE_EVIDENCE = ("child_start", "child_begin", "branch_root", "review_progress", "staged_github_approvals")
 
 
 def read_evidence(root, task):
@@ -1160,6 +1160,12 @@ def inspect(root, binding, adapter, task, config, authors=None):
                       task, parent, config, saved, blockers,
                       no_work=unmoved_child(saved, head, parent.id) if "child_start" in saved
                       else gw.base_commit(root, base) == head and task.state not in ("In review", "Done")))
+    if final and task.id == parent.id and task.state == "In review" and config.workflow.merge_mode == "github":
+        from .github_workflow import merged_review_evidence
+        if merged_review_evidence(root, task, config.workflow.review, saved) is not saved:
+            review.update(required=None, route="check GitHub merge scope")
+            result["next_step"] = (f"Check the preserved scope with agent-box workflow land {task.id} inspect "
+                                   "before validating or reviewing again")
     if "next_step" in result["plan_sync"]:
         result["next_step"] = result["plan_sync"]["next_step"]
     if mismatch and "Done" not in (task.state, parent.state):
@@ -1833,6 +1839,7 @@ def parser():
             mode.add_argument("--managed", action="store_true",
                               help="Run configured local reviewer candidates as managed CLIs, bypassing native and cloud review")
             mode.add_argument("--result", metavar="FILE", help="Record the pending native round's Markdown answer")
+            cmd.add_argument("--round", help="Native result round from result_command; required for staged review")
             cmd.add_argument("--project-native", action="append", nargs=2, metavar=("MODEL", "EFFORT"), default=[],
                              help="Allow a model and effort pair verified for the project Codex spawn tool; repeatable")
             cmd.add_argument("--provider", choices=("codex", "claude"),
@@ -2292,6 +2299,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     """Route a required review to a managed CLI, a native reviewer or the pull request."""
     if args.model or args.effort:
         raise AgentBoxError("--model and --effort describe a native answer; pass them with --result")
+    if args.round is not None:
+        raise AgentBoxError("--round identifies a native answer; pass it with --result")
     if args.provider and not args.native:
         raise AgentBoxError("--provider names the session of a native round; pass it with --native or --result")
     files, lines = diff_stats(root, base, config.workflow.review)
@@ -2377,7 +2386,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                 "file outside the working tree and record it with result_command, naming the provider "
                                 "and model that ran, and the effort for a configured reviewer. "
                                 "A new commit before then makes the verdict stale.",
-                "result_command": f"agent-box workflow review {task.id} --result FILE "
+                "result_command": f"agent-box workflow review {task.id} --result FILE --round={round_id} "
                                   + (f"--provider {expected['provider']} --model {shlex.quote(expected['model'])} "
                                      f"--effort {expected['effort']}" if expected else "--provider PROVIDER --model MODEL")}
     if args.native:
@@ -2478,11 +2487,19 @@ def native_result(args, root, binding, adapter, config, task):
         round_id = state.get("pending")
         if state.get("pending_backend") != "native" or any(item["round"] == round_id for item in state.get("results", [])):
             raise AgentBoxError(f"No native review round is pending; choose a new round via agent-box workflow inspect {task.id}")
+        if args.round is not None and args.round != round_id:
+            raise AgentBoxError(f"Native review round {args.round} is no longer pending; use the command from the matching launch")
     try:
         descriptor = json.loads((review_evidence_path(root, task.id, round_id) / "descriptor.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot read the native round: {exc}") from exc
+    review = config.workflow.review
+    if args.round is None and (descriptor.get("final_reviewer") or review.final_review and review.policy != "off"):
+        raise AgentBoxError("Staged native answers require --round=ROUND from that launch's result_command")
+    try:
         text = Path(args.result).read_text(encoding="utf-8")
     except (OSError, ValueError) as exc:
-        raise AgentBoxError(f"Cannot read the native round or its answer: {exc}") from exc
+        raise AgentBoxError(f"Cannot read the native answer: {exc}") from exc
     # A damaged input means the reviewer may have read something else; nothing is spent on it.
     read_delegation_input(root, descriptor)
     if expected := descriptor.get("native"):

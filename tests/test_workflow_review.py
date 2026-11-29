@@ -155,7 +155,8 @@ class ReviewWorkflowTests(WorkflowCase):
         run.assert_not_called()
         self.assertEqual((opened["launch"], opened["profile"]), ("native", "ab-reviewer"))
         self.assertEqual((opened["route"]["model"], opened["route"]["native"]), ("opus", {"claude": "ab-reviewer"}))
-        self.assertEqual(opened["result_command"], "agent-box workflow review 1 --result FILE --provider claude --model opus --effort high")
+        self.assertEqual(opened["result_command"],
+                         f"agent-box workflow review 1 --result FILE --round={opened['round']} --provider claude --model opus --effort high")
         self.report.write_text("Verdict: PASS\n\nReviewed.\n")
         result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "claude", "--model", "opus")
         self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("PASS", "applied"))
@@ -1345,9 +1346,32 @@ class FinalReviewTests(WorkflowCase):
             opened = self.run_workflow("review", "1")
             self.assertEqual((opened["launch"], opened["route"]["model"]), ("native", self.final["model"]))
             result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
-                                       "--model", self.final["model"], "--effort", "high")
+                                       "--model", self.final["model"], "--effort", "high", f"--round={opened['round']}")
             self.assertEqual(result["final_review"]["stage"], "complete")
             self.assertEqual(run.call_count, 1)
+
+    def test_late_native_final_pass_cannot_be_submitted_to_a_new_round(self):
+        """Two final rounds on the same model still review different committed scopes."""
+        install_profiles(self.config)
+        submit = ("review", "1", "--result", str(self.report), "--provider", "codex",
+                  "--model", self.final["model"], "--effort", "high")
+        with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *a, **k: answer())):
+            self.run_workflow("review", "1", "--managed")
+            first = self.native_round()
+            self.fix()
+            current = self.native_round()
+            self.assertIn(f"--round={first['round']}", first["result_command"])
+            with self.assertRaisesRegex(AgentBoxError, "no longer pending"):
+                self.run_workflow(*submit, f"--round={first['round']}")
+            with self.assertRaisesRegex(AgentBoxError, "require --round=ROUND"):
+                self.run_workflow(*submit)
+            inspected = self.run_workflow("inspect", "1")["review"]
+            self.assertEqual(inspected["budget"]["used"], 1)
+            self.assertEqual(inspected["pending_round"]["round"], current["round"])
+            self.assertEqual(inspected["final_review"]["stage"], "final")
+            result = self.run_workflow(*submit, f"--round={current['round']}")
+            self.assertEqual(result["final_review"]["stage"], "complete")
 
     def test_unconfigured_native_pass_on_external_api_does_not_match_built_in_final_route(self):
         """A model name and effort alone cannot identify a native reviewer's API."""
@@ -1379,7 +1403,7 @@ class FinalReviewTests(WorkflowCase):
             self.config.workflow.review.models.append(replacement)
             self.config.workflow.review.final_reviewer = replacement
             result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
-                                       "--model", self.final["model"], "--effort", "high")
+                                       "--model", self.final["model"], "--effort", "high", f"--round={opened['round']}")
             stage = result["final_review"]
             self.assertEqual((stage["stage"], stage["reviewer"]), ("final", replacement))
             self.assertEqual((stage["round_stage"], stage["round_reviewer"]), ("final", self.final))
@@ -1442,10 +1466,11 @@ class FinalReviewTests(WorkflowCase):
         install_profiles(self.config)
         self.report.write_text("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
         with routing_session("codex"):
-            self.assertEqual(self.native_round()["final_review"]["stage"], "initial")
+            opened = self.native_round()
+            self.assertEqual(opened["final_review"]["stage"], "initial")
             settings.final_reviewer = replacement.copy()
             result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
-                                       "--model", self.final["model"], "--effort", "high")
+                                       "--model", self.final["model"], "--effort", "high", f"--round={opened['round']}")
             self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]),
                              ("final", "final"))
             self.fix()

@@ -106,9 +106,9 @@ def acceptance_blockers(root, config, tasks, pr, saved, base, *, approved, integ
     """
     from .workflow import diff_stats, review_blockers
 
+    review = config.workflow.review
     reasons = []
-    if not github_approval_matches(pr, saved, approved):
-        review = config.workflow.review
+    if not github_approval_matches(pr, review, saved, approved):
         span = None
         head, fork = saved.get("head"), saved.get("base_head")
         if review.final_review and review.policy != "off" and head and fork:
@@ -116,16 +116,18 @@ def acceptance_blockers(root, config, tasks, pr, saved, base, *, approved, integ
             integrated = fork == head
         files, lines = diff_stats(root, base, review, span=span)
         reasons = review_blockers(review, tasks, files, lines, saved, integrated=integrated)
-        if reasons and approved:
+        if reasons and approved and pr["state"] == "MERGED":
             reasons.append("Merged GitHub approval needs a matching pre-merge scope snapshot; "
                            "otherwise accept this head again before completing it")
+        elif reasons and approved:
+            reasons.append("The GitHub approval belongs to another scope; obtain a new approval or review this scope")
     if saved.get("validation", {}).get("exit") != 0:
         reasons.append("Local validation for the current scope is missing")
     return reasons
 
 
 def human_approval(root, repo, pr):
-    """An approval GitHub attributes to a person and to exactly this head.
+    """Active approval IDs GitHub attributes to people on this exact head.
 
     The reviews REST endpoint is read instead of the pull request's own
     `latestReviews`, which carries neither fact: its `commit.oid` is empty for
@@ -142,8 +144,8 @@ def human_approval(root, repo, pr):
         if user.get("type") == "Bot" or review.get("commit_id") != pr["headRefOid"]:
             continue
         if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            verdicts[user.get("login")] = review["state"]
-    return "APPROVED" in verdicts.values()
+            verdicts[user.get("login")] = review
+    return [str(row["id"]) for row in verdicts.values() if row["state"] == "APPROVED" and row.get("id")]
 
 
 def approval_scope(pr, fingerprint):
@@ -151,10 +153,17 @@ def approval_scope(pr, fingerprint):
             "branch": pr["headRefName"], "base": pr["baseRefName"]}
 
 
-def github_approval_matches(pr, saved, approved):
+def github_approval_matches(pr, review, saved, approved):
+    if not approved:
+        return False
+    if review.final_review and review.policy != "off":
+        current = approval_scope(pr, saved["scope"])
+        scopes = saved.get("staged_github_approvals", {})
+        default = current if pr["state"] != "MERGED" else None
+        return any(scopes.get(ident, default) == current for ident in approved)
     # A merged PR needs the scope captured when the approval was observed.
-    return approved and (pr["state"] != "MERGED" or bool(saved.get("scope"))
-                         and saved.get("github_approval") == approval_scope(pr, saved["scope"]))
+    return pr["state"] != "MERGED" or bool(saved.get("scope")) and (
+        saved.get("github_approval") == approval_scope(pr, saved["scope"]))
 
 
 def staged_fork_blockers(root, repo, pr, review, saved):
@@ -370,7 +379,13 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     if reasons:
         raise AgentBoxError("Cannot merge: " + "; ".join(reasons))
     if approved:
-        saved["github_approval"] = approval_scope(pr, saved["scope"])
+        captured = approval_scope(pr, saved["scope"])
+        if config.workflow.review.final_review and config.workflow.review.policy != "off":
+            scopes = saved.setdefault("staged_github_approvals", {})
+            for ident in approved:
+                scopes.setdefault(ident, captured)
+        else:
+            saved["github_approval"] = captured
         save_evidence(root, task, saved)
     # GitHub pins only the PR head. Recheck the destination fork after it merges.
     gh(root, "pr", "merge", pr["number"], "--repo", repo, "--" + (args.method or "squash"),
@@ -387,6 +402,8 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     _current_head(root, merged)
     if current["scope"] != saved["scope"]:
         reasons.append("Code changed during merge; validate and review the current head")
+    if approved and config.workflow.review.final_review and config.workflow.review.policy != "off":
+        approved = human_approval(root, repo, merged)
     reasons += blockers(pr, feedback) + acceptance_blockers(
         root, config, tasks, pr, {**current, "delta_review": delta_review(root, config, task, tasks)},
         info["base"], approved=approved,

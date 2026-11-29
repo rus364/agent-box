@@ -222,7 +222,7 @@ class LocalLandTests(LandingCase):
         for approved in (False, True):
             workflow.save_evidence(self.root, self.parent, self.saved)
             reviews = [{"user": {"login": "maintainer", "type": "User"},
-                        "state": "APPROVED", "commit_id": head}] if approved else []
+                        "id": 1, "state": "APPROVED", "commit_id": head}] if approved else []
             with self.subTest(approved=approved), patch.object(workflow, "landing", interleave), \
                  patch.object(github_review, "paginate", return_value=reviews), \
                  patch.object(gw, "github_origin", return_value="o/r"), \

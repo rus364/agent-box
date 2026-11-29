@@ -290,7 +290,10 @@ merge, agent-box compares the PR's current merge base with the locally
 validated scope, including when the review policy exempts the diff. GitHub's
 merge request pins the PR head. If the destination changes the fork during
 the merge or queue, the post-merge check keeps the task in review until the
-merged scope has its own acceptance.
+merged scope has its own acceptance. A GitHub approval already used for one
+scope needs a fresh approval or review after the fork changes. If a local
+fetch hides the original diff, inspect directs you to check the merged PR
+and its preserved evidence before validating or reviewing again.
 
 ### Verdicts and acceptance
 
@@ -662,6 +665,9 @@ which records nothing.
   again.
 - **Review stopped after two failures or used its budget:** decide whether to
   continue; then `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
+- **A native reviewer answered after another round opened:** use the round
+  from the original `result_command`. A staged response needs its own
+  `--round=ROUND` and cannot be applied to a replacement round.
 - **A review answer could not be applied** (dirty tree, wrong branch, tracker
   error): restore a clean checkout of the task branch and run
   `workflow review-result TASK --round=ROUND --reconcile`; no model runs and
