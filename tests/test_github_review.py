@@ -306,7 +306,8 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(saved["review"]["verdict"], "PASS")
         self.assertEqual(saved["review_progress"], "final")
         self.commit_action("# later\nuses: anthropics/claude-code-action@v1\n")
-        self.assertEqual(self.dispatch(["inspect", "7"])["review"]["final_review"]["stage"], "final")
+        with patch("agent_box.github_workflow.completed_pr_fork", return_value=None):
+            self.assertEqual(self.dispatch(["inspect", "7"])["review"]["final_review"]["stage"], "final")
 
     def test_native_retry_on_a_cloud_parent_runs_the_local_managed_reviewer(self):
         """A failed native spawn must retry the local review without requesting a bot verdict."""
@@ -434,9 +435,8 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(again["review_budget"]["used"], 1)
         self.assertIsNone(self.published())
 
-    def test_an_ended_round_keeps_its_published_question_and_loses_its_binding(self):
-        """Nothing may resume the round, and nothing may make the next one pay for the
-        same question: the request text is public on GitHub already, its binding is not."""
+    def test_an_ended_round_is_closed_but_preserves_its_published_question(self):
+        """The budget closes the old round while its request still identifies the paid review."""
         self.config.workflow.review.wait_seconds = 1
         opened = self.review()
         asked = self.published()
@@ -445,7 +445,8 @@ class CloudReviewTests(LandingCase):
         self.comments.append({**self.request_comment(created=when(3600)), "body": asked})
         with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
             self.review()
-        self.assertFalse((package / "descriptor.json").exists())
+        self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.parent).get("pending"))
+        self.assertTrue((package / "descriptor.json").is_file())
         self.assertEqual((package / "handoff.txt").read_text(), asked)
         # The retry adopts that published question instead of asking the bot again.
         self.answer(CLAUDE_PASS)
@@ -609,6 +610,23 @@ class CloudReviewTests(LandingCase):
         result = self.review()
         self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("opus", "high"))
         self.assertEqual(result["final_review"]["stage"], "final")
+
+    def test_reopened_timed_out_claude_request_preserves_original_pins(self):
+        """A replacement round still reads the same paid request after the first timed out."""
+        settings = self.config.workflow.review
+        settings.github_model, settings.github_effort, settings.wait_seconds = "opus", "high", 1
+        self.commit_action("uses: anthropics/claude-code-action@v1\n  claude_args: '--model opus --effort high'\n")
+        first = self.review()
+        self.comments.append({**self.request_comment(created=when(60)), "body": self.published()})
+        with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
+            self.review()
+        settings.github_model = settings.github_effort = ""
+        self.answer(CLAUDE_PASS)
+        reopened = self.review()
+        self.assertNotEqual(reopened["round"], first["round"])
+        self.assertIsNone(self.published())
+        result = self.review()
+        self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("opus", "high"))
 
     def test_a_codex_review_in_another_state_is_not_its_answer(self):
         """Codex answers by commenting; an approval or a dismissal judges nothing we asked about."""

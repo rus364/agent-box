@@ -1146,14 +1146,8 @@ class WorkflowConfig:
             errors.append("workflow.sync.paths must be a list of nonempty glob patterns")
         if self.review.policy not in ("off", "auto", "always"):
             errors.append("workflow.review.policy must be off, auto, or always")
-        if self.review.final_review:
-            final = self.review.final_reviewer
-            if not final.get("model"):
-                errors.append("workflow.review.final_reviewer: select a candidate under Review / Models")
-            elif external_apis is not None and valid_name(final.get("api_provider")) and final.get("provider") in AGENT_PROVIDERS:
-                api = external_apis.get(final["api_provider"])
-                if api is None or not api.enabled or not getattr(api, final["provider"]).url or not api.api_key.strip():
-                    errors.append("workflow.review.final_reviewer: select a candidate with an enabled API, key and CLI endpoint")
+        if self.review.final_review and not self.review.final_reviewer.get("model"):
+            errors.append("workflow.review.final_reviewer: select a candidate under Review / Models")
         if self.review.incremental not in REVIEW_INCREMENTAL:
             errors.append("workflow.review.incremental must be off, LOW, MEDIUM, HIGH, or CRITICAL")
         if self.review.github_provider not in ("auto", "local", "codex", "claude"):

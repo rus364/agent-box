@@ -961,9 +961,11 @@ def review_base(root, config, task, parent, info, base):
             or not (config.credentials.github.token or config.credentials.github.config)
             or gw.current_branch(root) != info["branch"]):
         return base
-    head, fork = gw.head_sha(root), gw.base_commit(root, base)
+    head = gw.head_sha(root)
+    fork = gw.base_commit(root, base)
     previous = read_evidence(root, task)
-    if fork == head or (previous.get("head") == head and previous.get("base_head") != fork):
+    if (task.state == "In review" or fork == head
+            or previous.get("head") == head and previous.get("base_head") != fork):
         from .github_workflow import completed_pr_fork
         return completed_pr_fork(root, info, head) or base
     return base

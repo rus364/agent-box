@@ -330,8 +330,7 @@ def configured_reviewer(root, config):
 
 
 def published_requests(root, task, provider, head, base):
-    """The request texts this task published from this checkout, for this reviewer
-    and this scope.
+    """Request texts and captured routes for this reviewer and scope.
 
     A round that ended in failure leaves its request in the thread, and a rerun
     must recognise it even when a later run would word the brief differently:
@@ -343,12 +342,15 @@ def published_requests(root, task, provider, head, base):
     from .workflow import review_evidence_path
 
     rounds = review_evidence_path(root, task.id, "round").parent
-    texts = []
+    texts = {}
     for path in sorted(rounds.glob("*/handoff.txt")):
         with contextlib.suppress(OSError):
             text = path.read_text()
             if text.startswith(f"@{provider} review") and head in text and base in text:
-                texts.append(text)
+                texts.setdefault(text, None)
+                with contextlib.suppress(OSError, ValueError, KeyError):
+                    descriptor = json.loads(path.with_name("descriptor.json").read_text())
+                    texts[text] = descriptor["cloud"]["route"]
     return texts
 
 
@@ -414,6 +416,8 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
         # question, and its answer would be recorded for this task all the same.
         raise AgentBoxError(f"PR #{number} now merges {pr['headRefName']} into {pr['baseRefName']}, "
                             f"not {branch} into {base}; resolve the pull request before reviewing it")
+    if settings.final_review and pr["state"] == "MERGED":
+        raise AgentBoxError("The pull request already merged; inspect it and review the merged scope locally")
     if settings.final_review and settings.policy != "off" and pr_fork(root, repo, pr) != base_head:
         raise AgentBoxError(fork_mismatch(pr))
     # One published request per scope: the lock keeps a second invocation on this
@@ -440,7 +444,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                            store_review_result)
 
     comments = paginate(root, repo, f"issues/{number}/comments?per_page=100")
-    provider = configured_reviewer(root, settings)
+    provider = settings.github_provider
     descriptions = review_descriptions(task, parent, tasks)
     if provider == "codex" and stale_request(comments, provider, head, base_head):
         raise AgentBoxError(
@@ -452,7 +456,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
         descriptor = pending_round(root, task, state, fingerprint, provider)
     # A request already in the thread is this round's only when its text is one of
     # ours; anything else is a stranger's question, and this run publishes its own.
-    request = find_request(comments, [*published_requests(root, task, provider, head, base_head),
+    published = published_requests(root, task, provider, head, base_head)
+    request = find_request(comments, [*published,
                                       request_body(provider, head, base_head, descriptions,
                                                    review_context, brief, config.workflow.languages().engineering,
                                                    behavior_version=config.workflow.behavior_version)])
@@ -495,11 +500,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                 state.pop("pending_backend", None)
                 save_review_state(root, binding, task, state)
             failures = state.get("failures", 0)
-        # The binding goes, so nothing can resume this round, but the request text
-        # stays: it is already published on GitHub, and it is what keeps the next
-        # round from paying the bot for a question it was asked once.
-        with contextlib.suppress(OSError):
-            (review_evidence_path(root, task.id, round_id) / "descriptor.json").unlink(missing_ok=True)
+        # The budget closes this round. The exact request and route are needed
+        # when a later round reads an answer to the same published question.
         raise AgentBoxError(
             f"{provider} published no verdict for {head[:12]} in " + (url or pr["url"])
             + (f"; {note}. " if note else f" within {settings.wait_seconds}s. ")
@@ -508,6 +510,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     body = (request["body"] if request is not None
             else request_body(provider, head, base_head, descriptions, review_context, brief,
                               config.workflow.languages().engineering, behavior_version=config.workflow.behavior_version))
+    if request is None:
+        configured_reviewer(root, settings)
     if request is None and len(body) > COMMENT_LIMIT:
         raise AgentBoxError(
             f"The request for {head[:12]} is {len(body)} characters and GitHub accepts {COMMENT_LIMIT}; "
@@ -517,9 +521,14 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud",
                           settings=settings, final_review=final)
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
-    descriptor["cloud"] = {"repo": repo, "number": number, "base": pr["baseRefName"], "route": {
-        "provider": provider, "model": settings.github_model or "cloud", "backend": "cloud",
-        **({"effort": settings.github_effort} if settings.github_effort else {})}}
+    route = next((value for text, value in published.items() if value is not None and same(body, text)), None)
+    if route is None:
+        route = {"provider": provider, "model": "cloud", "backend": "cloud"}
+        if request is None:
+            route["model"] = settings.github_model or "cloud"
+            if settings.github_effort:
+                route["effort"] = settings.github_effort
+    descriptor["cloud"] = {"repo": repo, "number": number, "base": pr["baseRefName"], "route": route}
     # The published request is this round's canonical input, so a later answer is
     # reconciled against the text the reviewer was actually given.
     path = review_evidence_path(root, task.id, round_id)

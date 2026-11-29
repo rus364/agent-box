@@ -401,7 +401,7 @@ class LandingFreshnessTests(LandingCase):
         settings = self.config.workflow.review
         settings.policy, settings.max_files, settings.final_review = "auto", 2, True
         settings.models, settings.final_reviewer = [final], final.copy()
-        self.dispatch(["validate", "7", "--", "true"])
+        self.dispatch_with_pr(["validate", "7", "--", "true"], self.pr)
         self.assertEqual(len(workflow.diff_stats(self.root, "main", settings)[0]), 1)
         self.assertEqual(len(workflow.diff_stats(self.root, None, settings, span=f"{self.live_pr_fork}..{head}")[0]), 2)
         with self.assertRaisesRegex(AgentBoxError, "current PR merge base differs"):
@@ -447,14 +447,14 @@ class LandingFreshnessTests(LandingCase):
         final = candidate("codex", "custom-final", "high")
         review.policy, review.final_review = "always", True
         review.models, review.final_reviewer = [final], final.copy()
-        self.dispatch(["validate", "7", "--", "true"])
+        self.dispatch_with_pr(["validate", "7", "--", "true"], self.pr)
         saved = workflow.read_evidence(self.root, self.parent)
         for source in ("workflow", "github"):
             with self.subTest(source=source):
                 workflow.save_evidence(self.root, self.parent, saved)
                 self.reviews = []
                 if source == "workflow":
-                    self.dispatch(["approve", "7", "--reason", "Accepted this exact scope."])
+                    self.dispatch_with_pr(["approve", "7", "--reason", "Accepted this exact scope."], self.pr)
                 else:
                     self.reviews = [approval(head)]
                 self.assertEqual(self.run_land(queued=True)["state"], "OPEN")
@@ -516,6 +516,28 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual(reviewed["final_review"]["stage"], "complete")
         self.assertEqual(self.run_land(merged=True)["state"], "Done")
 
+    def test_fresh_squash_merge_recovery_uses_local_review_with_no_previous_receipt(self):
+        """The checkout's original merge base cannot tell an open PR from a completed squash."""
+        from unittest.mock import patch
+        from workflow_fixtures import answer, candidate, selected_route
+
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        settings.github_provider = "claude"
+        workflow.evidence_path(self.root, self.parent).unlink()
+        inspected = self.dispatch_with_pr(["inspect", "7"], self.merged)
+        self.assertEqual(inspected["review"]["route"], "local reviewer")
+        self.assertTrue(inspected["review"]["required"])
+        self.assertNotEqual(inspected["execution"]["reviewer"]["mode"], "cloud")
+        with patch.object(workflow, "candidates", side_effect=selected_route), \
+             patch.object(workflow, "preflight"), patch.object(workflow, "launch_native_route", return_value=None), \
+             patch.object(workflow, "execute", return_value={"report": answer(), "route": final}) as run:
+            result = self.dispatch_with_pr(["review", "7"], self.merged)
+        run.assert_called_once()
+        self.assertEqual(result["final_review"]["stage"], "complete")
+
     def test_new_github_approval_is_needed_after_revalidating_a_changed_fork(self):
         """A pending PR can keep the same GitHub approval ID while its diff changes."""
         from agent_box import git_workflow as gw
@@ -530,7 +552,7 @@ class LandingFreshnessTests(LandingCase):
         settings.policy, settings.final_review = "always", True
         settings.models, settings.final_reviewer = [final], final.copy()
         self.reviews = [approval(head)]
-        self.dispatch(["validate", "7", "--", "true"])
+        self.dispatch_with_pr(["validate", "7", "--", "true"], self.pr)
         self.assertEqual(self.run_land(queued=True)["state"], "OPEN")
 
         gw.git(self.root, "branch", "-f", "main", middle)

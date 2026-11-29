@@ -45,6 +45,23 @@ class ScoutLimitValidationTests(unittest.TestCase):
 
 
 class FinalReviewerConfigTests(unittest.TestCase):
+    def test_disabled_final_api_cannot_block_a_project_with_review_off(self):
+        """A saved candidate needs credentials only when review actually launches it."""
+        from agent_box.config import effective_config
+        from agent_box.errors import AgentBoxError
+        from agent_box.external_launch import route_identity
+        final = {"provider": "codex", "api_provider": "gateway", "model": "sample", "effort": "high"}
+        config = Config.from_dict({
+            "agents": {"external_apis": {"gateway": {"enabled": False}}},
+            "workflow": {"review": {"final_review": True, "final_reviewer": final, "models": [final]}},
+        })
+        with patch("agent_box.project_config.load", return_value={"workflow": {"review": {"policy": "off"}}}):
+            effective = effective_config(base=config)
+        self.assertEqual(effective.workflow.review.policy, "off")
+        self.assertEqual(effective.workflow.review.final_reviewer["api_provider"], "gateway")
+        with self.assertRaisesRegex(AgentBoxError, "missing or disabled"):
+            route_identity(effective, "gateway", "codex")
+
     def test_reviewer_membership_uses_global_lists_before_project_overrides(self):
         """A project may replace ordinary candidates but cannot restore a missing global selection."""
         from agent_box.config import effective_config, model_entry
