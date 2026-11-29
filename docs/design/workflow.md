@@ -170,8 +170,9 @@ with existing-only branch switching. It never recreates lost work from base.
   or one `subtask-N.md` per subtask for a parent, the full diff, the changed
   paths, recorded validation, repository instructions and the brief as
   `author-report.md`. The diff and path inventory retain Git's original bytes.
-  For large patches, an optional bounded index locates
-  files and hunks in the saved patch. The handoff omits checkmarks,
+  The patch records submodule commit changes in short format. For large
+  patches, an optional bounded index locates files and hunks in the saved
+  patch. The handoff omits checkmarks,
   comments, history and earlier verdicts. Each description starts with the task's
   number, ID and URL. The prompt states the round's own boundary — read-only,
   unable to run the suite — so recorded validation is read as the only run.
@@ -233,9 +234,9 @@ with existing-only branch switching. It never recreates lost work from base.
 ### Navigation measurements
 
 The local native and managed entry points build the same review package. A
-three-file integration fixture delivered a 12,923-byte handoff, one 77-byte
-required page and a separate 32,434-byte patch through both routes. Packaging
-took 10–20 ms locally. Native result ingestion records the verdict without
+four-file integration fixture delivered a 12,923-byte handoff, one 77-byte
+required page and a separate 32,612-byte patch through both routes. Packaging
+took 9–11 ms locally. Native result ingestion records the verdict without
 provider usage or reviewer wall time.
 
 A managed Codex review of the large final-review change (#113, round 13) saved
@@ -251,7 +252,8 @@ On the same committed diff from round 13 (`8b0d8d5...972d1be`, 23 files and
 110 hunks), listing numbered Git file and hunk headers returned 10,177
 bytes. Reading `diff-index.txt` returned 2,353 bytes and included every file's
 patch range. When hunk previews exceed the index cap, the file ranges remain
-available if they fit. The 77% reduction measures navigation output for this
+available if they fit. Indexing a synthetic patch with two million short
+lines completed under a 96 MiB process address-space limit. The 77% reduction measures navigation output for this
 diff. A provider-token comparison would need matched review runs. An
 automatic scout would also need to earn back its own usage while preserving
 review coverage.

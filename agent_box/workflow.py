@@ -686,17 +686,18 @@ def diff_stats(root, base, review, span=None):
     triggers review."""
     files, lines = [], 0
     span = span or f"{gw.base_ref(root, base)}...HEAD"
-    fields = gw.git(root, "diff", "--numstat", "-z", span, "--").split("\0")
+    fields = gw.git(root, "diff", "--numstat", "-z", span, "--", raw=True).split(b"\0")
     index = 0
     while index < len(fields) and fields[index]:
-        added, deleted, path = fields[index].split("\t", 2)
-        names = [path] if path else fields[index + 1:index + 3]
+        added, deleted, path = fields[index].split(b"\t", 2)
+        raw_names = [path] if path else fields[index + 1:index + 3]
+        names = [os.fsdecode(name) for name in raw_names]
         index += 1 if path else 3
         sensitive = [name for name in names if any(path_matches(name, pattern) for pattern in review.sensitive_paths)]
         if not sensitive and all(any(path_matches(name, pattern) for pattern in review.ignored_paths) for name in names):
             continue
         files.append((sensitive or names)[-1])
-        lines += int(added) + int(deleted) if added != "-" and deleted != "-" else 10**9
+        lines += int(added) + int(deleted) if added != b"-" and deleted != b"-" else 10**9
     return files, lines
 
 
@@ -763,7 +764,8 @@ def review_reasons(config, tasks, files, lines):
     for path in files:
         for pattern in config.sensitive_paths:
             if path_matches(path, pattern):
-                reasons.append(f"sensitive path {path} matches {pattern}")
+                display = path.encode("utf-8", "backslashreplace").decode()
+                reasons.append(f"sensitive path {display} matches {pattern}")
     return reasons
 
 
@@ -1521,12 +1523,14 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     written = set(descriptions)
     try:
+        # A gitlink is one inventory row. Inline submodule diffs emit headers
+        # for child paths which are outside the superproject's inventory.
+        diff = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--submodule=short")
+        span = boundaries["diff_range"]
         contents = {
             **{name: value.encode() for name, value in descriptions.items()},
-            "full.diff": gw.git(root, "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
-                                boundaries["diff_range"], "--", raw=True),
-            "changed-paths.txt": gw.git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-status",
-                                        "--find-renames", boundaries["diff_range"], "--", raw=True),
+            "full.diff": gw.git(root, *diff, span, "--", raw=True),
+            "changed-paths.txt": gw.git(root, *diff, "--name-status", span, "--", raw=True),
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }

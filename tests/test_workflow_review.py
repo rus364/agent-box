@@ -700,6 +700,8 @@ class ReviewWorkflowTests(WorkflowCase):
         (self.root / "change.py").write_text("value = 1\n")
         context = b"# adjacent context\r@@ -99 +99 @@\r\n" + b"# adjacent context\n" * 1599
         (self.root / "context.py").write_bytes(context)
+        (self.root / os.fsdecode(b"opaque-\xff.py")).write_text("# source with an opaque filename\n")
+        self.config.workflow.review.sensitive_paths = ["opaque-*"]
         (self.root / "z.py ").write_text("# trailing spaces in path and contents  \n")
         gw.git(self.root, "add", ".")
         gw.git(self.root, "commit", "-m", "current implementation")
@@ -722,7 +724,11 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIn("context.py\tpatch=", native_index)
         self.assertNotIn(":99+", native_index)
         self.assertIn("z.py \tpatch=", native_index)
-        diff_args = ["git", "diff", "--no-ext-diff", "--no-textconv", "--find-renames"]
+        self.assertIn(r'opaque-\377.py"', native_index)
+        self.assertIn(r"sensitive path opaque-\udcff.py matches opaque-*",
+                      self.run_workflow("inspect", "1")["review"]["reasons"])
+        diff_args = ["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames",
+                     "--submodule=short"]
         diff_range = payload["boundaries"]["diff_range"]
         inventory = Path(manifest["artifacts"]["changed-paths.txt"]["path"]).read_bytes()
         diff = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
@@ -1658,6 +1664,42 @@ class ReviewerInputTests(unittest.TestCase):
             workflow.cleanup_review_evidence(large_path.parent)
             workflow.cleanup_review_evidence(manifest_path.parent)
             self.assertFalse(large_path.exists())
+
+    def test_submodule_index_locates_the_gitlink_even_with_inline_diffs_configured(self):
+        """A submodule child path cannot be indexed as a file in the superproject."""
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as child_directory:
+            root = repository(directory)
+            child = repository(child_directory, remote=False)
+            gw.git(root, "-c", "protocol.file.allow=always", "submodule", "add", child, "nested")
+            gw.git(root, "commit", "-am", "add submodule")
+            gw.git(root, "switch", "-c", "ab/1-review")
+            nested = root / "nested"
+            gw.git(nested, "config", "user.name", "Test")
+            gw.git(nested, "config", "user.email", "test@example.invalid")
+            (nested / "inner.py").write_text("nested content\n")
+            gw.git(nested, "add", "inner.py")
+            gw.git(nested, "commit", "-m", "change nested file")
+            (root / "large.py").write_text("base content\n" * 1500)
+            gw.git(root, "add", "nested", "large.py")
+            gw.git(root, "commit", "-m", "change reviewed files")
+            gw.git(root, "config", "diff.submodule", "diff")
+            scope = committed_scope(root)
+            inline = gw.git(root, "diff", f"{scope['base_head']}...{scope['head']}")
+            self.assertIn("diff --git a/nested/inner.py", inline)
+
+            task = Task("1", "1", "Review")
+            prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", "submodule",
+                                               behavior_version="v2",
+                                               text_settings=WorkflowConfig(text_max_bytes=1048576))
+            manifest, _ = package(payload_of(prompt))
+            index = Path(manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
+            section = next(row for row in index.splitlines() if row.startswith("M\tnested\t"))
+            start, end = map(int, section.split("\tpatch=")[1].split("\t")[0].split("-"))
+            diff = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
+            lines = diff.split(b"\n")[start - 1:end]
+            self.assertEqual(lines[0], b"diff --git a/nested b/nested")
+            self.assertTrue(any(line.startswith(b"+Subproject commit ") for line in lines))
+            self.assertNotIn(b"inner.py", diff)
 
     def test_explicit_larger_limit_keeps_all_required_content_and_compact_metadata_still_has_its_own_bound(self):
         """A deliberate larger budget preserves requirements; a tiny metadata budget still fails early."""

@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import re
+from itertools import islice
 
 from .text_delivery import PAGE_BYTES
 
 _MIN_PATCH_BYTES = 4 * PAGE_BYTES
 _MAX_INDEX_BYTES = 16 * PAGE_BYTES
 _MAX_HUNKS_PER_PATH = 32
-_HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_FILE = re.compile(rb"^diff --git ", re.MULTILINE)
+_HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
 def index_paths(paths: bytes, patch: bytes) -> bytes | None:
@@ -17,26 +19,31 @@ def index_paths(paths: bytes, patch: bytes) -> bytes | None:
             or len(paths) >= _MAX_INDEX_BYTES):
         return None
 
-    # Git delimits patch lines with LF. A CR inside source text stays on its
-    # original line and cannot become a patch or hunk header.
+    # Multiline byte matching uses LF boundaries without allocating a copy of
+    # every line in a large patch. Ignore unrecognized section layouts.
     rows = paths.removesuffix(b"\n").split(b"\n")
-    lines = patch.removesuffix(b"\n").split(b"\n")
-    starts = [number for number, line in enumerate(lines) if line.startswith(b"diff --git ")]
-    if len(starts) != len(rows):
+    starts = [match.start() for match in islice(_FILE.finditer(patch), len(rows) + 1)]
+    if len(starts) != len(rows) or starts[0] != 0:
         return None
 
     ranges = []
     indexed = []
-    for row, start, end in zip(rows, starts, [*starts[1:], len(lines)]):
+    first_line = 1
+    for row, start, end in zip(rows, starts, [*starts[1:], len(patch)]):
+        last_line = first_line + patch.count(b"\n", start, end) - patch.endswith(b"\n", start, end)
         hunks = []
         hunk_count = 0
-        for number in range(start + 1, end):
-            if match := _HUNK.match(lines[number]):
-                hunk_count += 1
-                if len(hunks) < _MAX_HUNKS_PER_PATH:
-                    head_start, count = match.groups()
-                    hunks.append(b"%d:%s+%s" % (number + 1, head_start, count or b"1"))
-        entry = row + b"\tpatch=%d-%d" % (start + 1, end)
+        previous = start
+        line = first_line
+        for match in _HUNK.finditer(patch, start, end):
+            hunk_count += 1
+            if len(hunks) < _MAX_HUNKS_PER_PATH:
+                line += patch.count(b"\n", previous, match.start())
+                previous = match.start()
+                head_start, count = match.groups()
+                hunks.append(b"%d:%s+%s" % (line, head_start, count or b"1"))
+        entry = row + b"\tpatch=%d-%d" % (first_line, last_line)
+        first_line = last_line + 1
         ranges.append(entry)
         if hunks:
             entry += b"\thunks=" + b",".join(hunks)
