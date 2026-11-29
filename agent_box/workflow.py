@@ -369,7 +369,7 @@ def require_review_budget(task, budget):
             f"workflow review-budget {task.id} --reason TEXT")
 
 
-def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, final_review=None):
+def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None):
     """Open a round under the caller's review lock.
 
     Every start counts as a failure until a verdict clears it: a killed process
@@ -382,8 +382,14 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
         saved = evidence(root, task, fingerprint)
-        if final_review and final_review["started"]:
-            saved["review_progress"] = final_review["stage"]
+        if final_review:
+            stage = final_review["stage"]
+            # A native answer can reconcile while a cloud launch holds the execution lock.
+            if (stage == "complete" or backend == "cloud" and stage != "initial"
+                    or final_review_status(settings, saved) != final_review):
+                raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
+            if final_review["started"]:
+                saved["review_progress"] = stage
         for key in ("human_acceptance", "review"):
             saved.pop(key, None)
         # Retire acceptance before publishing a new round; result ingestion uses
@@ -515,6 +521,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         descriptor, output = value["descriptor"], value["output"]
         if descriptor["task"] != task.id or descriptor["delegation"] != record["round"]:
             raise AgentBoxError("Review result identity differs from its reserved round")
+        current_final = None
         if reconcile and record["status"] not in ("stale", "superseded", "applied", "invalid_input"):
             stage = "input verification and cleanup"
             try:
@@ -563,6 +570,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             saved = evidence(root, task, descriptor["scope"], base)
                             accepted = {"verdict": output["report"]["verdict"], **{key: output[key] for key in (
                                 "route", "failures") if key in output},
+                                **({"configured_native": True} if descriptor.get("native") else {}),
                                 "result": record["receipt"]["id"], "round": record["round"]}
                             progress = review_progress(saved, descriptor, accepted)
                             # If the evidence write succeeded before a state-write failure,
@@ -573,6 +581,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                                 if progress is not None:
                                     saved["review_progress"] = progress
                                 save_evidence(root, task, saved)
+                            current_final = final_review_status(config.workflow.review, saved)
                             record.update(status="applied", changes=[], reason="Result applied to its original scope")
                             state.pop("pending", None)
                             state.pop("pending_backend", None)
@@ -584,10 +593,10 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 save_review_state(root, binding, task, state)
             except OSError:
                 record.update(status="error", changes=[], reason="Reconciliation state write failed: OSError")
-        return review_result_summary(task, config, state, record, value, path, root)
+        return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
 
 
-def review_result_summary(task, config, state, record, value, path, root):
+def review_result_summary(task, config, state, record, value, path, root, *, current_final=None):
     descriptor, output = value["descriptor"], value["output"]
     findings = output["report"]["findings"]
     streams = review_results.stream_path(WORKFLOW_STATE, repository_key(root), task.id, record["round"])
@@ -602,11 +611,9 @@ def review_result_summary(task, config, state, record, value, path, root):
               "review_budget": (review_budget_summary(state, config.workflow.review.max_rounds)
                                 if state is not None else None)}
     if final := descriptor.get("final_reviewer"):
-        stage = round_stage(descriptor, output["route"])
-        next_stage = ("complete" if stage == "final" and result["verdict"] == "PASS"
-                      else review_progress({}, descriptor, result))
-        result["final_review"] = {"reviewer": final, "round_stage": stage,
-                                  "stage": next_stage if record["status"] == "applied" else descriptor["review_stage"]}
+        result["final_review"] = {"round_reviewer": final, "round_stage": round_stage(descriptor, output["route"])}
+    if current_final and record["status"] == "applied":
+        result.setdefault("final_review", {}).update(current_final)
     if output.get("failures"):
         result["failures"] = output["failures"]
     if value.get("backend") == "managed":
@@ -659,14 +666,15 @@ def review_required(config, tasks, files, lines):
     return bool(review_reasons(config, tasks, files, lines))
 
 
-def same_reviewer(candidate, route):
+def same_reviewer(candidate, route, *, configured_native=False):
     actual = {"api_provider": "", "speed": "inherit", **route}
-    return (actual.get("backend") != "cloud" and not actual.get("unconfigured_native")
+    return (actual.get("backend") != "cloud" and (actual.get("backend") != "native" or configured_native)
             and all(actual.get(key) == value for key, value in candidate.items()))
 
 
 def round_stage(descriptor, route):
-    return "final" if same_reviewer(descriptor["final_reviewer"], route) else "initial"
+    matched = same_reviewer(descriptor["final_reviewer"], route, configured_native=bool(descriptor.get("native")))
+    return "final" if matched else "initial"
 
 
 def review_progress(saved, descriptor, verdict):
@@ -685,13 +693,15 @@ def final_review_status(review, saved):
     final = review.final_reviewer
     verdict = saved.get("review", {})
     passed = verdict.get("verdict") == "PASS"
-    matched = same_reviewer(final, verdict.get("route", {}))
+    matched = same_reviewer(final, verdict.get("route", {}), configured_native=verdict.get("configured_native") is True)
     if passed and matched:
         stage = "complete"
     elif passed or matched:
         stage = "final"
     else:
         stage = saved.get("review_progress")
+        if stage not in ("initial", "final"):
+            stage = None
     return {"reviewer": final, "stage": stage or "initial", "started": bool(stage)}
 
 
@@ -778,6 +788,10 @@ def cloud_review(config, task, parent):
     """
     return (config.workflow.merge_mode == "github" and task.id == parent.id
             and config.workflow.review.github_provider in ("codex", "claude"))
+
+
+def cloud_opening_round(config, task, parent, final):
+    return cloud_review(config, task, parent) and (not final or final["stage"] == "initial")
 
 
 def review_route(config, task, parent):
@@ -989,14 +1003,15 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work):
     if saved.get("validation", {}).get("exit") != 0:
         return f"Validate this head with agent-box workflow validate {task.id} -- COMMAND ARGS"
     final = final_review_status(config.workflow.review, saved)
-    if blockers and (not cloud_review(config, task, parent) or final and final["stage"] == "final"):
+    cloud = cloud_opening_round(config, task, parent, final)
+    if blockers and not cloud:
         return (f"Obtain acceptance for this head with ab-review: agent-box workflow review {task.id} [--native]; "
                 "choose the backend from execution.reviewer, for_this_session when present")
     if task.id != parent.id:
         return f"Integrate the accepted subtask with agent-box workflow finish {task.id}"
     if task.state != "In review":
         return f"Complete the parent with agent-box workflow finish {task.id}"
-    return landing_step(config, task, cloud_review(config, task, parent))
+    return landing_step(config, task, cloud)
 
 
 def inspect(root, binding, adapter, task, config, authors=None):
@@ -1099,7 +1114,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
     if final := final_review_status(config.workflow.review, saved):
         review["final_review"] = final
         review["required"] = bool(reasons or final["started"]) and final["stage"] != "complete"
-        if final["stage"] == "final":
+        if final["stage"] != "initial":
             review["route"] = "local final reviewer"
             result["execution"]["reviewer"] = final_execution(config, task, final["reviewer"])
     blockers = review_blockers(config.workflow.review, tasks, files, lines,
@@ -1842,10 +1857,10 @@ def finish(root, config, adapter, task_id):
         saved = evidence(root, task, scope(root, base), base)
         if saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError("Run workflow validate against this exact scope before completion")
-        route = cloud_review(config, task, parent)
+        final = final_review_status(config.workflow.review, saved)
+        route = cloud_opening_round(config, task, parent, final)
+        # The opening bot needs a PR. A local final round can gate this transition.
         if not route:
-            # A cloud reviewer reads the pull request, which does not exist yet:
-            # its verdict is what the merge requires, not this transition.
             files, lines = diff_stats(root, base, config.workflow.review)
             reasons = review_blockers(config.workflow.review, tasks, files, lines,
                                       {**saved, "delta_review": delta_review(root, config, task, tasks)},
@@ -2299,7 +2314,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 bind_delegation_input(root, descriptor, prompt, local_evidence=True)
                 from .text_delivery import publish
                 artifact = publish(prompt, config)
-                budget = start_review(root, binding, task, limit, round_id, fingerprint, "native", final_review=final)
+                budget = start_review(root, binding, task, limit, round_id, fingerprint, "native",
+                                      settings=settings, final_review=final)
             except BaseException:
                 cleanup_review_evidence(review_evidence_path(root, task.id, round_id))
                 raise
@@ -2340,7 +2356,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
                         "profile": profile}
         return open_native(route, expected)
-    if not args.managed and not final_reviewer and cloud_review(config, task, parent):
+    if not args.managed and cloud_opening_round(config, task, parent, final):
         prepare(config)
         from .github_review import review as in_pull_request
         return in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
@@ -2388,7 +2404,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)
             delivered = read_delegation_input(root, descriptor)
-            start_review(root, binding, task, limit, round_id, fingerprint, "managed", final_review=final)
+            start_review(root, binding, task, limit, round_id, fingerprint, "managed",
+                         settings=settings, final_review=final)
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, delivered,
                         read_paths=[review_evidence_path(root, task.id, round_id)], on_completed=completed,
@@ -2453,7 +2470,7 @@ def native_result(args, root, binding, adapter, config, task):
                             f"via agent-box workflow inspect {task.id}") from None
     effort = args.effort or (expected["effort"] if expected else None)
     route = {"provider": args.provider, "model": args.model, **({"effort": effort} if effort else {}),
-             "backend": "native", **({"unconfigured_native": True} if not expected and descriptor.get("final_reviewer") else {})}
+             "backend": "native"}
     store_review_result(root, binding, task, descriptor, {"route": route, "report": report,
                                                           "diagnostics": {"usage": None}}, "native")
     return review_result(root, binding, adapter, task, config, round_id, reconcile=True)

@@ -1250,6 +1250,44 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(result["final_review"]["stage"], "complete")
             self.assertEqual(run.call_count, 1)
 
+    def test_unconfigured_native_pass_on_external_api_does_not_match_built_in_final_route(self):
+        """A model name and effort alone cannot identify a native reviewer's API."""
+        from agent_box.external_launch import BASELINE_ENV
+        settings = self.config.workflow.review
+        settings.final_review = False
+        settings.models = []
+        self.run_workflow("validate", "1", "--", "true")
+        with routing_session("codex"), patch.dict(os.environ, {BASELINE_ENV: "external"}):
+            self.native_round()
+            first = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
+                                      "--model", self.final["model"], "--effort", "high")
+            self.assertEqual(first["verdict"], "PASS")
+        settings.models = [self.final]
+        settings.final_review = True
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
+        with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+            self.run_workflow("finish", "1")
+
+    def test_result_separates_the_round_from_the_current_final_selection(self):
+        """An answer from the former final reviewer must not report the new selection as complete."""
+        install_profiles(self.config)
+        replacement = candidate("codex", "another-final-model", "medium")
+        with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+            opened = self.run_workflow("review", "1")
+            self.assertEqual(opened["launch"], "native")
+            self.config.workflow.review.final_reviewer = replacement
+            result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
+                                       "--model", self.final["model"], "--effort", "high")
+            stage = result["final_review"]
+            self.assertEqual((stage["stage"], stage["reviewer"]), ("final", replacement))
+            self.assertEqual((stage["round_stage"], stage["round_reviewer"]), ("final", self.final))
+            inspected = self.run_workflow("inspect", "1")["review"]["final_review"]
+            self.assertEqual((inspected["stage"], inspected["reviewer"]), ("final", replacement))
+            history = self.run_workflow("review-result", "1", "--round", opened["round"])
+            self.assertNotIn("stage", history["final_review"])
+
     def test_final_provider_failure_retains_stage_without_ordinary_fallback(self):
         """A technical failure of the required reviewer cannot send the round to a different model."""
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(

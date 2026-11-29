@@ -256,6 +256,54 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(github_workflow.acceptance_blockers(
             self.root, self.config, [self.parent], self.pr, saved, "main", approved=False), [])
 
+    def test_cloud_finish_allows_pr_bootstrap_but_requires_final_pass_after_fixes(self):
+        """Only the cloud opener can defer the review gate to a pull request."""
+        final = candidate("codex", "custom-final", "high")
+        self.config.workflow.review.models = [final]
+        self.config.workflow.review.final_reviewer = final.copy()
+        self.config.workflow.review.final_review = True
+        self.parent.state = "In progress"
+        self.assertIn("then review", self.dispatch(["finish", "7"])["next"])
+        self.review()
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        self.answer(CLAUDE_PASS)
+        self.assertEqual(self.review()["final_review"]["stage"], "final")
+        self.commit_action("# fixed\nuses: anthropics/claude-code-action@v1\n")
+        with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+            self.dispatch(["finish", "7"])
+        with routing_session("claude"), patch.object(workflow.shutil, "which", return_value="/fixture/codex"), \
+             patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())):
+            self.assertEqual(self.review()["final_review"]["stage"], "complete")
+        self.assertNotIn("then review", self.dispatch(["finish", "7"])["next"])
+
+    def test_concurrent_native_pass_prevents_cloud_round_from_retiring_acceptance(self):
+        """A cloud request must recheck the stage under the same lock that applies native results."""
+        final = candidate("codex", "custom-final", "high")
+        self.config.workflow.review.models = [final]
+        self.config.workflow.review.final_reviewer = final.copy()
+        self.config.workflow.review.final_review = True
+        install_profiles(self.config)
+        report = self.root.parent / "native-result.md"
+        report.write_text("Verdict: PASS\n")
+        original_start = workflow.start_review
+
+        def respond_before_reservation(*args, **kwargs):
+            self.dispatch(["review", "7", "--result", str(report), "--provider", "codex",
+                           "--model", "custom-final", "--effort", "high"])
+            return original_start(*args, **kwargs)
+
+        with routing_session("codex"):
+            self.assertEqual(self.review("--native")["launch"], "native")
+            with patch.object(workflow, "start_review", side_effect=respond_before_reservation):
+                with self.assertRaisesRegex(AgentBoxError, "Review stage changed before launch"):
+                    self.review()
+        self.assertIsNone(self.published())
+        saved = workflow.read_evidence(self.root, self.parent)
+        self.assertEqual(saved["review"]["verdict"], "PASS")
+        self.assertEqual(saved["review_progress"], "final")
+        self.commit_action("# later\nuses: anthropics/claude-code-action@v1\n")
+        self.assertEqual(self.dispatch(["inspect", "7"])["review"]["final_review"]["stage"], "final")
+
     def test_native_retry_on_a_cloud_parent_runs_the_local_managed_reviewer(self):
         """A failed native spawn must retry the local review without requesting a bot verdict."""
         self.config.workflow.review.models = [candidate("codex", "local-model", "high")]

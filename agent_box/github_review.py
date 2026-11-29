@@ -511,7 +511,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             f"shorten the task descriptions or review this head with workflow review {task.id} --native")
     round_id = secrets.token_urlsafe(18)
     final = final_review_status(settings, evidence(root, task, fingerprint))
-    budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud", final_review=final)
+    budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud",
+                          settings=settings, final_review=final)
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
     # The published request is this round's canonical input, so a later answer is
     # reconciled against the text the reviewer was actually given.

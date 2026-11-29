@@ -279,7 +279,8 @@ the review requirement. An explicit human approval still applies to its
 recorded scope. Both stages share the same verdict and failure budgets.
 Incremental acceptance is disabled while final review is enabled.
 
-`workflow inspect` shows the stage and route. A Claude or Codex bot configured
+`workflow inspect` shows the current stage and route. A recorded result also
+identifies the selection used for that round. A Claude or Codex bot configured
 for a pull request can perform the initial review. The selected final
 reviewer then runs through the local workflow.
 
@@ -320,8 +321,8 @@ still evaluates execution requests and may require a fresh confirmation.
 ### Cloud review in the pull request
 
 With `workflow.review.github_provider` set to `codex` or `claude` in GitHub
-merge mode, the parent's review defaults to its pull request. `finish`
-then asks only for validation, `ab-pr` opens the pull request, and
+merge mode, the parent's review defaults to its pull request. Before the
+opening round, `finish` asks only for validation. `ab-pr` opens the pull request, and
 `workflow review PARENT` posts one `@codex review` or `@claude review` request
 for the exact head, and every later run reads the bot's answer back into the
 same budget. `workflow review PARENT --managed` runs configured local reviewer
