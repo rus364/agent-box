@@ -12,6 +12,7 @@ _MIN_PATCH_BYTES = 4 * PAGE_BYTES
 _MAX_INDEX_BYTES = 16 * PAGE_BYTES
 _MAX_HUNKS_PER_PATH = 32
 _TEXT_CHUNK_BYTES = 65536
+_TEXT_CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
 _FILE = re.compile(rb"^diff --git ", re.MULTILINE)
 _HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
@@ -21,8 +22,8 @@ def _patch_chunks(patch: bytes):
 
 
 def escaped_patch(patch: bytes) -> bytes | None:
-    """Keep LF offsets when a text reader could normalize CR or lose source bytes."""
-    if b"\r" not in patch:
+    """Keep LF offsets when a text reader cannot show the original patch bytes."""
+    if not _TEXT_CONTROL.search(patch):
         try:
             for _ in codecs.iterdecode(_patch_chunks(patch), "utf-8"):
                 pass
@@ -31,7 +32,8 @@ def escaped_patch(patch: bytes) -> bytes | None:
             pass
 
     # Escape literal backslashes before the decoder introduces its own escapes.
-    escaped = (chunk.replace(b"\\", b"\\\\").replace(b"\r", b"\\r") for chunk in _patch_chunks(patch))
+    escaped = (_TEXT_CONTROL.sub(lambda match: b"\\x%02x" % ord(match[0]), chunk.replace(b"\\", b"\\\\"))
+               for chunk in _patch_chunks(patch))
     view = io.BytesIO()
     for chunk in codecs.iterdecode(escaped, "utf-8", errors="backslashreplace"):
         view.write(chunk.encode("utf-8"))

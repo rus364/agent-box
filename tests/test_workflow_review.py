@@ -786,7 +786,7 @@ class ReviewWorkflowTests(WorkflowCase):
             view_paths.append(view)
             escaped = view.read_bytes()
             shown = escaped.decode("utf-8")
-            self.assertIn(r"first = 'caf\xe9'\r", shown)
+            self.assertIn(r"first = 'caf\xe9'\x0d", shown)
             self.assertIn(r"second = 'caf\xe8'", shown)
             self.assertIn(r"# literal \\xe9", shown)
             self.assertIn("use it for text reads at the same line numbers", prompt)
@@ -805,6 +805,27 @@ class ReviewWorkflowTests(WorkflowCase):
         with patch.object(workflow, "run", side_effect=managed_runner(provider)):
             self.run_workflow("review", "1", "--managed")
         self.assertTrue(all(not path.exists() for path in view_paths))
+
+    def test_forced_text_diff_with_null_bytes_keeps_searchable_headers_without_an_index(self):
+        """Git attributes may put NULs in a text patch even when all bytes decode as UTF-8."""
+        (self.root / ".gitattributes").write_text("*.dat diff\n")
+        (self.root / "forced.dat").write_bytes(b"first\x00second\tthird\n")
+        gw.git(self.root, "add", ".")
+        gw.git(self.root, "commit", "-m", "request a text diff for binary data")
+
+        prompt = self.delegation_input(self.native_round()).read_text()
+        manifest, _ = package(payload_of(prompt))
+        artifacts = manifest["artifacts"]
+        self.assertNotIn("diff-index.txt", artifacts)
+        raw = Path(artifacts["full.diff"]["path"]).read_bytes()
+        self.assertIn(b"+first\x00second\tthird\n", raw)
+        self.assertTrue(raw.decode("utf-8"))
+        view = Path(artifacts["diff-text.txt"]["path"]).read_bytes()
+        self.assertIn(b"+first\\x00second\tthird\n", view)
+        self.assertNotIn(b"\0", view)
+        self.assertEqual(raw.split(b"\n").index(b"diff --git a/forced.dat b/forced.dat"),
+                         view.split(b"\n").index(b"diff --git a/forced.dat b/forced.dat"))
+        self.assertEqual(codecs.escape_decode(view)[0], raw)
 
     def test_small_review_quotes_opaque_paths_even_without_a_diff_index(self):
         """Git's quoted filenames must stay distinct in the reviewer text fallback."""
