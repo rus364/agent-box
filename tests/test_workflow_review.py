@@ -1,4 +1,5 @@
 """Review rounds: one neutral input, attempts spent only by verdicts, and results bound to their round."""
+import codecs
 import copy
 import hashlib
 import json
@@ -769,6 +770,41 @@ class ReviewWorkflowTests(WorkflowCase):
             self.run_workflow("review", "1", "--brief", str(self.review_brief), "--managed")
         self.assertEqual(seen[0].split("Delegation handoff:\n", 1)[0], prompt.split("Delegation handoff:\n", 1)[0])
         self.assertEqual(payload_of(seen[0])["boundaries"], payload["boundaries"])
+
+    def test_both_review_routes_keep_a_lossless_text_view_of_legacy_encoded_diff(self):
+        """Text-only review must distinguish source bytes without changing saved patch line numbers."""
+        (self.root / "legacy.py").write_bytes(b"first = 'caf\xe9'\r\nsecond = 'caf\xe8'\n# literal \\xe9\n")
+        gw.git(self.root, "add", "legacy.py")
+        gw.git(self.root, "commit", "-m", "add legacy source bytes")
+        view_paths = []
+
+        def check_view(prompt):
+            manifest, _ = package(payload_of(prompt))
+            artifacts = manifest["artifacts"]
+            raw = Path(artifacts["full.diff"]["path"]).read_bytes()
+            view = Path(artifacts["diff-text.txt"]["path"])
+            view_paths.append(view)
+            escaped = view.read_bytes()
+            shown = escaped.decode("utf-8")
+            self.assertIn(r"first = 'caf\xe9'\r", shown)
+            self.assertIn(r"second = 'caf\xe8'", shown)
+            self.assertIn(r"# literal \\xe9", shown)
+            self.assertIn("use it for text reads at the same line numbers", prompt)
+            self.assertEqual(raw.count(b"\n"), escaped.count(b"\n"))
+            self.assertEqual(codecs.escape_decode(escaped)[0], raw)
+            self.assertEqual(artifacts["diff-text.txt"]["sha256"], hashlib.sha256(escaped).hexdigest())
+
+        opened = self.native_round()
+        check_view(self.delegation_input(opened).read_text())
+        self.native_result()
+
+        def provider(route, role, root, prompt, **kwargs):
+            check_view(prompt)
+            return answer()
+
+        with patch.object(workflow, "run", side_effect=managed_runner(provider)):
+            self.run_workflow("review", "1", "--managed")
+        self.assertTrue(all(not path.exists() for path in view_paths))
 
     def test_small_review_quotes_opaque_paths_even_without_a_diff_index(self):
         """Git's quoted filenames must stay distinct in the reviewer text fallback."""

@@ -1,6 +1,8 @@
 """Locate file changes in a saved Git patch without making the reviewer scan it."""
 from __future__ import annotations
 
+import codecs
+import io
 import re
 from itertools import islice
 
@@ -9,8 +11,31 @@ from .text_delivery import PAGE_BYTES
 _MIN_PATCH_BYTES = 4 * PAGE_BYTES
 _MAX_INDEX_BYTES = 16 * PAGE_BYTES
 _MAX_HUNKS_PER_PATH = 32
+_TEXT_CHUNK_BYTES = 65536
 _FILE = re.compile(rb"^diff --git ", re.MULTILINE)
 _HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def _patch_chunks(patch: bytes):
+    return (patch[start:start + _TEXT_CHUNK_BYTES] for start in range(0, len(patch), _TEXT_CHUNK_BYTES))
+
+
+def escaped_patch(patch: bytes) -> bytes | None:
+    """Keep LF offsets when a text reader could normalize CR or lose source bytes."""
+    if b"\r" not in patch:
+        try:
+            for _ in codecs.iterdecode(_patch_chunks(patch), "utf-8"):
+                pass
+            return None
+        except UnicodeDecodeError:
+            pass
+
+    # Escape literal backslashes before the decoder introduces its own escapes.
+    escaped = (chunk.replace(b"\\", b"\\\\").replace(b"\r", b"\\r") for chunk in _patch_chunks(patch))
+    view = io.BytesIO()
+    for chunk in codecs.iterdecode(escaped, "utf-8", errors="backslashreplace"):
+        view.write(chunk.encode("utf-8"))
+    return view.getvalue()
 
 
 def index_paths(paths: bytes, patch: bytes) -> bytes | None:
