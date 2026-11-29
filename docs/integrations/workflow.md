@@ -279,8 +279,8 @@ updated diff after fixes. Only its PASS on the current head and base satisfies
 the review requirement. An explicit human approval still applies to its
 recorded scope. Both stages share the same verdict and failure budgets.
 Incremental acceptance is disabled while final review is enabled.
-Local landing fast-forwards from the exact validated base. If the base ref
-moves before the merge, validate and review the current scope as required.
+Local landing and subtask integration fast-forward from the exact validated
+base. If the base ref moves, validate and review the current scope as required.
 
 `workflow inspect` shows the current stage and route. A recorded result also
 identifies the selection used for that round. A Claude or Codex bot configured

@@ -1914,13 +1914,15 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     head = gw.local_branch_head(root, branch)
     base_head = gw.local_branch_head(root, base)
     integrated = gw._is_ancestor(root, head, base_head)
+    review = config.workflow.review
+    staged = review.final_review and review.policy != "off"
     saved = observe_child_head(root, task, head)
     no_work = unmoved_child(saved, head, parent.id)
     delta = delta_review(root, config, task, tasks, head=head)
     if integrated:
         # The parent already contains this head, so Git no longer knows where the
         # child left it; the acceptance recorded for that exact commit still does.
-        reasons = acceptance_reasons(root, config.workflow.review, tasks,
+        reasons = acceptance_reasons(root, review, tasks,
                                      {**saved, "delta_review": delta}, head, no_work=no_work)
         if reasons:
             raise AgentBoxError("Cannot finish integrated child: " + "; ".join(reasons))
@@ -1929,17 +1931,20 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
             raise AgentBoxError(f"Switch to child branch {branch} before validating and finishing its work")
         if not gw._is_ancestor(root, base_head, head):
             raise AgentBoxError("Parent and child branches have diverged; rebase the child before completion")
-        saved = evidence(root, task, scope(root, base), base)
-        reasons = acceptance_reasons(root, config.workflow.review, tasks,
+        saved = (evidence(root, task, scope_fingerprint(head, base_head)) if staged
+                 else evidence(root, task, scope(root, base), base))
+        reasons = acceptance_reasons(root, review, tasks,
                                      {**saved, "delta_review": delta}, head, base_head, no_work=no_work)
         if reasons:
             raise AgentBoxError("; ".join(reasons))
         save_evidence(root, task, saved)
     if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != base_head:
         raise AgentBoxError("Child or parent head changed after acceptance; inspect before retrying")
+    if staged and not integrated:
+        gw.advance_local_base(root, base, head, base_head)
     if current != base:
         gw.git(root, "switch", base)
-    if not integrated:
+    if not integrated and not staged:
         gw.git(root, "merge", "--ff-only", head)
     if (gw.local_branch_head(root, branch) != head
             or gw.local_branch_head(root, base) != (base_head if integrated else head)):

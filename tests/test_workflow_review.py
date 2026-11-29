@@ -1285,6 +1285,46 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(self.run_workflow("finish", "1")["state"], "Done")
         self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["m", self.final["model"]])
 
+    def test_final_subtask_integration_requires_the_checked_parent_ref(self):
+        """An advance to an ancestor cannot change the subtask scope after acceptance."""
+        base = "ab/7-parent"
+        gw.git(self.root, "branch", base, "main")
+        middle = gw.head_sha(self.root)
+        self.fix()
+        head = gw.head_sha(self.root)
+        self.task.parent = "7"
+        parent = Task("7", "1", "Parent", state="In progress", assignees=["1"])
+        self.adapter.get.side_effect = {"1": self.task, "7": parent}.__getitem__
+        resolve = (parent, {"branch": base, "base": "main"}, {"branch": "ab/1-task"}, base)
+        read_ref = gw.local_branch_head
+        reads = []
+
+        def read_then_advance(root, branch):
+            result = read_ref(root, branch)
+            if branch == base:
+                reads.append(result)
+                if len(reads) == 2:
+                    gw.git(root, "update-ref", f"refs/heads/{base}", middle, result)
+            return result
+
+        with routing_session("claude"), patch.object(workflow, "resolve", return_value=resolve), \
+             patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())):
+            self.run_workflow("validate", "1", "--", "true")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+            with patch.object(gw, "local_branch_head", side_effect=read_then_advance), \
+                 self.assertRaisesRegex(AgentBoxError, "from the checked scope"):
+                self.run_workflow("finish", "1")
+            self.assertEqual(read_ref(self.root, base), middle)
+            self.assertEqual(gw.current_branch(self.root), "ab/1-task")
+            self.adapter.set_state.assert_not_called()
+
+            self.run_workflow("validate", "1", "--", "true")
+            result = self.run_workflow("review", "1", "--managed")
+            self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]), ("final", "complete"))
+            self.assertEqual(self.run_workflow("finish", "1")["state"], "Done")
+            self.assertEqual(read_ref(self.root, base), head)
+
     def test_stale_initial_verdict_cannot_advance_a_new_head(self):
         """The descriptor may remember the desired reviewer but only applied PASS advances the stage."""
         install_profiles(self.config)
