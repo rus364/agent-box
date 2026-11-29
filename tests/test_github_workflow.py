@@ -399,6 +399,21 @@ class LandingFreshnessTests(LandingCase):
                     self.run_land(merged=already_merged)
                 self.adapter.set_state.assert_not_called()
 
+    def test_merged_final_pass_remains_usable_after_fetching_the_integrated_base(self):
+        """The merged result can prove an original valid scope that the local diff no longer shows."""
+        from agent_box import git_workflow as gw
+        from workflow_fixtures import candidate
+        final = candidate("codex", "custom-final", "high")
+        settings = self.config.workflow.review
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        saved = {**self.saved, "review": {"verdict": "PASS", "route": final}}
+        workflow.save_evidence(self.root, self.parent, saved)
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        self.assertEqual(self.run_land(merged=True)["state"], "Done")
+        self.command.assert_any_call(self.root, "api", "repos/o/r/git/commits/merged", "--jq", ".parents[0].sha")
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
     def test_inspecting_a_merged_pull_request_reports_instead_of_completing_it(self):
         """The step ab-land prescribes first must not write the tracker or release branches."""
         self.config.workflow.cleanup_local_branches = True

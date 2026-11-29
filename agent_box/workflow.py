@@ -592,7 +592,26 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 save_review_state(root, binding, task, state)
             except OSError:
                 record.update(status="error", changes=[], reason="Reconciliation state write failed: OSError")
+        elif reconcile and record["status"] == "applied":
+            current_final = applied_final_status(root, adapter, task, config.workflow.review, descriptor)
         return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
+
+
+def applied_final_status(root, adapter, task, review, descriptor):
+    """A history read can guide another round only while its applied verdict still owns the scope."""
+    if not review.final_review or review.policy == "off":
+        return None
+    saved = read_evidence(root, task)
+    if (saved.get("scope") != descriptor["scope"]
+            or saved.get("review", {}).get("round") != descriptor["delegation"]):
+        return None
+    with contextlib.suppress(AgentBoxError, TrackerError, OSError, ValueError):
+        current = adapter.get(task.id)
+        parent, info, child, base = resolve(root, adapter, current)
+        branch = info["branch"] if current.id == parent.id else child["branch"]
+        if gw.current_branch(root) == branch and scope(root, base) == descriptor["scope"]:
+            return final_review_status(review, saved)
+    return None
 
 
 def review_result_summary(task, config, state, record, value, path, root, *, current_final=None):

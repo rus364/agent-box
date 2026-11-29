@@ -179,6 +179,22 @@ def final_fork_blockers(root, repo, pr, review, saved, *, approved):
             "Bring the local base up to date, then validate and review the new scope."]
 
 
+def merged_review_evidence(root, task, review, current):
+    from .workflow import final_review_status, read_evidence, scope_fingerprint
+
+    if not review.final_review:
+        return current
+    saved = read_evidence(root, task)
+    head, fork = saved.get("head"), saved.get("base_head")
+    if (saved.get("scope") == current.get("scope") or not isinstance(head, str) or not isinstance(fork, str)
+            or head != current.get("head") or saved.get("scope") != scope_fingerprint(head, fork)):
+        return current
+    final = final_review_status(review, saved)
+    # The actual merge parent will check the recorded fork. A newly fetched
+    # target can contain the PR head and no longer provide its original fork.
+    return saved if final and final["stage"] == "complete" else current
+
+
 def operate(args, root, config, adapter, task):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
     from .workflow import evidence, resolve, scope, tree
@@ -301,6 +317,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         if task.state != "Done":
             # A merged PR proves integration, not acceptance of the merged head.
             saved = evidence(root, task, scope(root, info["base"]), info["base"])
+            saved = merged_review_evidence(root, task, config.workflow.review, saved)
             delta = delta_review(root, config, task, tasks)
             approved = human_approval(root, repo, pr)
             reasons += acceptance_blockers(
@@ -363,6 +380,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     # advances during the request. That successful merge cannot finish new work.
     task, tasks, reasons = _landing_tasks(root, adapter, task.id, info)
     current = evidence(root, task, scope(root, info["base"]), info["base"])
+    current = merged_review_evidence(root, task, config.workflow.review, current)
     _current_head(root, merged)
     if current["scope"] != saved["scope"]:
         reasons.append("Code changed during merge; validate and review the current head")

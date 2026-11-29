@@ -1320,6 +1320,22 @@ class FinalReviewTests(WorkflowCase):
                          approved["human_acceptance"])
         self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
 
+    def test_reconciling_an_applied_receipt_repeats_only_the_current_next_stage(self):
+        """Recovering lost output should name the final stage without replaying a verdict."""
+        install_profiles(self.config)
+        with routing_session("claude"):
+            self.native_round()
+            original = self.native_result()
+            reconcile = ("review-result", "1", f"--round={original['round']}", "--reconcile")
+            repeated = self.run_workflow(*reconcile)
+            self.assertEqual(repeated["final_review"]["stage"], "final")
+            self.assertEqual(repeated["review_budget"]["used"], 1)
+            self.fix()
+            historical = self.run_workflow(*reconcile)
+            self.assertEqual(historical["reconciliation"]["status"], "applied")
+            self.assertNotIn("stage", historical["final_review"])
+            self.assertEqual(historical["review_budget"]["used"], 1)
+
     def test_an_opening_round_answer_from_the_former_final_keeps_the_stage(self):
         """A fallback or opener that was final at dispatch can lock the stage after a model change."""
         settings = self.config.workflow.review

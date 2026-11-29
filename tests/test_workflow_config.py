@@ -65,6 +65,24 @@ class FinalReviewerConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "global reviewer lists"):
                 effective_config(base=config)
 
+    def test_inactive_final_choice_cannot_block_external_effort_configuration(self):
+        """A remembered candidate should not constrain the provider while the feature is off."""
+        from agent_box.external_config import validate_connections
+        config = Config.from_dict({
+            "agents": {"external_apis": {"gateway": {
+                "enabled": True, "api_key": "fixture",
+                "codex": {"url": "https://api.example.invalid"},
+                "models": {"sample": {"supported_efforts": ["low"]}},
+            }}},
+            "workflow": {"review": {
+                "final_reviewer": {"provider": "codex", "api_provider": "gateway",
+                                   "model": "sample", "effort": "high"},
+            }},
+        })
+        self.assertEqual(validate_connections(config), [])
+        config.workflow.review.final_review = True
+        self.assertTrue(any("workflow.review.final_reviewer" in error for error in validate_connections(config)))
+
 
 class ReserveValidationTests(unittest.TestCase):
     def test_reserve_defaults_to_five_and_round_trips_whole_percentages(self):

@@ -1208,7 +1208,7 @@ class WorkflowConfig:
         # Wrong containers are reported by validate() by themselves, not entry by entry.
         candidates = [(f"{path}.{index}", spec) for path, models in groups if isinstance(models, list)
                       for index, spec in enumerate(models)]
-        if self.review.final_reviewer.get("model"):
+        if self.review.final_review and self.review.final_reviewer.get("model"):
             candidates.append(("workflow.review.final_reviewer", self.review.final_reviewer))
         return candidates
 
