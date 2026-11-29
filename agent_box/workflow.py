@@ -31,7 +31,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .agent_profiles import PROJECT_REVIEWER_PROFILE, PROJECT_REVIEWER_TIER
-from .atomicio import atomic_write_bytes, atomic_write_text
+from .atomicio import atomic_write_bytes, atomic_write_chunks, atomic_write_file, atomic_write_text
 from . import migrations
 from .config import effective_config, effective_config_source, vendor
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
@@ -1517,6 +1517,19 @@ def read_delegation_input(root, descriptor):
         raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
 
 
+def _write_review_artifact(path, data):
+    """Hash exactly what is written, including views delivered as byte streams."""
+    digest = hashlib.sha256()
+
+    def hashed_chunks():
+        for chunk in (data,) if isinstance(data, bytes) else data:
+            digest.update(chunk)
+            yield chunk
+
+    atomic_write_chunks(path, hashed_chunks(), 0o400)
+    return {"path": str(path), "sha256": digest.hexdigest()}
+
+
 def write_review_evidence(root, task_id, delegation, boundaries,
                           descriptions, author_report, recorded_validation):
     """Materialize one round without retiring evidence another reviewer may be reading."""
@@ -1529,15 +1542,17 @@ def write_review_evidence(root, task_id, delegation, boundaries,
         diff = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
                 "--find-renames")
         span = boundaries["diff_range"]
+        patch_path = path / "full.diff"
+        written.add(patch_path.name)
+        atomic_write_file(patch_path, lambda stream: gw.git(root, *diff, span, "--", raw=True, stdout=stream), 0o400)
+        patch = patch_path.read_bytes()
         contents = {
             **{name: value.encode() for name, value in descriptions.items()},
-            "full.diff": gw.git(root, *diff, span, "--", raw=True),
             "changed-paths.txt": gw.git(root, *diff, "--name-status", span, "--", raw=True),
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }
-        from .review_navigation import fragment_lines, index_paths, patch_views
-        patch = contents["full.diff"]
+        from .review_navigation import escaped_patch, fragment_lines, fragment_stream, index_paths
         paths = contents["changed-paths.txt"]
         if index := index_paths(paths, patch):
             contents["diff-index.txt"] = index
@@ -1545,21 +1560,30 @@ def write_review_evidence(root, task_id, delegation, boundaries,
                 contents["diff-index-lines.txt"] = fragments
         if fragments := fragment_lines(paths):
             contents["changed-paths-lines.txt"] = fragments
-        contents.update(patch_views(patch))
+        if escaped := escaped_patch(patch):
+            contents["diff-text.txt"] = escaped
+        elif fragments := fragment_lines(patch):
+            contents["diff-lines.txt"] = fragments
         instructions = repository_instruction_evidence(root, reading=True)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
-        manifest = {
-            "boundaries": boundaries,
-            "artifacts": {name: {"path": str(path / name), "sha256": hashlib.sha256(value).hexdigest()}
-                          for name, value in contents.items()},
-            "repository_instructions": [{"source_path": name, "artifact_path": str(path / artifact),
-                                         "sha256": hashlib.sha256(text.encode()).hexdigest()}
-                                        for name, artifact, text in instruction_files],
-        }
-        for name, value in [*contents.items(), *((artifact, text.encode()) for _, artifact, text in instruction_files)]:
+        manifest = {"boundaries": boundaries, "artifacts": {
+            "full.diff": {"path": str(patch_path), "sha256": hashlib.sha256(patch).hexdigest()},
+        }, "repository_instructions": []}
+        for name, data in contents.items():
             written.add(name)
-            atomic_write_bytes(path / name, value, 0o400)
+            manifest["artifacts"][name] = _write_review_artifact(path / name, data)
+        if escaped is not None:
+            with (path / "diff-text.txt").open("rb") as stream:
+                if fragments := fragment_stream(stream):
+                    fragment_path = path / "diff-lines.txt"
+                    written.add(fragment_path.name)
+                    manifest["artifacts"][fragment_path.name] = _write_review_artifact(fragment_path, fragments)
+        for name, artifact, text in instruction_files:
+            written.add(artifact)
+            record = _write_review_artifact(path / artifact, text.encode())
+            manifest["repository_instructions"].append({"source_path": name, "artifact_path": record["path"],
+                                                        "sha256": record["sha256"]})
         sources = [*({"name": name, "path": str(path / name)} for name in descriptions if name != "task.md"),
                    *({"name": name, "path": str(path / artifact)} for name, artifact, _ in instruction_files),
                    {"name": "recorded-validation.json", "path": str(path / "recorded-validation.json")}]

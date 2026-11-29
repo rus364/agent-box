@@ -8,8 +8,9 @@ import re
 import stat
 import tempfile
 import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 
 def read_json(path: Path) -> Any:
@@ -42,6 +43,18 @@ def _retire_temporary_writes(directory: Path) -> None:
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
+    atomic_write_chunks(path, (data,), mode)
+
+
+def atomic_write_chunks(path: Path, chunks: Iterable[bytes], mode: int | None = None) -> None:
+    def write(stream):
+        for chunk in chunks:
+            stream.write(chunk)
+
+    atomic_write_file(path, write, mode)
+
+
+def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -60,7 +73,7 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None
     tmp = Path(name)
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(data)
+            write(f)
             f.flush()
             os.fsync(f.fileno())
             if mode is not None:

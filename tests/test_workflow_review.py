@@ -808,8 +808,8 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_minified_patch_line_can_be_read_in_bounded_fragments_at_its_original_number(self):
         """A 180 kB source line still needs byte-bounded navigation in a text-only reviewer."""
-        content = "value = '" + ("é字\\n" * 26_000) + "';\n"
-        (self.root / "minified.js").write_text(content, encoding="utf-8")
+        content = b"value = '" + ("é字\\n" * 26_000).encode() + b"\xff';\n"
+        (self.root / "minified.js").write_bytes(content)
         gw.git(self.root, "add", "minified.js")
         gw.git(self.root, "commit", "-m", "add minified JavaScript fixture")
 
@@ -817,7 +817,6 @@ class ReviewWorkflowTests(WorkflowCase):
         manifest, _ = package(payload_of(prompt))
         artifacts = manifest["artifacts"]
         self.assertIn("Locate the line's offset-zero row with Grep", prompt)
-        self.assertNotIn("diff-text.txt", artifacts)
         raw = Path(artifacts["full.diff"]["path"]).read_bytes()
         index = Path(artifacts["diff-index.txt"]["path"]).read_text()
         row = next(row for row in index.splitlines() if "\tminified.js\t" in row)
@@ -837,8 +836,11 @@ class ReviewWorkflowTests(WorkflowCase):
             length += len(fragment)
         self.assertGreater(len(fragments), 100)
         original_line = raw.split(b"\n")[source_line - 1]
-        self.assertEqual(original_line, b"+" + content.removesuffix("\n").encode())
-        self.assertEqual(b"".join(fragments), original_line)
+        self.assertEqual(original_line, b"+" + content.removesuffix(b"\n"))
+        rendered = Path(artifacts["diff-text.txt"]["path"]).read_bytes().split(b"\n")[source_line - 1]
+        self.assertEqual(b"".join(fragments), rendered)
+        self.assertEqual(codecs.escape_decode(rendered)[0], original_line)
+        self.native_result()
 
     def test_forced_text_diff_with_null_bytes_keeps_searchable_headers_without_an_index(self):
         """Git attributes may put NULs in a text patch even when all bytes decode as UTF-8."""

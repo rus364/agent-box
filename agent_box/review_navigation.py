@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import codecs
-import io
 import re
-from itertools import islice
+from collections.abc import Iterator
+from itertools import chain, islice
+from typing import BinaryIO
 
 from .text_delivery import PAGE_BYTES, chunks
 
@@ -23,7 +24,7 @@ def _patch_chunks(patch: bytes):
     return (patch[start:start + _TEXT_CHUNK_BYTES] for start in range(0, len(patch), _TEXT_CHUNK_BYTES))
 
 
-def _escaped_patch(patch: bytes) -> bytes | None:
+def escaped_patch(patch: bytes) -> Iterator[bytes] | None:
     """Keep LF offsets when a text reader cannot show the original patch bytes."""
     if not _TEXT_CONTROL.search(patch):
         try:
@@ -36,15 +37,11 @@ def _escaped_patch(patch: bytes) -> bytes | None:
     # Escape literal backslashes before the decoder introduces its own escapes.
     escaped = (_TEXT_CONTROL.sub(lambda match: b"\\x%02x" % ord(match[0]), chunk.replace(b"\\", b"\\\\"))
                for chunk in _patch_chunks(patch))
-    view = io.BytesIO()
-    for chunk in codecs.iterdecode(escaped, "utf-8", errors="backslashreplace"):
-        view.write(chunk.encode("utf-8"))
-    return view.getvalue()
+    return (chunk.encode("utf-8") for chunk in codecs.iterdecode(escaped, "utf-8", errors="backslashreplace"))
 
 
-def fragment_lines(text: bytes) -> bytes | None:
-    """Index overlong lines only, so one long line does not duplicate the file."""
-    view = io.BytesIO()
+def _line_fragments(text: bytes) -> Iterator[bytes]:
+    source = memoryview(text)
     number = 1
     previous = 0
     for match in _LONG_LINE.finditer(text):
@@ -53,18 +50,46 @@ def fragment_lines(text: bytes) -> bytes | None:
         end = text.find(b"\n", match.end())
         if end < 0:
             end = len(text)
-        for offset, fragment in chunks(text[start:end], _LINE_FRAGMENT_BYTES):
-            view.write(b"%d:%d\t" % (number, offset) + fragment + b"\n")
+        for offset, fragment in chunks(source[start:end], _LINE_FRAGMENT_BYTES):
+            yield b"%d:%d\t" % (number, offset) + fragment + b"\n"
         previous = start
-    return view.getvalue() or None
 
 
-def patch_views(patch: bytes) -> dict[str, bytes]:
-    escaped = _escaped_patch(patch)
-    views = {"diff-text.txt": escaped} if escaped is not None else {}
-    if fragments := fragment_lines(escaped if escaped is not None else patch):
-        views["diff-lines.txt"] = fragments
-    return views
+def _optional_fragments(fragments: Iterator[bytes]) -> Iterator[bytes] | None:
+    first = next(fragments, None)
+    return chain((first,), fragments) if first is not None else None
+
+
+def fragment_lines(text: bytes) -> Iterator[bytes] | None:
+    """Deliver only overlong lines, with no complete line or output copy."""
+    return _optional_fragments(_line_fragments(text))
+
+
+def _stream_line(stream: BinaryIO, first: bytes) -> Iterator[bytes]:
+    part = first
+    while part and not part.endswith(b"\n"):
+        yield part
+        part = stream.readline(_TEXT_CHUNK_BYTES)
+    yield part.removesuffix(b"\n")
+
+
+def _stream_line_fragments(stream: BinaryIO) -> Iterator[bytes]:
+    number = 0
+    while first := stream.readline(PAGE_BYTES + 1):
+        number += 1
+        if len(first) - first.endswith(b"\n") <= PAGE_BYTES:
+            continue
+        offset = 0
+        for text in codecs.iterdecode(_stream_line(stream, first), "utf-8"):
+            data = text.encode("utf-8")
+            for start, fragment in chunks(data, _LINE_FRAGMENT_BYTES):
+                yield b"%d:%d\t" % (number, offset + start) + fragment + b"\n"
+            offset += len(data)
+
+
+def fragment_stream(stream: BinaryIO) -> Iterator[bytes] | None:
+    """Locate long lines in a rendered patch while keeping its buffer on disk."""
+    return _optional_fragments(_stream_line_fragments(stream))
 
 
 def index_paths(paths: bytes, patch: bytes) -> bytes | None:

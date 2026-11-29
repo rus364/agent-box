@@ -242,7 +242,7 @@ with existing-only branch switching. It never recreates lost work from base.
 The local native and managed entry points build the same review package. A
 four-file integration fixture delivered a 13,873-byte handoff, one 77-byte
 required page and a separate 32,612-byte patch through both routes. Packaging
-took 14–20 ms locally. Native result ingestion records the verdict without
+took 10–15 ms locally. Native result ingestion records the verdict without
 provider usage or reviewer wall time.
 
 A managed Codex review of the large final-review change (#113, round 13) saved
@@ -265,7 +265,10 @@ the same number of bytes as the index with hunk previews.
 When previews exceed the index cap, file ranges remain available if they
 fit. Under a 96 MiB process address-space limit, indexing a synthetic
 two-million-line patch completed, and a 12 MB patch with four million short
-lines and one overlong line produced a 5,068-byte fragment file. A
+lines and one overlong line produced a 5,068-byte fragment file. The native
+entry point also prepared and verified a Git patch with one 32 MiB line,
+both as plain UTF-8 and with legacy bytes that needed a text view. Git writes
+the patch directly to disk, and fragment and text views are streamed. A
 provider-token comparison would need matched review runs. An automatic scout
 would also need to earn back its own usage while preserving review coverage.
 
