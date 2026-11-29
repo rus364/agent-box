@@ -169,7 +169,8 @@ with existing-only branch switching. It never recreates lost work from base.
   SHA-256) of temporary read-only files: `task.md`, `parent.md` for a subtask
   or one `subtask-N.md` per subtask for a parent, the full diff, the changed
   paths, recorded validation, repository instructions and the brief as
-  `author-report.md`. For large patches, an optional bounded index locates
+  `author-report.md`. The diff and path inventory retain Git's original bytes.
+  For large patches, an optional bounded index locates
   files and hunks in the saved patch. The handoff omits checkmarks,
   comments, history and earlier verdicts. Each description starts with the task's
   number, ID and URL. The prompt states the round's own boundary — read-only,
@@ -233,8 +234,8 @@ with existing-only branch switching. It never recreates lost work from base.
 
 The local native and managed entry points build the same review package. A
 three-file integration fixture delivered a 12,923-byte handoff, one 77-byte
-required page and a separate 32,418-byte patch through both routes. Packaging
-took 9–13 ms locally. Native result ingestion records the verdict without
+required page and a separate 32,434-byte patch through both routes. Packaging
+took 10–20 ms locally. Native result ingestion records the verdict without
 provider usage or reviewer wall time.
 
 A managed Codex review of the large final-review change (#113, round 13) saved

@@ -30,12 +30,12 @@ class ReviewNavigationTests(unittest.TestCase):
             gw.git(root, "add", "--all")
             gw.git(root, "commit", "-m", "stage mixed changes")
             args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames")
-            patch = gw.git(root, *args, "HEAD^...HEAD", "--")
-            paths = gw.git(root, *args, "--name-status", "HEAD^...HEAD", "--")
+            patch = gw.git(root, *args, "HEAD^...HEAD", "--", raw=True)
+            paths = gw.git(root, *args, "--name-status", "HEAD^...HEAD", "--", raw=True)
 
-        indexed = index_paths(paths, patch).split("\n")
-        sections = patch.split("\n")
-        self.assertEqual([row.partition("\tpatch=")[0] for row in indexed], paths.split("\n"))
+        indexed = index_paths(paths, patch).decode().split("\n")
+        sections = patch.decode().split("\n")
+        self.assertEqual([row.partition("\tpatch=")[0] for row in indexed], paths.decode().split("\n")[:-1])
         for row in indexed:
             name, _, locations = row.partition("\tpatch=")
             file_range, _, hunks = locations.partition("\thunks=")
@@ -60,7 +60,7 @@ class ReviewNavigationTests(unittest.TestCase):
         paths = "\n".join(f"M\t{name}" for name in names)
         hunks = "".join(f"@@ -{line} +{line} @@\n-old\n+new\n" for line in range(1, 321, 10))
         patch = "\n".join(f"diff --git a/{name} b/{name}\n{hunks.rstrip()}" for name in names)
-        rows = index_paths(paths, patch).split("\n")
+        rows = index_paths(paths.encode(), patch.encode()).decode().split("\n")
         self.assertEqual([row.partition("\tpatch=")[0] for row in rows], paths.split("\n"))
         self.assertTrue(all("\tpatch=" in row and "\thunks=" not in row for row in rows))
         self.assertTrue(rows[-1].endswith(f"-{len(patch.splitlines())}"))
@@ -70,6 +70,6 @@ class ReviewNavigationTests(unittest.TestCase):
         paths = "M\tfirst.py\nM\tsecond.py"
         for patch in ("short patch", "diff --git a/first.py b/first.py\n+" + "A" * 20000):
             with self.subTest(size=len(patch)):
-                self.assertIsNone(index_paths(paths, patch))
+                self.assertIsNone(index_paths(paths.encode(), patch.encode()))
         many_paths = "\n".join(f"M\t{number}-{'x' * 200}.py" for number in range(400))
-        self.assertIsNone(index_paths(many_paths, "A" * 20000))
+        self.assertIsNone(index_paths(many_paths.encode(), b"A" * 20000))

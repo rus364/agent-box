@@ -31,9 +31,10 @@ def _url_push_config_args(root, url) -> list[str]:
         raise AgentBoxError(f"Remote {_URL_PUSH_DECOY} is reserved for agent-box URL pushes")
     return [*_push_config_args(), "-c", f"remote.{_URL_PUSH_DECOY}.url={url}"]
 
-def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10) -> subprocess.CompletedProcess:
+def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10, *,
+         text: bool=True) -> subprocess.CompletedProcess:
     env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
-    return subprocess.run(args, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+    return subprocess.run(args, cwd=str(cwd) if cwd else None, capture_output=True, text=text, timeout=timeout, check=False, env=env)
 
 def current_branch(cwd: Path) -> str | None:
     result = _run(['git', 'symbolic-ref', '--short', '-q', 'HEAD'], cwd=cwd)
@@ -147,14 +148,15 @@ def _merge_base(cwd: Path, a: str, b: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def git(root, *args, timeout=30, strip=True):
+def git(root, *args, timeout=30, raw=False):
     try:
-        result = _run(["git", *map(str, args)], cwd=root, timeout=timeout)
+        result = _run(["git", *map(str, args)], cwd=root, timeout=timeout, text=not raw)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Git operation failed: {type(exc).__name__}") from None
     if result.returncode:
-        raise AgentBoxError(f"git {args[0]} failed: {result.stderr.strip()[:1000]}")
-    return result.stdout.strip() if strip else result.stdout
+        error = result.stderr.decode(errors="replace") if raw else result.stderr
+        raise AgentBoxError(f"git {args[0]} failed: {error.strip()[:1000]}")
+    return result.stdout if raw else result.stdout.strip()
 
 
 def worktree_changes(root):

@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -697,7 +698,8 @@ class ReviewWorkflowTests(WorkflowCase):
             "## Goal\nCurrent goal.\n\n## Context\nPrevious verdict found an obsolete problem.\n\n"
             "## Acceptance\n- [ ] Current behavior works.\n")
         (self.root / "change.py").write_text("value = 1\n")
-        (self.root / "context.py").write_text("# adjacent context\n" * 1600)
+        context = b"# adjacent context\r@@ -99 +99 @@\r\n" + b"# adjacent context\n" * 1599
+        (self.root / "context.py").write_bytes(context)
         (self.root / "z.py ").write_text("# trailing spaces in path and contents  \n")
         gw.git(self.root, "add", ".")
         gw.git(self.root, "commit", "-m", "current implementation")
@@ -718,11 +720,18 @@ class ReviewWorkflowTests(WorkflowCase):
         manifest, _ = package(payload)
         native_index = Path(manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
         self.assertIn("context.py\tpatch=", native_index)
+        self.assertNotIn(":99+", native_index)
         self.assertIn("z.py \tpatch=", native_index)
-        inventory = Path(manifest["artifacts"]["changed-paths.txt"]["path"])
-        self.assertTrue(inventory.read_bytes().endswith(b"z.py "))
-        diff = Path(manifest["artifacts"]["full.diff"]["path"])
-        self.assertTrue(diff.read_bytes().endswith(b"+# trailing spaces in path and contents  "))
+        diff_args = ["git", "diff", "--no-ext-diff", "--no-textconv", "--find-renames"]
+        diff_range = payload["boundaries"]["diff_range"]
+        inventory = Path(manifest["artifacts"]["changed-paths.txt"]["path"]).read_bytes()
+        diff = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
+        self.assertEqual(inventory, subprocess.check_output([*diff_args, "--name-status", diff_range, "--"],
+                                                            cwd=self.root))
+        self.assertEqual(diff, subprocess.check_output([*diff_args, diff_range, "--"], cwd=self.root))
+        self.assertTrue(inventory.endswith(b"z.py \n"))
+        self.assertIn(b"\r@@ -99 +99 @@\r\n", diff)
+        self.assertTrue(diff.endswith(b"+# trailing spaces in path and contents  \n"))
         self.assertEqual(Path(manifest["artifacts"]["task.md"]["path"]), Path(payload["task_description"]))
         self.assertEqual(Path(payload["task_description"]).read_text(),
                          "# Task (id 1): Task\n\n" + self.task.description.strip() + "\n")
@@ -747,6 +756,7 @@ class ReviewWorkflowTests(WorkflowCase):
             managed_manifest, _ = package(payload_of(managed_prompt))
             managed_index = Path(managed_manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
             self.assertEqual(managed_index, native_index)
+            self.assertEqual(Path(managed_manifest["artifacts"]["full.diff"]["path"]).read_bytes(), diff)
             seen.append(managed_prompt)
             return answer()
 

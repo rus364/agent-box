@@ -260,10 +260,10 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         workflow.gw.git(self.root, "commit", "-m", "move package and enable it")
         head = workflow.gw.head_sha(self.root)
         diff_range = f"{base}...{head}"
-        inventory = workflow.gw.git(self.root, "diff", "--name-status", "--find-renames", diff_range, "--")
-        diff = workflow.gw.git(self.root, "diff", "--find-renames", diff_range, "--")
-        self.assertEqual(sum(line.startswith("R100\t") for line in inventory.splitlines()), 408)
-        self.assertGreater(len(inventory.encode()), self.config.workflow.text_max_bytes)
+        inventory = workflow.gw.git(self.root, "diff", "--name-status", "--find-renames", diff_range, "--", raw=True)
+        diff = workflow.gw.git(self.root, "diff", "--find-renames", diff_range, "--", raw=True)
+        self.assertEqual(sum(line.startswith(b"R100\t") for line in inventory.splitlines()), 408)
+        self.assertGreater(len(inventory), self.config.workflow.text_max_bytes)
 
         def check_prompt(prompt):
             self.assertLessEqual(len(prompt.encode()), 65536)
@@ -278,8 +278,8 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             manifest = json.loads(Path(payload["manifest"]["path"]).read_text())
             for name, expected in (("changed-paths.txt", inventory), ("full.diff", diff)):
                 artifact = manifest["artifacts"][name]
-                self.assertEqual(Path(artifact["path"]).read_bytes(), expected.encode())
-                self.assertEqual(artifact["sha256"], hashlib.sha256(expected.encode()).hexdigest())
+                self.assertEqual(Path(artifact["path"]).read_bytes(), expected)
+                self.assertEqual(artifact["sha256"], hashlib.sha256(expected).hexdigest())
 
         opened = self.native_round()
         check_prompt(delivered_bytes(opened["input"]).decode())

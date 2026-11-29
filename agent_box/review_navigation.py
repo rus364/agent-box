@@ -8,20 +8,20 @@ from .text_delivery import PAGE_BYTES
 _MIN_PATCH_BYTES = 4 * PAGE_BYTES
 _MAX_INDEX_BYTES = 16 * PAGE_BYTES
 _MAX_HUNKS_PER_PATH = 32
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def index_paths(paths: str, patch: str) -> str | None:
+def index_paths(paths: bytes, patch: bytes) -> bytes | None:
     """Build a bounded index of Git's name-status rows and saved patch locations."""
-    if (not paths or len(patch.encode("utf-8")) <= _MIN_PATCH_BYTES
-            or len(paths.encode("utf-8")) >= _MAX_INDEX_BYTES):
+    if (not paths or len(patch) <= _MIN_PATCH_BYTES
+            or len(paths) >= _MAX_INDEX_BYTES):
         return None
 
-    # Git quotes actual newlines in names, but may leave Unicode separators
-    # intact. Line numbers must match a reader of the patch's LF delimiters.
-    rows = paths.split("\n")
-    lines = patch.split("\n")
-    starts = [number for number, line in enumerate(lines) if line.startswith("diff --git ")]
+    # Git delimits patch lines with LF. A CR inside source text stays on its
+    # original line and cannot become a patch or hunk header.
+    rows = paths.removesuffix(b"\n").split(b"\n")
+    lines = patch.removesuffix(b"\n").split(b"\n")
+    starts = [number for number, line in enumerate(lines) if line.startswith(b"diff --git ")]
     if len(starts) != len(rows):
         return None
 
@@ -35,17 +35,17 @@ def index_paths(paths: str, patch: str) -> str | None:
                 hunk_count += 1
                 if len(hunks) < _MAX_HUNKS_PER_PATH:
                     head_start, count = match.groups()
-                    hunks.append(f"{number + 1}:{head_start}+{count or '1'}")
-        entry = f"{row}\tpatch={start + 1}-{end}"
+                    hunks.append(b"%d:%s+%s" % (number + 1, head_start, count or b"1"))
+        entry = row + b"\tpatch=%d-%d" % (start + 1, end)
         ranges.append(entry)
         if hunks:
-            entry += "\thunks=" + ",".join(hunks)
+            entry += b"\thunks=" + b",".join(hunks)
         if hunk_count > len(hunks):
-            entry += f"\t{hunk_count - len(hunks)} more hunks in patch"
+            entry += b"\t%d more hunks in patch" % (hunk_count - len(hunks))
         indexed.append(entry)
 
     for entries in (indexed, ranges):
-        index = "\n".join(entries)
-        if len(index.encode("utf-8")) <= _MAX_INDEX_BYTES:
+        index = b"\n".join(entries)
+        if len(index) <= _MAX_INDEX_BYTES:
             return index
     return None

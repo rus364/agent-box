@@ -1522,14 +1522,13 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     written = set(descriptions)
     try:
         contents = {
-            **descriptions,
+            **{name: value.encode() for name, value in descriptions.items()},
             "full.diff": gw.git(root, "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
-                                boundaries["diff_range"], "--", strip=False).removesuffix("\n"),
+                                boundaries["diff_range"], "--", raw=True),
             "changed-paths.txt": gw.git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-status",
-                                        "--find-renames", boundaries["diff_range"], "--",
-                                        strip=False).removesuffix("\n"),
-            "recorded-validation.json": json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n",
-            **({"author-report.md": author_report} if author_report else {}),
+                                        "--find-renames", boundaries["diff_range"], "--", raw=True),
+            "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
+            **({"author-report.md": author_report.encode()} if author_report else {}),
         }
         from .review_navigation import index_paths
         if index := index_paths(contents["changed-paths.txt"], contents["full.diff"]):
@@ -1539,15 +1538,15 @@ def write_review_evidence(root, task_id, delegation, boundaries,
                              for index, (name, value) in enumerate(instructions)]
         manifest = {
             "boundaries": boundaries,
-            "artifacts": {name: {"path": str(path / name), "sha256": hashlib.sha256(value.encode()).hexdigest()}
+            "artifacts": {name: {"path": str(path / name), "sha256": hashlib.sha256(value).hexdigest()}
                           for name, value in contents.items()},
             "repository_instructions": [{"source_path": name, "artifact_path": str(path / artifact),
                                          "sha256": hashlib.sha256(text.encode()).hexdigest()}
                                         for name, artifact, text in instruction_files],
         }
-        for name, value in [*contents.items(), *((artifact, text) for _, artifact, text in instruction_files)]:
+        for name, value in [*contents.items(), *((artifact, text.encode()) for _, artifact, text in instruction_files)]:
             written.add(name)
-            atomic_write_text(path / name, value, 0o400)
+            atomic_write_bytes(path / name, value, 0o400)
         sources = [*({"name": name, "path": str(path / name)} for name in descriptions if name != "task.md"),
                    *({"name": name, "path": str(path / artifact)} for name, artifact, _ in instruction_files),
                    {"name": "recorded-validation.json", "path": str(path / "recorded-validation.json")}]
