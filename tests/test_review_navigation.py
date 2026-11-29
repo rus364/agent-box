@@ -1,4 +1,5 @@
 """Local review navigation locates changes in the authoritative patch."""
+import os
 import tempfile
 import unittest
 
@@ -53,6 +54,25 @@ class ReviewNavigationTests(unittest.TestCase):
                 self.assertTrue(hunks.endswith(":0+0"))
             elif name.endswith("wide.py"):
                 self.assertTrue(hunks.endswith(":1+6000"))
+
+    def test_index_distinguishes_opaque_path_bytes_with_quote_path_disabled(self):
+        """Use Git-compatible labels even when raw path evidence cannot decode as UTF-8."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            for name in (b"plain-\xff.py", b"plain-\xfe.py", b"quoted-\t\xff.py", b"plain-\\377.py"):
+                (root / os.fsdecode(name)).write_text("change\n" * 850)
+            gw.git(root, "add", ".")
+            gw.git(root, "commit", "-m", "stage opaque path bytes")
+            args = ("diff", "--find-renames", "--name-status", "HEAD^...HEAD", "--")
+            paths = gw.git(root, "-c", "core.quotePath=false", *args, raw=True)
+            patch = gw.git(root, "-c", "core.quotePath=false", "diff", "HEAD^...HEAD", "--", raw=True)
+            quoted = gw.git(root, "-c", "core.quotePath=true", *args, raw=True)
+
+        self.assertIn(b"plain-\xff.py", paths)
+        index = index_paths(paths, patch).decode("utf-8")
+        labels = [row.partition("\tpatch=")[0] for row in index.split("\n")]
+        self.assertEqual(labels, quoted.decode().splitlines())
+        self.assertEqual(len(set(labels)), 4)
 
     def test_file_ranges_survive_when_many_hunk_previews_exceed_the_budget(self):
         """Keep navigation to every file when only the hunk previews exceed the cap."""
