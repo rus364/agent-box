@@ -293,8 +293,9 @@ merge, agent-box compares the PR's current merge base with the locally
 validated scope, including when the review policy exempts the diff. GitHub's
 merge request pins the PR head. If the destination changes the fork during
 the merge or queue, the post-merge check keeps the task in review until the
-merged scope has its own acceptance. A GitHub approval already used for one
-scope needs a fresh approval or review after the fork changes. When a local
+merged scope has its own acceptance. A GitHub approval can satisfy branch
+protection. To accept the staged scope explicitly, use `workflow approve`,
+which records both the head and fork. When a local
 fetch hides the original diff, inspect, validation and local review recover
 the merged fork from GitHub. Cloud opening verdicts also check the live fork
 and retain their original model and effort pins.

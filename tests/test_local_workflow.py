@@ -74,6 +74,11 @@ class LocalLandTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
             self.operate("merge", saved=saved)
         self.adapter.set_state.side_effect = None
+        gw.git(self.root, "switch", "ab/7-parent")
+        inspected = self.dispatch(["inspect", "7"])
+        self.assertEqual(inspected["scope"], saved["scope"])
+        self.assertFalse(inspected["review"]["required"])
+        self.assertIn("ab-land", inspected["next_step"])
         self.assertEqual(self.operate("merge", saved=saved)["state"], "Done")
         self.adapter.set_state.reset_mock()
 
@@ -242,7 +247,7 @@ class LocalLandTests(LandingCase):
         for approved in (False, True):
             workflow.save_evidence(self.root, self.parent, self.saved)
             reviews = [{"user": {"login": "maintainer", "type": "User"},
-                        "id": 1, "state": "APPROVED", "commit_id": head}] if approved else []
+                        "state": "APPROVED", "commit_id": head}] if approved else []
             with self.subTest(approved=approved), patch.object(workflow, "landing", interleave), \
                  patch.object(github_review, "paginate", return_value=reviews), \
                  patch.object(gw, "github_origin", return_value="o/r"), \

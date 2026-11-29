@@ -252,7 +252,7 @@ def evidence_path(root, task):
 
 
 # Progress selects the next reviewer after a fix. Approval still belongs to one scope.
-DURABLE_EVIDENCE = ("child_start", "child_begin", "branch_root", "review_progress", "staged_github_approvals")
+DURABLE_EVIDENCE = ("child_start", "child_begin", "branch_root", "review_progress")
 
 
 def read_evidence(root, task):
@@ -827,12 +827,12 @@ def cloud_opening_round(config, task, parent, final):
     return cloud_review(config, task, parent) and (not final or final["stage"] == "initial")
 
 
-def review_route(config, task, parent, final=None):
+def review_route(config, task, parent, final=None, *, merged_recovery=False):
     """Name the reviewer that will answer, so no skill has to infer it from settings."""
     if final and final["stage"] != "initial":
         return "local final reviewer"
     return (f"{config.workflow.review.github_provider} in the parent pull request"
-            if cloud_review(config, task, parent) else "local reviewer")
+            if not merged_recovery and cloud_review(config, task, parent) else "local reviewer")
 
 
 def integrated_parent(root, task, parent, base):
@@ -954,16 +954,21 @@ def resolve(root, adapter, task, *, allow_missing=False):
 
 
 def review_base(root, config, task, parent, info, base):
-    """Recover a merged GitHub fork once the checkout can no longer identify it."""
+    """Recover the reviewed fork of an integrated staged task."""
     settings = config.workflow.review
-    if (not settings.final_review or settings.policy == "off" or config.workflow.merge_mode != "github"
-            or task.id != parent.id or task.state not in ("In progress", "In review")
-            or not (config.credentials.github.token or config.credentials.github.config)
+    if not settings.final_review or settings.policy == "off" or task.state not in ("In progress", "In review"):
+        return base
+    head, fork = gw.head_sha(root), gw.base_commit(root, base)
+    previous = read_evidence(root, task)
+    if task.id != parent.id or config.workflow.merge_mode == "local":
+        prior_fork = previous.get("base_head")
+        if (fork == head == previous.get("head") and isinstance(prior_fork, str) and prior_fork != head
+                and gw.verified_local_integration(root, base, head, prior_fork)):
+            return prior_fork
+        return base
+    if (not (config.credentials.github.token or config.credentials.github.config)
             or gw.current_branch(root) != info["branch"]):
         return base
-    head = gw.head_sha(root)
-    fork = gw.base_commit(root, base)
-    previous = read_evidence(root, task)
     if (task.state == "In review" or fork == head
             or previous.get("head") == head and previous.get("base_head") != fork):
         from .github_workflow import completed_pr_fork
@@ -1168,9 +1173,9 @@ def inspect(root, binding, adapter, task, config, authors=None):
         result["next_step"] = next_step if branch_problem else result["plan_sync"].get("next_step", next_step)
         return result
     base = review_base(root, config, task, parent, info, base)
-    merged_recovery = task.id == parent.id and base != info["base"]
+    merged_recovery = config.workflow.merge_mode == "github" and task.id == parent.id and base != info["base"]
     if merged_recovery:
-        review["route"] = "local reviewer"
+        review["route"] = review_route(config, task, parent, merged_recovery=True)
         result["execution"]["reviewer"] = execution(config, "reviewer", config.workflow.effective_tier(task.tier),
                                                     task.id, authors)
     fingerprint = scope(root, base)

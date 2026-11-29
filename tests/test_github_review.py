@@ -683,6 +683,16 @@ class CloudReviewTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "Claude GitHub Action"):
             self.review()
 
+    def test_identical_request_from_elsewhere_cannot_bypass_cloud_pin_validation(self):
+        """Without a captured route a matching PR comment still needs supported settings."""
+        self.config.workflow.review.github_provider = "codex"
+        self.config.workflow.review.github_model = "unsupported-pin"
+        self.comments.append(self.request_comment(provider="codex"))
+        with self.assertRaisesRegex(AgentBoxError, "cannot pin model/effort"):
+            self.review()
+        self.assertIsNone(self.published())
+        self.assertFalse(workflow.read_review_state(self.root, BINDING, self.parent).get("pending"))
+
     def test_a_pin_must_be_a_whole_argument_of_claude_args(self):
         """A flag named anywhere else in the workflow, or a longer model name, pins nothing."""
         self.config.workflow.review.github_model = "opus"

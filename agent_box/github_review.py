@@ -510,7 +510,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     body = (request["body"] if request is not None
             else request_body(provider, head, base_head, descriptions, review_context, brief,
                               config.workflow.languages().engineering, behavior_version=config.workflow.behavior_version))
-    if request is None:
+    route = next((value for text, value in published.items() if value is not None and same(body, text)), None)
+    if route is None:
         configured_reviewer(root, settings)
     if request is None and len(body) > COMMENT_LIMIT:
         raise AgentBoxError(
@@ -521,7 +522,6 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud",
                           settings=settings, final_review=final)
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
-    route = next((value for text, value in published.items() if value is not None and same(body, text)), None)
     if route is None:
         route = {"provider": provider, "model": "cloud", "backend": "cloud"}
         if request is None:
