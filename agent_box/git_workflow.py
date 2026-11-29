@@ -471,9 +471,10 @@ def _tracking_snapshot(root, base, url):
     return {"ref": target, "old": "0" * len(head_sha(root))}
 
 
-def _update_direct_ref(root, target, head, old):
+def _update_direct_ref(root, target, head, old, *, reflog=None):
     """Inspect symrefs under Git's ref lock: OID CAS alone resolves symbolic refs."""
-    with subprocess.Popen(["git", "update-ref", "--no-deref", "--stdin"], cwd=root,
+    log_args = ["--create-reflog", "-m", reflog] if reflog else []
+    with subprocess.Popen(["git", "update-ref", "--no-deref", "--stdin", *log_args], cwd=root,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, bufsize=0) as process:
         try:
@@ -507,6 +508,9 @@ def _update_direct_ref(root, target, head, old):
                         process.wait()
 
 
+_INTEGRATION_REFLOG = "agent-box: integrate reviewed scope from "
+
+
 def advance_local_base(root, base, head, old):
     """Advance the reviewed ref while the checkout still contains the task tree."""
     require_clean(root)
@@ -515,9 +519,21 @@ def advance_local_base(root, base, head, old):
     if not _is_ancestor(root, old, head):
         raise AgentBoxError("Local base is not an ancestor of the reviewed head")
     try:
-        _update_direct_ref(root, ref, head, old)
+        _update_direct_ref(root, ref, head, old, reflog=_INTEGRATION_REFLOG + old)
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot fast-forward {base} from the checked scope: {exc}") from None
+
+
+def verified_local_integration(root, base, head, old):
+    """A retry can use the old diff only if its guarded integration still leads to the current base."""
+    log = git(root, "reflog", "show", "--format=%H%x09%gs", f"refs/heads/{base}")
+    for line in log.splitlines():
+        oid, _, subject = line.partition("\t")
+        if oid == head:
+            return subject == _INTEGRATION_REFLOG + old
+        if not _is_ancestor(root, head, oid):
+            break
+    return False
 
 
 def _sync_tracking(root, base, url, head, snapshot):

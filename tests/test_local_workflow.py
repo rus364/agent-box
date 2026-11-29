@@ -64,6 +64,26 @@ class LocalLandTests(LandingCase):
         self.assertEqual(gw.worktree_changes(checkout), [])
         self.adapter.set_state.assert_not_called()
 
+    def test_staged_retry_reuses_a_guarded_merge_but_rejects_a_new_external_integration(self):
+        """A recorded fast-forward proves the original fork only while its integration remains in place."""
+        middle = gw.head_sha(self.root)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "reviewed head")
+        head = gw.head_sha(self.root)
+        saved = self.staged_pass()
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.operate("merge", saved=saved)
+        self.adapter.set_state.side_effect = None
+        self.assertEqual(self.operate("merge", saved=saved)["state"], "Done")
+        self.adapter.set_state.reset_mock()
+
+        gw.git(self.root, "switch", "ab/7-parent")
+        gw.git(self.root, "update-ref", "refs/heads/main", middle, head)
+        gw.git(self.root, "update-ref", "refs/heads/main", head, middle)
+        with self.assertRaisesRegex(AgentBoxError, "No acceptance is recorded"):
+            self.operate("merge", saved=saved)
+        self.adapter.set_state.assert_not_called()
+
     def test_merge_fast_forwards_exact_task_head_without_push_or_github(self):
         task_head = gw.git(self.root, "rev-parse", "ab/7-parent")
         with patch("agent_box.github_workflow.gh") as github, \

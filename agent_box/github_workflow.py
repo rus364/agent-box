@@ -405,7 +405,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     if approved and config.workflow.review.final_review and config.workflow.review.policy != "off":
         approved = human_approval(root, repo, merged)
     reasons += blockers(pr, feedback) + acceptance_blockers(
-        root, config, tasks, pr, {**current, "delta_review": delta_review(root, config, task, tasks)},
+        root, config, tasks, merged, {**current, "delta_review": delta_review(root, config, task, tasks)},
         info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
     reasons += staged_fork_blockers(root, repo, merged, config.workflow.review, current)

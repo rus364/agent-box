@@ -497,6 +497,22 @@ class LandingFreshnessTests(LandingCase):
         self.reviews.append(approval(head, ident=2))
         self.assertEqual(self.run_land()["state"], "Done")
 
+    def test_a_new_approval_during_merge_has_no_bound_post_merge_scope(self):
+        """Both immediate and queued completion need an approval captured before the merge."""
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        self.approve_github()
+        head = self.pr["headRefOid"]
+        with self.assertRaisesRegex(AgentBoxError, "matching pre-merge scope snapshot"):
+            self.run_land("result", lambda: self.reviews.append(approval(head, ident=2)))
+        with self.assertRaisesRegex(AgentBoxError, "matching pre-merge scope snapshot"):
+            self.run_land(merged=True)
+        self.adapter.set_state.assert_not_called()
+
     def test_merged_auto_exemption_can_be_recovered_if_the_original_fork_matches(self):
         """A PR that legitimately needed no review keeps that outcome after fetching the merged branch."""
         from agent_box import git_workflow as gw

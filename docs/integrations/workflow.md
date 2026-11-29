@@ -281,6 +281,9 @@ recorded scope. Both stages share the same verdict and failure budgets.
 Incremental acceptance is disabled while final review is enabled.
 Local landing and subtask integration fast-forward from the exact validated
 base. If the base ref moves, validate and review the current scope as required.
+A local retry can use an earlier verdict when the Git reflog proves its guarded
+fast-forward. If the branches were integrated elsewhere, review the complete
+implementation in the integrated scope or record explicit human acceptance.
 
 `workflow inspect` shows the current stage and route. A recorded result also
 identifies the selection used for that round. A Claude or Codex bot configured

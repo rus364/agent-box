@@ -37,7 +37,8 @@ def operate(args, root, config, adapter, task):
     if getattr(args, "method", None) is not None:
         raise AgentBoxError("--method is incompatible with local merge mode; local merge is fast-forward-only")
     from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
-                           evidence, read_evidence, review_reasons, resolve, scope, scope_fingerprint)
+                           evidence, integrated_local_evidence, read_evidence, review_reasons, resolve, scope,
+                           scope_fingerprint)
 
     parent, info, _, _ = resolve(root, adapter, task)
     if task.id != parent.id:
@@ -61,6 +62,8 @@ def operate(args, root, config, adapter, task):
     # acceptance recorded; afterwards only that record names the original diff.
     if integrated:
         fork, saved = None, read_evidence(root, task)
+        if staged:
+            saved = integrated_local_evidence(root, task, base, task_head, saved)
     elif staged:
         # A fast-forward can start only at this exact destination commit.
         fork, saved = base_head, evidence(root, task, scope_fingerprint(task_head, base_head))

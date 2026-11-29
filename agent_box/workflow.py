@@ -905,6 +905,14 @@ def acceptance_reasons(root, review, tasks, saved, head, base_head=None, *, no_w
     return reasons + review_blockers(review, tasks, files, lines, saved)
 
 
+def integrated_local_evidence(root, task, base, head, saved):
+    """An external integration hides its original scope; recover with a review of the complete work."""
+    fork = saved.get("base_head")
+    if isinstance(fork, str) and fork != head and not gw.verified_local_integration(root, base, head, fork):
+        return evidence(root, task, scope_fingerprint(head, head))
+    return saved
+
+
 def configuration_summary(config):
     return {"source": effective_config_source(), "merge_mode": config.workflow.merge_mode,
             "behavior_version": config.workflow.behavior_version,
@@ -1439,6 +1447,10 @@ def read_delegation_input(root, descriptor):
             if hashlib.sha256(data).hexdigest() != expected:
                 raise AgentBoxError("Review evidence manifest changed")
             value = json.loads(data)
+            boundaries = value["boundaries"]
+            if (boundaries["head_commit"] != descriptor["head"]
+                    or scope_fingerprint(boundaries["head_commit"], boundaries["base_commit"]) != descriptor["scope"]):
+                raise AgentBoxError("Review evidence describes a different committed scope")
             sources = [(item["path"], item["sha256"]) for item in value["artifacts"].values()]
             sources += [(item["artifact_path"], item["sha256"]) for item in value["repository_instructions"]]
             for filename, expected in sources:
@@ -1551,8 +1563,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     Keep the original evidence/descriptor lifecycle while delivering one canonical
     snapshot through stdin or bounded native pages.
     """
-    head = gw.head_sha(root)
-    base_commit = gw.base_commit(root, base)
+    head, base_commit = saved["head"], saved["base_head"]
     diff_range = f"{base_commit}...{head}"
     boundaries = {"base_branch": base, "base_commit": base_commit,
                   "head_commit": head, "diff_range": diff_range}
@@ -1588,6 +1599,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "commentary and the final report; preserve source quotations.\n"
         "Use the change summary, saved changed-paths.txt and bound commit range to choose relevant files. "
         "Inspect the inventory, source and diff in bounded ranges as needed; do not preload either evidence file. "
+        "If the checked-out source differs, inspect source at the recorded head commit. "
         "Renamed files remain in scope. With shell, select line ranges from changed-paths.txt and use git diff "
         "for selected paths and this exact range. With Read/Grep, read changed-paths.txt with offset/limit, "
         "locate diff --git headers in full.diff and read bounded offset/limit ranges. "
@@ -1932,6 +1944,8 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     if integrated:
         # The parent already contains this head, so Git no longer knows where the
         # child left it; the acceptance recorded for that exact commit still does.
+        if staged:
+            saved = integrated_local_evidence(root, task, base, head, saved)
         reasons = acceptance_reasons(root, review, tasks,
                                      {**saved, "delta_review": delta}, head, no_work=no_work)
         if reasons:
@@ -2340,9 +2354,11 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     round_id = secrets.token_urlsafe(18)
 
     def round_evidence():
-        if scope(root, base) != fingerprint:
+        gw.require_clean(root)
+        head, fork = gw.head_sha(root), gw.base_commit(root, base)
+        if head != identity["head"] or scope_fingerprint(head, fork) != fingerprint:
             raise AgentBoxError("Code or base changed before review; start a review of the current head")
-        current = evidence(root, task, fingerprint, base)
+        current = {**evidence(root, task, fingerprint), "head": head, "base_head": fork}
         if final_review_status(settings, current) != final:
             raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
         return current

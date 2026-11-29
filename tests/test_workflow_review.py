@@ -37,6 +37,10 @@ def payload_of(prompt):
     return json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])[0]
 
 
+def committed_scope(root):
+    return {"head": gw.head_sha(root), "base_head": gw.base_commit(root, "main")}
+
+
 def timeout(*args, **kwargs):
     raise provider_runner.ProviderFailure("mock timeout", "timeout")
 
@@ -1040,7 +1044,7 @@ class ReviewWorkflowTests(WorkflowCase):
             children = [Task("8", "1", "First", description="First acceptance", parent="7"),
                         Task("9", "1", "Second", description="Second acceptance", parent="7")]
             prompt = workflow.reviewer_handoff(root, "main", parent, parent, [children[1], parent, children[0]],
-                                               None, {}, "", "parent", behavior_version="v2",
+                                               None, committed_scope(root), "", "parent", behavior_version="v2",
                                                text_settings=WorkflowConfig(text_max_bytes=1048576))
             path = workflow.review_evidence_path(root, "7", "parent")
             self.assertEqual(sorted(item.name for item in path.iterdir()),
@@ -1320,6 +1324,10 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(gw.current_branch(self.root), "ab/1-task")
             self.adapter.set_state.assert_not_called()
 
+            gw.git(self.root, "update-ref", f"refs/heads/{base}", head, middle)
+            with self.assertRaisesRegex(AgentBoxError, "No acceptance is recorded"):
+                self.run_workflow("finish", "1")
+            self.adapter.set_state.assert_not_called()
             self.run_workflow("validate", "1", "--", "true")
             result = self.run_workflow("review", "1", "--managed")
             self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]), ("final", "complete"))
@@ -1372,6 +1380,39 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(inspected["final_review"]["stage"], "final")
             result = self.run_workflow(*submit, f"--round={current['round']}")
             self.assertEqual(result["final_review"]["stage"], "complete")
+
+    def test_native_and_managed_final_handoffs_keep_their_captured_commits(self):
+        """A temporary checkout change must not substitute another diff for the accepted scope."""
+        install_profiles(self.config)
+        original = gw.head_sha(self.root)
+        self.fix()
+        changed = gw.head_sha(self.root)
+        gw.git(self.root, "reset", "--hard", original)
+        build = workflow.reviewer_handoff
+        inputs = []
+
+        def while_checkout_has_moved(*args, **kwargs):
+            gw.git(self.root, "reset", "--hard", changed)
+            try:
+                prompt = build(*args, **kwargs)
+                payload = payload_of(prompt)
+                manifest, _ = package(payload)
+                diff = Path(manifest["artifacts"]["full.diff"]["path"]).read_text()
+                inputs.append((payload["boundaries"]["head_commit"], diff))
+                return prompt
+            finally:
+                gw.git(self.root, "reset", "--hard", original)
+
+        with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *a, **k: answer())):
+            self.run_workflow("review", "1", "--managed")
+            with patch.object(workflow, "reviewer_handoff", side_effect=while_checkout_has_moved):
+                self.assertEqual(self.native_round()["launch"], "native")
+                self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+        self.assertEqual([head for head, _ in inputs], [original, original])
+        for _, diff in inputs:
+            self.assertIn("+value = 1", diff)
+            self.assertNotIn("+value = 2", diff)
 
     def test_unconfigured_native_pass_on_external_api_does_not_match_built_in_final_route(self):
         """A model name and effort alone cannot identify a native reviewer's API."""
@@ -1518,8 +1559,9 @@ class ReviewerInputTests(unittest.TestCase):
 
             with patch.object(Path, "open", new=fail_instruction_read), \
                  self.assertRaisesRegex(AgentBoxError, "Cannot read repository instruction AGENTS.md"):
-                workflow.reviewer_handoff(root, "main", task, task, [task], "Validation: not run.", {}, "",
-                                          "unreadable-instruction", behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+                workflow.reviewer_handoff(root, "main", task, task, [task], "Validation: not run.", committed_scope(root),
+                                          "", "unreadable-instruction", behavior_version="v2",
+                                          text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertFalse(evidence_path.exists())
 
     def test_reviewer_handoff_carries_requirements_and_keeps_diff_available_on_demand(self):
@@ -1537,7 +1579,8 @@ class ReviewerInputTests(unittest.TestCase):
             task = Task("1", "1", "Review", description="## Goal\nReview it.\n")
             brief = "Changes and reasons: fixture. Validation: not run. Limitations: synthetic."
 
-            small = workflow.reviewer_handoff(root, "main", task, task, [task], brief, {}, "", "small", behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+            small = workflow.reviewer_handoff(root, "main", task, task, [task], brief, committed_scope(root), "", "small",
+                                              behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
             small_payload = payload_of(small)
             manifest, _ = package(small_payload)
             self.assertEqual([item["source_path"] for item in manifest["repository_instructions"]],
@@ -1566,7 +1609,8 @@ class ReviewerInputTests(unittest.TestCase):
             (root / "large.py").write_text((diff_marker + "\n") * 12000)
             gw.git(root, "add", "large.py")
             gw.git(root, "commit", "-m", "large review fixture")
-            large = workflow.reviewer_handoff(root, "main", task, task, [task], brief, {}, "", "large", behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+            large = workflow.reviewer_handoff(root, "main", task, task, [task], brief, committed_scope(root), "", "large",
+                                              behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertNotIn(diff_marker, large)
             self.assertLess(abs(len(large) - len(small)), 1000)
             large_manifest, _ = package(payload_of(large))
@@ -1589,7 +1633,9 @@ class ReviewerInputTests(unittest.TestCase):
             author_marker = "UNTRUSTED_AUTHOR_CLAIM_" * 8000
             task = Task("task-" + "i" * 1000, "1", "Title " + "t" * 1000,
                         description="## Goal\n" + requirement_marker + "\n")
-            prompt = workflow.reviewer_handoff(root, "main", task, task, [task], author_marker, {}, "", "bounded", behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+            prompt = workflow.reviewer_handoff(root, "main", task, task, [task], author_marker, committed_scope(root),
+                                               "", "bounded", behavior_version="v2",
+                                               text_settings=WorkflowConfig(text_max_bytes=1048576))
             payload = payload_of(prompt)
             manifest, _ = package(payload)
             self.assertLessEqual(len(prompt.encode()), 1048576)
@@ -1604,7 +1650,9 @@ class ReviewerInputTests(unittest.TestCase):
             rejected_path = workflow.review_evidence_path(root, task.id, "rejected")
             with patch.object(workflow, "REVIEW_HANDOFF_MAX_BYTES", 1), \
                  self.assertRaisesRegex(AgentBoxError, "Compact reviewer handoff exceeds"):
-                workflow.reviewer_handoff(root, "main", task, task, [task], author_marker, {}, "", "rejected", behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+                workflow.reviewer_handoff(root, "main", task, task, [task], author_marker, committed_scope(root),
+                                          "", "rejected", behavior_version="v2",
+                                          text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertFalse(rejected_path.exists())
 
 
