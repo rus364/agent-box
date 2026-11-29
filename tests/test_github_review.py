@@ -127,6 +127,7 @@ class CloudReviewTests(LandingCase):
                    "headRefOid": self.head, "headRefName": "ab/7-parent", "baseRefName": "main"}
         self.saved = {**workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main"),
                       "validation": {"command": ["true"], "exit": 0}}
+        self.live_fork = self.saved["base_head"]
         workflow.save_evidence(self.root, self.parent, self.saved)
         self.comments.clear()
 
@@ -143,6 +144,8 @@ class CloudReviewTests(LandingCase):
             # The body file lives in a temporary directory that is gone by the assertion.
             if args[1:3] == ("pr", "comment"):
                 self.requests.append(Path(args[-1]).read_text())
+            if args[1] == "api" and "/compare/" in args[2]:
+                return self.live_fork
 
         with patch.object(github.gw, "github_origin", return_value="o/r"), \
              patch.object(github, "find_pr", return_value=9), \
@@ -571,6 +574,41 @@ class CloudReviewTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "another base"):
             self.review()
         self.assertIsNone(self.published())
+
+    def test_staged_codex_answer_cannot_advance_after_the_live_fork_moves(self):
+        """An unchanged local head and base do not make a bot answer for a moved live PR current."""
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.github_provider, settings.final_review = "codex", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        opened = self.review()
+        self.comments.append({**self.request_comment(provider="codex"), "body": self.published()})
+        self.reviews = [{"user": {"login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+                         "state": "COMMENTED", "commit_id": self.head, "submitted_at": when(),
+                         "body": "Codex Review: Didn't find any major issues.\n\nReviewed commit: " + self.head,
+                         "html_url": "https://github.com/o/r/pull/9#pullrequestreview-3"}]
+        self.live_fork = gw.git(self.root, "rev-parse", "HEAD~1")
+        with self.assertRaisesRegex(AgentBoxError, "current PR merge base differs"):
+            self.review()
+        state = workflow.read_review_state(self.root, BINDING, self.parent)
+        self.assertEqual(state["pending"], opened["round"])
+        self.assertEqual(state["used"], 0)
+
+    def test_pending_claude_result_names_the_pinned_model_and_effort_at_launch(self):
+        """Editing local settings while waiting cannot rewrite the route in the bot receipt."""
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.final_review = True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        settings.github_model, settings.github_effort = "opus", "high"
+        self.commit_action("uses: anthropics/claude-code-action@v1\n  claude_args: '--model opus --effort high'\n")
+        self.review()
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        settings.github_model = settings.github_effort = ""
+        self.answer(CLAUDE_PASS)
+        result = self.review()
+        self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("opus", "high"))
+        self.assertEqual(result["final_review"]["stage"], "final")
 
     def test_a_codex_review_in_another_state_is_not_its_answer(self):
         """Codex answers by commenting; an approval or a dismissal judges nothing we asked about."""

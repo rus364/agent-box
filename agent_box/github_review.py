@@ -385,7 +385,7 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
     answer later. Only the wait budget ends the round, so the user decides what
     to do about a bot that never answered.
     """
-    from .github_workflow import find_pr, view
+    from .github_workflow import find_pr, fork_mismatch, pr_fork, view
     from .workflow import lock, read_evidence, review_result, scope_fingerprint
 
     settings = config.workflow.review
@@ -414,6 +414,8 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
         # question, and its answer would be recorded for this task all the same.
         raise AgentBoxError(f"PR #{number} now merges {pr['headRefName']} into {pr['baseRefName']}, "
                             f"not {branch} into {base}; resolve the pull request before reviewing it")
+    if settings.final_review and settings.policy != "off" and pr_fork(root, repo, pr) != base_head:
+        raise AgentBoxError(fork_mismatch(pr))
     # One published request per scope: the lock keeps a second invocation on this
     # checkout from asking again, or from starting a second round on one answer,
     # between reading the recorded verdict and acting on it.
@@ -431,7 +433,7 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
 def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity, brief,
            review_context, repo, number, pr, head, base_head, settings):
     """Open or continue the one round this scope's published request belongs to."""
-    from .github_workflow import gh
+    from .github_workflow import fork_mismatch, gh, pr_fork
     from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, evidence, final_review_status, lock, read_review_budget,
                            read_review_state, review_descriptions, review_descriptor,
                            review_evidence_path, review_result, save_review_state, start_review,
@@ -471,9 +473,10 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                     datetime.timezone.utc)
             note = "the request this round published is not in the pull request"
         if report is not None:
+            if descriptor.get("final_reviewer") and pr_fork(root, repo, pr) != base_head:
+                raise AgentBoxError(fork_mismatch(pr))
             store_review_result(root, binding, task, descriptor,
-                                {"route": {"provider": provider, "model": settings.github_model or "cloud",
-                                           "backend": "cloud", "answer": url},
+                                {"route": {**descriptor["cloud"]["route"], "answer": url},
                                  "report": report, "diagnostics": {"usage": None}}, "cloud")
             return review_result(root, binding, adapter, task, config, round_id, reconcile=True)
         waited = (datetime.datetime.now(datetime.timezone.utc) - asked).total_seconds()
@@ -514,6 +517,9 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud",
                           settings=settings, final_review=final)
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
+    descriptor["cloud"] = {"repo": repo, "number": number, "base": pr["baseRefName"], "route": {
+        "provider": provider, "model": settings.github_model or "cloud", "backend": "cloud",
+        **({"effort": settings.github_effort} if settings.github_effort else {})}}
     # The published request is this round's canonical input, so a later answer is
     # reconciled against the text the reviewer was actually given.
     path = review_evidence_path(root, task.id, round_id)
@@ -531,3 +537,18 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                         else "this head already carries a request; reading its answer"),
             "next": f"Run agent-box workflow review {task.id} again to read the verdict",
             "review_budget": budget}
+
+
+def current_round_fork(root, descriptor):
+    """Match the pull request and read its live fork before applying a staged cloud receipt."""
+    from .github_workflow import pr_fork, view
+
+    expected = descriptor["cloud"]
+    repo = gw.github_origin(root)
+    if repo != expected["repo"]:
+        return None
+    pr = view(root, repo, expected["number"])
+    if pr["state"] not in ("OPEN", "MERGED") or (pr["headRefOid"], pr["headRefName"], pr["baseRefName"]) != (
+            descriptor["head"], descriptor["branch"], expected["base"]):
+        return None
+    return pr_fork(root, repo, pr)

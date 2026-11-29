@@ -296,6 +296,19 @@ class LandingFreshnessTests(LandingCase):
             return workflow.landing(SimpleNamespace(command="land", task=self.parent.id, action=action, method="squash"),
                                     self.root, self.config, self.adapter)
 
+    def dispatch_with_pr(self, arguments, pr):
+        from unittest.mock import patch
+        from agent_box import github_workflow as github
+
+        def command(root, _, endpoint, *__):
+            return self.merged_pr_parent if "/git/commits/" in endpoint else self.merged_pr_fork
+
+        with patch.object(github.gw, "github_origin", return_value="o/r"), \
+             patch.object(github, "find_pr", return_value=pr["number"]), \
+             patch.object(github, "view", return_value=pr), \
+             patch.object(github, "gh", side_effect=command):
+            return self.dispatch(arguments)
+
     def advance(self):
         from agent_box import git_workflow as gw
         (self.root / "later.py").write_text("value = 2\n")
@@ -461,14 +474,47 @@ class LandingFreshnessTests(LandingCase):
         saved = {**self.saved, "review": {"verdict": "PASS", "route": final}}
         workflow.save_evidence(self.root, self.parent, saved)
         gw.git(self.root, "branch", "-f", "main", "HEAD")
-        inspected = self.dispatch(["inspect", "7"])
-        self.assertIsNone(inspected["review"]["required"])
-        self.assertEqual(inspected["review"]["route"], "check GitHub merge scope")
+        inspected = self.dispatch_with_pr(["inspect", "7"], self.merged)
+        self.assertFalse(inspected["review"]["required"])
+        self.assertEqual(inspected["scope"], saved["scope"])
         self.assertIn("workflow land 7 inspect", inspected["next_step"])
         self.assertEqual(workflow.read_evidence(self.root, self.parent)["scope"], saved["scope"])
         self.assertEqual(self.run_land(merged=True)["state"], "Done")
         self.command.assert_any_call(self.root, "api", "repos/o/r/git/commits/merged", "--jq", ".parents[0].sha")
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
+    def test_merged_recovery_validates_and_reviews_the_actual_nonempty_fork(self):
+        """The fetched base may contain the PR, but the original merged diff is recoverable."""
+        from unittest.mock import patch
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import answer, candidate, selected_route
+
+        fork = self.pr["headRefOid"]
+        self.advance()
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+        self.merged_pr_parent = self.merged_pr_fork = fork
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.policy, settings.final_review = "always", True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        gw.git(self.root, "branch", "-f", "main", head)
+        workflow.save_evidence(self.root, self.parent, {
+            "head": head, "base_head": head, "scope": workflow.scope_fingerprint(head, head),
+            "validation": {"exit": 0}, "review": {"verdict": "PASS", "route": final}})
+        with self.assertRaisesRegex(AgentBoxError, "merged PR merge base differs"):
+            self.run_land(merged=True)
+
+        saved = self.dispatch_with_pr(["validate", "7", "--", "true"], self.merged)
+        self.assertEqual(saved["scope"], workflow.scope_fingerprint(head, fork))
+        with patch.object(workflow, "candidates", side_effect=selected_route), \
+             patch.object(workflow, "preflight"), \
+             patch.object(workflow, "execute", return_value={"report": answer(), "route": final}) as run:
+            reviewed = self.dispatch_with_pr(["review", "7", "--managed"], self.merged)
+        self.assertIn(f"{fork}...{head}", run.call_args.args[-1])
+        self.assertEqual(reviewed["final_review"]["stage"], "complete")
+        self.assertEqual(self.run_land(merged=True)["state"], "Done")
 
     def test_new_github_approval_is_needed_after_revalidating_a_changed_fork(self):
         """A pending PR can keep the same GitHub approval ID while its diff changes."""
@@ -489,7 +535,10 @@ class LandingFreshnessTests(LandingCase):
 
         gw.git(self.root, "branch", "-f", "main", middle)
         self.live_pr_fork = self.merged_pr_parent = self.merged_pr_fork = middle
-        self.dispatch(["validate", "7", "--", "true"])
+        inspected = self.dispatch_with_pr(["inspect", "7"], self.pr)
+        self.assertTrue(inspected["review"]["required"])
+        self.assertEqual(inspected["scope"], workflow.scope_fingerprint(head, middle))
+        self.dispatch_with_pr(["validate", "7", "--", "true"], self.pr)
         with self.assertRaisesRegex(AgentBoxError, "approval belongs to another scope"):
             self.run_land()
         self.adapter.set_state.assert_not_called()

@@ -551,8 +551,14 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                                       reason="Switch to the task branch before reconciliation")
                         save_review_state(root, binding, task, state)
                         return review_result_summary(task, config, state, record, value, path, root)
+                    base = review_base(root, config, current_task, parent, info, base)
                     head = gw.head_sha(root)
-                    if scope_fingerprint(head, gw.base_commit(root, base)) != descriptor["scope"]:
+                    fork = gw.base_commit(root, base)
+                    if descriptor.get("cloud") and descriptor.get("final_reviewer"):
+                        from .github_review import current_round_fork
+                        if current_round_fork(root, descriptor) != fork:
+                            fork = None
+                    if scope_fingerprint(head, fork) != descriptor["scope"]:
                         record.update(status="stale", changes=["head" if head != descriptor["head"] else "base"],
                                       reason="Code or base changed; historical verdict cannot accept this scope")
                     else:
@@ -596,12 +602,13 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             except OSError:
                 record.update(status="error", changes=[], reason="Reconciliation state write failed: OSError")
         elif reconcile and record["status"] == "applied":
-            current_final = applied_final_status(root, adapter, task, config.workflow.review, descriptor)
+            current_final = applied_final_status(root, adapter, task, config, descriptor)
         return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
 
 
-def applied_final_status(root, adapter, task, review, descriptor):
+def applied_final_status(root, adapter, task, config, descriptor):
     """A history read can guide another round only while its applied verdict still owns the scope."""
+    review = config.workflow.review
     if not review.final_review or review.policy == "off":
         return None
     saved = read_evidence(root, task)
@@ -612,8 +619,10 @@ def applied_final_status(root, adapter, task, review, descriptor):
         current = adapter.get(task.id)
         parent, info, child, base = resolve(root, adapter, current)
         branch = info["branch"] if current.id == parent.id else child["branch"]
-        if gw.current_branch(root) == branch and scope(root, base) == descriptor["scope"]:
-            return final_review_status(review, saved)
+        if gw.current_branch(root) == branch:
+            base = review_base(root, config, current, parent, info, base)
+            if scope(root, base) == descriptor["scope"]:
+                return final_review_status(review, saved)
     return None
 
 
@@ -944,6 +953,22 @@ def resolve(root, adapter, task, *, allow_missing=False):
     return parent, info, {"branch": child}, branch
 
 
+def review_base(root, config, task, parent, info, base):
+    """Recover a merged GitHub fork once the checkout can no longer identify it."""
+    settings = config.workflow.review
+    if (not settings.final_review or settings.policy == "off" or config.workflow.merge_mode != "github"
+            or task.id != parent.id or task.state not in ("In progress", "In review")
+            or not (config.credentials.github.token or config.credentials.github.config)
+            or gw.current_branch(root) != info["branch"]):
+        return base
+    head, fork = gw.head_sha(root), gw.base_commit(root, base)
+    previous = read_evidence(root, task)
+    if fork == head or (previous.get("head") == head and previous.get("base_head") != fork):
+        from .github_workflow import completed_pr_fork
+        return completed_pr_fork(root, info, head) or base
+    return base
+
+
 def recorded_root(saved):
     return saved.get("branch_root", saved.get("child_start", {}).get("parent"))
 
@@ -1024,7 +1049,7 @@ def completed_step(task, parent):
     return (f"Task {task.id} is Done; do not restart it — select the next task with agent-box tracker ready")
 
 
-def recorded_step(task, parent, config, saved, blockers, *, no_work):
+def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False):
     """The one step this head's own record calls for, rather than the whole cycle every time.
 
     A hint that always named validation and review survived the evidence it
@@ -1044,7 +1069,7 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work):
     if saved.get("validation", {}).get("exit") != 0:
         return f"Validate this head with agent-box workflow validate {task.id} -- COMMAND ARGS"
     final = final_review_status(config.workflow.review, saved)
-    cloud = cloud_opening_round(config, task, parent, final)
+    cloud = not merged_recovery and cloud_opening_round(config, task, parent, final)
     if blockers and not cloud:
         return (f"Obtain acceptance for this head with ab-review: agent-box workflow review {task.id} [--native]; "
                 "choose the backend from execution.reviewer, for_this_session when present")
@@ -1052,6 +1077,8 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work):
         return f"Integrate the accepted subtask with agent-box workflow finish {task.id}"
     if task.state != "In review":
         return f"Complete the parent with agent-box workflow finish {task.id}"
+    if merged_recovery:
+        return f"Reconcile the merged pull request with agent-box workflow land {task.id} inspect"
     return landing_step(config, task, cloud)
 
 
@@ -1138,6 +1165,12 @@ def inspect(root, binding, adapter, task, config, authors=None):
             next_step = f"Switch to task branch {expected}, then rerun agent-box workflow inspect {task.id}"
         result["next_step"] = next_step if branch_problem else result["plan_sync"].get("next_step", next_step)
         return result
+    base = review_base(root, config, task, parent, info, base)
+    merged_recovery = task.id == parent.id and base != info["base"]
+    if merged_recovery:
+        review["route"] = "local reviewer"
+        result["execution"]["reviewer"] = execution(config, "reviewer", config.workflow.effective_tier(task.tier),
+                                                    task.id, authors)
     fingerprint = scope(root, base)
     saved = evidence(root, task, fingerprint, base)
     files, lines = diff_stats(root, base, config.workflow.review)
@@ -1166,14 +1199,9 @@ def inspect(root, binding, adapter, task, config, authors=None):
     result.update(scope=fingerprint, validation=saved.get("validation"),
                   next_step=recorded_step(
                       task, parent, config, saved, blockers,
+                      merged_recovery=merged_recovery,
                       no_work=unmoved_child(saved, head, parent.id) if "child_start" in saved
                       else gw.base_commit(root, base) == head and task.state not in ("In review", "Done")))
-    if final and task.id == parent.id and task.state == "In review" and config.workflow.merge_mode == "github":
-        from .github_workflow import merged_review_evidence
-        if merged_review_evidence(root, task, config.workflow.review, saved) is not saved:
-            review.update(required=None, route="check GitHub merge scope")
-            result["next_step"] = (f"Check the preserved scope with agent-box workflow land {task.id} inspect "
-                                   "before validating or reviewing again")
     if "next_step" in result["plan_sync"]:
         result["next_step"] = result["plan_sync"]["next_step"]
     if mismatch and "Done" not in (task.state, parent.state):
@@ -1909,11 +1937,12 @@ def finish(root, config, adapter, task_id):
             return finish_child(root, config, adapter, task, parent, info, current["branch"], tasks)
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError("Switch to the parent branch before finishing parent work")
+        base = review_base(root, config, task, parent, info, base)
         saved = evidence(root, task, scope(root, base), base)
         if saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError("Run workflow validate against this exact scope before completion")
         final = final_review_status(config.workflow.review, saved)
-        route = cloud_opening_round(config, task, parent, final)
+        route = base == info["base"] and cloud_opening_round(config, task, parent, final)
         # The opening bot needs a PR. A local final round can gate this transition.
         if not route:
             files, lines = diff_stats(root, base, config.workflow.review)
@@ -2422,7 +2451,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
                         "profile": profile}
         return open_native(route, expected)
-    if not args.managed and cloud_opening_round(config, task, parent, final):
+    if not args.managed and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
         prepare(config)
         from .github_review import review as in_pull_request
         return in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
@@ -2642,6 +2671,7 @@ def dispatch(args):
         return result
     parent, info, current, base = resolve(root, adapter, task)
     tasks = tree(adapter, task)
+    base = review_base(root, config, task, parent, info, base)
     fingerprint = scope(root, base)
     identity = delegation_identity(root, binding)
     saved = evidence(root, task, fingerprint, base)

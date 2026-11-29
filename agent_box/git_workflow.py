@@ -275,6 +275,8 @@ def branch_refs(root, branch):
 
 
 def base_ref(root, base, *, required=True):
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base or "") and _has_commit(root, base):
+        return base
     refs = branch_refs(root, base)
     if not refs and required:
         raise AgentBoxError(f"Base {base} does not resolve to a commit in this repository")

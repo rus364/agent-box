@@ -166,44 +166,57 @@ def github_approval_matches(pr, review, saved, approved):
         saved.get("github_approval") == approval_scope(pr, saved["scope"]))
 
 
-def staged_fork_blockers(root, repo, pr, review, saved):
-    fork = saved.get("base_head")
-    if not review.final_review or review.policy == "off" or not fork:
-        return []
-    merged = pr["state"] == "MERGED"
-    if merged and fork == saved.get("head"):
-        # The integrated-scope gate requires full-implementation acceptance.
-        return []
+def pr_fork(root, repo, pr):
+    """The destination history of a merged PR comes from its merge result."""
     target = pr["baseRefName"]
-    if merged:
-        # The target is now ahead of the merged work. The first parent of the
-        # merge result supplies its destination history, also after squash or rebase.
+    if pr["state"] == "MERGED":
         target = gh(root, "api", f"repos/{repo}/git/commits/{pr['mergeCommit']['oid']}",
                     "--jq", ".parents[0].sha")
-        if not re.fullmatch(r"[0-9a-f]{40,64}", target):
-            return ["GitHub did not report the destination parent of the merge result"]
-    actual = gh(root, "api", f"repos/{repo}/compare/{quote(target, safe='')}...{pr['headRefOid']}?per_page=1",
-                "--jq", ".merge_base_commit.sha")
-    if actual == fork:
-        return []
-    scope = "merged PR" if merged else "current PR"
-    return [f"GitHub's {scope} merge base differs from the locally validated scope. "
-            "Align the local base with GitHub, then validate and review the current scope as required."]
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target or ""):
+            raise AgentBoxError("GitHub did not report the destination parent of the merge result")
+    fork = gh(root, "api", f"repos/{repo}/compare/{quote(target, safe='')}...{pr['headRefOid']}?per_page=1",
+              "--jq", ".merge_base_commit.sha")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fork or ""):
+        raise AgentBoxError("GitHub did not report the pull request's merge base")
+    return fork
 
 
-def merged_review_evidence(root, task, review, current):
-    from .workflow import read_evidence, scope_fingerprint
+def fork_mismatch(pr):
+    scope = "merged PR" if pr["state"] == "MERGED" else "current PR"
+    return (f"GitHub's {scope} merge base differs from the locally validated scope. "
+            "Align the local base with GitHub, then validate and review the current scope as required.")
+
+
+def staged_fork_blockers(root, repo, pr, review, saved):
+    fork = saved.get("base_head")
+    if review.final_review and review.policy != "off" and fork and pr_fork(root, repo, pr) != fork:
+        return [fork_mismatch(pr)]
+    return []
+
+
+def completed_pr_fork(root, info, head):
+    repo = gw.github_origin(root)
+    number = find_pr(root, repo, info["branch"], info["base"])
+    if number:
+        pr = view(root, repo, number)
+        if pr["state"] == "MERGED" and pr["headRefOid"] == head:
+            merged_identity(pr, info["branch"], info["base"], head)
+            return pr_fork(root, repo, pr)
+    return None
+
+
+def merged_review_evidence(root, task, review, current, repo, pr):
+    from .workflow import evidence, read_evidence, scope_fingerprint
 
     if not review.final_review or review.policy == "off":
-        return current
-    saved = read_evidence(root, task)
-    head, fork = saved.get("head"), saved.get("base_head")
-    if (saved.get("scope") == current.get("scope") or not isinstance(head, str) or not isinstance(fork, str)
-            or head != current.get("head") or saved.get("scope") != scope_fingerprint(head, fork)):
-        return current
-    # The actual merge parent will check the recorded fork. A newly fetched
-    # target can contain the PR head and no longer provide its original fork.
-    return saved if saved.get("validation", {}).get("exit") == 0 else current
+        return current, []
+    head, fork = pr["headRefOid"], pr_fork(root, repo, pr)
+    fingerprint = scope_fingerprint(head, fork)
+    saved = evidence(root, task, fingerprint)
+    previous = read_evidence(root, task)
+    reasons = ([fork_mismatch(pr)] if previous.get("head") == head and previous.get("scope") != fingerprint
+               and previous.get("validation", {}).get("exit") == 0 else [])
+    return {**saved, "head": head, "base_head": fork}, reasons
 
 
 def operate(args, root, config, adapter, task):
@@ -328,14 +341,14 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         if task.state != "Done":
             # A merged PR proves integration, not acceptance of the merged head.
             saved = evidence(root, task, scope(root, info["base"]), info["base"])
-            saved = merged_review_evidence(root, task, config.workflow.review, saved)
+            saved, fork_reasons = merged_review_evidence(root, task, config.workflow.review, saved, repo, pr)
             delta = delta_review(root, config, task, tasks)
             approved = human_approval(root, repo, pr)
             reasons += acceptance_blockers(
                 root, config, tasks, pr, {**saved, "delta_review": delta},
                 info["base"], approved=approved,
                 integrated=integrated_parent(root, task, parent, info["base"]))
-            reasons += staged_fork_blockers(root, repo, pr, config.workflow.review, saved)
+            reasons += fork_reasons
         _current_head(root, pr)
         if args.action == "inspect":
             final = final_review_status(config.workflow.review, saved)
@@ -398,7 +411,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     # advances during the request. That successful merge cannot finish new work.
     task, tasks, reasons = _landing_tasks(root, adapter, task.id, info)
     current = evidence(root, task, scope(root, info["base"]), info["base"])
-    current = merged_review_evidence(root, task, config.workflow.review, current)
+    current, fork_reasons = merged_review_evidence(root, task, config.workflow.review, current, repo, merged)
     _current_head(root, merged)
     if current["scope"] != saved["scope"]:
         reasons.append("Code changed during merge; validate and review the current head")
@@ -408,7 +421,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         root, config, tasks, merged, {**current, "delta_review": delta_review(root, config, task, tasks)},
         info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
-    reasons += staged_fork_blockers(root, repo, merged, config.workflow.review, current)
+    reasons += fork_reasons
     if reasons:
         raise AgentBoxError("Cannot complete merged task: " + "; ".join(reasons))
     adapter.set_state(task, "Done")
