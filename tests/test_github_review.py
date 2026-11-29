@@ -231,6 +231,31 @@ class CloudReviewTests(LandingCase):
         self.assertIn("no answer", waiting["outcome"])
         self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
 
+    def test_cloud_pass_advances_to_local_final_before_github_landing(self):
+        """The pull-request verdict opens the local final stage without accepting the PR head itself."""
+        from agent_box import github_workflow
+        final = candidate("codex", "custom-final", "high")
+        self.config.workflow.review.models = [final]
+        self.config.workflow.review.final_reviewer = final.copy()
+        self.config.workflow.review.final_review = True
+        self.review()
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        self.answer(CLAUDE_PASS)
+        first = self.review()
+        self.assertEqual(first["final_review"]["stage"], "final")
+        saved = workflow.read_evidence(self.root, self.parent)
+        self.assertTrue(github_workflow.acceptance_blockers(
+            self.root, self.config, [self.parent], self.pr, saved, "main", approved=False))
+        with routing_session("claude"), patch.object(workflow.shutil, "which", return_value="/fixture/codex"), \
+             patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
+            final_result = self.review()
+        self.assertIsNone(self.published())
+        self.assertEqual(final_result["final_review"]["stage"], "complete")
+        self.assertEqual(run.call_args.args[0]["model"], "custom-final")
+        saved = workflow.read_evidence(self.root, self.parent)
+        self.assertEqual(github_workflow.acceptance_blockers(
+            self.root, self.config, [self.parent], self.pr, saved, "main", approved=False), [])
+
     def test_native_retry_on_a_cloud_parent_runs_the_local_managed_reviewer(self):
         """A failed native spawn must retry the local review without requesting a bot verdict."""
         self.config.workflow.review.models = [candidate("codex", "local-model", "high")]

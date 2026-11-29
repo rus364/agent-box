@@ -261,6 +261,30 @@ keep this pattern in a custom list when instruction changes need review.
 The same policy applies to subtasks and to the parent's complete diff.
 SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 
+### Final reviewer
+
+In the global configuration, open **Workflow → Review** and turn on **Final
+review** in the **Models** group. The menu selects the second candidate if
+available. Open a candidate in **Models** or **Models by tier** and choose
+**Use as final reviewer** to change the selection. Reordering the list keeps
+the selected reviewer. Projects and task tiers can still change the ordinary
+list while using the saved final reviewer.
+
+Every required review starts with ordinary routing and fallbacks. A PASS by
+another reviewer advances the task to the final reviewer. If the final
+reviewer answers during ordinary routing, its result already counts as the
+final round. A final reviewer that requests changes reviews the entire
+updated diff after fixes. Only its PASS on the current head and base satisfies
+the review requirement. An explicit human approval still applies to its
+recorded scope. Both stages share the same verdict and failure budgets.
+Incremental acceptance is disabled while final review is enabled.
+
+`workflow inspect` shows the stage and route. A Claude or Codex bot configured
+for a pull request can perform the initial review. The selected final
+reviewer then runs through the local workflow.
+
+### Verdicts and acceptance
+
 To grant standing permission for external code review across projects, you can
 put the following instruction in your personal `~/.codex/AGENTS.md`.
 
@@ -398,11 +422,14 @@ expected. A cleanup failure never undoes the merge or Done.
 | `workflow.review.sensitive_paths`, `ignored_paths` | — | Globs that always trigger or never count |
 | `workflow.review.max_rounds` | 3 | Verdicts per task |
 | `workflow.review.incremental` | `off` | Judge small follow-up fixes by their delta |
+| `workflow.review.final_review` | off | Require a PASS from the globally selected final reviewer |
+| `workflow.review.final_reviewer` | — | Candidate selected in the global review model list |
 | `workflow.review.other_vendor_first` | off | Prefer reviewers of another vendor |
 | `workflow.review.github_provider` | `auto` | `auto`, `local`, `codex` or `claude` |
 | `workflow.review.wait_seconds` | 3600 | How long to wait for a cloud reviewer |
 
-All workflow settings except `enabled`, `reserve_percent`, `balance`, `text_max_bytes` and `text_retention_days` can be overridden per project in
+All workflow settings except `enabled`, `reserve_percent`, `balance`, `text_max_bytes`, `text_retention_days`,
+`review.final_review` and `review.final_reviewer` can be overridden per project in
 `.agent-box.json`. Session options such as `--review`, `--rounds`, `--merge`
 and `--no-push` override them for one session; see
 [session options](../usage.md#session-options).

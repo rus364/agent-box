@@ -169,6 +169,13 @@ HELP = {
     "workflow.sync.tiers": "Optional candidates per source task tier, following Use tiers. Empty tier lists inherit Models.",
     "workflow.review": "Review thresholds, attempts, reviewer candidates and GitHub review.",
     "workflow.review.models": "Reviewer candidates in preference order, skipping a missing CLI or subscription usage at or below Reserve percent. Balance may choose another vendor's opener; the rest stay fallbacks. Used unless Use tiers is on and the task's tier has its own list; with no candidates a review inherits the active session.",
+    "workflow.review.final_review": "Require a PASS from the final reviewer for every review triggered by the policy. Choose the final reviewer in Models. The second candidate is suggested when enabling this without a selection.",
+    "workflow.review.final_reviewer": "Candidate selected using Use as final reviewer in the Models list.",
+    "workflow.review.final_reviewer.provider": "CLI of the selected final reviewer.",
+    "workflow.review.final_reviewer.api_provider": "Named external API of the final reviewer. Empty uses the CLI's own account.",
+    "workflow.review.final_reviewer.model": "Model ID of the selected final reviewer.",
+    "workflow.review.final_reviewer.effort": "Reasoning effort of the selected final reviewer.",
+    "workflow.review.final_reviewer.speed": "Speed of the selected final reviewer.",
     "workflow.review.tiers": "Optional reviewer candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
     "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude). The coordinator names the authors with --author on workflow inspect and review. It orders configured candidates only: with an empty list the session's own native reviewer runs. A --reviewer pin and a GitHub cloud provider are unaffected.",
     "workflow.review.policy": "Off skips workflow review. Auto triggers on file/line thresholds, sensitive paths, or the review label. Always requires review for every task and the complete parent diff. GitHub merge may still require independent approval.",
@@ -384,14 +391,16 @@ MENU_GROUPS = {
     ),
     ("workflow", "review"): (
         ("Review triggers", ("policy", "max_files", "max_lines", "sensitive_paths", "ignored_paths", "label", "incremental")),
-        ("Models", ("models", "tiers", "other_vendor_first")),
+        ("Models", ("models", "tiers", "final_review", "other_vendor_first")),
         ("Review attempts", ("max_rounds",)),
         ("GitHub review", ("github_provider", "github_model", "github_effort", "wait_seconds")),
     ),
 }
 
 
-def menu_keys(data, path=()):
+def menu_keys(data, path=(), *, include_storage=False):
+    if path == ("workflow", "review") and not include_storage:
+        data = {key: value for key, value in data.items() if key != "final_reviewer"}
     rel = external(path)
     if rel and len(rel) == 3 and rel[1] == 'models':
         return [key for key in data if key != 'discovered']
@@ -1160,9 +1169,13 @@ def edit(config, *, project=None):
     def edit_candidates(screen, models, path):
         """Edit an ordered candidate list in place; True when the draft changed."""
         changed, index = False, 0
+        review = draft["workflow"]["review"]
+        reviewer_list = path[:2] == ("workflow", "review")
         title = " / ".join(label_for(part, path[:i]) for i, part in enumerate(path))
         while True:
-            rows = [f"{number}. {candidate_label(spec)}" for number, spec in enumerate(models, 1)] + ["Add model"]
+            final = review["final_reviewer"] if reviewer_list else None
+            rows = [f"{number}. " + ("[Final] " if spec == final else "") + candidate_label(spec)
+                    for number, spec in enumerate(models, 1)] + ["Add model"]
             details = [f"Candidate {number}: Enter to change its model, effort or speed, move it or remove it. " + help_for(path)
                        for number in range(1, len(models) + 1)] + ["Append a candidate. " + help_for(path)]
             index = choose(screen, rows, title, min(index, len(rows) - 1), details=details)
@@ -1180,10 +1193,14 @@ def edit(config, *, project=None):
                        f"Effort: {spec['effort']}", f"Speed: {spec.get('speed', 'inherit')}",
                        "Move up", "Move down", "Remove"]
             effort_about = "Reasoning effort; default omits agent-box's effort override."
-            action = choose(screen, actions, f"{title} / {index + 1}", 0,
-                            details=["Choose the CLI, API and model.", effort_about,
-                                     help_for(("workflow", "speed")), "Prefer this candidate earlier.",
-                                     "Prefer this candidate later.", "Delete this candidate from the list."])
+            details = ["Choose the CLI, API and model.", effort_about,
+                       help_for(("workflow", "speed")), "Prefer this candidate earlier.",
+                       "Prefer this candidate later.", "Delete this candidate from the list."]
+            if reviewer_list and not project_mode:
+                actions.append("Use as final reviewer")
+                details.append("Choose this candidate for the final stage without changing its ordinary priority.")
+            action = choose(screen, actions, f"{title} / {index + 1}", 0, details=details)
+            was_final = spec == final
             if action == 0:
                 chosen = pick_model(screen, spec)
                 if chosen:
@@ -1211,6 +1228,9 @@ def edit(config, *, project=None):
                 index, changed = index + 1, True
             elif action == 5:
                 del models[index]
+                changed = True
+            if not project_mode and (action == 6 or was_final and (action == 5 or spec != final)):
+                review["final_reviewer"] = model_entry({} if action == 5 else spec)
                 changed = True
 
     def keep_tools(notice):
@@ -1321,6 +1341,8 @@ def edit(config, *, project=None):
                     shown = ">"
                 elif isinstance(value, bool):
                     shown = "[x]" if value else "[ ]"
+                    if full == ("workflow", "review", "final_review") and data["final_reviewer"]["model"]:
+                        shown += " " + candidate_label(data["final_reviewer"])
                 elif secret(full):
                     shown = "<configured>" if value else "<empty>"
                 elif candidate_list(full) and isinstance(value, list):
@@ -1580,6 +1602,10 @@ def edit(config, *, project=None):
                 options = value_choices(full, data, draft)
                 if isinstance(value, bool):
                     data[name] = not value
+                    if full == ("workflow", "review", "final_review") and data[name] and not data["final_reviewer"]["model"]:
+                        models = data["models"] or next((items for items in data["tiers"].values() if items), [])
+                        if models:
+                            data["final_reviewer"] = model_entry(models[min(1, len(models) - 1)])
                     accepted = True
                 elif candidate_list(full) and isinstance(value, list):
                     if edit_candidates(screen, value, full):

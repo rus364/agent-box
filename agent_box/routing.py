@@ -27,7 +27,8 @@ def eligible_weights(config, models):
             if config.balance.weights.get(vendor(spec), 0) > 0}
 
 
-def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor):
+def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor,
+           final_reviewer=None):
     """Choose a usable opener, retaining list order for all remaining fallbacks.
 
     Static vendor weights describe subscriptions, independently of how many
@@ -43,8 +44,11 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
         raise AgentBoxError("; ".join(errors))
     if tier is not None and (role not in TIERED_ROLES or tier not in TIERS):
         raise AgentBoxError(f"A {role} has no tier {tier}; task tiers 1-3 select worker and reviewer lists")
-    path, models = config.models_for(role, tier, authors)
-    pinned = role in config.pins
+    if final_reviewer is None:
+        path, models = config.models_for(role, tier, authors)
+    else:
+        path, models = "workflow.review.final_reviewer", [final_reviewer]
+    pinned = final_reviewer is None and role in config.pins
     now = time.time() if now is None else now
     usage = usage or {}
     available = set(AGENT_PROVIDERS if available is None else available)
@@ -62,7 +66,7 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     if not allowed:
         raise AgentBoxError(f"No {role} candidate configured in {path}")
     reason = f"Pinned for this session by --{role}" if pinned else "First available candidate"
-    if not pinned and config.balance.mode == "weighted":
+    if final_reviewer is None and not pinned and config.balance.mode == "weighted":
         group = allowed
         if role == "reviewer" and authors and config.review.other_vendor_first:
             # Author weights cannot displace a usable independent reviewer.
@@ -75,7 +79,7 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
             allowed.insert(0, allowed.pop(index))
             reason = "Balanced by weights " + ", ".join(f"{name}={weight}" for name, weight in weights.items())
             reason += f"; chose {winner}"
-    if not pinned and role == "reviewer" and authors and config.review.other_vendor_first:
+    if final_reviewer is None and not pinned and role == "reviewer" and authors and config.review.other_vendor_first:
         reason += f" from vendors other than {', '.join(authors)}, then theirs"
 
     def entry(spec):

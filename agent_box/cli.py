@@ -302,7 +302,7 @@ def _show_rows(data, path=(), tree=None):
     if tree is None:
         tree = data
     model_values = config_menu.menu_model_values(data, path, tree)
-    for key in config_menu.menu_keys(data, path):
+    for key in config_menu.menu_keys(data, path, include_storage=True):
         value, at = data[key], (*path, key)
         if leaf(value, at):
             shown = _show_value(model_values[key] if model_values is not None else value, _hidden(at))
@@ -405,7 +405,7 @@ def config_description(prefix: str = "") -> dict:
 
     def walk(data, at=()):
         model_values = config_menu.menu_model_values(data, at, tree)
-        for key in config_menu.menu_keys(data, at):
+        for key in config_menu.menu_keys(data, at, include_storage=True):
             value, full = data[key], (*at, key)
             dotted = ".".join(full)
             leaf = not isinstance(value, dict) or config_menu.json_field(full)

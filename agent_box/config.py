@@ -913,6 +913,8 @@ class ReviewConfig:
     other_vendor_first: bool = False
     models: list[dict] = field(default_factory=list)
     tiers: dict[str, list] = field(default_factory=model_tiers)
+    final_review: bool = False
+    final_reviewer: dict = field(default_factory=lambda: model_entry({}))
     max_files: int = 5
     max_lines: int = 200
     max_rounds: int = 3
@@ -938,6 +940,8 @@ class ReviewConfig:
         result.models = model_list(data.get("models"))
         result.tiers = model_tiers(data.get("tiers"))
         result.other_vendor_first = _bool(data, "other_vendor_first", False)
+        result.final_review = _bool(data, "final_review", False)
+        result.final_reviewer = model_entry(data.get("final_reviewer"))
         for key in ("policy", "incremental", "label", "github_provider", "github_model", "github_effort"):
             if key in data and isinstance(data[key], str):
                 setattr(result, key, data[key].strip())
@@ -1132,6 +1136,14 @@ class WorkflowConfig:
             errors.append("workflow.sync.paths must be a list of nonempty glob patterns")
         if self.review.policy not in ("off", "auto", "always"):
             errors.append("workflow.review.policy must be off, auto, or always")
+        if self.review.final_review:
+            final = self.review.final_reviewer
+            if not final.get("model"):
+                errors.append("workflow.review.final_reviewer: select a candidate under Review / Models")
+            elif external_apis is not None and valid_name(final.get("api_provider")) and final.get("provider") in AGENT_PROVIDERS:
+                api = external_apis.get(final["api_provider"])
+                if api is None or not api.enabled or not getattr(api, final["provider"]).url or not api.api_key.strip():
+                    errors.append("workflow.review.final_reviewer: select a candidate with an enabled API, key and CLI endpoint")
         if self.review.incremental not in REVIEW_INCREMENTAL:
             errors.append("workflow.review.incremental must be off, LOW, MEDIUM, HIGH, or CRITICAL")
         if self.review.github_provider not in ("auto", "local", "codex", "claude"):
@@ -1184,8 +1196,11 @@ class WorkflowConfig:
                 groups.extend((f"workflow.{section}.tiers.{tier}", models) for tier, models in settings.tiers.items())
         groups.extend((f"--{role}", models) for role, models in self.pins.items())
         # Wrong containers are reported by validate() by themselves, not entry by entry.
-        return [(f"{path}.{index}", spec) for path, models in groups if isinstance(models, list)
-                for index, spec in enumerate(models)]
+        candidates = [(f"{path}.{index}", spec) for path, models in groups if isinstance(models, list)
+                      for index, spec in enumerate(models)]
+        if self.review.final_reviewer.get("model"):
+            candidates.append(("workflow.review.final_reviewer", self.review.final_reviewer))
+        return candidates
 
     @classmethod
     def from_dict(cls, data):

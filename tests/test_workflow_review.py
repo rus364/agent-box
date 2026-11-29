@@ -1078,6 +1078,148 @@ class ReviewWorkflowTests(WorkflowCase):
                     self.run_workflow("finish", "1")
 
 
+class FinalReviewTests(WorkflowCase):
+
+    def setUp(self):
+        super().setUp()
+        settings = self.config.workflow.review
+        self.final = candidate("codex", "chosen-final-model", "high")
+        settings.models.append(self.final)
+        settings.final_review = True
+        settings.final_reviewer = self.final.copy()
+        settings.max_files = 2
+        settings.max_rounds = 6
+        settings.incremental = "LOW"
+        (self.root / "work.py").write_text("value = 1\n")
+        (self.root / "other.py").write_text("value = 1\n")
+        gw.git(self.root, "add", "work.py", "other.py")
+        gw.git(self.root, "commit", "-m", "implementation")
+
+    def fix(self):
+        (self.root / "work.py").write_text("value = 2\n")
+        gw.git(self.root, "commit", "-am", "fix finding")
+
+    def test_applied_initial_pass_requires_final_and_fixes_stay_with_final_reviewer(self):
+        """A tiny fix after an initial PASS still needs final acceptance on the updated full diff."""
+        self.config.workflow.merge_mode = "local"
+        self.task.description = "## Acceptance\n- [x] requirement"
+        findings = answer("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
+
+        def review(route, role, root, prompt, **kwargs):
+            if route["model"] == self.final["model"]:
+                manifest, _ = package(payload_of(prompt))
+                self.assertIn("other.py", Path(manifest["artifacts"]["full.diff"]["path"]).read_text())
+                if gw.git(self.root, "log", "-1", "--format=%s") != "fix finding":
+                    return findings
+            return answer()
+
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(review)) as run:
+            self.run_workflow("validate", "1", "--", "true")
+            first = self.run_workflow("review", "1", "--managed")
+            self.assertEqual((first["final_review"]["round_stage"], first["final_review"]["stage"]), ("initial", "final"))
+            with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+                self.run_workflow("finish", "1")
+            self.task.state = "In review"
+            self.assertIn("This head requires a PASS from the configured final reviewer",
+                          self.run_workflow("land", "1", "inspect")["blockers"])
+            self.task.state = "In progress"
+            inspected = self.run_workflow("inspect", "1")
+            self.assertEqual(inspected["execution"]["reviewer"]["models"], "workflow.review.final_reviewer")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["verdict"], "NEEDS_WORK")
+            self.fix()
+            self.run_workflow("validate", "1", "--", "true")
+            inspected = self.run_workflow("inspect", "1")
+            self.assertIsNone(inspected["review"]["delta"])
+            self.assertTrue(inspected["review"]["required"])
+            with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+                self.run_workflow("finish", "1")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+            self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+            self.task.state = "In review"
+            self.assertEqual(self.run_workflow("land", "1", "inspect")["blockers"], [])
+            self.assertIn("no round started", self.run_workflow("review", "1", "--managed")["outcome"])
+        self.assertEqual([call.args[0]["model"] for call in run.call_args_list],
+                         ["m", self.final["model"], self.final["model"]])
+
+    def test_final_fallback_with_findings_keeps_the_next_round_on_the_final_reviewer(self):
+        """Routing uses the reviewer who answered, including a final reviewer reached as fallback."""
+        def review(route, *args, **kwargs):
+            if route["model"] == "m":
+                raise provider_runner.ProviderFailure("test quota", "quota")
+            if gw.git(self.root, "log", "-1", "--format=%s") != "fix finding":
+                return answer("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
+            return answer()
+
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(review)) as run:
+            first = self.run_workflow("review", "1", "--managed")
+            self.assertEqual(first["final_review"]["round_stage"], "final")
+            self.assertEqual(first["final_review"]["stage"], "final")
+            self.fix()
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+            self.assertIn("no round started", self.run_workflow("review", "1", "--managed")["outcome"])
+            self.assertEqual([call.args[0]["model"] for call in run.call_args_list],
+                             ["m", self.final["model"], self.final["model"]])
+
+    def test_subtask_final_fallback_pass_satisfies_both_stages_in_one_round(self):
+        """Marked final candidates stay eligible as fallbacks in the effective tier of a child."""
+        gw.git(self.root, "branch", "ab/7-parent", "main")
+        self.task.parent = "7"
+        parent = Task("7", "1", "Parent", state="In progress", assignees=["1"])
+        self.adapter.get.side_effect = {"1": self.task, "7": parent}.__getitem__
+        resolve = (parent, {"branch": "ab/7-parent", "base": "main"}, {"branch": "ab/1-task"}, "ab/7-parent")
+        self.config.workflow.review.tiers["1"] = self.config.workflow.review.models.copy()
+
+        def review(route, *args, **kwargs):
+            if route["model"] == "m":
+                raise provider_runner.ProviderFailure("test quota", "quota")
+            return answer()
+
+        with routing_session("claude"), patch.object(workflow, "resolve", return_value=resolve), \
+             patch.object(workflow, "run", side_effect=managed_runner(review)) as run:
+            self.run_workflow("validate", "1", "--", "true")
+            result = self.run_workflow("review", "1", "--managed")
+            self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]), ("final", "complete"))
+            self.assertEqual(self.run_workflow("finish", "1")["state"], "Done")
+        self.assertEqual(run.call_count, 2)
+
+    def test_stale_initial_verdict_cannot_advance_a_new_head(self):
+        """The descriptor may remember the desired reviewer but only applied PASS advances the stage."""
+        install_profiles(self.config)
+        with routing_session("claude"):
+            self.native_round()
+            self.fix()
+            result = self.native_result()
+            self.assertEqual(result["reconciliation"]["status"], "stale")
+            self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "initial")
+
+    def test_final_stage_can_use_a_matching_native_profile(self):
+        """A configured native profile is bound to the final candidate and its exact effort."""
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            first = self.run_workflow("review", "1")
+            self.assertEqual(first["final_review"]["stage"], "final")
+            opened = self.run_workflow("review", "1")
+            self.assertEqual((opened["launch"], opened["route"]["model"]), ("native", self.final["model"]))
+            result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
+                                       "--model", self.final["model"], "--effort", "high")
+            self.assertEqual(result["final_review"]["stage"], "complete")
+            self.assertEqual(run.call_count, 1)
+
+    def test_final_provider_failure_retains_stage_without_ordinary_fallback(self):
+        """A technical failure of the required reviewer cannot send the round to a different model."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=timeout) as run:
+            with self.assertRaises(workflow.ProviderFailures) as failure:
+                self.run_workflow("review", "1", "--managed")
+            self.assertEqual([item["category"] for item in failure.exception.failures], ["timeout"])
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
+            self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
+
+
 class ReviewerInputTests(unittest.TestCase):
 
     def setUp(self):

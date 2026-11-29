@@ -432,7 +432,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
            review_context, repo, number, pr, head, base_head, settings):
     """Open or continue the one round this scope's published request belongs to."""
     from .github_workflow import gh
-    from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, lock, read_review_budget,
+    from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, evidence, final_review_status, lock, read_review_budget,
                            read_review_state, review_descriptions, review_descriptor,
                            review_evidence_path, review_result, save_review_state, start_review,
                            store_review_result)
@@ -510,8 +510,9 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             f"The request for {head[:12]} is {len(body)} characters and GitHub accepts {COMMENT_LIMIT}; "
             f"shorten the task descriptions or review this head with workflow review {task.id} --native")
     round_id = secrets.token_urlsafe(18)
-    budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud")
-    descriptor = review_descriptor(identity, task, fingerprint, round_id)
+    final = final_review_status(settings, evidence(root, task, fingerprint))
+    budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud", final_review=final)
+    descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
     # The published request is this round's canonical input, so a later answer is
     # reconciled against the text the reviewer was actually given.
     path = review_evidence_path(root, task.id, round_id)

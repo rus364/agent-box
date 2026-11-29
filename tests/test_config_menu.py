@@ -77,7 +77,8 @@ class ConfigMenuTests(unittest.TestCase):
             ('workflow', 'scout'): ['delegate', 'limit', 'models'],
             ('workflow', 'sync'): ['policy', 'events', 'paths', 'scope', 'references', 'models', 'tiers'],
             ('workflow', 'review'): ['policy', 'max_files', 'max_lines', 'sensitive_paths',
-                                    'ignored_paths', 'label', 'incremental', 'models', 'tiers', 'other_vendor_first', 'max_rounds',
+                                    'ignored_paths', 'label', 'incremental', 'models', 'tiers', 'final_review',
+                                    'other_vendor_first', 'max_rounds',
                                     'github_provider', 'github_model', 'github_effort', 'wait_seconds'],
         }
         for path, keys in expected.items():
@@ -87,7 +88,8 @@ class ConfigMenuTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(config_menu.menu_keys(dict(reversed(section.items())), path), keys)
                 self.assertEqual(config_menu.menu_keys(section, path), keys)
-                self.assertCountEqual(keys, section)
+                hidden = {"final_reviewer"} if path == ("workflow", "review") else set()
+                self.assertCountEqual(keys, section.keys() - hidden)
 
     def test_role_model_settings_read_as_their_purpose(self):
         """Labels name what a role's lists hold rather than the storage key."""
@@ -690,6 +692,31 @@ class ConfigMenuTests(unittest.TestCase):
                                                "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
         self.assertEqual([spec["model"] for spec in removed.config.workflow.scout.models], [BUNDLED_MODELS["claude"][0]])
 
+    def test_final_review_switch_suggests_second_and_reordering_keeps_the_selection(self):
+        """The checkbox and list select a durable candidate instead of interpreting its rank at launch."""
+        import curses
+        from agent_box.config import model_entry
+        config = Config()
+        first = model_entry({"provider": "claude", "model": "quick", "effort": "medium"})
+        second = model_entry({"provider": "codex", "model": "thorough", "effort": "high"})
+        config.workflow.review.models = [first, second]
+        path = ("workflow", "review")
+        opened = [*select("workflow"), "\n", *select("review", ("workflow",)), "\n"]
+        saving = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, _ = self.edit(config, [*opened, *select("final_review", path), " ", *saving])
+        self.assertTrue(result.config.workflow.review.final_review)
+        self.assertEqual(result.config.workflow.review.final_reviewer, second)
+        self.assertFalse(config.workflow.review.final_review)
+        edit_list = [*opened, *select("models", path), "\n"]
+        moved, screen = self.edit(result.config, [*edit_list, curses.KEY_DOWN, "\n",
+                                                  *[curses.KEY_DOWN] * 3, "\n", "\x1b", *saving])
+        self.assertEqual(moved.config.workflow.review.models, [second, first])
+        self.assertEqual(moved.config.workflow.review.final_reviewer, second)
+        self.assertTrue(any("[Final]" in line and "thorough" in line for line in screen.drawn))
+        changed, _ = self.edit(moved.config, [*edit_list, curses.KEY_DOWN, "\n", curses.KEY_END, "\n",
+                                              "\x1b", *saving])
+        self.assertEqual(changed.config.workflow.review.final_reviewer, first)
+
     def test_scout_speed_selects_standard_inherit_and_can_cancel(self):
         """The speed picker has three distinct choices and cancellation preserves the candidate."""
         import curses
@@ -836,6 +863,8 @@ class ProjectMenuTests(unittest.TestCase):
         expected = config.workflow.to_dict()
         for key in ('enabled', 'text_max_bytes', 'text_retention_days', 'reserve_percent', 'balance'):
             del expected[key]
+        for key in ('final_review', 'final_reviewer'):
+            del expected['review'][key]
         self.assertEqual(pinned.project, {'workflow': expected})
         self.assertEqual(pinned.project['workflow']['review']['models'], [])
         reset, _ = self.edit(config, [*workflow, 'r', *save], project=pinned.project)

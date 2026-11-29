@@ -32,6 +32,9 @@ PROJECT_FIELDS = {
     "tracker": {"provider": str, "project": str, "recursive": bool,
                 "connections": {provider: {"url": str} for provider in TRACKER_PROVIDERS}},
 }
+# The same final reviewer applies when a repository substitutes its ordinary list.
+for _key in ("final_review", "final_reviewer"):
+    del PROJECT_FIELDS["workflow"]["review"][_key]
 CREDENTIAL_FIELDS = {("host", "notifications", "telegram_token"), ("credentials", "github", "token"),
                      *(("tracker", "connections", provider, "token") for provider in TRACKER_PROVIDERS)}
 
