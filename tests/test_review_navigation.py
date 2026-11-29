@@ -54,6 +54,17 @@ class ReviewNavigationTests(unittest.TestCase):
             elif name.endswith("wide.py"):
                 self.assertTrue(hunks.endswith(":1+6000"))
 
+    def test_file_ranges_survive_when_many_hunk_previews_exceed_the_budget(self):
+        """Keep navigation to every file when only the hunk previews exceed the cap."""
+        names = [f"file-{number}.py" for number in range(250)]
+        paths = "\n".join(f"M\t{name}" for name in names)
+        hunks = "".join(f"@@ -{line} +{line} @@\n-old\n+new\n" for line in range(1, 321, 10))
+        patch = "\n".join(f"diff --git a/{name} b/{name}\n{hunks.rstrip()}" for name in names)
+        rows = index_paths(paths, patch).split("\n")
+        self.assertEqual([row.partition("\tpatch=")[0] for row in rows], paths.split("\n"))
+        self.assertTrue(all("\tpatch=" in row and "\thunks=" not in row for row in rows))
+        self.assertTrue(rows[-1].endswith(f"-{len(patch.splitlines())}"))
+
     def test_small_unmatched_and_unbounded_indexes_are_omitted(self):
         """Unsupported output forms must leave a usable file inventory without incorrect offsets."""
         paths = "M\tfirst.py\nM\tsecond.py"

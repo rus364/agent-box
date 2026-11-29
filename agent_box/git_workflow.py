@@ -147,14 +147,14 @@ def _merge_base(cwd: Path, a: str, b: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def git(root, *args, timeout=30):
+def git(root, *args, timeout=30, strip=True):
     try:
         result = _run(["git", *map(str, args)], cwd=root, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Git operation failed: {type(exc).__name__}") from None
     if result.returncode:
         raise AgentBoxError(f"git {args[0]} failed: {result.stderr.strip()[:1000]}")
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def worktree_changes(root):

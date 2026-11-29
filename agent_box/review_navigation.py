@@ -25,18 +25,27 @@ def index_paths(paths: str, patch: str) -> str | None:
     if len(starts) != len(rows):
         return None
 
+    ranges = []
     indexed = []
     for row, start, end in zip(rows, starts, [*starts[1:], len(lines)]):
         hunks = []
-        for number, line in enumerate(lines[start:end], start + 1):
-            if match := _HUNK.match(line):
-                head_start, count = match.groups()
-                hunks.append(f"{number}:{head_start}+{count or '1'}")
+        hunk_count = 0
+        for number in range(start + 1, end):
+            if match := _HUNK.match(lines[number]):
+                hunk_count += 1
+                if len(hunks) < _MAX_HUNKS_PER_PATH:
+                    head_start, count = match.groups()
+                    hunks.append(f"{number + 1}:{head_start}+{count or '1'}")
         entry = f"{row}\tpatch={start + 1}-{end}"
+        ranges.append(entry)
         if hunks:
-            entry += "\thunks=" + ",".join(hunks[:_MAX_HUNKS_PER_PATH])
-        if len(hunks) > _MAX_HUNKS_PER_PATH:
-            entry += f"\t{len(hunks) - _MAX_HUNKS_PER_PATH} more hunks in patch"
+            entry += "\thunks=" + ",".join(hunks)
+        if hunk_count > len(hunks):
+            entry += f"\t{hunk_count - len(hunks)} more hunks in patch"
         indexed.append(entry)
-    index = "\n".join(indexed)
-    return index if len(index.encode("utf-8")) <= _MAX_INDEX_BYTES else None
+
+    for entries in (indexed, ranges):
+        index = "\n".join(entries)
+        if len(index.encode("utf-8")) <= _MAX_INDEX_BYTES:
+            return index
+    return None

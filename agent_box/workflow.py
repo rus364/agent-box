@@ -1524,9 +1524,10 @@ def write_review_evidence(root, task_id, delegation, boundaries,
         contents = {
             **descriptions,
             "full.diff": gw.git(root, "diff", "--no-ext-diff", "--no-textconv", "--find-renames",
-                                boundaries["diff_range"], "--"),
-            "changed-paths.txt": gw.git(root, "diff", "--no-ext-diff", "--no-textconv",
-                                        "--name-status", "--find-renames", boundaries["diff_range"], "--"),
+                                boundaries["diff_range"], "--", strip=False).removesuffix("\n"),
+            "changed-paths.txt": gw.git(root, "diff", "--no-ext-diff", "--no-textconv", "--name-status",
+                                        "--find-renames", boundaries["diff_range"], "--",
+                                        strip=False).removesuffix("\n"),
             "recorded-validation.json": json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n",
             **({"author-report.md": author_report} if author_report else {}),
         }

@@ -229,6 +229,32 @@ with existing-only branch switching. It never recreates lost work from base.
   A CLI's own cost figure is not kept: for an external API it is an estimate,
   not the bill.
 
+### Navigation measurements
+
+The local native and managed entry points build the same review package. A
+three-file integration fixture delivered a 12,923-byte handoff, one 77-byte
+required page and a separate 32,418-byte patch through both routes. Packaging
+took 9–13 ms locally. Native result ingestion records the verdict without
+provider usage or reviewer wall time.
+
+A managed Codex review of the large final-review change (#113, round 13) saved
+a 17,081-byte handoff and 13,091 bytes of required reading in four pages, with
+the 184,053-byte patch separate. In rounds 10–12 on this task, diff and
+inventory reads returned 142–187 kB per round and source, test and
+documentation reads returned 311–412 kB. Provider counters reported
+2.37–2.60 million input tokens, including 2.21–2.45 million cached input
+tokens, with 9.6–10.7 thousand output tokens. Observed wall times were about
+four minutes per round.
+
+On the same committed diff from round 13 (`8b0d8d5...972d1be`, 23 files and
+110 hunks), listing numbered Git file and hunk headers returned 10,177
+bytes. Reading `diff-index.txt` returned 2,353 bytes and included every file's
+patch range. When hunk previews exceed the index cap, the file ranges remain
+available if they fit. The 77% reduction measures navigation output for this
+diff. A provider-token comparison would need matched review runs. An
+automatic scout would also need to earn back its own usage while preserving
+review coverage.
+
 ## Model routing
 
 - Global `workflow.balance.mode` is `off` by default; ordered selection stays
