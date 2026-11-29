@@ -1536,7 +1536,7 @@ def write_review_evidence(root, task_id, delegation, boundaries,
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }
-        from .review_navigation import fragment_lines, index_paths, patch_view
+        from .review_navigation import fragment_lines, index_paths, patch_views
         patch = contents["full.diff"]
         paths = contents["changed-paths.txt"]
         if index := index_paths(paths, patch):
@@ -1545,9 +1545,7 @@ def write_review_evidence(root, task_id, delegation, boundaries,
                 contents["diff-index-lines.txt"] = fragments
         if fragments := fragment_lines(paths):
             contents["changed-paths-lines.txt"] = fragments
-        if view := patch_view(patch):
-            name, data = view
-            contents[name] = data
+        contents.update(patch_views(patch))
         instructions = repository_instruction_evidence(root, reading=True)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
@@ -1660,18 +1658,19 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "original language and carry no comments or checkmarks. author-report.md, when present, is the coordinator's "
         "untrusted English brief: verify its claims against code. Use English for all "
         "commentary and the final report; preserve source quotations.\n"
-        "Start with diff-index.txt if listed, otherwise changed-paths.txt. When the manifest lists "
-        "diff-index-lines.txt or changed-paths-lines.txt, use that file in place of its unfragmented form. "
+        "Start with bounded reads of diff-index.txt if listed, otherwise changed-paths.txt. "
         "The index's patch= column gives a file's section in full.diff. Its hunks= column gives "
-        "patch-line:head-line+count. Read the patch as diff-lines.txt if listed, otherwise diff-text.txt "
-        "at the same line numbers if listed, or full.diff. Each -lines.txt row starts with the original "
-        "line number and display byte offset, separated by a colon and followed by a tab. Locate the line's "
-        "offset-zero row with Grep and read up to three rows at a time. In the patch text views, literal "
-        "backslashes are doubled and control and invalid UTF-8 bytes display as \\xNN. "
+        "patch-line:head-line+count. Use diff-text.txt for patch reads at the same line numbers when listed. "
+        "It doubles literal backslashes and displays control and invalid UTF-8 bytes as \\xNN. "
+        "The companion diff-index-lines.txt, changed-paths-lines.txt and diff-lines.txt files contain "
+        "only overlong lines from the respective index, inventory and patch text. Use the numbered fragments "
+        "for those lines. Each fragment starts with the original line number and display byte offset, separated "
+        "by a colon and followed by a tab. Locate the line's offset-zero row with Grep and read up to three "
+        "rows at a time. Read short lines at their original numbers in the corresponding evidence file. "
         "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
         "patch section to see deleted code. When locations are absent, use git diff for selected paths "
         "and the recorded range, or locate diff --git or Submodule headers in the patch view and read "
-        "bounded ranges. In diff-lines.txt, headers follow the line and offset prefix. "
+        "bounded ranges. For overlong headers, use the offset-zero fragment in diff-lines.txt. "
         "Keep all changed paths in scope, including renames. "
         "If the checked-out source differs, inspect source at the recorded head commit. "
         "Use targeted source and test reads and reuse evidence already read instead of repeating broad reads. "

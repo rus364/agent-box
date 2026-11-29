@@ -240,9 +240,9 @@ with existing-only branch switching. It never recreates lost work from base.
 ### Navigation measurements
 
 The local native and managed entry points build the same review package. A
-four-file integration fixture delivered a 13,758-byte handoff, one 77-byte
+four-file integration fixture delivered a 13,873-byte handoff, one 77-byte
 required page and a separate 32,612-byte patch through both routes. Packaging
-took 12–15 ms locally. Native result ingestion records the verdict without
+took 14–20 ms locally. Native result ingestion records the verdict without
 provider usage or reviewer wall time.
 
 A managed Codex review of the large final-review change (#113, round 13) saved
@@ -255,14 +255,19 @@ tokens, with 9.6–10.7 thousand output tokens. Observed wall times were about
 four minutes per round.
 
 On the same committed diff from round 13 (`8b0d8d5...972d1be`, 23 files and
-110 hunks), listing numbered Git file and hunk headers returned 10,177
-bytes. Reading `diff-index.txt` returned 2,353 bytes and included every file's
-patch range. When hunk previews exceed the index cap, the file ranges remain
-available if they fit. Indexing a synthetic patch with two million short
-lines completed under a 96 MiB process address-space limit. The 77% reduction measures navigation output for this
-diff. A provider-token comparison would need matched review runs. An
-automatic scout would also need to earn back its own usage while preserving
-review coverage.
+110 hunks), reading the inventory and numbered file headers returned 2,349
+bytes. Including the numbered headers for the first 32 hunks per file
+increased that to 10,641 bytes. Reading `diff-index.txt` returned 2,353 bytes
+with the same 23 file locations and 108 hunk locations. The 78% reduction
+applies to the matched file-and-hunk lookup. The file-only lookup uses about
+the same number of bytes as the index with hunk previews.
+
+When previews exceed the index cap, file ranges remain available if they
+fit. Under a 96 MiB process address-space limit, indexing a synthetic
+two-million-line patch completed, and a 12 MB patch with four million short
+lines and one overlong line produced a 5,068-byte fragment file. A
+provider-token comparison would need matched review runs. An automatic scout
+would also need to earn back its own usage while preserving review coverage.
 
 ## Model routing
 
