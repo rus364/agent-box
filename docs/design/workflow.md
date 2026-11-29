@@ -169,8 +169,8 @@ with existing-only branch switching. It never recreates lost work from base.
   SHA-256) of temporary read-only files: `task.md`, `parent.md` for a subtask
   or one `subtask-N.md` per subtask for a parent, the full diff, the changed
   paths, recorded validation, repository instructions and the brief as
-  `author-report.md`. The large-patch inventory indexes locations in the saved
-  patch, derived from Git's file and hunk headers. The handoff omits checkmarks,
+  `author-report.md`. For large patches, an optional bounded index locates
+  files and hunks in the saved patch. The handoff omits checkmarks,
   comments, history and earlier verdicts. Each description starts with the task's
   number, ID and URL. The prompt states the round's own boundary — read-only,
   unable to run the suite — so recorded validation is read as the only run.

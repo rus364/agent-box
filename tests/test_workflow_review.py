@@ -715,7 +715,7 @@ class ReviewWorkflowTests(WorkflowCase):
         prompt = self.delegation_input(second).read_text()
         payload = payload_of(prompt)
         manifest, _ = package(payload)
-        native_index = Path(manifest["artifacts"]["changed-paths.txt"]["path"]).read_text()
+        native_index = Path(manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
         self.assertIn("context.py\tpatch=", native_index)
         self.assertEqual(Path(manifest["artifacts"]["task.md"]["path"]), Path(payload["task_description"]))
         self.assertEqual(Path(payload["task_description"]).read_text(),
@@ -739,7 +739,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
         def provider(route, role, root, managed_prompt, **kwargs):
             managed_manifest, _ = package(payload_of(managed_prompt))
-            managed_index = Path(managed_manifest["artifacts"]["changed-paths.txt"]["path"]).read_text()
+            managed_index = Path(managed_manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
             self.assertEqual(managed_index, native_index)
             seen.append(managed_prompt)
             return answer()
@@ -1635,7 +1635,7 @@ class ReviewerInputTests(unittest.TestCase):
             large_manifest, _ = package(payload_of(large))
             large_path = Path(large_manifest["artifacts"]["full.diff"]["path"])
             self.assertGreater(len(large_path.read_text()), 100000)
-            locations = Path(large_manifest["artifacts"]["changed-paths.txt"]["path"]).read_text()
+            locations = Path(large_manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
             self.assertIn("large.py", locations)
             self.assertIn("\tpatch=", locations)
             self.assertIn("\thunks=", locations)

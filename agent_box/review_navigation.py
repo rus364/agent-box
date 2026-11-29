@@ -6,14 +6,16 @@ import re
 from .text_delivery import PAGE_BYTES
 
 _MIN_PATCH_BYTES = 4 * PAGE_BYTES
+_MAX_INDEX_BYTES = 16 * PAGE_BYTES
 _MAX_HUNKS_PER_PATH = 32
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def index_paths(paths: str, patch: str) -> str:
-    """Annotate Git's name-status rows with locations in the corresponding patch."""
-    if not paths or len(patch.encode("utf-8")) <= _MIN_PATCH_BYTES:
-        return paths
+def index_paths(paths: str, patch: str) -> str | None:
+    """Build a bounded index of Git's name-status rows and saved patch locations."""
+    if (not paths or len(patch.encode("utf-8")) <= _MIN_PATCH_BYTES
+            or len(paths.encode("utf-8")) >= _MAX_INDEX_BYTES):
+        return None
 
     # Git quotes actual newlines in names, but may leave Unicode separators
     # intact. Line numbers must match a reader of the patch's LF delimiters.
@@ -21,7 +23,7 @@ def index_paths(paths: str, patch: str) -> str:
     lines = patch.split("\n")
     starts = [number for number, line in enumerate(lines) if line.startswith("diff --git ")]
     if len(starts) != len(rows):
-        return paths
+        return None
 
     indexed = []
     for row, start, end in zip(rows, starts, [*starts[1:], len(lines)]):
@@ -36,4 +38,5 @@ def index_paths(paths: str, patch: str) -> str:
         if len(hunks) > _MAX_HUNKS_PER_PATH:
             entry += f"\t{len(hunks) - _MAX_HUNKS_PER_PATH} more hunks in patch"
         indexed.append(entry)
-    return "\n".join(indexed)
+    index = "\n".join(indexed)
+    return index if len(index.encode("utf-8")) <= _MAX_INDEX_BYTES else None

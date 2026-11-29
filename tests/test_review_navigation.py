@@ -54,9 +54,11 @@ class ReviewNavigationTests(unittest.TestCase):
             elif name.endswith("wide.py"):
                 self.assertTrue(hunks.endswith(":1+6000"))
 
-    def test_small_or_unmatched_patch_leaves_the_authoritative_inventory_intact(self):
+    def test_small_unmatched_and_unbounded_indexes_are_omitted(self):
         """Unsupported output forms must leave a usable file inventory without incorrect offsets."""
         paths = "M\tfirst.py\nM\tsecond.py"
         for patch in ("short patch", "diff --git a/first.py b/first.py\n+" + "A" * 20000):
             with self.subTest(size=len(patch)):
-                self.assertEqual(index_paths(paths, patch), paths)
+                self.assertIsNone(index_paths(paths, patch))
+        many_paths = "\n".join(f"M\t{number}-{'x' * 200}.py" for number in range(400))
+        self.assertIsNone(index_paths(many_paths, "A" * 20000))
