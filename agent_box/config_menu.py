@@ -561,6 +561,10 @@ def needed_tools(draft):
 def validate(config):
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
               + validate_connections(config))
+    review = config.workflow.review
+    if not errors and review.final_review and not any(
+            review.final_reviewer in models for models in (review.models, *review.tiers.values())):
+        errors.append("workflow.review.final_reviewer: choose a candidate in the global reviewer lists or turn off Final review")
     if config.agents.claude.telegram_channel:
         from .channel import missing_requirements, setup_instructions
         missing = missing_requirements()

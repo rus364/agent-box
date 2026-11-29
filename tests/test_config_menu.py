@@ -717,6 +717,27 @@ class ConfigMenuTests(unittest.TestCase):
                                               "\x1b", *saving])
         self.assertEqual(changed.config.workflow.review.final_reviewer, first)
 
+    def test_resetting_the_models_list_requires_a_remaining_final_candidate(self):
+        """Reset must not leave an unlisted reviewer active or remove a choice still listed in a tier."""
+        import curses
+        from agent_box.config import model_entry
+        config = Config()
+        final = model_entry({"provider": "codex", "model": "thorough", "effort": "high"})
+        settings = config.workflow.review
+        settings.final_review = True
+        settings.final_reviewer = final.copy()
+        settings.models = [final]
+        path = ("workflow", "review")
+        reset = [*select("workflow"), "\n", *select("review", ("workflow",)), "\n",
+                 *select("models", path), "r", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        refused, screen = self.edit(config, [*reset, "\x1b"])
+        self.assertIsNone(refused)
+        self.assertIn("choose a candidate in the global reviewer lists", " ".join(screen.drawn))
+        settings.tiers["2"] = [final]
+        saved, _ = self.edit(config, reset)
+        self.assertEqual(saved.config.workflow.review.models, [])
+        self.assertEqual(saved.config.workflow.review.final_reviewer, final)
+
     def test_scout_speed_selects_standard_inherit_and_can_cancel(self):
         """The speed picker has three distinct choices and cancellation preserves the candidate."""
         import curses

@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
 from .errors import AgentBoxError
 from .tracker.core import completion_reasons, blocking_reasons
@@ -201,7 +202,8 @@ def closing_references(adapter, body):
 
 
 def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
-    from .workflow import delta_review, evidence, integrated_parent, review_route, save_evidence, scope
+    from .workflow import (delta_review, evidence, final_review_status, human_accepted, integrated_parent,
+                           review_route, save_evidence, scope)
     if not (config.credentials.github.token or config.credentials.github.config):
         raise AgentBoxError("Enable the GitHub integration in agent-box config before workflow GitHub actions")
     if task.id != parent.id:
@@ -278,12 +280,13 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
                 integrated=integrated_parent(root, task, parent, info["base"]))
         _current_head(root, pr)
         if args.action == "inspect":
+            final = final_review_status(config.workflow.review, saved)
             # Inspection reports what is left; completing what GitHub merged, and
             # releasing the branches it used, is the work of `land PARENT merge`.
             return {"pr": pr, "threads": [], "comments": [], "blockers": reasons, "state": task.state,
                     "merge": pr["mergeCommit"],
                     "review": {"verdict": saved.get("review", {}).get("verdict"), "delta": delta,
-                               "route": review_route(config, task, parent)},
+                               "route": review_route(config, task, parent, final)},
                     "max_rounds": config.workflow.review.max_rounds,
                     "wait_seconds": config.workflow.review.wait_seconds}
         gw.require_clean(root)
@@ -306,11 +309,19 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     reasons += blockers(pr, feedback) + acceptance_blockers(
         root, config, tasks, pr, {**saved, "delta_review": delta}, info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
+    final = final_review_status(config.workflow.review, saved)
+    if final and final["stage"] == "complete" and not approved and not human_accepted(saved):
+        target = quote(pr["baseRefName"], safe="")
+        fork = gh(root, "api", f"repos/{repo}/compare/{target}...{pr['headRefOid']}?per_page=1",
+                  "--jq", ".merge_base_commit.sha")
+        if fork != saved.get("base_head"):
+            reasons.append("GitHub's current PR merge base differs from the reviewed base. "
+                           "Bring the local base up to date, then validate and review the new scope.")
     if args.action == "inspect":
         return {"pr": pr, "threads": feedback, "comments": [c for page in comments for c in page],
                 "blockers": reasons,
                 "review": {"verdict": saved.get("review", {}).get("verdict"), "delta": delta,
-                           "route": review_route(config, task, parent)},
+                           "route": review_route(config, task, parent, final)},
                 "max_rounds": config.workflow.review.max_rounds,
                 "wait_seconds": config.workflow.review.wait_seconds}
     if reasons:

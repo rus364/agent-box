@@ -282,7 +282,8 @@ Incremental acceptance is disabled while final review is enabled.
 `workflow inspect` shows the current stage and route. A recorded result also
 identifies the selection used for that round. A Claude or Codex bot configured
 for a pull request can perform the initial review. The selected final
-reviewer then runs through the local workflow.
+reviewer then runs through the local workflow. Before requesting a GitHub
+merge, agent-box checks the PR's current merge base against the final verdict.
 
 ### Verdicts and acceptance
 

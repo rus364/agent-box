@@ -572,7 +572,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                                 "route", "failures") if key in output},
                                 **({"configured_native": True} if descriptor.get("native") else {}),
                                 "result": record["receipt"]["id"], "round": record["round"]}
-                            progress = review_progress(saved, descriptor, accepted)
+                            progress = review_progress(config.workflow.review, saved, descriptor, accepted)
                             # If the evidence write succeeded before a state-write failure,
                             # retry finalizes that transaction without applying it twice.
                             if saved.get("review") != accepted or saved.get("review_progress") != progress:
@@ -677,7 +677,10 @@ def round_stage(descriptor, route):
     return "final" if matched else "initial"
 
 
-def review_progress(saved, descriptor, verdict):
+def review_progress(review, saved, descriptor, verdict):
+    current = final_review_status(review, {**saved, "review": verdict})
+    if current:
+        return "initial" if current["stage"] == "initial" else "final"
     final = descriptor.get("final_reviewer")
     if final is None:
         return saved.get("review_progress")
@@ -794,8 +797,10 @@ def cloud_opening_round(config, task, parent, final):
     return cloud_review(config, task, parent) and (not final or final["stage"] == "initial")
 
 
-def review_route(config, task, parent):
+def review_route(config, task, parent, final=None):
     """Name the reviewer that will answer, so no skill has to infer it from settings."""
+    if final and final["stage"] != "initial":
+        return "local final reviewer"
     return (f"{config.workflow.review.github_provider} in the parent pull request"
             if cloud_review(config, task, parent) else "local reviewer")
 
@@ -1115,7 +1120,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
         review["final_review"] = final
         review["required"] = bool(reasons or final["started"]) and final["stage"] != "complete"
         if final["stage"] != "initial":
-            review["route"] = "local final reviewer"
+            review["route"] = review_route(config, task, parent, final)
             result["execution"]["reviewer"] = final_execution(config, task, final["reviewer"])
     blockers = review_blockers(config.workflow.review, tasks, files, lines,
                                {**saved, "delta_review": delta}, integrated=integrated)

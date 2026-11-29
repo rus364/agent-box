@@ -251,6 +251,7 @@ class LandingFreshnessTests(LandingCase):
         self.pr = {"number": 9, "url": "https://github.com/o/r/pull/9", "state": "OPEN", "isDraft": False,
                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "headRefOid": gw.head_sha(self.root),
                    "headRefName": "ab/7-parent", "baseRefName": "main", "statusCheckRollup": []}
+        self.live_pr_fork = self.saved["base_head"]
         #: What the reviews endpoint returns; approvals are read from there, not from the PR view.
         self.reviews = []
         self.merged = {**self.pr, "state": "MERGED", "mergedAt": "2026-01-01T00:00:00Z",
@@ -274,6 +275,12 @@ class LandingFreshnessTests(LandingCase):
             value = next(views)
             return event("result" if value["state"] == "MERGED" else "view", value)
 
+        def gh_command(root, *args, **kwargs):
+            if args[:1] == ("api",) and "/compare/" in args[1]:
+                return self.live_pr_fork
+            if args[:3] == ("api", "--paginate", "--slurp"):
+                return []
+
         with ExitStack() as stack:
             stack.enter_context(patch.object(github.gw, "github_origin", return_value="o/r"))
             stack.enter_context(patch.object(github, "find_pr", side_effect=lambda *a: event("find", 9)))
@@ -282,7 +289,7 @@ class LandingFreshnessTests(LandingCase):
             stack.enter_context(patch.object(github.gw, "remote_branch_head",
                                             side_effect=lambda *a: event("remote", self.pr["headRefOid"])))
             stack.enter_context(patch.object(github_review, "paginate", side_effect=lambda *a: list(self.reviews)))
-            self.command = stack.enter_context(patch.object(github, "gh"))
+            self.command = stack.enter_context(patch.object(github, "gh", side_effect=gh_command))
             return workflow.landing(SimpleNamespace(command="land", task=self.parent.id, action=action, method="squash"),
                                     self.root, self.config, self.adapter)
 
@@ -320,6 +327,50 @@ class LandingFreshnessTests(LandingCase):
                 reviewer.assert_called_once()
                 if integrated:
                     self.assertIn("review the complete implementation", reviewer.call_args.args[-1])
+
+    def test_github_landing_checks_live_pr_fork_before_using_a_final_pass(self):
+        """A target that absorbed part of the task changes the reviewed scope without moving its head."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        from workflow_fixtures import candidate
+        self.live_pr_fork = self.pr["headRefOid"]
+        self.advance()
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+        final = candidate("codex", "custom-final", "high")
+        settings = self.config.workflow.review
+        settings.policy = "always"
+        settings.models = [final]
+        settings.final_review = True
+        settings.final_reviewer = final.copy()
+        saved = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
+        saved.update(validation={"exit": 0}, review={"verdict": "PASS", "route": final})
+        workflow.save_evidence(self.root, self.parent, saved)
+        inspected = self.run_land(action="inspect")
+        self.assertTrue(any("current PR merge base differs" in item for item in inspected["blockers"]))
+        with self.assertRaisesRegex(AgentBoxError, "current PR merge base differs"):
+            self.run_land()
+        self.command.assert_called_once_with(self.root, "api", f"repos/o/r/compare/main...{head}?per_page=1",
+                                             "--jq", ".merge_base_commit.sha")
+        self.adapter.set_state.assert_not_called()
+        self.live_pr_fork = saved["base_head"]
+        self.assertEqual(self.run_land()["state"], "Done")
+
+    def test_github_landing_inspection_names_the_local_final_route_after_bot_pass(self):
+        """The land command points at the reviewer that can provide the missing verdict."""
+        from workflow_fixtures import candidate
+        final = candidate("codex", "custom-final", "high")
+        settings = self.config.workflow.review
+        settings.policy = "always"
+        settings.github_provider = "claude"
+        settings.models = [final]
+        settings.final_review = True
+        settings.final_reviewer = final.copy()
+        workflow.save_evidence(self.root, self.parent, {**self.saved, "review": {
+            "verdict": "PASS", "route": {"provider": "claude", "model": "cloud", "backend": "cloud"}}})
+        inspected = self.run_land(action="inspect")
+        self.assertEqual(inspected["review"]["route"], "local final reviewer")
+        self.assertIn("This head requires a PASS from the configured final reviewer", inspected["blockers"])
 
     def test_inspecting_a_merged_pull_request_reports_instead_of_completing_it(self):
         """The step ab-land prescribes first must not write the tracker or release branches."""

@@ -1192,6 +1192,25 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(result["final_review"]["stage"], "complete")
             self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["m", replacement["model"]])
 
+    def test_enabling_final_review_during_an_ordinary_round_preserves_its_applied_transition(self):
+        """The final requirement must survive a follow-up that drops below the auto thresholds."""
+        settings = self.config.workflow.review
+        settings.final_review = False
+        install_profiles(self.config)
+        with routing_session("claude"):
+            self.native_round()
+            settings.final_review = True
+            first = self.native_result()
+            self.assertEqual(first["final_review"]["stage"], "final")
+            gw.git(self.root, "rm", "work.py", "other.py")
+            gw.git(self.root, "commit", "-m", "smaller follow-up")
+            self.run_workflow("validate", "1", "--", "true")
+            with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+                self.run_workflow("finish", "1")
+            with patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
+                self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+                self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
+
     def test_final_selection_is_inactive_until_the_switch_is_enabled(self):
         """A remembered selection must leave ordinary single-pass acceptance available."""
         self.config.workflow.review.final_review = False
