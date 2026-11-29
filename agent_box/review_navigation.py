@@ -13,19 +13,6 @@ _FILE = re.compile(rb"^diff --git ", re.MULTILINE)
 _HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 
 
-def _path_label(path: bytes) -> bytes:
-    """Keep Git's existing escapes and quote any undecodable path bytes."""
-    try:
-        path.decode("utf-8")
-    except UnicodeDecodeError:
-        label = "".join(
-            f"\\{ord(char) - 0xDC00:03o}" if "\udc80" <= char <= "\udcff" else char
-            for char in path.decode("utf-8", errors="surrogateescape")
-        )
-        return (label if label.startswith('"') else f'"{label}"').encode("utf-8")
-    return path
-
-
 def index_paths(paths: bytes, patch: bytes) -> bytes | None:
     """Build a bounded index of Git's name-status rows and saved patch locations."""
     if (not paths or len(patch) <= _MIN_PATCH_BYTES
@@ -60,8 +47,7 @@ def index_paths(paths: bytes, patch: bytes) -> bytes | None:
                 previous = match.start()
                 head_start, count = match.groups()
                 hunks.append(b"%d:%s+%s" % (line, head_start, count or b"1"))
-        label = b"\t".join(_path_label(part) for part in row.split(b"\t"))
-        entry = label + b"\tpatch=%d-%d" % (first_line, last_line)
+        entry = row + b"\tpatch=%d-%d" % (first_line, last_line)
         first_line = last_line + 1
         ranges.append(entry)
         if hunks:

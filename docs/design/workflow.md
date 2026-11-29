@@ -169,7 +169,8 @@ with existing-only branch switching. It never recreates lost work from base.
   SHA-256) of temporary read-only files: `task.md`, `parent.md` for a subtask
   or one `subtask-N.md` per subtask for a parent, the full diff, the changed
   paths, recorded validation, repository instructions and the brief as
-  `author-report.md`. The diff and path inventory retain Git's original bytes.
+  `author-report.md`. The diff and path inventory retain Git's output bytes
+  with color disabled and path quoting enabled for text-only readers.
   For large patches, an optional bounded index locates files and hunks in the
   saved patch. Inline and log submodule blocks keep their original patch and
   use the path inventory for navigation. The handoff omits checkmarks,
@@ -234,7 +235,7 @@ with existing-only branch switching. It never recreates lost work from base.
 ### Navigation measurements
 
 The local native and managed entry points build the same review package. A
-four-file integration fixture delivered a 12,923-byte handoff, one 77-byte
+four-file integration fixture delivered a 12,949-byte handoff, one 77-byte
 required page and a separate 32,612-byte patch through both routes. Packaging
 took 9–11 ms locally. Native result ingestion records the verdict without
 provider usage or reviewer wall time.

@@ -1523,7 +1523,10 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     written = set(descriptions)
     try:
-        diff = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--find-renames")
+        # Git's quoted names keep the inventory usable in text-only tools,
+        # including rounds whose patch cannot be indexed.
+        diff = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                "--find-renames")
         span = boundaries["diff_range"]
         contents = {
             **{name: value.encode() for name, value in descriptions.items()},
@@ -1652,7 +1655,8 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "patch-line:head-line+count. Jump to the relevant ranges and inspect the source context needed to assess them. "
         "For an empty head range, read the patch section to see deleted code. "
         "When locations are absent, use git diff for selected paths and the recorded range, or locate their "
-        "diff --git headers and read bounded ranges. Keep all changed paths in scope, including renames. "
+        "diff --git or Submodule headers in full.diff and read bounded ranges. "
+        "Keep all changed paths in scope, including renames. "
         "If the checked-out source differs, inspect source at the recorded head commit. "
         "Use targeted source and test reads and reuse evidence already read instead of repeating broad reads. "
         "The manifest binds hashes and "

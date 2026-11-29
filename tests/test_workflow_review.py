@@ -770,6 +770,29 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(seen[0].split("Delegation handoff:\n", 1)[0], prompt.split("Delegation handoff:\n", 1)[0])
         self.assertEqual(payload_of(seen[0])["boundaries"], payload["boundaries"])
 
+    def test_small_review_quotes_opaque_paths_even_without_a_diff_index(self):
+        """Git's quoted filenames must stay distinct in the reviewer text fallback."""
+        gw.git(self.root, "config", "core.quotePath", "false")
+        for name in (b"plain-\xff.py", b"plain-\xfe.py", b"quoted-\t\xff.py", b"plain-\\377.py"):
+            (self.root / os.fsdecode(name)).write_text("changed\n")
+        gw.git(self.root, "add", ".")
+        gw.git(self.root, "commit", "-qm", "add filenames with opaque bytes")
+
+        prompt = self.delegation_input(self.native_round()).read_text()
+        payload = payload_of(prompt)
+        manifest, _ = package(payload)
+        artifacts = manifest["artifacts"]
+        self.assertNotIn("diff-index.txt", artifacts)
+        span = payload["boundaries"]["diff_range"]
+        raw = gw.git(self.root, "diff", "--name-status", span, "--", raw=True)
+        self.assertIn(b"plain-\xff.py", raw)
+        inventory = Path(artifacts["changed-paths.txt"]["path"]).read_text()
+        patch = Path(artifacts["full.diff"]["path"]).read_text()
+        quoted = gw.git(self.root, "-c", "core.quotePath=true", "diff", "--name-status", span, "--", raw=True)
+        self.assertEqual(inventory.encode(), quoted)
+        for name in (r"plain-\377.py", r"plain-\376.py", r"quoted-\t\377.py", r"plain-\\377.py"):
+            self.assertIn(name, patch)
+
     def test_the_handoff_states_the_reviewer_sandbox_instead_of_leaving_it_to_be_found(self):
         """A managed round runs read-only, so an unstated limit costs part of every attempt."""
         prompt = self.delegation_input(self.native_round()).read_text()
@@ -1664,7 +1687,7 @@ class ReviewerInputTests(unittest.TestCase):
             workflow.cleanup_review_evidence(manifest_path.parent)
             self.assertFalse(large_path.exists())
 
-    def test_inline_submodule_changes_keep_the_full_patch_without_an_index(self):
+    def test_submodule_summaries_keep_the_full_patch_without_an_index(self):
         """A child file's header cannot substitute for the enclosing submodule in the index."""
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as child_directory:
             root = repository(directory)
@@ -1681,22 +1704,26 @@ class ReviewerInputTests(unittest.TestCase):
             (root / "large.py").write_text("base content\n" * 1500)
             gw.git(root, "add", "nested", "large.py")
             gw.git(root, "commit", "-m", "change reviewed files")
-            gw.git(root, "config", "diff.submodule", "diff")
             scope = committed_scope(root)
             span = f"{scope['base_head']}...{scope['head']}"
-            inline = subprocess.check_output(["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                                              "--find-renames", span, "--"], cwd=root)
-            self.assertIn(b"diff --git a/nested/inner.py", inline)
-
             task = Task("1", "1", "Review")
-            prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", "submodule",
-                                               behavior_version="v2",
-                                               text_settings=WorkflowConfig(text_max_bytes=1048576))
-            manifest, _ = package(payload_of(prompt))
-            artifacts = manifest["artifacts"]
-            self.assertEqual(Path(artifacts["full.diff"]["path"]).read_bytes(), inline)
-            self.assertIn("M\tnested", Path(artifacts["changed-paths.txt"]["path"]).read_text())
-            self.assertNotIn("diff-index.txt", artifacts)
+            for mode, included in (("diff", b"diff --git a/nested/inner.py"),
+                                   ("log", b"> change nested file")):
+                with self.subTest(mode=mode):
+                    gw.git(root, "config", "diff.submodule", mode)
+                    expected = subprocess.check_output(["git", "-c", "core.quotePath=true", "diff", "--no-color",
+                                                        "--no-ext-diff", "--no-textconv", "--find-renames", span, "--"],
+                                                       cwd=root)
+                    self.assertIn(included, expected)
+                    prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", mode,
+                                                       behavior_version="v2",
+                                                       text_settings=WorkflowConfig(text_max_bytes=1048576))
+                    self.assertIn("diff --git or Submodule headers", prompt)
+                    manifest, _ = package(payload_of(prompt))
+                    artifacts = manifest["artifacts"]
+                    self.assertEqual(Path(artifacts["full.diff"]["path"]).read_bytes(), expected)
+                    self.assertIn("M\tnested", Path(artifacts["changed-paths.txt"]["path"]).read_text())
+                    self.assertNotIn("diff-index.txt", artifacts)
 
     def test_explicit_larger_limit_keeps_all_required_content_and_compact_metadata_still_has_its_own_bound(self):
         """A deliberate larger budget preserves requirements; a tiny metadata budget still fails early."""
