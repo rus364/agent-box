@@ -264,8 +264,8 @@ SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 ### Final reviewer
 
 In the global configuration, open **Workflow → Review** and turn on **Final
-review** in the **Models** group. The menu selects the second candidate if
-available. Open a candidate in **Models** or **Models by tier** and choose
+review** in the **Models** group. On first enable the menu selects the second
+candidate if available. Open a candidate in **Models** or **Models by tier** and choose
 **Use as final reviewer** to change the selection. Reordering the list keeps
 the selected reviewer. Projects and task tiers can still change the ordinary
 list while using the saved final reviewer.
@@ -320,12 +320,13 @@ still evaluates execution requests and may require a fresh confirmation.
 ### Cloud review in the pull request
 
 With `workflow.review.github_provider` set to `codex` or `claude` in GitHub
-merge mode, the parent's final review defaults to its pull request. `finish`
+merge mode, the parent's review defaults to its pull request. `finish`
 then asks only for validation, `ab-pr` opens the pull request, and
 `workflow review PARENT` posts one `@codex review` or `@claude review` request
 for the exact head, and every later run reads the bot's answer back into the
 same budget. `workflow review PARENT --managed` runs configured local reviewer
-candidates in that same budget and saves the local result. Subtasks keep their
+candidates in that same budget and saves the local result. With [final review](#final-reviewer)
+enabled, the bot's PASS starts the local final stage. Subtasks keep their
 local rounds. Silence is never acceptance:
 after `wait_seconds` (default 3600) the round fails without spending an
 attempt and you decide what to do. With `auto` or `local`, every round is

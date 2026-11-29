@@ -383,7 +383,7 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         require_review_budget(task, budget)
         saved = evidence(root, task, fingerprint)
         if final_review and final_review["started"]:
-            saved["review_progress"] = {key: final_review[key] for key in ("reviewer", "stage")}
+            saved["review_progress"] = final_review["stage"]
         for key in ("human_acceptance", "review"):
             saved.pop(key, None)
         # Retire acceptance before publishing a new round; result ingestion uses
@@ -603,8 +603,8 @@ def review_result_summary(task, config, state, record, value, path, root):
                                 if state is not None else None)}
     if final := descriptor.get("final_reviewer"):
         stage = round_stage(descriptor, output["route"])
-        next_stage = "complete" if stage == "final" and result["verdict"] == "PASS" else (
-            review_progress({}, descriptor, result)["stage"])
+        next_stage = ("complete" if stage == "final" and result["verdict"] == "PASS"
+                      else review_progress({}, descriptor, result))
         result["final_review"] = {"reviewer": final, "round_stage": stage,
                                   "stage": next_stage if record["status"] == "applied" else descriptor["review_stage"]}
     if output.get("failures"):
@@ -675,7 +675,7 @@ def review_progress(saved, descriptor, verdict):
         return saved.get("review_progress")
     final_stage = (descriptor["review_stage"] == "final" or round_stage(descriptor, verdict["route"]) == "final"
                    or verdict["verdict"] == "PASS")
-    return {"reviewer": final, "stage": "final" if final_stage else "initial"}
+    return "final" if final_stage else "initial"
 
 
 def final_review_status(review, saved):
@@ -684,7 +684,6 @@ def final_review_status(review, saved):
         return None
     final = review.final_reviewer
     verdict = saved.get("review", {})
-    progress = saved.get("review_progress", {})
     passed = verdict.get("verdict") == "PASS"
     matched = same_reviewer(final, verdict.get("route", {}))
     if passed and matched:
@@ -692,7 +691,7 @@ def final_review_status(review, saved):
     elif passed or matched:
         stage = "final"
     else:
-        stage = progress.get("stage") if progress.get("reviewer") == final else None
+        stage = saved.get("review_progress")
     return {"reviewer": final, "stage": stage or "initial", "started": bool(stage)}
 
 
@@ -848,6 +847,8 @@ def acceptance_reasons(root, review, tasks, saved, head, base_head=None, *, no_w
     if fork == accepted and not no_work:
         # An empty accepted diff describes no work at all: something else carried
         # it into the base, so nothing but an explicit acceptance can cover it.
+        if final_review_status(review, saved) is not None:
+            return reasons + review_blockers(review, tasks, [], 0, saved, integrated=True)
         if saved.get("review", {}).get("verdict") != "PASS" and not human_accepted(saved):
             reasons.append("This head was already in the base when it was accepted, so the original work is "
                            "unproven: review the complete implementation with ab-review for a PASS, or record "

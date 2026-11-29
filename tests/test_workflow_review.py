@@ -1160,6 +1160,50 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual([call.args[0]["model"] for call in run.call_args_list],
                              ["m", self.final["model"], self.final["model"]])
 
+    def test_integrated_local_head_requires_final_pass_even_with_an_empty_diff(self):
+        """Recovery of already integrated work cannot land after only an initial verdict."""
+        self.config.workflow.merge_mode = "local"
+        self.task.state = "In review"
+        self.task.description = "## Acceptance\n- [x] requirement"
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("validate", "1", "--", "true")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
+            self.assertIn("This head requires a PASS from the configured final reviewer",
+                          self.run_workflow("land", "1", "inspect")["blockers"])
+            with self.assertRaisesRegex(AgentBoxError, "PASS from the configured final reviewer"):
+                self.run_workflow("land", "1", "merge")
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
+            self.assertEqual(self.run_workflow("land", "1", "inspect")["blockers"], [])
+
+    def test_switching_the_final_model_after_a_fix_preserves_stage(self):
+        """A new selection changes who must PASS, without charging another initial round."""
+        settings = self.config.workflow.review
+        replacement = candidate("codex", "another-final-model", "medium")
+        settings.models.append(replacement)
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
+            self.fix()
+            settings.final_reviewer = replacement.copy()
+            self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
+            result = self.run_workflow("review", "1", "--managed")
+            self.assertEqual(result["final_review"]["stage"], "complete")
+            self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["m", replacement["model"]])
+
+    def test_final_selection_is_inactive_until_the_switch_is_enabled(self):
+        """A remembered selection must leave ordinary single-pass acceptance available."""
+        self.config.workflow.review.final_review = False
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            self.run_workflow("validate", "1", "--", "true")
+            result = self.run_workflow("review", "1", "--managed")
+            self.assertNotIn("final_review", result)
+            self.assertEqual((result["route"]["model"], result["verdict"]), ("m", "PASS"))
+            self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+            self.assertEqual(run.call_count, 1)
+
     def test_subtask_final_fallback_pass_satisfies_both_stages_in_one_round(self):
         """Marked final candidates stay eligible as fallbacks in the effective tier of a child."""
         gw.git(self.root, "branch", "ab/7-parent", "main")
