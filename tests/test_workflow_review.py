@@ -1407,6 +1407,10 @@ class FinalReviewTests(WorkflowCase):
                 lambda *a, **k: answer())):
             self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
         approved = self.run_workflow("approve", "1", "--reason", "Accepted this exact scope.")
+        inspected = self.run_workflow("inspect", "1")
+        self.assertFalse(inspected["review"]["required"])
+        self.assertEqual(inspected["review"]["route"], "explicit human acceptance")
+        self.assertIn("workflow finish 1", inspected["next_step"])
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(timeout)), \
              self.assertRaises(workflow.ProviderFailures):
             self.run_workflow("review", "1", "--managed")

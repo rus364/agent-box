@@ -1145,14 +1145,16 @@ def inspect(root, binding, adapter, task, config, authors=None):
                   human_accepted=human_accepted(saved), delta=delta)
     if accepted:
         review["outcome"] = f"accepted by the delta threshold of round {delta['round']}; not a PASS"
-    if final:
-        review["final_review"] = final
-        review["required"] = bool(reasons or final["started"]) and final["stage"] != "complete"
-        if final["stage"] != "initial":
-            review["route"] = review_route(config, task, parent, final)
-            result["execution"]["reviewer"] = final_execution(config, task, final["reviewer"])
     blockers = review_blockers(config.workflow.review, tasks, files, lines,
                                {**saved, "delta_review": delta}, integrated=integrated)
+    if final:
+        review["final_review"] = final
+        review["required"] = bool(blockers)
+        if review["human_accepted"]:
+            review["route"] = "explicit human acceptance"
+        elif final["stage"] != "initial":
+            review["route"] = review_route(config, task, parent, final)
+            result["execution"]["reviewer"] = final_execution(config, task, final["reviewer"])
     result.update(scope=fingerprint, validation=saved.get("validation"),
                   next_step=recorded_step(
                       task, parent, config, saved, blockers,
