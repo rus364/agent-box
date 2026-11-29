@@ -552,15 +552,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                         save_review_state(root, binding, task, state)
                         return review_result_summary(task, config, state, record, value, path, root)
                     base = review_base(root, config, current_task, parent, info, base)
-                    head = gw.head_sha(root)
-                    fork = gw.base_commit(root, base)
-                    settings = config.workflow.review
-                    if descriptor.get("cloud") and (descriptor.get("final_reviewer")
-                                                     or settings.final_review and settings.policy != "off"):
-                        from .github_review import current_round_fork
-                        if current_round_fork(root, descriptor) != fork:
-                            fork = None
-                    if scope_fingerprint(head, fork) != descriptor["scope"]:
+                    head, current_scope = receipt_scope(root, base, config.workflow.review, descriptor)
+                    if current_scope != descriptor["scope"]:
                         record.update(status="stale", changes=["head" if head != descriptor["head"] else "base"],
                                       reason="Code or base changed; historical verdict cannot accept this scope")
                     else:
@@ -608,6 +601,17 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
 
 
+def receipt_scope(root, base, settings, descriptor):
+    """A staged cloud receipt needs the live pull request to agree with the checkout."""
+    head, fork = gw.head_sha(root), gw.base_commit(root, base)
+    if descriptor.get("cloud") and (descriptor.get("final_reviewer")
+                                     or settings.final_review and settings.policy != "off"):
+        from .github_review import current_round_fork
+        if current_round_fork(root, descriptor) != fork:
+            return head, None
+    return head, scope_fingerprint(head, fork)
+
+
 def applied_final_status(root, adapter, task, config, descriptor):
     """A history read can guide another round only while its applied verdict still owns the scope."""
     review = config.workflow.review
@@ -623,7 +627,9 @@ def applied_final_status(root, adapter, task, config, descriptor):
         branch = info["branch"] if current.id == parent.id else child["branch"]
         if gw.current_branch(root) == branch:
             base = review_base(root, config, current, parent, info, base)
-            if scope(root, base) == descriptor["scope"]:
+            gw.require_clean(root)
+            _, current_scope = receipt_scope(root, base, review, descriptor)
+            if current_scope == descriptor["scope"]:
                 return final_review_status(review, saved)
     return None
 
@@ -1206,12 +1212,13 @@ def inspect(root, binding, adapter, task, config, authors=None):
         elif final["stage"] != "initial":
             review["route"] = review_route(config, task, parent, final)
             result["execution"]["reviewer"] = final_execution(config, task, final["reviewer"])
+    observed_work = final and (final["started"] or review["human_accepted"])
+    no_work = (unmoved_child(saved, head, parent.id) if "child_start" in saved else
+               saved.get("base_head") == head and task.state not in ("In review", "Done") and not observed_work)
     result.update(scope=fingerprint, validation=saved.get("validation"),
                   next_step=recorded_step(
                       task, parent, config, saved, blockers,
-                      merged_recovery=merged_recovery,
-                      no_work=unmoved_child(saved, head, parent.id) if "child_start" in saved
-                      else gw.base_commit(root, base) == head and task.state not in ("In review", "Done")))
+                      merged_recovery=merged_recovery, no_work=no_work))
     if "next_step" in result["plan_sync"]:
         result["next_step"] = result["plan_sync"]["next_step"]
     if mismatch and "Done" not in (task.state, parent.state):

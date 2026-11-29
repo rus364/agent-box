@@ -1194,6 +1194,19 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "complete")
             self.assertEqual(self.run_workflow("land", "1", "inspect")["blockers"], [])
 
+    def test_integrated_work_in_progress_needs_scope_recovery_instead_of_a_new_commit(self):
+        """An opening verdict records work even if an external integration later hides its diff."""
+        self.config.workflow.merge_mode = "local"
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.assertEqual(self.run_workflow("review", "1", "--managed")["final_review"]["stage"], "final")
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        inspected = self.run_workflow("inspect", "1")
+        self.assertTrue(inspected["review"]["required"])
+        self.assertIn("workflow validate 1", inspected["next_step"])
+        self.run_workflow("validate", "1", "--", "true")
+        self.assertIn("workflow review 1", self.run_workflow("inspect", "1")["next_step"])
+
     def test_switching_the_final_model_after_a_fix_preserves_stage(self):
         """A new selection changes who must PASS, without charging another initial round."""
         settings = self.config.workflow.review

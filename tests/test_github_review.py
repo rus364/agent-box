@@ -672,6 +672,29 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(result["reconciliation"]["status"], "stale")
         self.assertNotIn("review_progress", workflow.read_evidence(self.root, self.parent))
 
+    def test_applied_cloud_receipt_suppresses_the_next_stage_after_a_live_fork_move(self):
+        """A historical opening PASS should only prompt final review on the live scope it covered."""
+        from agent_box import github_workflow as github
+
+        settings = self.config.workflow.review
+        final = candidate("codex", "custom-final", "high")
+        settings.final_review = True
+        settings.models, settings.final_reviewer = [final], final.copy()
+        opened = self.review()
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        self.answer(CLAUDE_PASS)
+        self.assertEqual(self.review()["final_review"]["stage"], "final")
+        reconcile = ["review-result", "7", f"--round={opened['round']}", "--reconcile"]
+        with patch.object(github.gw, "github_origin", return_value="o/r"), \
+             patch.object(github, "find_pr", return_value=9), patch.object(github, "view", return_value=self.pr), \
+             patch.object(github, "pr_fork", return_value=self.live_fork) as fork:
+            self.assertEqual(self.dispatch(reconcile)["final_review"]["stage"], "final")
+            fork.return_value = gw.git(self.root, "rev-parse", "HEAD~1")
+            historical = self.dispatch(reconcile)
+        self.assertEqual(historical["reconciliation"]["status"], "applied")
+        self.assertNotIn("stage", historical["final_review"])
+        self.assertEqual(historical["review_budget"]["used"], 1)
+
     def test_explicit_staged_approval_does_not_instruct_an_extra_cloud_round(self):
         """The next-step hints agree with exact-scope acceptance before the opening verdict."""
         settings = self.config.workflow.review
