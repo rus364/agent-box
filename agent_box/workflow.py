@@ -2551,7 +2551,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         expected = {key: selected[key] for key in ("provider", "model", "effort")}
         expected["profile"] = profile
         return open_native(route, expected)
-    config.agents.proxy.environment(os.environ)
+    from .runtime import agent_proxy_environment
+    agent_proxy_environment(config, os.environ)
     selected, preflight_failures = managed_review_route(selected)
     output = None
     repository = repository_key(root)

@@ -315,11 +315,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     rejected alternative: a killed runner copies nothing, and a kill is exactly
     what the streams have to explain.
     """
-    from .config import AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, effective_config
+    from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, effective_config
     from .external_launch import builtin_environment, prepare
+    from .runtime import agent_proxy_environment
     env = builtin_environment(os.environ)
     api_config = effective_config(include_project=bool(route.get("api_provider")))
-    proxy = api_config.agents.proxy.environment(env)
+    proxy = agent_proxy_environment(api_config, env)
+    if env.pop(AGENT_PROXY_ACTIVE, None) == "1":
+        for name in AGENT_PROXY_VARIABLES:
+            env.pop(name, None)
     env.pop(AGENT_PROXY_FILE, None)
     env.update(proxy)
     authenticated_urls = {value for name, value in proxy.items() if name in AGENT_PROXY_VARIABLES

@@ -88,6 +88,23 @@ class AgentProxyTests(IsolatedRuntimeTest):
                     self.assertEqual(env['NO_PROXY'], 'localhost,127.0.0.1,::1')
                     self.assertNotIn('p%40ss', str(launch.call_args.args))
 
+    def test_native_child_uses_saved_proxy_instead_of_its_host_parent_snapshot(self):
+        """A changed or disabled proxy applies to a new agent within an existing host session."""
+        parent = AgentProxyConfig(True, 'http://old.example:8080').environment()
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime, 'launch_config', return_value=Config()),
+              mock.patch.object(runtime, 'load_config', return_value=self.config),
+              mock.patch.object(runtime.shutil, 'which', side_effect=lambda name: f'/bin/{name}'),
+              mock.patch.object(runtime, 'tmux_enabled', return_value=False),
+              mock.patch.dict(os.environ, {**parent, 'AGENT_BOX_RUNTIME_CONFIG': '/host/snapshot.json'}),
+              mock.patch.object(runtime.subprocess, 'call', return_value=0) as launch):
+            for enabled in (True, False):
+                self.proxy.enabled = enabled
+                self.assertEqual(runtime.host_main('codex', ['--version']), 0)
+                env = launch.call_args.kwargs['env']
+                self.assertEqual(env.get('HTTPS_PROXY'), self.proxy.environment().get('HTTPS_PROXY'))
+                self.assertEqual(env.get(AGENT_PROXY_ACTIVE), '1' if enabled else None)
+
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})
@@ -375,6 +392,23 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'release_nested_podman'),
               mock.patch.object(runtime.subprocess, 'Popen', return_value=process)):
             self.assertEqual(runtime.attach_main([]), 0)
+        self.assertFalse(path.exists())
+
+    def test_confirmed_stop_retires_credentials_before_browser_cleanup(self):
+        """The removal of secrets must survive a failure in an unrelated integration."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        path = state.root / 'agent-proxy' / ('a' * 32 + '.env.json')
+        runtime.write_session_environment(path, self.proxy.environment())
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime.host_podman, 'require'),
+              mock.patch.object(runtime, 'workspace_transition_lock', return_value=nullcontext()),
+              mock.patch.object(runtime, 'inspect_workspace_container', return_value={'State': {'Status': 'stopped'}}),
+              mock.patch.object(runtime, 'remove_workspace_container_then_confirm_absent') as remove,
+              mock.patch.object(runtime, 'remove_browser_sessions', side_effect=AgentBoxError('browser busy')),
+              mock.patch.object(runtime.host_k3s, 'refuse_owners'), mock.patch.object(runtime.host_k3s, 'load', return_value=None),
+              self.assertRaisesRegex(AgentBoxError, 'browser busy')):
+            runtime.stop_main([])
+        remove.assert_called_once()
         self.assertFalse(path.exists())
 
     def test_setup_subprocesses_cannot_inherit_the_selected_proxy(self):

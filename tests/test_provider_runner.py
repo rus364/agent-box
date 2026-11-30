@@ -355,6 +355,28 @@ class FailureDiagnosticsTests(unittest.TestCase):
                     route = {**self.route, 'provider': provider}
                     self.assertEqual(self.r.run(route, 'reviewer', self.root, 'prompt'), self.report)
 
+    def test_managed_host_launch_reads_current_proxy_and_drops_disabled_values(self):
+        """A host parent snapshot cannot pin future managed launches to an old proxy."""
+        from agent_box import config, runtime
+        old = config.AgentProxyConfig(True, 'http://old.example:8080').environment()
+        current = config.Config()
+        current.agents.proxy = config.AgentProxyConfig(True, 'http://current.example:8082')
+
+        def start(_command, *, env, stdout, **kwargs):
+            for name in (*config.AGENT_PROXY_VARIABLES, config.AGENT_PROXY_ACTIVE):
+                self.assertEqual(env.get(name), current.agents.proxy.environment().get(name))
+            stdout.buffer.write(self.envelope)
+            return unittest.mock.Mock(returncode=0)
+
+        with (patch.dict(os.environ, {**old, 'AGENT_BOX_RUNTIME_CONFIG': '/host/snapshot.json'}),
+              patch.object(config, 'effective_config', return_value=config.Config()),
+              patch.object(runtime, 'inside_box', return_value=False),
+              patch.object(runtime, 'load_config', return_value=current),
+              patch.object(self.r.subprocess, 'Popen', side_effect=start)):
+            for enabled in (True, False):
+                current.agents.proxy.enabled = enabled
+                self.assertEqual(self.r.run(self.route, 'reviewer', self.root, 'prompt'), self.report)
+
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
         cases = [(b"not json", "envelope", "Claude envelope has no result text"),

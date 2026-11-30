@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -312,6 +313,14 @@ def runtime_config_base() -> Config:
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         return effective_config(include_project=False)
     return load_config()
+
+
+def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dict[str, str]:
+    # A host session's snapshot omits proxy settings. Its next launch can
+    # read the live global choice; a workspace only has the launch handoff.
+    if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
+        return load_config().agents.proxy.environment()
+    return config.agents.proxy.environment(inherited)
 
 
 def image_build_arguments(config: Config, identity: HostIdentity) -> list[str]:
@@ -3387,7 +3396,7 @@ def _runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
-    proxy = config.agents.proxy.environment(inherited_proxy) if agent != "doctor" else {}
+    proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:
@@ -3647,10 +3656,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             # An unreadable creation policy cannot authorize deleting data.
             config.box.k3s = replace(config.box.k3s, persistent_data=True)
         current = inspect_workspace_container(name)
-        if current is None:
-            print("agent-box: no workspace container for this project", file=sys.stderr)
-            remove_browser_sessions(runtime_state)
-        else:
+        if current is not None:
             if current.get("State", {}).get("Status") == "running":
                 try:
                     sessions = tmux_sessions(name)
@@ -3659,12 +3665,15 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
                 if sessions:
                     print(f"agent-box: ending {len(sessions)} session(s): {', '.join(sessions)}", file=sys.stderr)
             remove_workspace_container_then_confirm_absent(name)
-            shutil.rmtree(runtime_state.root / "sessions", ignore_errors=True)
-            # The box is gone, so no browser session of this workspace can still
-            # be running; its snapshots and screenshots go with it.
-            remove_browser_sessions(runtime_state)
-            print(f"agent-box: removed workspace container {name}", file=sys.stderr)
         retire_workspace_launch_files(runtime_state)
+        if current is None:
+            print("agent-box: no workspace container for this project", file=sys.stderr)
+        else:
+            shutil.rmtree(runtime_state.root / "sessions", ignore_errors=True)
+        # The box is gone, so the browser snapshots and screenshots go with it.
+        remove_browser_sessions(runtime_state)
+        if current is not None:
+            print(f"agent-box: removed workspace container {name}", file=sys.stderr)
         links.stop(runtime_state.root.name)
         workspace_id = workspace_identity(workspace)
         sidecar = k3s.name(workspace_id)
@@ -3951,7 +3960,7 @@ def _host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env = builtin_environment(os.environ)
         env[PRESSURE_REAP_OPT_OUT] = "1"
-        proxy = config.agents.proxy.environment(inherited_proxy) if agent in {"claude", "codex"} else {}
+        proxy = agent_proxy_environment(config, inherited_proxy) if agent in {"claude", "codex"} else {}
         # ``box.env.set`` states what a session should have; a host session is still a
         # session. ``box.env.forward`` has nothing to do here -- host mode already
         # runs in the very shell those names would have been forwarded from, so
