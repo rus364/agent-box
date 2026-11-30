@@ -1,4 +1,5 @@
 """The shared proxy belongs to each agent launch, including detached sessions."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -125,9 +126,13 @@ class AgentProxyTests(IsolatedRuntimeTest):
             self.assertEqual(env['HTTPS_PROXY'], legacy)
             if not self.proxy.enabled:
                 self.assertNotIn('--overlay', command)
+                self.assertNotIn('pane_env', kwargs)
                 return 0
             idx = command.index('--overlay')
             path = Path(command[idx + 1])
+            self.assertFalse(path.exists())
+            self.assertEqual(kwargs['pane_env'][0], path)
+            runtime.write_session_environment(*kwargs['pane_env'])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertNotIn(self.proxy.password, str(command))
             self.assertNotEqual(env.get('HTTPS_PROXY'), self.proxy.environment()['HTTPS_PROXY'])
@@ -160,6 +165,56 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 self.assertEqual(exit_code.exception.code, 0)
         self.assertEqual(invoke.call_count, 2)
 
+    def test_workspace_admission_failure_never_publishes_pane_credentials(self):
+        """A failed broker reattach leaves the running box without a new secret file."""
+        self.config.box.links.enabled = True
+        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec.name = 'box'
+        spec.runtime_state.root = self.root
+        session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
+        path = runtime.session_environment_path(session, self.root / 'launch-env')
+
+        def busy(*args):
+            self.assertFalse(path.exists())
+            raise OSError('broker busy')
+
+        with (mock.patch.object(runtime, 'workspace_transition_lock', return_value=nullcontext()),
+              mock.patch.object(runtime.host_k3s, 'verify'),
+              mock.patch.object(runtime.host_k3s, 'record_box'),
+              mock.patch.object(runtime, 'ensure_workspace_container'),
+              mock.patch.object(runtime.links, 'reattach', side_effect=busy),
+              mock.patch.object(runtime.subprocess, 'Popen') as spawn,
+              self.assertRaisesRegex(AgentBoxError, 'broker busy')):
+            runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
+                                                  pane_env=(path, self.proxy.environment()))
+        spawn.assert_not_called()
+        self.assertFalse(path.exists())
+
+    def test_workspace_spawn_failure_removes_unconsumed_pane_credentials(self):
+        """A Podman spawn error means no detached pane can consume the handoff."""
+        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec.name = 'box'
+        spec.runtime_state.root = self.root
+        session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
+        path = runtime.session_environment_path(session, self.root / 'launch-env')
+
+        def fail(*args, **kwargs):
+            self.assertEqual(json.loads(path.read_text()), self.proxy.environment())
+            raise FileNotFoundError('podman missing')
+
+        with (mock.patch.object(runtime, 'workspace_transition_lock', return_value=nullcontext()),
+              mock.patch.object(runtime.host_k3s, 'verify'),
+              mock.patch.object(runtime.host_k3s, 'record_box'),
+              mock.patch.object(runtime, 'ensure_workspace_container'),
+              mock.patch.object(runtime.registries, 'sync', return_value=[]),
+              mock.patch.object(runtime.kubeconfigs, 'sync', return_value=[]),
+              mock.patch.object(runtime.cloud, 'sync', return_value=[]),
+              mock.patch.object(runtime.subprocess, 'Popen', side_effect=fail),
+              self.assertRaisesRegex(FileNotFoundError, 'podman missing')):
+            runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
+                                                  pane_env=(path, self.proxy.environment()))
+        self.assertFalse(path.exists())
+
     def test_setup_subprocesses_cannot_inherit_the_selected_proxy(self):
         """Podman may copy ambient proxy variables into container metadata."""
         proxy = self.proxy.environment()
@@ -186,7 +241,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_host_stop_removes_the_stopped_panes_current_handoff(self):
         """An explicit stop must clean even an environment file owned by a live launcher."""
         session = runtime.TmuxSession('codex-123456789abc', self.root / 'codex-123456789abc.status')
-        env_file = runtime.write_session_environment(session, self.proxy.environment(), directory=self.root)
+        env_file = runtime.session_environment_path(session, self.root)
+        runtime.write_session_environment(env_file, self.proxy.environment())
         with (mock.patch.object(runtime, 'tmux_sessions', return_value=[session.name]),
               mock.patch.object(runtime.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0))):
             self.assertEqual(runtime.stop_host_sessions(self.root), [session.name])
@@ -195,7 +251,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_failed_pane_listing_keeps_a_detached_handoff(self):
         """Podman's temporary failure is not evidence that a pane exited."""
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
-        env_file = runtime.write_session_environment(session, self.proxy.environment(), directory=self.root)
+        env_file = runtime.session_environment_path(session, self.root)
+        runtime.write_session_environment(env_file, self.proxy.environment())
         with (mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
               mock.patch.object(runtime, 'tmux_sessions', side_effect=AgentBoxError('temporary failure'))):
             runtime.retire_finished_handoff(env_file, session, 'box')

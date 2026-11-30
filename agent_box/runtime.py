@@ -2734,15 +2734,22 @@ def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState) -> TmuxSessio
     return TmuxSession(name=name, status_path=sessions / f"{name}.status")
 
 
-def write_session_environment(session: TmuxSession, environment: dict[str, str], *, directory: Path) -> Path:
+def session_environment_path(session: TmuxSession, directory: Path) -> Path:
     pid = os.getpid()
     identity = browser.process_identity(pid) or "0"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / f"{session.name}.{pid}.{identity}.env.json"
+    return directory / f"{session.name}.{pid}.{identity}.env.json"
+
+
+def write_session_environment(path: Path, environment: dict[str, str]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The pane starts only after this file is closed, so no staging file is needed.
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
-        json.dump(environment, stream, ensure_ascii=True)
-    return path
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(environment, stream, ensure_ascii=True)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None:
@@ -2901,6 +2908,7 @@ def cleanup_workspace_container_if_idle(name: str) -> None:
 def launch_in_workspace_container(
     spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str], extra_env: list[str],
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
+    pane_env: tuple[Path, dict[str, str]] | None = None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     # Per-invocation terminal eligibility, never a saved configuration choice.
@@ -2930,7 +2938,15 @@ def launch_in_workspace_container(
                                               if spec.creation_config.box.k3s.enabled else None),
                             *cloud.sync(spec.creation_config, spec.runtime_state.root.name)]:
                 warn(problem)
-            process = start(exec_argv(spec.name, workspace, command, extra_env), env=process_env)
+            argv = exec_argv(spec.name, workspace, command, extra_env)
+            if pane_env is not None:
+                write_session_environment(*pane_env)
+            try:
+                process = start(argv, env=process_env)
+            except (OSError, subprocess.SubprocessError):
+                if pane_env is not None:
+                    pane_env[0].unlink(missing_ok=True)
+                raise
             # The keeper takes this same advisory lock before it makes its final
             # idle-to-exit decision. Holding it until a real non-keeper process is
             # visible makes admission and shutdown mutually exclusive.
@@ -3406,7 +3422,7 @@ def _runtime_main(
     extra_env += [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
 
 
-    proxy_file = None
+    pane_env = None
     launch_finished = False
     try:
         if agent == "shell":
@@ -3465,13 +3481,15 @@ def _runtime_main(
             if proxy:
                 # A pane inherits the server's environment. The one-shot file
                 # overlays it without disturbing the existing env of later panes.
-                proxy_file = write_session_environment(session, proxy, directory=runtime_state.root / "launch-env")
+                proxy_file = session_environment_path(session, runtime_state.root / "launch-env")
+                pane_env = (proxy_file, proxy)
                 runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                 command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
             command = session.wrap(command)
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
-                                           **({"clipboard_input": True} if bridge else {}))
+                                           **({"clipboard_input": True} if bridge else {}),
+                                           **({"pane_env": pane_env} if pane_env is not None else {}))
         launch_finished = True
         if session is not None:
             rc = session.finish(spec.name, rc)
@@ -3487,8 +3505,8 @@ def _runtime_main(
         raise
     finally:
         # A detached pane may still be about to consume its environment.
-        if launch_finished and proxy_file is not None:
-            retire_finished_handoff(proxy_file, session, spec.name)
+        if launch_finished and pane_env is not None:
+            retire_finished_handoff(pane_env[0], session, spec.name)
     channel_module.release_channel()
     raise SystemExit(rc)
 
@@ -4051,7 +4069,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     session = TmuxSession(name, root / f"{name}.status")
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
-    env_path = write_session_environment(session, environment, directory=root)
+    env_path = session_environment_path(session, root)
     wrapped = session.wrap([sys.executable, str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable
@@ -4064,6 +4082,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     for key in ("LANG", "LC_ALL", "LC_CTYPE"):
         if locale_value := environment.get(key):
             server_env[key] = locale_value
+    write_session_environment(env_path, environment)
     launch_finished = False
     try:
         rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
