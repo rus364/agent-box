@@ -9,6 +9,7 @@ import sys
 from unittest import mock
 
 from agent_box import cli, config_menu, project_config, runtime
+from agent_box.config import AGENT_PROXY_SHELL_BYPASS, AGENT_PROXY_SHELL_URL
 from agent_box.config import AgentProxyConfig, Config, load_config, migrate_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -110,6 +111,11 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 if agent == 'shell':
                     self.assertIn('NO_PROXY', args)
                     self.assertEqual(env['NO_PROXY'], '*')
+                    self.assertIn(AGENT_PROXY_SHELL_URL, args)
+                    self.assertNotIn(self.proxy.password, str(args))
+                    shell = {key: env[key] for key in (AGENT_PROXY_SHELL_URL, AGENT_PROXY_SHELL_BYPASS)}
+                    self.assertEqual(AgentProxyConfig().environment(shell), proxy)
+                    self.assertNotIn('http_proxy', args)
                 else:
                     for name, value in proxy.items():
                         self.assertEqual([arg for arg in args if arg.partition('=')[0] == name], [name])
@@ -126,6 +132,15 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.assertEqual(env['HTTPS_PROXY'], selected['HTTPS_PROXY'])
         for name in selected.keys() - {'HTTPS_PROXY'}:
             self.assertNotIn(name, env)
+
+    def test_shell_credentials_are_removed_while_configuring_the_workspace(self):
+        """The shell's agent settings must not be present when Podman creates infrastructure."""
+        bootstrap = {AGENT_PROXY_SHELL_URL: self.proxy.environment()['https_proxy'], AGENT_PROXY_SHELL_BYPASS: ''}
+        with mock.patch.dict(os.environ, bootstrap):
+            with runtime.separate_agent_proxy() as inherited:
+                self.assertEqual(inherited, bootstrap)
+                self.assertFalse(bootstrap.keys() & os.environ.keys())
+            self.assertEqual({key: os.environ[key] for key in bootstrap}, bootstrap)
 
     def test_workspace_tmux_replaces_stale_proxy_and_consumes_the_private_file(self):
         """The one-shot overlay leaves the legacy environment for later disabled launches."""

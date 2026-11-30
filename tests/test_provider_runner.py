@@ -329,6 +329,30 @@ class FailureDiagnosticsTests(unittest.TestCase):
             self.assertNotIn('proxy-secret', result['text'])
             streams.assert_not_called()
 
+    def test_managed_agents_read_proxy_settings_from_workspace_shells(self):
+        """The shell forwards launcher values without making its ordinary commands use a proxy."""
+        from agent_box import config
+        url = 'http://test-user:test-secret@proxy.example:8082'
+        bootstrap = {config.AGENT_PROXY_SHELL_URL: url, config.AGENT_PROXY_SHELL_BYPASS: 'localhost'}
+
+        def start(command, *, env, stdout, **kwargs):
+            self.assertFalse(bootstrap.keys() & env.keys())
+            for name in config.AGENT_PROXY_VARIABLES:
+                self.assertEqual(env[name], 'localhost' if name.lower() == 'no_proxy' else url)
+            if command[0] == 'codex':
+                Path(command[command.index('-o') + 1]).write_text(self.text)
+            else:
+                stdout.buffer.write(self.envelope)
+            return unittest.mock.Mock(returncode=0)
+
+        with (patch.dict(os.environ, bootstrap, clear=True),
+              patch.object(config, 'effective_config', return_value=config.Config()),
+              patch.object(self.r.subprocess, 'Popen', side_effect=start)):
+            for provider in ('claude', 'codex'):
+                with self.subTest(provider=provider):
+                    route = {**self.route, 'provider': provider}
+                    self.assertEqual(self.r.run(route, 'reviewer', self.root, 'prompt'), self.report)
+
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
         cases = [(b"not json", "envelope", "Claude envelope has no result text"),

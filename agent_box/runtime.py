@@ -40,7 +40,8 @@ from . import k3s, browser, host_k3s
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROXY_VARIABLES, AgentProxyConfig
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_SHELL_BYPASS, AGENT_PROXY_SHELL_URL
+from .config import AGENT_PROXY_SHELL_VARIABLES, AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError
@@ -3002,7 +3003,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     forwarded.extend(user_env(config, environment=env))
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
-        if sep and name in AGENT_PROXY_VARIABLES:
+        if sep and name in (*AGENT_PROXY_VARIABLES, *AGENT_PROXY_SHELL_VARIABLES):
             env[name] = value
             forwarded[index] = f"--env={name}"
     if proxy and not tmux:
@@ -3313,9 +3314,10 @@ def claude_channel_args(
 @contextmanager
 def separate_agent_proxy():
     """Keep inherited CLI credentials out of Podman's implicit container environment."""
-    inherited = AgentProxyConfig().environment(os.environ)
-    for name in inherited:
-        os.environ.pop(name, None)
+    names = AGENT_PROXY_SHELL_VARIABLES
+    if os.environ.get(AGENT_PROXY_ACTIVE) == "1":
+        names += (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE)
+    inherited = {name: os.environ.pop(name) for name in names if name in os.environ}
     try:
         yield inherited
     finally:
@@ -3366,7 +3368,10 @@ def _runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
-    proxy = config.agents.proxy.environment(inherited_proxy) if agent in {"claude", "codex"} else {}
+    proxy = config.agents.proxy.environment(inherited_proxy) if agent != "doctor" else {}
+    if agent == "shell":
+        url = proxy.get("https_proxy") or proxy.get("HTTPS_PROXY")
+        proxy = {AGENT_PROXY_SHELL_URL: url, AGENT_PROXY_SHELL_BYPASS: proxy.get("no_proxy", "")} if url else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:

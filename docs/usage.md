@@ -171,6 +171,9 @@ with `--host`, and in managed workflow launches. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
 external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.
+`agent-box shell` carries the settings for agent launches started from that
+shell. Enable explicit environment forwarding to give its other commands
+standard proxy variables.
 Protocols and tools that ignore these variables can still connect directly.
 Desktop browser traffic and host image pulls use their own settings.
 For managed launches with proxy credentials, failure artifacts retain error
