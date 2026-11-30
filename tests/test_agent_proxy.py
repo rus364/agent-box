@@ -286,14 +286,15 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_recovery_after_exit_unlinks_abandoned_handoffs_and_keeps_live_writers(self):
         """A PID can be reused, and another launcher may be starting a new container."""
-        abandoned, launching, unrelated = [self.root / name for name in (
-            'codex-111.111.123.env.json', 'claude-222.222.456.env.json',
-            'notes.env.json')]
-        for path in (abandoned, launching, unrelated):
+        abandoned, shell, launching, unrelated = [self.root / name for name in (
+            'codex-111.111.123.env.json', 'shell-333.333.789.env.json',
+            'claude-222.222.456.env.json', 'other-333.333.789.env.json')]
+        for path in (abandoned, shell, launching, unrelated):
             path.write_text('private')
         with mock.patch.object(runtime.browser, 'process_identity', side_effect={111: '1234', 222: '456'}.get):
             runtime.retire_session_environments(self.root)
         self.assertFalse(abandoned.exists())
+        self.assertFalse(shell.exists())
         self.assertTrue(all(path.exists() for path in (launching, unrelated)))
 
     def test_host_stop_removes_the_stopped_panes_current_handoff(self):

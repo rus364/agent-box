@@ -2757,11 +2757,12 @@ def write_session_environment(path: Path, environment: dict[str, str]) -> None:
 def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None:
     """Only call after the container is gone or an explicit host stop."""
     for path in directory.glob("*.env.json"):
-        match = re.fullmatch(r"((?:claude|codex)-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
+        match = re.fullmatch(r"([a-z]+-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
         if match is None:
             continue
         name, pid, identity = match.groups()
-        if name in stopped_sessions or browser.process_identity(int(pid)) != identity:
+        if name.partition("-")[0] in TMUX_AGENTS and (
+                name in stopped_sessions or browser.process_identity(int(pid)) != identity):
             path.unlink(missing_ok=True)
 
 
