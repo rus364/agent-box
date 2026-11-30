@@ -45,6 +45,9 @@ while :; do
       for path in "${lock_path%/*}/agent-proxy/"*.env.json; do
         [[ ${path##*/} =~ ^[0-9a-f]{32}\.env\.json$ ]] && rm -f -- "$path"
       done
+      for path in "${lock_path%/*}/launch-env/"*.env.json; do
+        [[ ${path##*/} =~ ^(claude|codex|shell)-[0-9]+\.[0-9]+\.[0-9]+\.env\.json$ ]] && rm -f -- "$path"
+      done
       exit 0
     fi
   fi
