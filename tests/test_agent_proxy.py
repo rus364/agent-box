@@ -102,8 +102,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'launch_in_workspace_container', return_value=0) as launch):
             for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('shell', False)):
                 self.proxy.enabled = not inherited
+                source = {**proxy, 'NO_PROXY': '*', 'HTTP_PROXY': 'http://old:80'} if inherited else {}
                 with (self.subTest(agent=agent, inherited=inherited),
-                      mock.patch.dict(os.environ, proxy if inherited else {}),
+                      mock.patch.dict(os.environ, source),
                       self.assertRaises(SystemExit) as exit_code):
                     runtime.runtime_main([agent], runtime.PACKAGE_ROOT)
                 self.assertEqual(exit_code.exception.code, 0)

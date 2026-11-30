@@ -1278,32 +1278,36 @@ class AgentProxyConfig:
         return []
 
     def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
-        if not self.enabled:
+        from .errors import AgentBoxError
+        bypass = self.no_proxy
+        if self.enabled:
+            if errors := self.validate():
+                raise AgentBoxError(errors[0])
+            url = urlsplit(self.url)
+            if self.username:
+                account = f"{quote(self.username, safe='')}:{quote(self.password, safe='')}"
+                url = url._replace(netloc=f"{account}@{url.netloc}")
+            proxy = urlunsplit(url)
+        else:
             inherited = {} if inherited is None else inherited
-            names = (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE)
-            if inherited.get(AGENT_PROXY_ACTIVE) == "1":
-                return {key: inherited[key] for key in names if key in inherited}
-            if filename := inherited.get(AGENT_PROXY_FILE):
-                from .errors import AgentBoxError
+            if inherited.get(AGENT_PROXY_ACTIVE) != "1":
+                if not (filename := inherited.get(AGENT_PROXY_FILE)):
+                    return {}
                 try:
-                    values = read_json(Path(filename))
-                    if isinstance(values, dict) and values.get(AGENT_PROXY_ACTIVE) == "1" and all(
-                            isinstance(values.get(key), str) for key in names):
-                        return {key: values[key] for key in names}
+                    inherited = read_json(Path(filename))
                 except (OSError, ValueError):
-                    pass
-                raise AgentBoxError("Cannot read workspace agent proxy credentials; launch a new session")
-            return {}
-        if errors := self.validate():
-            from .errors import AgentBoxError
-            raise AgentBoxError(errors[0])
-        url = urlsplit(self.url)
-        if self.username:
-            account = f"{quote(self.username, safe='')}:{quote(self.password, safe='')}"
-            url = url._replace(netloc=f"{account}@{url.netloc}")
-        proxy = urlunsplit(url)
+                    inherited = None
+                if not isinstance(inherited, dict) or inherited.get(AGENT_PROXY_ACTIVE) != "1" or not all(
+                        isinstance(inherited.get(key), str) for key in AGENT_PROXY_VARIABLES):
+                    raise AgentBoxError("Cannot read workspace agent proxy credentials; launch a new session")
+            # The setting has one endpoint and one bypass list, even if a
+            # caller changed only the uppercase copy of an inherited value.
+            proxy = inherited.get("https_proxy") or inherited.get("HTTPS_PROXY")
+            if not proxy:
+                raise AgentBoxError("Missing inherited agent HTTP proxy; launch a new session")
+            bypass = inherited.get("no_proxy", inherited.get("NO_PROXY", bypass))
         return {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
-                "NO_PROXY": self.no_proxy, "no_proxy": self.no_proxy, AGENT_PROXY_ACTIVE: "1"}
+                "NO_PROXY": bypass, "no_proxy": bypass, AGENT_PROXY_ACTIVE: "1"}
 
 
 @dataclass

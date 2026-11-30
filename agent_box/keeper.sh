@@ -40,7 +40,13 @@ while :; do
     # Exit while still holding the same lock used by host-side exec admission.
     # A newly admitted exec therefore either acquired the lock first and is
     # observed above, or waits until this old box has disappeared.
-    (( idle_checks >= 3 )) && exit 0
+    if (( idle_checks >= 3 )); then
+      # The launcher may have detached before the last shell exited.
+      for path in "${lock_path%/*}/agent-proxy/"*.env.json; do
+        [[ ${path##*/} =~ ^[0-9a-f]{32}\.env\.json$ ]] && rm -f -- "$path"
+      done
+      exit 0
+    fi
   fi
   flock -u "$lock_fd"
   sleep 1
