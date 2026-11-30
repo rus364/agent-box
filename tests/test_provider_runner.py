@@ -2,6 +2,7 @@
 import importlib
 import json
 import os
+import errno
 import signal
 import sys
 import tempfile
@@ -216,6 +217,52 @@ class FailureDiagnosticsTests(unittest.TestCase):
             reply = self.r.run({**self.route, "provider": "codex"}, "scout", self.root, "fixture")
         self.assertEqual(reply, "<redacted proxy URL>")
         self.assertEqual(list(private.iterdir()), [])
+
+    def test_reserved_scoped_review_survives_a_readonly_raw_archive(self):
+        """Lack of durable raw streams must not spend a reservation without running its reviewer."""
+        from agent_box import workflow_state
+        key = "c" * 24
+        private = self.state / "workspaces" / key
+        private.mkdir(parents=True)
+        diagnostics = {}
+        def denied():
+            raise OSError(errno.EROFS, "archive is read-only")
+        with patch.object(workflow_state, "checkout_key", return_value=key):
+            result = self.run_response(self.envelope, streams=denied, diagnostics=diagnostics)
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(diagnostics["raw_streams"], "temporary")
+        self.assertEqual(list(private.iterdir()), [])
+
+    def test_private_api_setup_follows_the_process_temp_selection(self):
+        """A writable private temp outside the checkout can bootstrap an external provider with /tmp unavailable."""
+        from agent_box import config, external_launch, workflow_state
+        key = "d" * 24
+        (self.state / "workspaces" / key).mkdir(parents=True)
+        with tempfile.TemporaryDirectory() as private, patch.dict(os.environ, {"TMPDIR": private}), \
+                patch.object(self.r, "SESSION_TEMP_ROOT", self.root / "missing"), \
+                patch.object(workflow_state, "checkout_key", return_value=key), \
+                patch.object(config, "effective_config", return_value=config.Config()), \
+                patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"):
+            def prepare(command, name, cli, config, directory, env, *, model):
+                self.assertEqual(directory.parent, Path(private))
+                return command, env
+            with patch.object(external_launch, "prepare", side_effect=prepare):
+                result = self.run_response(self.envelope, route={**self.route, "api_provider": "fixture"})
+            self.assertEqual(result["verdict"], "PASS")
+            self.assertEqual(list(Path(private).iterdir()), [])
+
+    def test_failure_diagnostics_keep_one_bound_across_checkouts(self):
+        """Saving in a second checkout must retire excess private failures under the original global policy."""
+        from agent_box import workflow_state
+        first = "e" * 24
+        with patch.object(workflow_state, "checkout_key", return_value=first):
+            for index in range(self.r.DIAGNOSTIC_MAX_FILES):
+                self.r.save_failure({"index": index})
+        with patch.object(workflow_state, "checkout_key", return_value="f" * 24):
+            last = self.r.save_failure({"index": "last"})
+        self.assertTrue((self.state / last).is_file())
+        self.assertEqual(len(list((self.state / "provider-failures").glob("*.json"))), self.r.DIAGNOSTIC_MAX_FILES)
+        self.assertFalse((self.state / "workspaces").exists())
 
     def test_completion_hook_runs_with_diagnostics_before_temporary_files_are_removed(self):
         """Workflow must save a successful response before the provider's temporary context exits."""

@@ -650,6 +650,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
                            if (count := sum(item["severity"] == severity for item in findings))},
               "result_path": str(path), "route": output["route"],
               **({"stream_path": str(streams)} if streams.is_dir() else {}),
+              **({"raw_streams": "temporary"} if output.get("diagnostics", {}).get("raw_streams") == "temporary" else {}),
               "usage": output.get("diagnostics", {}).get("usage"),
               "reconciliation": {key: record[key] for key in ("status", "changes", "reason")},
               "review_budget": (review_budget_summary(state, config.workflow.review.max_rounds)

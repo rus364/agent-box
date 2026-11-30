@@ -460,15 +460,18 @@ would also need to earn back its own usage while preserving review coverage.
   `review-results/<checkout>/streams/<task>/<round>/<run>`, read-only and cut to
   8 MiB once finished, removed when the task is Done and otherwise bounded like
   receipts. A failed removal is reported as `review_streams_error` and leaves
-  the task Done. When agent-box supplies an authenticated proxy, it skips raw
+  the task Done. If the host denies durable capture for an authorized round, the
+  scoped runner uses temporary captures and reports `raw_streams: temporary`.
+  When agent-box supplies an authenticated proxy, it skips raw
   review stream retention and captures stdout and stderr in unnamed files.
 - Any failed managed run, workers and scouts included, writes
-  `provider-failures/<id>.json` under workflow storage or its per-checkout handoff directory (0700/0600) with safe metadata and
+  `provider-failures/<id>.json` under global workflow storage (0700/0600) with safe metadata and
   base64 prefixes: up to 1 MiB each of stdout and the final result file and
   64 KiB of stderr, from responses limited to 4 MiB. Prompts and commands are
   not kept. Runs with an authenticated agent-box proxy retain only metadata.
   At most 20 artifacts (about 55 MiB); older than seven days or
-  excess files are removed when the next one is saved.
+  excess files are removed when the next one is saved. If the host denies saving diagnostics,
+  routing still receives the original failure.
 
 ## Model speed
 

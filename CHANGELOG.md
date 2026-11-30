@@ -9,6 +9,8 @@
   `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.
 - Apply standing transfer permissions consistently to workflow delegates.
   [Delegation approvals](docs/integrations/workflow.md#delegation-approvals)
+- New local Codex sessions in a bound checkout get writable workflow handoff storage.
+  After updating, start a new host session or stop and relaunch an existing workspace box.
 
 ## 0.4.1
 

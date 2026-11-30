@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import fcntl
 import json
 import math
@@ -161,14 +162,14 @@ def failure_metadata(route, role):
             "result_bytes": None, "usage": None}
 
 
-def save_private(kind, suffix, write):
+def save_private(kind, suffix, write, *, scoped=True):
     """Keep at most 20 private artifacts of a kind for seven days; prune on each save.
 
     ``write(path, reference)`` creates the artifact; the returned reference is
     relative to workflow state, the form diagnostics name it by.
     """
     from .workflow_state import scratch
-    target = scratch(WORKFLOW_STATE) / kind
+    target = (scratch(WORKFLOW_STATE) if scoped else WORKFLOW_STATE) / kind
     if target.is_symlink():
         raise AgentBoxError(f"Refusing a linked workflow artifact directory: {target}")
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -204,7 +205,7 @@ def save_failure(metadata, directory=None):
                                      "truncated": source.stat().st_size > len(data)}
         atomic_write_json(path, {"metadata": {**metadata, "artifact": reference},
                                  "created_at": time.time(), "streams": streams}, 0o600)
-    return save_private("provider-failures", ".json", write)
+    return save_private("provider-failures", ".json", write, scoped=False)
 
 
 def check_settings(route):
@@ -309,6 +310,22 @@ def codex_usage(stream):
     return response_metadata({"usage": totals or None})
 
 
+def private_api_temp(env, root):
+    excluded = (Path(root).resolve(), WORKFLOW_STATE.resolve())
+    for location in (env.get("TMPDIR"), env.get("TEMP"), env.get("TMP"), SESSION_TEMP_ROOT):
+        if not location or not Path(location).is_absolute():
+            continue
+        parent = Path(location).resolve()
+        if any(parent.is_relative_to(path) for path in excluded):
+            continue
+        try:
+            return tempfile.TemporaryDirectory(prefix="agent-box-api-", dir=parent)
+        except OSError:
+            continue
+    raise ProviderFailure("External API setup needs writable private temporary storage outside the checkout",
+                          "unavailable", stage="preflight")
+
+
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
         streams=None):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
@@ -352,7 +369,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             raise ProviderFailure("Cannot create private managed-provider temporary storage", "unavailable",
                                   stage="preflight") from None
         reviewer = role == "reviewer"
-        output_directory = streams() if streams is not None else directory
+        output_directory = directory
+        if streams is not None:
+            try:
+                output_directory = streams()
+            except OSError as exc:
+                if not key or exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                # The reservation can be writable while durable raw capture is not.
+                # Run with checkout-local captures and report their actual lifetime.
+                streams = None
+                if diagnostics is not None:
+                    diagnostics["raw_streams"] = "temporary"
         result = output_directory / "result.json"
         result_fds = ()
         if key and authenticated_urls and route["provider"] == "codex":
@@ -385,12 +413,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     raise ProviderFailure(str(exc), 'unsupported') from None
                 # API setup can hold credentials. Keep it in process-local temporary storage.
                 if key:
-                    try:
-                        private = Path(temporary.enter_context(tempfile.TemporaryDirectory(
-                            prefix="agent-box-api-", dir=SESSION_TEMP_ROOT)))
-                    except OSError:
-                        raise ProviderFailure("External API setup needs writable private temporary storage",
-                                              "unavailable") from None
+                    private = Path(temporary.enter_context(private_api_temp(env, root)))
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"])
         except ProviderFailure as exc:
