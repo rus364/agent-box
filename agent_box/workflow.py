@@ -2580,9 +2580,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, repository, task.id, round_id)))
             except ProviderFailures as exc:
                 failures = read_review_budget(root, binding, task, limit)["failures"]
+                raw = review_results.stream_path(WORKFLOW_STATE, repository, task.id, round_id)
+                detail = f". Raw streams: {raw}" if raw.is_dir() else ""
                 raise ProviderFailures(
-                    f"{exc.message}; no attempt spent, failure {failures} of {REVIEW_FAILURE_LIMIT} in a row. Raw streams: "
-                    f"{review_results.stream_path(WORKFLOW_STATE, repository, task.id, round_id)}",
+                    f"{exc.message}; no attempt spent, failure {failures} of {REVIEW_FAILURE_LIMIT} in a row{detail}",
                     [diagnostic_path(item) for item in exc.failures]) from None
     finally:
         if output is None:

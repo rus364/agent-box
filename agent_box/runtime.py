@@ -40,7 +40,7 @@ from . import k3s, browser, host_k3s
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROXY_VARIABLES
+from .config import AGENT_PROXY_VARIABLES, AgentProxyConfig
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError
@@ -2733,6 +2733,26 @@ def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState) -> TmuxSessio
     return TmuxSession(name=name, status_path=sessions / f"{name}.status")
 
 
+def session_environment_path(session: TmuxSession) -> Path:
+    pid = os.getpid()
+    identity = browser.process_identity(pid) or "0"
+    return session.status_path.with_suffix(f".{pid}.{identity}.env.json")
+
+
+def retire_session_environments(directory: Path, container: str | None, *, host_root: Path | None = None) -> None:
+    """Recover files a killed launcher could not clear before its pane opened them."""
+    for path in directory.glob("*.env.json"):
+        match = re.fullmatch(r"((?:claude|codex)-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
+        if match is None:
+            continue
+        name, pid, identity = match.groups()
+        if browser.process_identity(int(pid)) == identity:
+            continue
+        if (container is None and host_root is None
+                or not tmux_session_exists(container, name, host_root=host_root)):
+            path.unlink(missing_ok=True)
+
+
 def announce_existing_sessions(container: str) -> None:
     """Say what this workspace's box already holds before adding to it.
 
@@ -3251,9 +3271,27 @@ def claude_channel_args(
     return channel_module.channel_flag(), [f"{SUPPRESS_NOTIFY_ENV}=1"]
 
 
-def runtime_main(
+@contextmanager
+def separate_agent_proxy():
+    """Keep inherited CLI credentials out of Podman's implicit container environment."""
+    inherited = AgentProxyConfig().environment(os.environ)
+    for name in inherited:
+        os.environ.pop(name, None)
+    try:
+        yield inherited
+    finally:
+        os.environ.update(inherited)
+
+
+def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | None = None,
+                 *, api_provider: str = "") -> None:
+    with separate_agent_proxy() as inherited_proxy:
+        _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy)
+
+
+def _runtime_main(
     args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-    *, api_provider: str = "",
+    *, api_provider: str, inherited_proxy: dict[str, str],
 ) -> None:
     from .mounts import MountError, parse_mount_arg, plan_mounts
 
@@ -3289,7 +3327,7 @@ def runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
-    proxy = config.agents.proxy.environment(os.environ) if agent in {"claude", "codex"} else {}
+    proxy = config.agents.proxy.environment(inherited_proxy) if agent in {"claude", "codex"} else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:
@@ -3315,6 +3353,7 @@ def runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
+    retire_session_environments(runtime_state.root / "sessions", existing.name if existing is not None else None)
     session = tmux_session(agent, runtime_state) if tmux_enabled(agent, options.tmux) else None
     # The session directory is already mounted; browser choice is per invocation.
     browser_dir = browser_session(config, workspace, runtime_state, agent)
@@ -3410,7 +3449,7 @@ def runtime_main(
             if proxy:
                 # A pane inherits the server's environment. The one-shot file
                 # overlays it without disturbing the existing env of later panes.
-                proxy_file = session.status_path.with_suffix(".proxy.json")
+                proxy_file = session_environment_path(session)
                 atomic_write_json(proxy_file, proxy, 0o600)
                 runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                 command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
@@ -3807,9 +3846,15 @@ def prepare_repository_guidance(config, workspace, agent, rest):
             warn(report["message"])
 
 
-def host_main(
+def host_main(agent: str | None, rest: list[str], options: LaunchOptions | None = None,
+              *, api_provider: str = "") -> int:
+    with separate_agent_proxy() as inherited_proxy:
+        return _host_main(agent, rest, options, api_provider=api_provider, inherited_proxy=inherited_proxy)
+
+
+def _host_main(
     agent: str | None, rest: list[str], options: LaunchOptions | None = None,
-    *, api_provider: str = "",
+    *, api_provider: str, inherited_proxy: dict[str, str],
 ) -> int:
     """``agent-box --host [claude|codex]``: run the installed host executable
     directly. The optional browser integrations use Podman.
@@ -3838,7 +3883,7 @@ def host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env = builtin_environment(os.environ)
         env[PRESSURE_REAP_OPT_OUT] = "1"
-        proxy = config.agents.proxy.environment(env) if agent in {"claude", "codex"} else {}
+        proxy = config.agents.proxy.environment(inherited_proxy) if agent in {"claude", "codex"} else {}
         # ``box.env.set`` states what a session should have; a host session is still a
         # session. ``box.env.forward`` has nothing to do here -- host mode already
         # runs in the very shell those names would have been forwarded from, so
@@ -3980,6 +4025,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     executable = str(Path(executable).resolve())
     root = HOST_SESSIONS_ROOT / workspace_identity(workspace)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    retire_session_environments(root, None, host_root=root)
     record_workspace_path(workspace_identity(workspace), str(workspace.host_root.resolve()))
     existing = tmux_sessions(None, host_root=root)
     if existing:
@@ -3987,7 +4033,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
               "return with 'agent-box --host attach'", file=sys.stderr)
     name = f"{agent}-{uuid.uuid4().hex[:12]}"
     session = TmuxSession(name, root / f"{name}.status")
-    env_path = root / f"{session.name}.env.json"
+    env_path = session_environment_path(session)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
     # POSIX environment bytes may be represented by surrogate escapes.

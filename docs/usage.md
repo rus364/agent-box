@@ -173,6 +173,8 @@ external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.
 Protocols and tools that ignore these variables can still connect directly.
 Desktop browser traffic and host image pulls use their own settings.
+For managed launches with proxy credentials, failure artifacts retain error
+metadata and omit raw CLI streams that could contain the credentials.
 
 ## Extra environment variables
 

@@ -299,6 +299,24 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(data["streams"]["stdout"]["base64"]), b"secret-stdout\xff")
         self.assertNotIn("private prompt", artifact.read_text())
 
+    def test_proxy_credentials_disable_persistent_raw_diagnostics(self):
+        """A client may dump its proxy URL or authentication header on failure."""
+        from agent_box import config
+        options = config.Config()
+        options.agents.proxy = config.AgentProxyConfig(True, 'http://proxy.example', 'user', 'proxy-secret')
+        url = options.agents.proxy.environment()['HTTPS_PROXY']
+        with (patch.object(config, 'effective_config', return_value=options),
+              patch.object(self.r, 'RESPONSE_LIMIT', 1024)):
+            streams = unittest.mock.Mock()
+            failure = self.fail_response(b'CONNECT failed', stderr=url.encode(), code=1, streams=streams)
+            streams.assert_not_called()
+            data = json.loads((self.state / failure.diagnostic['artifact']).read_text())
+            self.assertEqual(data['streams'], {})
+            self.assertEqual(data['metadata']['stderr_bytes'], len(url))
+            result = self.run_response(json.dumps({'result': f'Verdict: PASS\n{url}'}).encode(), streams=streams)
+            self.assertNotIn('proxy-secret', result['text'])
+            streams.assert_not_called()
+
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
         cases = [(b"not json", "envelope", "Claude envelope has no result text"),

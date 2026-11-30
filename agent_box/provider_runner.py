@@ -187,17 +187,18 @@ def save_private(kind, suffix, write):
         os.close(fd)
 
 
-def save_failure(metadata, directory):
+def save_failure(metadata, directory=None):
     def write(path, reference):
         streams = {}
-        for name in ("stdout", "stderr", "result.json"):
-            source = directory / name
-            if source.exists():
-                limit = STDERR_LIMIT if name == "stderr" else DIAGNOSTIC_STREAM_LIMIT
-                with source.open("rb") as stream:
-                    data = stream.read(limit)
-                streams[name] = {"base64": base64.b64encode(data).decode("ascii"),
-                                 "truncated": source.stat().st_size > len(data)}
+        if directory is not None:
+            for name in ("stdout", "stderr", "result.json"):
+                source = directory / name
+                if source.exists():
+                    limit = STDERR_LIMIT if name == "stderr" else DIAGNOSTIC_STREAM_LIMIT
+                    with source.open("rb") as stream:
+                        data = stream.read(limit)
+                    streams[name] = {"base64": base64.b64encode(data).decode("ascii"),
+                                     "truncated": source.stat().st_size > len(data)}
         atomic_write_json(path, {"metadata": {**metadata, "artifact": reference},
                                  "created_at": time.time(), "streams": streams}, 0o600)
     return save_private("provider-failures", ".json", write)
@@ -314,9 +315,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     rejected alternative: a killed runner copies nothing, and a kill is exactly
     what the streams have to explain.
     """
-    from .config import effective_config
+    from .config import AGENT_PROXY_VARIABLES, effective_config
     from .external_launch import builtin_environment, prepare
     env = builtin_environment(os.environ)
+    api_config = effective_config(include_project=bool(route.get("api_provider")))
+    proxy = api_config.agents.proxy.environment(env)
+    env.update(proxy)
+    authenticated_urls = {value for name, value in proxy.items() if name in AGENT_PROXY_VARIABLES
+                          and name.upper() != "NO_PROXY" and "@" in value}
+    if authenticated_urls:
+        # A CLI can print its proxy environment on failure. Keep only metadata
+        # in durable diagnostics for this launch, even if the CLI dumps headers.
+        streams = None
     for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE"):
         env.pop(key, None)
     from .notify import SUPPRESS_NOTIFY_ENV
@@ -337,15 +347,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                                ("result", result)):
                 metadata[name + "_bytes"] = path.stat().st_size if path.exists() else None
             try:
-                metadata["artifact"] = save_failure(metadata, output_directory)
+                metadata["artifact"] = save_failure(metadata, None if authenticated_urls else output_directory)
             except OSError:
                 metadata.update(artifact=None, diagnostic_error="cannot persist private diagnostic")
             exc.diagnostic = metadata
 
         try:
             command = build_command(route, role, Path(root), result, read_paths)
-            api_config = effective_config(include_project=bool(route.get("api_provider")))
-            env.update(api_config.agents.proxy.environment(env))
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
@@ -422,6 +430,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         invalid("response", "response is not valid UTF-8")
                 report = parse_result(route["provider"], process.returncode, output,
                                       error.decode("utf-8", errors="replace"), metadata=metadata)
+                for url in authenticated_urls:
+                    report = report.replace(url, "<redacted proxy URL>")
                 if reviewer:
                     report = {**review_report(report), "text": report}
                 if route["provider"] == "codex":
