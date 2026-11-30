@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import errno
 import fnmatch
 import hashlib
 import json
@@ -392,10 +393,16 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         saved.pop("review", None)
         # Retire the previous verdict before publishing a new round; result ingestion uses
         # this same lock so a late verdict cannot slip between these writes.
-        save_evidence(root, task, saved)
         previous = dict(state)
         state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
-        save_review_state(root, binding, task, state)
+        try:
+            save_evidence(root, task, saved)
+            save_review_state(root, binding, task, state)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise
+            raise AgentBoxError("Opening a review round requires write access to its protected "
+                                "acceptance evidence and budget; request permission for the review command") from exc
     unanswered = previous.get("pending")
     if (unanswered and previous.get("pending_backend") != "cloud"
             and not any(item["round"] == unanswered for item in previous.get("results", []))):

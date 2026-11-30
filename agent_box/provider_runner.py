@@ -356,7 +356,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             metadata["result_bytes"] = result.stat().st_size if result.exists() else None
             try:
                 metadata["artifact"] = save_failure(metadata, None if authenticated_urls else output_directory)
-            except OSError:
+            except (OSError, AgentBoxError):
                 metadata.update(artifact=None, diagnostic_error="cannot persist private diagnostic")
             exc.diagnostic = metadata
 

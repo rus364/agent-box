@@ -571,6 +571,17 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(failure.diagnostic["artifact"])
         self.assertNotIn("secret", json.dumps(failure.diagnostic))
 
+    def test_linked_diagnostics_do_not_hide_retryable_quota_failures(self):
+        """A refused diagnostic path must leave the quota signal available to routing."""
+        self.state.mkdir(exist_ok=True)
+        target = self.root / "outside-diagnostics"
+        target.mkdir()
+        (self.state / "provider-failures").symlink_to(target)
+        failure = self.fail_response(b'{"is_error":true,"api_error_status":429}')
+        self.assertEqual(failure.category, "quota")
+        self.assertIsNone(failure.diagnostic["artifact"])
+        self.assertEqual(list(target.iterdir()), [])
+
     def test_all_failed_candidates_surface_artifact_references_without_exception_text(self):
         """A final failure still points to every saved attempt after fallback exhaustion."""
         from types import SimpleNamespace

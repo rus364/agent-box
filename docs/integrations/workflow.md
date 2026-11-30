@@ -252,9 +252,9 @@ Spawning the executor gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs, review inputs and Plan sync records under their own
-`workspaces/<checkout>`, `review-inputs/<checkout>` and `plan-sync/<checkout>` directories. File locks are
-prepared at launch. Review acceptance, global vendor balancing and external
-transfers retain their existing permission checks. Remote Control, resumed,
+`workspaces/<checkout>`, `review-inputs/<checkout>` and `plan-sync/<checkout>` directories. Opening an initial or final review also writes protected acceptance evidence and the round budget,
+so a native or managed review can require host approval. Global vendor balancing and external
+transfers retain their existing checks. Remote Control, resumed,
 relocated and independent sessions keep their own permissions.
 
 If you authorize all four roles, you can put this example in your personal

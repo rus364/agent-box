@@ -1,4 +1,6 @@
 """Unsupported formats and failed writes must not destroy saved choices."""
+import fcntl
+import hashlib
 import json
 import tempfile
 import unittest
@@ -32,16 +34,30 @@ class MigrationTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.schema = migrations.Schema("example", 3, {1: move_flag, 2: nest_flag})
 
-    def test_workflow_records_need_only_their_own_storage(self):
-        """A writable project record must not need separate access to global migration state."""
+    def test_new_plan_sync_record_needs_only_its_checkout_storage(self):
+        """A new sync record must not require a write to the global migration directory."""
         self.state.write_text("unavailable")
-        for schema in (migrations.PLAN_SYNC, migrations.REVIEW_BUDGET, migrations.WORKFLOW_EVIDENCE):
-            with self.subTest(schema=schema.name):
-                path = self.root / (schema.name + ".json")
-                migrations.write(path, {"n": 1}, schema)
-                migrations.write(path, {"n": 2}, schema)
-                self.assertEqual(migrations.read(path, schema), {"n": 2})
+        migrations.write(self.path, {"n": 1}, migrations.PLAN_SYNC)
+        migrations.write(self.path, {"n": 2}, migrations.PLAN_SYNC)
+        self.assertEqual(migrations.read(self.path, migrations.PLAN_SYNC), {"n": 2})
         self.assertEqual(self.state.read_text(), "unavailable")
+
+    def test_plan_sync_honors_an_existing_format_lock_and_locks_distinct_records_separately(self):
+        """Active writers of the same file must share its locks, even across runtime changes."""
+        original = self.state / hashlib.sha256(str(self.path.absolute()).encode()).hexdigest() / "write.lock"
+        original.parent.mkdir(parents=True)
+        original.touch()
+        second = self.root / "second.json"
+        migrations.write(second, {}, migrations.PLAN_SYNC)
+        with migrations._lock(self.path, migrations.PLAN_SYNC):
+            for path in (original, self.root / f".{self.path.name}.write.lock"):
+                with path.open("rb") as held, self.assertRaises(BlockingIOError):
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (self.root / f".{second.name}.write.lock").open("rb") as independent:
+                fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for schema in (migrations.WORKFLOW_EVIDENCE, migrations.REVIEW_BUDGET):
+            with self.subTest(schema=schema.name), migrations._lock(self.path, schema) as directory:
+                self.assertEqual(directory, original.parent)
 
     def test_registered_steps_convert_a_copy_and_keep_false_and_empty_values(self):
         """Future converters must preserve values without mutating their input."""

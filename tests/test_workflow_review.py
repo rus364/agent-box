@@ -1,6 +1,7 @@
 """Review rounds: one neutral input, attempts spent only by verdicts, and results bound to their round."""
 import codecs
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -63,6 +64,17 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.run_workflow("review", self.task.id, "--managed")
             run.assert_not_called()
         self.assertEqual(self.budget()["used"], 0)
+
+    def test_review_handoffs_require_a_protected_round_before_native_or_managed_launch(self):
+        """Access to assignment files must not authorize retiring evidence or reserving a review."""
+        for mode in ("--native", "--managed"):
+            with self.subTest(mode=mode), routing_session("claude"), \
+                    patch.object(workflow, "save_evidence", side_effect=OSError(errno.EROFS, "read-only")), \
+                    patch.object(workflow, "run") as run:
+                with self.assertRaisesRegex(AgentBoxError, "protected acceptance evidence and budget"):
+                    self.run_workflow("review", "1", mode)
+                run.assert_not_called()
+                self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
 
     def budget(self):
         return workflow.read_review_budget(self.root, BINDING, self.task, self.config.workflow.review.max_rounds)

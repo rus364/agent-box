@@ -10,7 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -99,20 +99,26 @@ def _original(path):
 
 @contextmanager
 def _lock(path, schema):
-    # Both mount paths must lock the same workflow records without host-home access.
-    if schema in (PLAN_SYNC, REVIEW_BUDGET, WORKFLOW_EVIDENCE):
-        directory = path.parent
-        lock_name = ".workflow-write.lock"
-    else:
-        directory = MIGRATION_STATE / hashlib.sha256(str(path.absolute()).encode()).hexdigest()
-        lock_name = "write.lock"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(directory / lock_name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
+    directory = MIGRATION_STATE / hashlib.sha256(str(path.absolute()).encode()).hexdigest()
+    lock_name = "write.lock"
+    with ExitStack() as locks:
+        if schema == PLAN_SYNC:
+            # Active runtimes may hold the original format lock. All Plan sync
+            # writers also hold the checkout's work lock, including on first creation.
+            try:
+                existing = os.open(directory / "write.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            else:
+                locks.callback(os.close, existing)
+                fcntl.flock(existing, fcntl.LOCK_EX)
+            directory = path.parent
+            lock_name = f".{path.name}.write.lock"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(directory / lock_name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        locks.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield directory
-    finally:
-        os.close(fd)
 
 
 def write(path, data, schema, *, validate=None, mode=0o600, expected=None):
