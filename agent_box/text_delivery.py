@@ -1,5 +1,6 @@
 """Bounded, repeatable file delivery; stored texts never own agent lifecycle."""
 import argparse
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import math
@@ -113,6 +114,10 @@ def metadata_at(directory):
         raise AgentBoxError("Text metadata is a symlink; leaving it untouched")
     with path.open("rb") as stream:
         raw = stream.read(4097)
+    return checked_metadata(raw, directory.name)
+
+
+def checked_metadata(raw, ident):
     if len(raw) > 4096:
         raise AgentBoxError("Text metadata is too large")
     metadata = json.loads(raw)
@@ -120,7 +125,7 @@ def metadata_at(directory):
         raise AgentBoxError("Text record is not owned by agent-box")
     if type(metadata.get("format_version")) is not int or metadata["format_version"] != 1:
         raise AgentBoxError("Unsupported text record format; preserve it and use a compatible runtime")
-    if (metadata.get("id") != directory.name
+    if (metadata.get("id") != ident
             or any(type(metadata.get(key)) is not int or metadata[key] < 0 for key in ("bytes", "pages"))
             or not 1 <= metadata["pages"] <= max(1, metadata["bytes"])
             or type(metadata.get("page_bytes")) is not int or not 256 <= metadata["page_bytes"] <= PAGE_BYTES
@@ -133,36 +138,78 @@ def metadata_at(directory):
     return metadata
 
 
-def cleanup(now=None):
-    """Only complete, recognized records are ours to prune; surprises survive."""
-    now = time.time() if now is None else now
-    store = text_store(checkout_key())
-    if not store.exists():
-        return
-    for directory in store.iterdir():
-        if not IDENTIFIER.fullmatch(directory.name):
+@contextmanager
+def _directory(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _prune_store(store, now):
+    # A scoped client can rename its text directories during host maintenance.
+    # Keep deletion anchored to the opened record and never follow a replacement.
+    for ident in os.listdir(store):
+        if not IDENTIFIER.fullmatch(ident):
             continue
         try:
-            metadata = metadata_at(directory)
-            if metadata["expires_at"] > now:
-                continue
-            entries = list(directory.iterdir())
-            def owned(path):
-                page = re.fullmatch(r"page-(\d{6,}).txt", path.name)
-                return (path.name in {"record.json", "source.txt"}
-                        or page and 1 <= int(page[1]) <= metadata["pages"] and path.name == page_name(int(page[1])))
-            if any(not owned(p) or not stat.S_ISREG(p.lstat().st_mode) for p in entries):
-                continue
-            for path in entries:
-                path.unlink(missing_ok=True)
-            directory.rmdir()
+            with _directory(ident, store) as record:
+                fd = os.open("record.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=record)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        continue
+                    metadata = checked_metadata(stream.read(4097), ident)
+                if metadata["expires_at"] > now:
+                    continue
+                def owned(name):
+                    page = re.fullmatch(r"page-(\d{6,}).txt", name)
+                    return (name in {"record.json", "source.txt"}
+                            or page and 1 <= int(page[1]) <= metadata["pages"] and name == page_name(int(page[1])))
+                entries = os.listdir(record)
+                if any(not owned(name) or not stat.S_ISREG(os.stat(name, dir_fd=record, follow_symlinks=False).st_mode)
+                       for name in entries):
+                    continue
+                for name in entries:
+                    os.unlink(name, dir_fd=record)
+                os.rmdir(ident, dir_fd=store)
         except (OSError, AgentBoxError, ValueError):
             continue
 
 
+def _prune_texts(root, now, parent=None):
+    with suppress(FileNotFoundError, NotADirectoryError, PermissionError), _directory(root, parent) as store:
+        _prune_store(store, now)
+
+
+def _prune_all(state, now):
+    _prune_texts(state / "texts", now)
+    with suppress(OSError), _directory(state / "workspaces") as workspaces:
+        for key in os.listdir(workspaces):
+            if re.fullmatch(r"[0-9a-f]{24}", key):
+                with suppress(OSError), _directory(key, workspaces) as checkout:
+                    _prune_texts("texts", now, checkout)
+
+
+def prune_checkout_texts(state):
+    """The launcher can retire expired texts without granting one checkout access to another."""
+    with suppress(AgentBoxError, OSError), lock("/", "texts", state=state):
+        _prune_all(state, time.time())
+
+
+def cleanup(now=None):
+    now = time.time() if now is None else now
+    key = checkout_key()
+    if key:
+        _prune_texts(text_store(key), now)
+    else:
+        _prune_all(WORKFLOW_TEXTS.parent, now)
+
+
 def prepare(config):
     """Coordinator preparation prunes old deliveries even when this run uses stdin."""
-    if text_store(checkout_key()).exists():
+    key = checkout_key()
+    if text_store(key).exists() or not key and (WORKFLOW_TEXTS.parent / "workspaces").is_dir():
         require_store(config)
         # The shared store may have different host/container paths; its lock key must not.
         with lock("/", "texts", blocking=True):

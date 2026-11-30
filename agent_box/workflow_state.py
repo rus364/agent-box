@@ -154,9 +154,9 @@ def balance_vendor(role, tier, weights):
 
 
 @contextmanager
-def lock(scope, purpose, *, blocking=False):
+def lock(scope, purpose, *, blocking=False, state=None):
     """A None scope shares one lock even when host and box mount state at different paths."""
-    path = _lock_path(WORKFLOW_STATE, scope, purpose)
+    path = _lock_path(state or WORKFLOW_STATE, scope, purpose)
     with _open_lock(path) as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))

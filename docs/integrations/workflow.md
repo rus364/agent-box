@@ -252,9 +252,10 @@ Spawning the executor gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs, review inputs and Plan sync records under their own
-`workspaces/<checkout>`, `review-inputs/<checkout>` and `plan-sync/<checkout>` directories. Opening an initial or final review also writes protected acceptance evidence and the round budget,
-so a native or managed review can require host approval. Global vendor balancing and external
-transfers retain their existing checks. Remote Control, resumed,
+`workspaces/<checkout>`, `review-inputs/<checkout>` and `plan-sync/<checkout>` directories.
+Opening a review also writes protected acceptance evidence and the round budget and can require
+host approval. Global balancing, external transfers, and provider credentials keep their existing
+controls. A local fallback gets the same handoff storage. Connected Remote Control, resumed,
 relocated and independent sessions keep their own permissions.
 
 If you authorize all four roles, you can put this example in your personal
@@ -582,8 +583,8 @@ user's deliberate limit/scope decision. Defaults and possible scout calls are
 part of the [experimental release policy](../compatibility.md#direct-upgrades).
 
 **Retention and limits of enforcement.** Expiry is fixed at publication; setting
-changes affect new records. Writes and coordinator preparation silently prune expired
-owned records. Reads never prune; unrelated files, unknown formats, symlinks and
+changes affect new records. Writes and coordinator preparation prune expired owned texts. New local coordinator launches
+also clean up retired checkouts. Reads never prune; unrelated files, unknown formats, symlinks and
 review evidence/receipts survive. Expired records cannot produce new locators, but
 issued paths remain physically readable until cleanup. Lowering the limit does not
 revoke old paths. Ordinary repository exploration, live tracker queries, arbitrary

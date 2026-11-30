@@ -128,10 +128,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings = Config()
             settings.workflow.enabled = True
             settings.agents.codex.remote_control = True
-            with patch.object(runtime, "remote_control_invocation", return_value=True):
-                self.assertFalse(runtime.codex_workflow_storage(settings, [], root, root / "state"))
-                self.assertTrue(runtime.codex_workflow_storage(settings, [], root, root / "state",
-                                                              api_provider="test-api"))
+            self.assertFalse(runtime.codex_workflow_storage(settings, [], root, root / "state", remote=True))
+            self.assertTrue(runtime.codex_workflow_storage(settings, [], root, root / "state", remote=False))
             settings.agents.codex.remote_control = False
             for flags in (["-p", "resume"], ["--model", "fork"], ["--", "resume"], ["--profile=resume"]):
                 with self.subTest(flags=flags):
@@ -139,6 +137,32 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             for flags in (["-p", "mine", "resume"], ["a prompt", "resume"], ["a prompt", "--cd=elsewhere"], ["migrate-nfs-db"]):
                 with self.subTest(flags=flags):
                     self.assertFalse(runtime.codex_workflow_storage(settings, flags, root, root / "state"))
+
+    def test_launcher_prunes_expired_text_from_retired_checkouts(self):
+        """An active checkout cannot maintain its neighbor's store; the launcher retires expired records."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "workflow"
+            settings = Config()
+            settings.workflow.enabled = True
+            settings._session_container = False
+            for name in ("retired", "active"):
+                (root / name).mkdir()
+                (root / name / ".agent-box.json").write_text(BINDING)
+                runtime.codex_workflow_storage(settings, [], root / name, state)
+            with patch.object(text_delivery, "WORKFLOW_TEXTS", state / "texts"), \
+                    patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                    patch.dict(os.environ, {workflow_state.SCOPED_STORAGE_ENV: "1"}), chdir(root / "retired"):
+                expired = text_delivery.publish("expired fixture", settings)
+                page = Path(expired["path"])
+                sentinel = page.parent.parent / "user-file"
+                sentinel.touch()
+                with chdir(root / "active"), patch.object(text_delivery.time, "time", return_value=expired["expires_at"] + 1):
+                    text_delivery.prepare(settings)
+                    self.assertTrue(page.exists())
+                    runtime.codex_workflow_storage(settings, [], root / "active", state)
+                self.assertFalse(page.exists())
+                self.assertTrue(sentinel.exists())
 
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""

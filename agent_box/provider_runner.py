@@ -20,7 +20,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .paths import WORKFLOW_STATE
+from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
 
 
 # Failures retain bounded raw bytes privately, never provider text in public evidence.
@@ -342,8 +342,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     metadata = failure_metadata(route, role)
     started = time.monotonic()
     process = None
-    with tempfile.TemporaryDirectory(prefix="agent-box-run-") as directory:
-        directory = Path(directory)
+    from .workflow_state import checkout_key, scratch
+    key = checkout_key()
+    workdir = scratch(WORKFLOW_STATE, key) if key else None
+    if key and authenticated_urls:
+        # Even the CLI's result file may quote an authenticated proxy URL.
+        workdir = SESSION_TEMP_ROOT
+    with contextlib.ExitStack() as temporary:
+        try:
+            directory = Path(temporary.enter_context(tempfile.TemporaryDirectory(prefix="agent-box-run-", dir=workdir)))
+        except OSError:
+            raise ProviderFailure("Cannot create private managed-provider temporary storage", "unavailable",
+                                  stage="preflight") from None
         reviewer = role == "reviewer"
         output_directory = streams() if streams is not None else directory
         result = output_directory / "result.json"
@@ -360,6 +370,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 metadata.update(artifact=None, diagnostic_error="cannot persist private diagnostic")
             exc.diagnostic = metadata
 
+        private = directory
         try:
             command = build_command(route, role, Path(root), result, read_paths)
             if route.get("api_provider"):
@@ -369,8 +380,16 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     check_model_effort(api_config, route)
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
+                # API setup can hold credentials. Keep it in process-local temporary storage.
+                if key:
+                    try:
+                        private = Path(temporary.enter_context(tempfile.TemporaryDirectory(
+                            prefix="agent-box-api-", dir=SESSION_TEMP_ROOT)))
+                    except OSError:
+                        raise ProviderFailure("External API setup needs writable private temporary storage",
+                                              "unavailable") from None
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
-                                       directory, env, model=route["model"])
+                                       private, env, model=route["model"])
         except ProviderFailure as exc:
             # A refusal before launch has no output, but it still gets an artifact
             # naming the refused settings, like every other provider failure.
@@ -383,9 +402,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         if role == "sync":
             env[SYNC_EXECUTOR_ENV] = "1"
             # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
-            scratch = directory / "tmp"
-            scratch.mkdir(mode=0o700)
-            env["TMPDIR"] = str(scratch)
+            sync_temp = private / "tmp"
+            sync_temp.mkdir(mode=0o700)
+            env["TMPDIR"] = str(sync_temp)
         def capture(name):
             if authenticated_urls:
                 return tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=output_directory)

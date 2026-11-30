@@ -398,6 +398,17 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             runtime.existing_workspace_spec(self.workspace, LaunchOptions())
         remove.assert_not_called()
 
+    def test_join_uses_the_actual_writable_workflow_bind_for_handoff_preparation(self):
+        """Changing the next launch's environment cannot change the live container's mounted source."""
+        container, _ = self._live_box()
+        source = self.workspace.host_root / "original-store"
+        mount = {"Type": "bind", "Source": str(source), "Destination": str(runtime.CONTAINER_WORKFLOW_STATE), "RW": True}
+        container["Mounts"].append(mount)
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
+            self.assertEqual(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).workflow_source, source)
+            mount["RW"] = False
+            self.assertIsNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).workflow_source)
+
     def test_join_without_workflow_mount_keeps_entry_available_and_refuses_explicit_workflow(self):
         container, policy = self._live_box()
         changed = runtime.Config()

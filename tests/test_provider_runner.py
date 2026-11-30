@@ -187,6 +187,17 @@ class FailureDiagnosticsTests(unittest.TestCase):
             return self.r.run(route or self.route, role, self.root, "private prompt",
                               diagnostics=diagnostics, on_completed=on_completed, streams=streams)
 
+    def test_scoped_managed_result_survives_an_unwritable_system_temp(self):
+        """A built-in managed provider can exchange its result entirely inside the granted checkout."""
+        from agent_box import workflow_state
+        private = self.state / "workspaces" / ("a" * 24)
+        private.mkdir(parents=True)
+        with patch.object(workflow_state, "checkout_key", return_value=private.name), \
+                patch.object(tempfile, "tempdir", str(self.root / "unavailable")):
+            result = self.run_response(self.envelope)
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(list(private.iterdir()), [])
+
     def test_completion_hook_runs_with_diagnostics_before_temporary_files_are_removed(self):
         """Workflow must save a successful response before the provider's temporary context exits."""
         diagnostics = {}

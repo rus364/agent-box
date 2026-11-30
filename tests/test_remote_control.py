@@ -138,6 +138,28 @@ class RemoteControlTests(unittest.TestCase):
                 run.assert_called_once_with(command)
                 self.assertIn('ordinary launch', output.getvalue())
 
+    def test_local_fallback_alone_receives_checkout_handoff_grants(self):
+        """Failure to start Remote Control must preserve the privileges of the actual local session."""
+        config = Config()
+        config.workflow.enabled = True
+        config.agents.codex.remote_control = True
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
+            root = Path(temp)
+            state = root / "state"
+            with mock.patch("agent_box.workflow_state.WORKFLOW_STATE", state), \
+                    mock.patch("agent_box.config.effective_config", return_value=config), \
+                    mock.patch("agent_box.repo_binding.Binding.session", return_value=True), \
+                    mock.patch.object(rc, "wait_for_client", return_value=0) as launch, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc.run_codex(["codex", "--profile", "work"])
+            command = launch.call_args.args[0]
+            key = runtime.workflow_state.repository_key(root)
+            grants = [Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"]
+            self.assertEqual(grants, [state / kind / key for kind in ("workspaces", "review-inputs", "plan-sync")])
+            self.assertTrue(all(path.is_dir() for path in grants))
+            self.assertEqual(command[-2:], ["--profile", "work"])
+            self.assertEqual(launch.call_args.kwargs["env"]["AGENT_BOX_SCOPED_WORKFLOW_STORAGE"], "1")
+
     def test_new_remote_threads_keep_explicit_permissions_on_both_clients(self):
         """TUI thread/start overrides server defaults, so it must retain requested rights."""
         for args in (['--sandbox', 'read-only', '-a', 'never'], ['--full-auto'],

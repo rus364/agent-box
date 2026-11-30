@@ -331,12 +331,12 @@ def preflight(server: list[str], cwd: Path) -> None:
         process.stdout.close()
 
 
-def wait_for_client(command: list[str], server: subprocess.Popen | None = None) -> int:
+def wait_for_client(command: list[str], server: subprocess.Popen | None = None, *, env=None) -> int:
     # Only the foreground client owns Ctrl-C; startup remains cancellable.
     previous = signal.signal(signal.SIGINT, lambda *_: None)
     process = None
     try:
-        process = host_k3s.popen(command)
+        process = host_k3s.popen(command, env=env)
         if server is None:
             return process.wait()
         while process.poll() is None:
@@ -440,6 +440,14 @@ def run_codex(command: list[str]) -> int:
         if client_started:
             raise
         notice(str(exc) if isinstance(exc, Unavailable) else "Codex Remote Control startup failed")
+    # Only the local fallback uses local handoffs. The connected server retains its own permissions.
+    from .config import effective_config
+    from .runtime import codex_workflow_storage
+    from .workflow_state import SCOPED_STORAGE_ENV, WORKFLOW_STATE
+    roots = codex_workflow_storage(effective_config(), command[1:], Path.cwd(), WORKFLOW_STATE)
+    if roots:
+        args = [arg for path in roots for arg in ("--add-dir", str(path))]
+        return wait_for_client([command[0], *args, *command[1:]], env={**os.environ, SCOPED_STORAGE_ENV: "1"})
     return wait_for_client(command)
 
 

@@ -235,19 +235,21 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
-def codex_workflow_storage(config, rest, cwd, source, *, destination=None, api_provider="", default_state=None):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remote=False, default_state=None):
     """Add local handoff storage only to sessions that start in this checkout."""
-    if not config.workflow.enabled or not host_interactive_invocation("codex", rest, fresh=True):
-        return []
-    if not api_provider and config.agents.codex.remote_control and remote_control_invocation("codex", rest):
+    if remote or not config.workflow.enabled or not host_interactive_invocation("codex", rest, fresh=True):
         return []
     from .repo_binding import Binding, repository_root
     try:
         root = repository_root(cwd, fallback=True)
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
             return []
+        if source is None:
+            raise AgentBoxError("running workspace lacks its writable workflow-state mount")
         roots = workflow_state.prepare_checkout(source, root, config.workflow.scout.limit,
                                                 default_state=default_state)
+        from .text_delivery import prune_checkout_texts
+        prune_checkout_texts(source)
     except (AgentBoxError, OSError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []
@@ -2190,6 +2192,7 @@ class WorkspaceContainerSpec:
     image: str = ""
     workspace_path: str = ""
     browser_mounts: list[MountSpec] = field(default_factory=list)
+    workflow_source: Path | None = None
 
 
 def explicit_mounts_hash(mounts):
@@ -2414,6 +2417,9 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
             policy_id, current["Id"], current["Image"],
             browser_mounts=verified_browser_mounts(policy, current),
+            workflow_source=next((Path(m["Source"]) for m in current.get("Mounts", [])
+                                  if m.get("Destination") == str(CONTAINER_WORKFLOW_STATE)
+                                  and m.get("Type") == "bind" and m.get("RW") and Path(m["Source"]).is_absolute()), None),
         )
         return spec
 
@@ -3478,6 +3484,7 @@ def _runtime_main(
         extra_env += [f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}"]
     extra_env += [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
 
+    remote = not api_provider and remote_control_invocation(agent, rest)
     pane_env = None
     shell_proxy = None
     if agent == "shell" and proxy:
@@ -3512,8 +3519,9 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         else:
-            roots = codex_workflow_storage(config, rest, workspace.cwd, WORKFLOW_STATE,
-                                           destination=CONTAINER_WORKFLOW_STATE, api_provider=api_provider)
+            source = existing.workflow_source if existing is not None else WORKFLOW_STATE
+            roots = codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE,
+                                           remote=remote and config.agents.codex.remote_control)
             command = codex_command(rest, config, browser_dir)
             if roots:
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
@@ -3521,7 +3529,7 @@ def _runtime_main(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         if api_provider:
             command = external_command(command, agent, api_provider, container=True)
-        elif remote_control_invocation(agent, rest):
+        elif remote:
             command = remote_control_command(command, agent, config, container=True)
         if agent == "codex" and roots:
             # A reused tmux server retains the environment of its first client.
@@ -4044,19 +4052,21 @@ def _host_main(
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
+        remote = not api_provider and remote_control_invocation(agent, rest)
         env.pop(workflow_state.SCOPED_STORAGE_ENV, None)
         if agent == "codex":
             _, local, state = state_roots(env)
             state = workspace.cwd / state
             roots = codex_workflow_storage(config, rest, workspace.cwd, state,
-                                           default_state=workspace.cwd / local / "workflow", api_provider=api_provider)
+                                           default_state=workspace.cwd / local / "workflow",
+                                           remote=remote and config.agents.codex.remote_control)
             if roots:
                 env["AGENT_BOX_WORKFLOW_STATE"] = str(state)
                 env[workflow_state.SCOPED_STORAGE_ENV] = "1"
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
-        elif remote_control_invocation(agent, rest):
+        elif remote:
             command = remote_control_command(command, agent, config, container=False)
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
             tmux = shutil.which("tmux")
