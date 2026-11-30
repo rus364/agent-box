@@ -15,23 +15,27 @@ def main():
         if admitted:
             os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
         return
-    if sys.argv[1] == "--direct":
+    overlay = sys.argv[1] == "--overlay"
+    source, *command = sys.argv[2:] if overlay else sys.argv[1:]
+    if source == "--direct":
         environment = dict(os.environ)
     else:
-        path = Path(sys.argv[1])
+        path = Path(source)
         try:
             environment = json.loads(path.read_text())
         finally:
             path.unlink(missing_ok=True)
+        if overlay:
+            environment = dict(os.environ) | environment
     # These identify the new pane, not the caller's possibly nested tmux.
     for name in ("TERM", "TMUX", "TMUX_PANE"):
         if name in os.environ:
             environment[name] = os.environ[name]
-    if "AGENT_BOX_HOST_CLUSTER" in environment:
+    if not overlay and "AGENT_BOX_HOST_CLUSTER" in environment:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from agent_box import host_k3s
-        raise SystemExit(host_k3s.run(sys.argv[2:], environment))
-    os.execvpe(sys.argv[2], sys.argv[2:], environment)
+        raise SystemExit(host_k3s.run(command, environment))
+    os.execvpe(command[0], command, environment)
 
 
 if __name__ == "__main__":

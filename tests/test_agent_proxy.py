@@ -1,0 +1,130 @@
+"""The shared proxy belongs to each agent launch, including detached sessions."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from unittest import mock
+
+from agent_box import cli, config_menu, project_config, runtime
+from agent_box.config import AgentProxyConfig, Config, load_config, save_config
+from agent_box.errors import AgentBoxError
+from agent_box.workspace import Workspace
+from test_runtime import IsolatedRuntimeTest
+
+
+class AgentProxyTests(IsolatedRuntimeTest):
+    def setUp(self):
+        super().setUp()
+        self.proxy = AgentProxyConfig(True, 'http://[2001:db8::1]:8082', 'test@user', 'p@ss:/ word')
+        self.config = Config()
+        self.config.agents.proxy = self.proxy
+        self.root = Path(self._state_tmp.name)
+        self.workspace = Workspace(self.root, self.root)
+        self.existing = mock.Mock(creation_config=mock.Mock(_box_policy=None))
+
+    def test_global_settings_round_trip_without_publishing_credentials(self):
+        """Config display, project overrides and runtime snapshots must stay safe."""
+        path = self.root / 'config.json'
+        save_config(self.config, path)
+        loaded = load_config(path)
+        self.assertEqual(loaded.agents.proxy, self.proxy)
+        self.assertFalse(Config().agents.proxy.enabled)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertIsNone(project_config.project_field(('agents', 'proxy')))
+        for field in ('username', 'password'):
+            self.assertTrue(config_menu.secret(('agents', 'proxy', field)))
+        shown = str(list(cli._show_rows(loaded.to_dict())))
+        snapshot = self.root / 'rendered'
+        runtime.sync_tracker_runtime(loaded, snapshot, policy=True)
+        rendered = json.loads((snapshot / 'config.json').read_text())
+        self.assertNotIn('proxy', rendered['agents'])
+        self.assertNotIn(self.proxy.username, shown)
+        self.assertNotIn(self.proxy.password, shown)
+
+    def test_invalid_enabled_proxy_stops_without_exposing_the_url(self):
+        """A typo must fail launch instead of reverting silently to a direct route."""
+        self.proxy.url = 'http://inline-user:inline-password@proxy.example'
+        with self.assertRaisesRegex(AgentBoxError, 'Enter credentials separately') as error:
+            self.proxy.environment()
+        self.assertNotIn('inline-password', str(error.exception))
+        self.proxy.enabled = False
+        self.assertEqual(self.proxy.environment(), {})
+
+    def test_native_agents_receive_matching_values_by_process(self):
+        """Both native entry points should override conflicting inherited settings."""
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime, 'launch_config', return_value=self.config),
+              mock.patch.object(runtime.shutil, 'which', side_effect=lambda name: f'/bin/{name}'),
+              mock.patch.object(runtime, 'tmux_enabled', return_value=False),
+              mock.patch.dict(os.environ, {'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'}),
+              mock.patch.object(runtime.subprocess, 'call', return_value=0) as launch):
+            for agent in ('codex', 'claude'):
+                with self.subTest(agent=agent):
+                    self.assertEqual(runtime.host_main(agent, ['--version']), 0)
+                    env = launch.call_args.kwargs['env']
+                    self.assertEqual({env[key] for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy')},
+                                     {'http://test%40user:p%40ss%3A%2F%20word@[2001:db8::1]:8082'})
+                    self.assertEqual(env['NO_PROXY'], env['no_proxy'])
+                    self.assertEqual(env['NO_PROXY'], 'localhost,127.0.0.1,::1')
+                    self.assertNotIn('p%40ss', str(launch.call_args.args))
+
+    def test_workspace_agents_override_legacy_proxy_without_exposing_credentials(self):
+        """Podman receives only names even when an existing workspace gets a fresh launch."""
+        self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime, 'load_config', return_value=self.config),
+              mock.patch.object(project_config, 'load', return_value={}),
+              mock.patch.object(runtime.host_podman, 'require'),
+              mock.patch.object(runtime, 'existing_workspace_spec', return_value=self.existing),
+              mock.patch.object(runtime, 'tmux_enabled', return_value=False),
+              mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
+              mock.patch.object(runtime, 'launch_in_workspace_container', return_value=0) as launch):
+            for agent in ('claude', 'codex', 'shell'):
+                with self.subTest(agent=agent), self.assertRaises(SystemExit) as exit_code:
+                    runtime.runtime_main([agent], runtime.PACKAGE_ROOT)
+                self.assertEqual(exit_code.exception.code, 0)
+                args, env = launch.call_args.args[3:]
+                if agent == 'shell':
+                    self.assertIn('NO_PROXY=*', args)
+                else:
+                    for name, value in self.proxy.environment().items():
+                        self.assertEqual([arg for arg in args if arg.partition('=')[0] == name], [name])
+                        self.assertEqual(env[name], value)
+
+    def test_workspace_tmux_replaces_stale_proxy_and_consumes_the_private_file(self):
+        """The pane must receive the current proxy instead of the first launch's values."""
+        def launch(spec, workspace, command, invocation, env, **kwargs):
+            idx = command.index('--overlay')
+            path = Path(command[idx + 1])
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertNotIn(self.proxy.password, str(command))
+            self.assertNotIn('HTTPS_PROXY', invocation)
+            self.assertNotEqual(env.get('HTTPS_PROXY'), self.proxy.environment()['HTTPS_PROXY'])
+            pane_env = {**os.environ, 'HTTPS_PROXY': 'http://old:80', 'KEEP_ME': 'unchanged'}
+            received = subprocess.check_output([
+                sys.executable, str(runtime.HOST_SESSION_RUNNER), '--overlay', str(path),
+                sys.executable, '-c', 'import json, os; print(json.dumps(dict(os.environ)))',
+            ], env=pane_env, text=True)
+            received = json.loads(received)
+            for name, value in self.proxy.environment().items():
+                self.assertEqual(received[name], value)
+            self.assertEqual(received['KEEP_ME'], 'unchanged')
+            self.assertFalse(path.exists())
+            return 0
+
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime, 'load_config', return_value=self.config),
+              mock.patch.object(project_config, 'load', return_value={}),
+              mock.patch.object(runtime.host_podman, 'require'),
+              mock.patch.object(runtime, 'existing_workspace_spec', return_value=self.existing),
+              mock.patch.object(runtime, 'tmux_enabled', return_value=True),
+              mock.patch.object(runtime, 'tmux_session_exists', return_value=False),
+              mock.patch.object(runtime, 'announce_existing_sessions'),
+              mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
+              mock.patch.object(runtime, 'launch_in_workspace_container', side_effect=launch) as invoke,
+              self.assertRaises(SystemExit) as exit_code):
+            runtime.runtime_main(['claude'], runtime.PACKAGE_ROOT)
+        self.assertEqual(exit_code.exception.code, 0)
+        invoke.assert_called_once()

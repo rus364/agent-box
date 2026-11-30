@@ -2925,7 +2925,8 @@ def launch_in_workspace_container(
 PRESSURE_REAP_OPT_OUT = "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"
 
 
-def invocation_env(config: Config, agent: str) -> tuple[list[str], dict[str, str]]:
+def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None = None,
+                   tmux: bool = False) -> tuple[list[str], dict[str, str]]:
     """Per-exec env flags and the host environment from which named values flow.
 
     Secret values are placed in Popen's environment and forwarded by *name*,
@@ -2939,6 +2940,11 @@ def invocation_env(config: Config, agent: str) -> tuple[list[str], dict[str, str
     # current process environment. Snapshot only after that deliberate
     # discovery so podman exec can inherit the name it forwards.
     env = dict(os.environ)
+    if proxy:
+        forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in proxy]
+        if not tmux:
+            env.update(proxy)
+            forwarded.extend(f"--env={name}" for name in proxy)
     if config.host.notifications.usable and agent in {"claude", "codex"}:
         env[notify_module.NOTIFY_TOKEN_ENV] = config.host.notifications.telegram_token
         env[notify_module.NOTIFY_CHAT_ID_ENV] = config.host.notifications.telegram_chat_id
@@ -3278,6 +3284,7 @@ def runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
+    proxy = config.agents.proxy.environment() if agent in {"claude", "codex"} else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:
@@ -3340,6 +3347,7 @@ def runtime_main(
     extra_env += [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
 
 
+    proxy_file = None
     try:
         if agent == "shell":
             command = ["bash", "--login", *rest]
@@ -3382,7 +3390,7 @@ def runtime_main(
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image)
         else:
             spec = existing
-        invocation, process_env = invocation_env(config, agent)
+        invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None)
         # Channel/workflow values are invocation policy, not box identity.
         invocation += extra_env
         if claude_safe_mode_invocation(agent, rest):
@@ -3394,6 +3402,13 @@ def runtime_main(
                 command = ["env", marker, *command]
         if session is not None:
             announce_existing_sessions(spec.name)
+            if proxy:
+                # A pane inherits the server's environment. The one-shot file
+                # carries this launch's credentials without retaining them there.
+                proxy_file = session.status_path.with_suffix(".proxy.json")
+                atomic_write_json(proxy_file, proxy, 0o600)
+                runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
+                command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
             command = session.wrap(command)
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
@@ -3410,6 +3425,10 @@ def runtime_main(
         if isinstance(exc, MountError):
             raise AgentBoxError(str(exc)) from exc
         raise
+    finally:
+        # A detached pane may still be about to consume its environment.
+        if proxy_file is not None and proxy_file.exists() and not tmux_session_exists(spec.name, session.name):
+            proxy_file.unlink(missing_ok=True)
     channel_module.release_channel()
     raise SystemExit(rc)
 
@@ -3819,6 +3838,8 @@ def host_main(
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
+        if agent in {"claude", "codex"}:
+            env.update(config.agents.proxy.environment())
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
         env.pop(CLAUDE_SAFE_MODE_ENV, None)

@@ -30,6 +30,7 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .atomicio import read_json
 from . import migrations, networking, workflow_behavior
@@ -1231,6 +1232,61 @@ class WorkflowConfig:
 
 
 @dataclass
+class AgentProxyConfig:
+    """Opt-in launch environment for Claude and Codex in either mode."""
+
+    enabled: bool = False
+    url: str = ""
+    username: str = field(default="", repr=False)
+    password: str = field(default="", repr=False)
+    no_proxy: str = "localhost,127.0.0.1,::1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"enabled": self.enabled, "url": self.url, "username": self.username,
+                "password": self.password, "no_proxy": self.no_proxy}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "AgentProxyConfig":
+        data = _mapping(data)
+        return cls(enabled=_bool(data, "enabled", False), **{
+            key: data[key] for key in ("url", "username", "password", "no_proxy")
+            if isinstance(data.get(key), str)
+        })
+
+    def validate(self) -> list[str]:
+        if not self.enabled:
+            return []
+        try:
+            url = urlsplit(self.url)
+            port = url.port
+        except ValueError:
+            url, port = None, None
+        if (url is None or url.scheme != "http" or not url.hostname or url.username is not None
+                or url.path not in ("", "/") or url.query or url.fragment or port == 0
+                or any(char.isspace() or ord(char) < 32 for char in self.url)):
+            return ["Agent HTTP proxy needs an http://host[:port] URL. Enter credentials separately."]
+        if self.password and not self.username:
+            return ["Agent HTTP proxy password requires a username."]
+        if ":" in self.username or any(char in "\r\n\0" for char in self.username + self.password + self.no_proxy):
+            return ["Agent HTTP proxy credentials or bypass list contain an invalid character."]
+        return []
+
+    def environment(self) -> dict[str, str]:
+        if not self.enabled:
+            return {}
+        if errors := self.validate():
+            from .errors import AgentBoxError
+            raise AgentBoxError(errors[0])
+        url = urlsplit(self.url)
+        if self.username:
+            account = f"{quote(self.username, safe='')}:{quote(self.password, safe='')}"
+            url = url._replace(netloc=f"{account}@{url.netloc}")
+        proxy = urlunsplit(url)
+        return {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
+                "NO_PROXY": self.no_proxy, "no_proxy": self.no_proxy}
+
+
+@dataclass
 class AgentsConfig:
     """Which agent starts, how each CLI runs, and which APIs it may reach."""
 
@@ -1240,6 +1296,7 @@ class AgentsConfig:
     claude: ClaudeConfig = field(default_factory=ClaudeConfig)
     codex: CodexConfig = field(default_factory=CodexConfig)
     host_env: HostEnvConfig = field(default_factory=HostEnvConfig)
+    proxy: AgentProxyConfig = field(default_factory=AgentProxyConfig)
     external_apis: dict[str, ExternalProvider] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1248,6 +1305,7 @@ class AgentsConfig:
             "claude": self.claude.to_dict(),
             "codex": self.codex.to_dict(),
             "host_env": self.host_env.to_dict(),
+            "proxy": self.proxy.to_dict(),
             "external_apis": {name: spec.to_dict() for name, spec in self.external_apis.items()},
         }
 
@@ -1260,6 +1318,7 @@ class AgentsConfig:
             claude=ClaudeConfig.from_dict(data.get("claude")),
             codex=CodexConfig.from_dict(data.get("codex")),
             host_env=HostEnvConfig.from_dict(data.get("host_env")),
+            proxy=AgentProxyConfig.from_dict(data.get("proxy")),
             external_apis=parse_connections(data.get("external_apis")),
         )
 
@@ -1559,7 +1618,7 @@ def migrate_config(path: Path | None = None) -> bool:
     """Persist during explicit apply or the first launch of an updated package."""
     def validate(data):
         config = Config.from_dict(data)
-        errors = config.workflow.validate(config.agents.external_apis) + config.box.validate()
+        errors = config.workflow.validate(config.agents.external_apis) + config.box.validate() + config.agents.proxy.validate()
         if errors:
             from .errors import AgentBoxError
             raise AgentBoxError(errors[0])

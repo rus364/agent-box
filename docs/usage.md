@@ -159,6 +159,19 @@ Containers keep their own `/tmp`; it is not automatically shared with the
 host or sidecars. Explicit mounts also reach the session's browser, preserving
 their access mode. They do not propagate to the k3s sidecar or its pods.
 
+## HTTP proxy for Claude and Codex
+
+In `agent-box config`, open **Agents → HTTP proxy**. Set an `http://host:port`
+endpoint that supports CONNECT, enter optional Basic credentials separately,
+then enable the setting. Use **Bypass proxy for** to list hosts that should
+remain directly reachable. The default list covers localhost and loopback.
+
+The setting applies to new Claude and Codex processes, in workspace boxes and
+with `--host`. Both cases of `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` are
+set for the launch. For a shared endpoint, use a host address reachable from
+both modes. Protocols and tools that ignore these variables can still connect
+directly. Desktop browser traffic and host image pulls use their own settings.
+
 ## Extra environment variables
 
 ```bash

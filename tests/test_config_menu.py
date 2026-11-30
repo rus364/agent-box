@@ -65,7 +65,7 @@ class ConfigMenuTests(unittest.TestCase):
         data.pop('version')
         expected = {
             (): ['agents', 'box', 'credentials', 'tracker', 'workflow', 'host'],
-            ('agents',): ['default', 'claude', 'codex', 'host_env', 'external_apis'],
+            ('agents',): ['default', 'claude', 'codex', 'proxy', 'host_env', 'external_apis'],
             ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions'],
             ('agents', 'claude'): ['remote_control', 'telegram_channel', 'bypass_permissions', 'statusline'],
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],

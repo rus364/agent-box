@@ -97,6 +97,12 @@ HELP = {
     "agents.host_env": "Control which provider-related environment variables are forwarded from the host.",
     "agents.host_env.api_keys": "Forward known Claude and Codex API-key variables by name. Disabled by default because these values are credentials.",
     "agents.host_env.transport": "Forward provider endpoint, proxy, CA, Bedrock, and Vertex transport variables. Proxy URLs may themselves contain credentials.",
+    "agents.proxy": "HTTP proxy shared by Claude and Codex, on the host and in a workspace.",
+    "agents.proxy.enabled": "Set the proxy environment for new Claude and Codex processes. Direct networking remains available.",
+    "agents.proxy.url": "HTTP CONNECT proxy URL, for example http://proxy.lan:8082. Enter credentials separately.",
+    "agents.proxy.username": "Optional HTTP Basic username.",
+    "agents.proxy.password": "Optional HTTP Basic password.",
+    "agents.proxy.no_proxy": "Comma-separated hosts to reach directly. Include loopback for local services and OAuth callbacks.",
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
@@ -218,6 +224,7 @@ LABELS = {
 }
 #: Labels a bare key cannot carry because the same key means something else elsewhere.
 PATH_LABELS = {
+    "agents.proxy": "HTTP proxy", "agents.proxy.no_proxy": "Bypass proxy for",
     "box.network": "Network", "box.network.mode": "Network mode",
     "box.network.ports": "Workspace published ports", "box.network.host_ports": "Host services",
     "credentials.github.token": "Forward gh token", "credentials.github.config": "Copy gh config",
@@ -344,7 +351,7 @@ MENU_GROUPS = {
     ("agents",): (
         ("Launch", ("default",)),
         ("Agent CLIs", ("claude", "codex")),
-        ("Provider access", ("host_env", "external_apis")),
+        ("Provider access", ("proxy", "host_env", "external_apis")),
     ),
     ("box",): (
         ("Image", ("tools",)),
@@ -560,7 +567,7 @@ def needed_tools(draft):
 
 def validate(config):
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
-              + validate_connections(config))
+              + config.agents.proxy.validate() + validate_connections(config))
     if not errors and (problem := config.workflow.review.final_selection_error()):
         errors.append(problem)
     if config.agents.claude.telegram_channel:
@@ -583,6 +590,7 @@ class EditResult:
 def secret(path):
     return ("token" in path[-1] and path[-1] not in ('auto_compact_token_limit', 'max_output_tokens')
             or path[-1] == "api_key"
+            or path[:2] == ("agents", "proxy") and path[-1] in ("username", "password")
             or json_field(path) and path[-1] in ('env', 'provider_options'))
 
 
