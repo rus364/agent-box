@@ -1259,6 +1259,19 @@ class FinalReviewTests(WorkflowCase):
         (self.root / "work.py").write_text("value = 2\n")
         gw.git(self.root, "commit", "-am", "fix finding")
 
+    def test_initial_needs_work_identifies_the_reviewer_who_answered(self):
+        """An initial verdict and the final candidate at launch carry different identities."""
+        findings = answer("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: findings)):
+            result = self.run_workflow("review", "1", "--managed")
+        self.assertEqual((result["route"]["provider"], result["route"]["model"], result["verdict"]),
+                         ("claude", "m", "NEEDS_WORK"))
+        final = result["final_review"]
+        self.assertEqual((final["round_stage"], final["stage"], final["candidate_at_launch"]),
+                         ("initial", "initial", self.final))
+        self.assertNotIn("round_reviewer", final)
+
     def test_applied_initial_pass_requires_final_and_fixes_stay_with_final_reviewer(self):
         """A tiny fix after an initial PASS still needs final acceptance on the updated full diff."""
         self.config.workflow.merge_mode = "local"
@@ -1312,6 +1325,7 @@ class FinalReviewTests(WorkflowCase):
 
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(review)) as run:
             first = self.run_workflow("review", "1", "--managed")
+            self.assertEqual(first["route"]["model"], self.final["model"])
             self.assertEqual(first["final_review"]["round_stage"], "final")
             self.assertEqual(first["final_review"]["stage"], "final")
             self.fix()
@@ -1603,11 +1617,12 @@ class FinalReviewTests(WorkflowCase):
                                        "--model", self.final["model"], "--effort", "high", f"--round={opened['round']}")
             stage = result["final_review"]
             self.assertEqual((stage["stage"], stage["reviewer"]), ("final", replacement))
-            self.assertEqual((stage["round_stage"], stage["round_reviewer"]), ("final", self.final))
+            self.assertEqual((stage["round_stage"], stage["candidate_at_launch"]), ("final", self.final))
             inspected = self.run_workflow("inspect", "1")["review"]["final_review"]
             self.assertEqual((inspected["stage"], inspected["reviewer"]), ("final", replacement))
             history = self.run_workflow("review-result", "1", f"--round={opened['round']}")
-            self.assertNotIn("stage", history["final_review"])
+            self.assertEqual(history["route"]["model"], self.final["model"])
+            self.assertEqual(history["final_review"], {"round_stage": "final", "candidate_at_launch": self.final})
 
     def test_approval_recorded_during_a_native_round_survives_reconciliation(self):
         """An already-open round cannot retire the user's newer explicit acceptance."""

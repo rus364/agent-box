@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- Review results identify the answering reviewer in `route`.
+  `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.
+
 ## 0.4.1
 
 - In interactive Claude Code sessions with external models, `/effort` can now

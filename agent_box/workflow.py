@@ -650,7 +650,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
               "review_budget": (review_budget_summary(state, config.workflow.review.max_rounds)
                                 if state is not None else None)}
     if final := descriptor.get("final_reviewer"):
-        result["final_review"] = {"round_reviewer": final, "round_stage": round_stage(descriptor, output["route"])}
+        result["final_review"] = {"candidate_at_launch": final, "round_stage": round_stage(descriptor, output["route"])}
     if current_final and record["status"] == "applied":
         result.setdefault("final_review", {}).update(current_final)
     if output.get("failures"):
