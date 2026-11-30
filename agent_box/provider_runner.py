@@ -345,9 +345,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     from .workflow_state import checkout_key, scratch
     key = checkout_key()
     workdir = scratch(WORKFLOW_STATE, key) if key else None
-    if key and authenticated_urls:
-        # Even the CLI's result file may quote an authenticated proxy URL.
-        workdir = SESSION_TEMP_ROOT
     with contextlib.ExitStack() as temporary:
         try:
             directory = Path(temporary.enter_context(tempfile.TemporaryDirectory(prefix="agent-box-run-", dir=workdir)))
@@ -357,6 +354,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         reviewer = role == "reviewer"
         output_directory = streams() if streams is not None else directory
         result = output_directory / "result.json"
+        result_fds = ()
+        if key and authenticated_urls and route["provider"] == "codex":
+            # Like stdout and stderr, a raw reply can quote the authenticated proxy.
+            handle = temporary.enter_context(tempfile.TemporaryFile(dir=directory))
+            result_fds = (handle.fileno(),)
+            result = Path("/dev/fd") / str(handle.fileno())
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
@@ -421,7 +424,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         handlers = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
                     try:
                         process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stdout,
-                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
+                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True,
+                                                   pass_fds=result_fds)
                         try:
                             process.communicate(prompt, timeout=timeout)
                         except subprocess.TimeoutExpired:
@@ -443,9 +447,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         signal.signal(signum, handler)
                 stdout.flush()
                 stderr.flush()
-                if route["provider"] == "codex" and not result.exists() and not process.returncode:
+                has_result = result.exists() and (not result_fds or result.stat().st_size > 0)
+                if route["provider"] == "codex" and not has_result and not process.returncode:
                     invalid("response", "Codex wrote no final message")
-                if route["provider"] == "codex" and result.exists():
+                if route["provider"] == "codex" and has_result:
                     metadata["response_source"] = "result-file"
                     with result.open("rb") as stream:
                         output = stream.read(RESPONSE_LIMIT + 1)

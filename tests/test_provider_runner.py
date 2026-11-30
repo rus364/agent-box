@@ -198,6 +198,25 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(list(private.iterdir()), [])
 
+    def test_scoped_codex_reply_with_authenticated_proxy_has_no_named_file(self):
+        """A credential echoed in a final message must never land in checkout-visible captures."""
+        from agent_box import workflow_state
+        key = "b" * 24
+        private = self.state / "workspaces" / key
+        private.mkdir(parents=True)
+        proxy = "http://user:example@proxy.test"
+        command = [sys.executable, "-c", "import os,sys; open(sys.argv[1], 'w').write(os.environ['HTTP_PROXY'])"]
+        def fake_cli(route, role, root, output, read_paths):
+            self.assertEqual(output.parent, Path("/dev/fd"))
+            return [*command, str(output)]
+        with patch.object(workflow_state, "checkout_key", return_value=key), \
+                patch("agent_box.runtime.agent_proxy_environment", return_value={"HTTP_PROXY": proxy}), \
+                patch.object(self.r, "build_command", side_effect=fake_cli), \
+                patch.object(tempfile, "tempdir", str(self.root / "unavailable")):
+            reply = self.r.run({**self.route, "provider": "codex"}, "scout", self.root, "fixture")
+        self.assertEqual(reply, "<redacted proxy URL>")
+        self.assertEqual(list(private.iterdir()), [])
+
     def test_completion_hook_runs_with_diagnostics_before_temporary_files_are_removed(self):
         """Workflow must save a successful response before the provider's temporary context exits."""
         diagnostics = {}
