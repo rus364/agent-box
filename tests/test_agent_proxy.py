@@ -8,7 +8,7 @@ import sys
 from unittest import mock
 
 from agent_box import cli, config_menu, project_config, runtime
-from agent_box.config import AgentProxyConfig, Config, load_config, save_config
+from agent_box.config import AgentProxyConfig, Config, load_config, migrate_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
@@ -60,6 +60,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.assertNotIn('inline-password', str(cli._change_lines(values, valid.to_dict(), proposal)))
         path = self.root / 'config.json'
         path.write_text(json.dumps(values))
+        migrate_config(path)
         with (mock.patch('agent_box.config.CONFIG_FILE', path),
               mock.patch.object(project_config, 'load', return_value={})):
             fields = cli.config_description('agents.proxy')['fields']
@@ -190,3 +191,26 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0))):
             self.assertEqual(runtime.stop_host_sessions(self.root), [session.name])
         self.assertFalse(env_file.exists())
+
+    def test_failed_pane_listing_keeps_a_detached_handoff(self):
+        """Podman's temporary failure is not evidence that a pane exited."""
+        session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
+        env_file = runtime.write_session_environment(session, self.proxy.environment(), directory=self.root)
+        with (mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
+              mock.patch.object(runtime, 'tmux_sessions', side_effect=AgentBoxError('temporary failure'))):
+            runtime.retire_finished_handoff(env_file, session, 'box')
+        self.assertTrue(env_file.exists())
+        with (mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
+              mock.patch.object(runtime, 'tmux_sessions', return_value=[])):
+            runtime.retire_finished_handoff(env_file, session, 'box')
+        self.assertFalse(env_file.exists())
+
+    def test_host_spawn_failure_removes_unconsumed_environment(self):
+        """If the working directory vanishes before spawn, no pane can read the file."""
+        with (mock.patch.object(runtime, 'HOST_SESSIONS_ROOT', self.root),
+              mock.patch.object(runtime, 'tmux_sessions', return_value=[]),
+              mock.patch.object(runtime.subprocess, 'call', side_effect=FileNotFoundError('cwd gone')),
+              self.assertRaises(FileNotFoundError)):
+            runtime.host_tmux_launch(self.workspace, 'codex', ['/bin/false'],
+                                     self.proxy.environment(), '/usr/bin/tmux')
+        self.assertFalse(list(self.root.rglob('*.env.json')))

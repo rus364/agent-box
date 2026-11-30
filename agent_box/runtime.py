@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2756,6 +2756,19 @@ def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None
             path.unlink(missing_ok=True)
 
 
+def retire_finished_handoff(path: Path, session: TmuxSession, container: str | None,
+                            *, host_root: Path | None = None) -> None:
+    # A detached client can exit before its pane opens the file. Inspection
+    # failures leave the handoff for the pane or for confirmed shutdown.
+    with suppress(AgentBoxError, OSError):
+        if not path.exists():
+            return
+        if container is not None and inspect_workspace_container(container) is None:
+            path.unlink(missing_ok=True)
+        elif session.name not in tmux_sessions(container, host_root=host_root):
+            path.unlink(missing_ok=True)
+
+
 def announce_existing_sessions(container: str) -> None:
     """Say what this workspace's box already holds before adding to it.
 
@@ -3474,9 +3487,8 @@ def _runtime_main(
         raise
     finally:
         # A detached pane may still be about to consume its environment.
-        if (launch_finished and proxy_file is not None and proxy_file.exists()
-                and not tmux_session_exists(spec.name, session.name)):
-            proxy_file.unlink(missing_ok=True)
+        if launch_finished and proxy_file is not None:
+            retire_finished_handoff(proxy_file, session, spec.name)
     channel_module.release_channel()
     raise SystemExit(rc)
 
@@ -4057,10 +4069,14 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         launch_finished = True
         return session.finish(None, rc, host_root=root)
+    except OSError:
+        if not launch_finished:
+            env_path.unlink(missing_ok=True)
+        raise
     finally:
         # A user can detach before the pane has consumed its environment.
-        if launch_finished and not tmux_session_exists(None, session.name, host_root=root):
-            env_path.unlink(missing_ok=True)
+        if launch_finished:
+            retire_finished_handoff(env_path, session, None, host_root=root)
 
 
 def stop_host_sessions(root: Path) -> list[str]:

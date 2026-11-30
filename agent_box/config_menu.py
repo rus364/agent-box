@@ -567,7 +567,7 @@ def needed_tools(draft):
 
 def validate(config):
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
-              + config.agents.proxy.validate() + validate_connections(config))
+              + config.agents.proxy.validate(editing=True) + validate_connections(config))
     if not errors and (problem := config.workflow.review.final_selection_error()):
         errors.append(problem)
     if config.agents.claude.telegram_channel:

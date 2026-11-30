@@ -1258,8 +1258,8 @@ class AgentProxyConfig:
             if isinstance(data.get(key), str)
         })
 
-    def validate(self) -> list[str]:
-        if not self.url and not self.enabled:
+    def validate(self, *, editing=False) -> list[str]:
+        if not self.enabled and (not editing or not self.url):
             return []
         try:
             url = urlsplit(self.url)
