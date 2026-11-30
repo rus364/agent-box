@@ -555,8 +555,9 @@ metadata where returned. Captured originals keep their existing storage/receipt
 meaning. Review verdict and finding bullets and Plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
-Inspect and result reads reuse saved summaries. Explicit review or Plan sync
-reconciliation can create missing summaries while reusing the original answer.
+Inspect and result reads reuse saved summaries. Explicit reconciliation may
+summarize the original managed report or Plan sync recovery file to fit the
+current delivery budget.
 Native final answers remain direct and are exempt from this report guard.
 
 `text write` always preserves exact UTF-8 and refuses excess input; it never calls
@@ -693,12 +694,14 @@ which records nothing.
 - **A review answer could not be applied** (dirty tree, wrong branch, tracker
   error): restore a clean checkout of the task branch and run
   `workflow review-result TASK --round=ROUND --reconcile` to reuse the saved
-  verdict without spending an attempt. An uncached oversized managed report
-  can invoke a scout under the [delegation approval rule](#delegation-approvals).
+  verdict without spending an attempt. An oversized managed report can invoke
+  a scout if its summary is missing or exceeds the current limit. Follow the
+  [delegation approval rule](#delegation-approvals).
 - **Plan sync ended BLOCKED or ERROR:** it may have written part of its
   changes. Reread the affected tasks, then record what you verified with
   `workflow sync TASK --reconcile REPORT`, or resolve the decision with
-  `ab-interview`. Reconciliation can also summarize oversized managed reports.
+  `ab-interview`. For managed runs, a scout may summarize the saved report
+  or `REPORT` to fit the delivery budget.
 - **A new clone or another machine has no recorded acceptance:** on the task
   branch run `workflow validate`, get the review the policy asks for, then
   rerun the landing command.

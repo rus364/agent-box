@@ -139,7 +139,8 @@ with existing-only branch switching. It never recreates lost work from base.
 - No provider fallback after possible writes; a failure before launch may use
   the next candidate. `--reconcile FILE` updates only the local sync record
   with recovery evidence beside the original report, diagnostics, event and
-  head. It can use the effective scout route for oversized managed reports.
+  head. For managed runs it can send the saved report or the recovery file
+  through the effective scout route to fit the delivery budget.
   Pending, ERROR and BLOCKED results cannot be silently overwritten by a new
   run. Repeating a completed after event at the same head requests nothing.
 
@@ -443,8 +444,9 @@ would also need to earn back its own usage while preserving review coverage.
 
 - Completed native and managed reviews save a private immutable receipt before
   input cleanup or applicability checks, so `review-result --reconcile` can
-  apply the saved verdict later. An uncached oversized managed report can use
-  the effective scout route. Applied rounds never apply twice;
+  apply the saved verdict later. An oversized managed report can use the
+  effective scout route when its saved summary is missing or exceeds the
+  current limit. Applied rounds never apply twice;
   changed code, a moved base or a newer round keep the answer but cannot accept
   work, even after old refs are restored. A missing first budget-index write is
   recovered by task and round identity after checking the receipt's `.seal`; an
