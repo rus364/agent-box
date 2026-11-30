@@ -1540,7 +1540,15 @@ def write_review_evidence(root, task_id, delegation, boundaries,
                           descriptions, author_report, recorded_validation):
     """Materialize one round without retiring evidence another reviewer may be reading."""
     path = review_evidence_path(root, task_id, delegation)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.resolve().is_relative_to(Path(root).resolve()):
+        raise AgentBoxError("Review evidence must be outside the repository; relocate workflow state")
+    check_input_directory(path)
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        raise AgentBoxError("Opening a review requires write access to its protected evidence package") from exc
     written = set(descriptions)
     try:
         # Git's quoted names keep the inventory usable in text-only tools,
@@ -1762,20 +1770,21 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
         header = (f"\n----- Supplemental notes: {name} (original {len(raw)} UTF-8 bytes) -----\n" if supplemental else
                   f"\n----- Saved evidence: {name} ({len(raw)} UTF-8 bytes) -----\n")
         if supplemental:
-            from .text_summary import compact
-            text, summary = compact(raw.decode("utf-8"), config, root, label="review notes",
-                                    budget=settings.text_max_bytes - size - len(header.encode("utf-8")))
-            if summary:
-                if hashlib.sha256(raw).hexdigest() != digest:
-                    raise AgentBoxError(f"Review evidence changed before delivery: {name}")
-                parts.append(header + text)
-                size += len((header + text).encode("utf-8"))
-                continue
-        size += len(header.encode("utf-8")) + len(raw)
-        check_size(size, settings, "reviewer assignment including evidence", lower_bound=len(raw) > settings.text_max_bytes)
+            if len(raw) > RESPONSE_LIMIT:
+                raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: review notes exceed the {RESPONSE_LIMIT}-byte scout input bound")
+        else:
+            check_size(size + len(header.encode("utf-8")) + len(raw), settings, "reviewer assignment including evidence",
+                       lower_bound=len(raw) > settings.text_max_bytes)
         if hashlib.sha256(raw).hexdigest() != digest:
             raise AgentBoxError(f"Review evidence changed before delivery: {name}")
-        parts.append(header + raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        if supplemental:
+            from .text_summary import compact
+            text, _ = compact(text, config, root, label="review notes",
+                              budget=settings.text_max_bytes - size - len(header.encode("utf-8")))
+        part = header + text
+        size += len(part.encode("utf-8"))
+        parts.append(part)
     return "".join(parts)
 
 

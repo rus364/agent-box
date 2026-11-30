@@ -69,7 +69,7 @@ def _open_lock(path):
 def prepare_checkout(state, root, scout_limit, *, default_state=None):
     """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
     key = repository_key(root)
-    roots = [Path(kind) / key for kind in ("workspaces", "review-inputs", "plan-sync")]
+    roots = [Path(kind) / key for kind in ("workspaces", "plan-sync")]
     for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
         path = state / relative
         if path.resolve() != path.absolute():

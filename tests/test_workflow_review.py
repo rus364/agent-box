@@ -1749,6 +1749,19 @@ class ReviewerInputTests(unittest.TestCase):
         state.start()
         self.addCleanup(state.stop)
 
+    def test_refuse_linked_review_package_before_materializing_any_evidence(self):
+        """An existing task directory must not redirect review writes into another checkout."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            path = workflow.review_evidence_path(root, "1", "fixture")
+            path.parent.parent.mkdir(parents=True)
+            neighbor = workflow.WORKFLOW_STATE / "neighbor"
+            neighbor.mkdir()
+            path.parent.symlink_to(neighbor, target_is_directory=True)
+            with self.assertRaisesRegex(AgentBoxError, "symlink"):
+                workflow.write_review_evidence(root, "1", "fixture", {}, {}, "", None)
+            self.assertEqual(list(neighbor.iterdir()), [])
+
     def test_reviewer_handoff_fails_closed_when_a_regular_instruction_cannot_be_read(self):
         """A verdict must not proceed with missing mandatory repository rules."""
         with tempfile.TemporaryDirectory() as directory:

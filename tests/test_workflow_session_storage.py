@@ -51,7 +51,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "workflow"
-            inputs = state / "review-inputs"
+            inputs = state / "workspaces"
             inputs.mkdir(parents=True)
             for path in (state, inputs):
                 path.chmod(0o775)
@@ -87,7 +87,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             argv = call.call_args.args[0]
             paths = {Path(argv[i + 1]) for i, arg in enumerate(argv) if arg == "--add-dir"}
             key = workflow_state.repository_key(root)
-            self.assertEqual(paths, {state / "workspaces" / key, state / "plan-sync" / key, state / "review-inputs" / key, root / "user"})
+            self.assertEqual(paths, {state / "workspaces" / key, state / "plan-sync" / key, root / "user"})
             self.assertEqual(call.call_args.kwargs["env"][workflow_state.SCOPED_STORAGE_ENV], "1")
             self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"], str(state))
             self.assertTrue(all(path.is_dir() for path in paths - {root / "user"}))
@@ -118,7 +118,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             self.assertEqual(command[index - 2:index], ["env", f"{workflow_state.SCOPED_STORAGE_ENV}=1"])
             paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
             key = workflow_state.repository_key(root)
-            self.assertEqual(paths, {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "review-inputs", "plan-sync")})
+            self.assertEqual(paths, {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "plan-sync")})
 
     def test_local_external_launch_and_option_values_are_not_session_selectors(self):
         """Only an actual remote connection, resume, or relocation must suppress handoffs."""

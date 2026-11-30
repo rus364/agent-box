@@ -383,8 +383,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     diagnostics["raw_streams"] = "temporary"
         result = output_directory / "result.json"
         result_fds = ()
-        if key and authenticated_urls and route["provider"] == "codex":
-            # Like stdout and stderr, a raw reply can quote the authenticated proxy.
+        # Only the protected archive may name a verdict-bearing capture.
+        anonymous = bool(authenticated_urls) or (key and reviewer and streams is None)
+        if key and anonymous and route["provider"] == "codex":
             handle = temporary.enter_context(tempfile.TemporaryFile(dir=directory))
             result_fds = (handle.fileno(),)
             result = Path("/dev/fd") / str(handle.fileno())
@@ -396,7 +397,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 metadata[name + "_bytes"] = os.fstat(stream.fileno()).st_size if stream is not None else None
             metadata["result_bytes"] = result.stat().st_size if result.exists() else None
             try:
-                metadata["artifact"] = save_failure(metadata, None if authenticated_urls else output_directory)
+                metadata["artifact"] = save_failure(metadata, None if anonymous else output_directory)
             except (OSError, AgentBoxError):
                 metadata.update(artifact=None, diagnostic_error="cannot persist private diagnostic")
             exc.diagnostic = metadata
@@ -432,7 +433,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             sync_temp.mkdir(mode=0o700)
             env["TMPDIR"] = str(sync_temp)
         def capture(name):
-            if authenticated_urls:
+            if anonymous:
                 return tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=output_directory)
             return (output_directory / name).open("w+", encoding="utf-8")
 

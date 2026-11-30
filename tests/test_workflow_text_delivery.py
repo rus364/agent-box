@@ -454,6 +454,21 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(self.review_brief.read_text(), source)
 
+    def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
+        """A summary provider must receive only bytes that match the prepared review package."""
+        directory = self.root / "fixture-evidence"
+        directory.mkdir()
+        notes = directory / "author-report.md"
+        notes.write_text("different notes" * 5000)
+        manifest = json.dumps({"artifacts": {notes.name: {"path": str(notes),
+                               "sha256": hashlib.sha256(b"prepared notes").hexdigest()}}}).encode()
+        (directory / "manifest.json").write_bytes(manifest)
+        prompt = "Delegation handoff:\n" + json.dumps({"manifest": {"sha256": hashlib.sha256(manifest).hexdigest()}})
+        with patch.object(text_summary, "compact") as compact:
+            with self.assertRaisesRegex(AgentBoxError, "changed before delivery: author-report"):
+                workflow.review_delivery(directory, prompt, self.config.workflow, config=self.config, root=self.root)
+            compact.assert_not_called()
+
     def test_review_recovery_cannot_send_a_moved_tasks_report_to_a_scout(self):
         """A receipt survives a tracker move, but starting a new scout still needs a task in scope."""
         report = "Verdict: PASS\n" + "x" * 70000

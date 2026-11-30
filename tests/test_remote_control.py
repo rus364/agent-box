@@ -155,7 +155,7 @@ class RemoteControlTests(unittest.TestCase):
             command = launch.call_args.args[0]
             key = runtime.workflow_state.repository_key(root)
             grants = [Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"]
-            self.assertEqual(grants, [state / kind / key for kind in ("workspaces", "review-inputs", "plan-sync")])
+            self.assertEqual(grants, [state / kind / key for kind in ("workspaces", "plan-sync")])
             self.assertTrue(all(path.is_dir() for path in grants))
             self.assertEqual(command[-2:], ["--profile", "work"])
             self.assertEqual(launch.call_args.kwargs["env"]["AGENT_BOX_SCOPED_WORKFLOW_STORAGE"], "1")

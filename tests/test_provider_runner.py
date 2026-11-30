@@ -233,6 +233,29 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(diagnostics["raw_streams"], "temporary")
         self.assertEqual(list(private.iterdir()), [])
 
+    def test_temporary_review_captures_have_no_named_verdict_or_raw_failure_source(self):
+        """A checkout with write access to handoffs must not also control a review's recorded answer."""
+        from agent_box import workflow_state
+        key = "c" * 24
+        private = self.state / "workspaces" / key
+        private.mkdir(parents=True)
+        for provider in ("codex", "claude"):
+            def launch(command, **kwargs):
+                for stream in (kwargs["stdout"], kwargs["stderr"]):
+                    self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
+                if provider == "codex":
+                    output = Path(command[command.index("-o") + 1])
+                    self.assertEqual(output.parent, Path("/dev/fd"))
+                    self.assertEqual(output.stat().st_nlink, 0)
+                return unittest.mock.Mock(returncode=1)
+            with self.subTest(provider=provider), patch.object(workflow_state, "checkout_key", return_value=key), \
+                    patch("agent_box.runtime.agent_proxy_environment", return_value={}), \
+                    patch.object(self.r.subprocess, "Popen", side_effect=launch), \
+                    patch.object(self.r, "save_failure", return_value="diagnostic") as save:
+                with self.assertRaises(self.r.ProviderFailure):
+                    self.r.run({**self.route, "provider": provider}, "reviewer", self.root, "fixture")
+                self.assertIsNone(save.call_args.args[1])
+
     def test_private_api_setup_follows_the_process_temp_selection(self):
         """A writable private temp outside the checkout can bootstrap an external provider with /tmp unavailable."""
         from agent_box import config, external_launch, workflow_state
