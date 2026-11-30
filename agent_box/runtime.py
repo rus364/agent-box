@@ -2592,8 +2592,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
-        retire_session_environments(spec.runtime_state.root / "launch-env")
-        retire_shell_proxy_files(spec.runtime_state)
+        retire_workspace_launch_files(spec.runtime_state)
         prepare_container_lifetime_state(
             spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state,
         )
@@ -2766,8 +2765,9 @@ def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None
             path.unlink(missing_ok=True)
 
 
-def retire_shell_proxy_files(runtime_state: WorkspaceRuntimeState) -> None:
+def retire_workspace_launch_files(runtime_state: WorkspaceRuntimeState) -> None:
     """The box is gone, so no shell or its descendants can read their file."""
+    retire_session_environments(runtime_state.root / "launch-env")
     for path in (runtime_state.root / "agent-proxy").glob("*.env.json"):
         if re.fullmatch(r"[0-9a-f]{32}\.env\.json", path.name):
             path.unlink(missing_ok=True)
@@ -2907,15 +2907,15 @@ def container_has_workloads(name: str) -> bool | None:
     return bool(parse_top_workloads(result.stdout))
 
 
-def cleanup_workspace_container_if_idle(name: str) -> bool:
+def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRuntimeState) -> bool:
     """Report confirmed absence, removing a verified idle container if needed."""
     current = inspect_workspace_container(name)
-    if current is None:
-        return True
-    if current.get("State", {}).get("Status") != "running" or container_has_workloads(name) is False:
+    if current is not None:
+        if current.get("State", {}).get("Status") == "running" and container_has_workloads(name) is not False:
+            return False
         remove_workspace_container_then_confirm_absent(name)
-        return True
-    return False
+    retire_workspace_launch_files(runtime_state)
+    return True
 
 
 def launch_in_workspace_container(
@@ -2979,11 +2979,9 @@ def launch_in_workspace_container(
         rc = process.wait()
     try:
         with workspace_transition_lock(workspace):
-            gone = cleanup_workspace_container_if_idle(spec.name)
-            if gone is True:
-                if pane_env is not None:
-                    pane_env[0].unlink(missing_ok=True)
-                retire_shell_proxy_files(spec.runtime_state)
+            gone = cleanup_workspace_container_if_idle(spec.name, spec.runtime_state)
+            if gone and pane_env is not None:
+                pane_env[0].unlink(missing_ok=True)
             release_k3s(workspace, spec.creation_config, spec.runtime_state)
             release_nested_podman(workspace, spec.creation_config)
     except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
@@ -3603,7 +3601,7 @@ def attach_main(args: list[str], workspace_root: str = "") -> int:
         rc = process.wait()
     try:
         with workspace_transition_lock(workspace):
-            cleanup_workspace_container_if_idle(name)
+            cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
             release_k3s(workspace)
             release_nested_podman(workspace)
     except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
@@ -3661,8 +3659,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             # be running; its snapshots and screenshots go with it.
             remove_browser_sessions(runtime_state)
             print(f"agent-box: removed workspace container {name}", file=sys.stderr)
-        retire_session_environments(runtime_state.root / "launch-env")
-        retire_shell_proxy_files(runtime_state)
+        retire_workspace_launch_files(runtime_state)
         links.stop(runtime_state.root.name)
         workspace_id = workspace_identity(workspace)
         sidecar = k3s.name(workspace_id)

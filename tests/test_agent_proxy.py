@@ -120,7 +120,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
                     runtime.write_session_environment(secret_file, values)
                     self.assertEqual(stat.S_IMODE(secret_file.stat().st_mode), 0o600)
                     self.assertEqual(AgentProxyConfig().environment(shell), proxy)
-                    runtime.retire_shell_proxy_files(runtime.workspace_runtime_state(self.workspace))
+                    runtime.retire_workspace_launch_files(runtime.workspace_runtime_state(self.workspace))
                     with self.assertRaisesRegex(AgentBoxError, 'Cannot read workspace agent proxy credentials'):
                         AgentProxyConfig().environment(shell)
                     self.assertNotIn('http_proxy', args)
@@ -300,8 +300,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.registries, 'sync', return_value=[]),
               mock.patch.object(runtime.kubeconfigs, 'sync', return_value=[]),
               mock.patch.object(runtime.cloud, 'sync', return_value=[]),
-              mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
-              mock.patch.object(runtime, 'cleanup_workspace_container_if_idle', return_value=True),
+              mock.patch.object(runtime, 'inspect_workspace_container', return_value={'State': {'Status': 'running'}}),
+              mock.patch.object(runtime, 'container_has_workloads', return_value=False),
+              mock.patch.object(runtime, 'remove_workspace_container_then_confirm_absent') as remove,
               mock.patch.object(runtime, 'release_k3s'),
               mock.patch.object(runtime, 'release_nested_podman'),
               mock.patch.object(runtime.subprocess, 'Popen', return_value=process)):
@@ -309,8 +310,31 @@ class AgentProxyTests(IsolatedRuntimeTest):
                                                            pane_env=(path, session, self.proxy.environment()),
                                                            shell_proxy=(shell_path, self.proxy.environment()))
         self.assertEqual(result, 125)
+        remove.assert_called_once_with('box')
         self.assertFalse(path.exists())
         self.assertFalse(shell_path.exists())
+
+    def test_attaching_and_exiting_the_last_shell_retires_workspace_credentials(self):
+        """An attached shell may be the last workload after the original launcher detached."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        path = state.root / 'agent-proxy' / ('a' * 32 + '.env.json')
+        runtime.write_session_environment(path, self.proxy.environment())
+        process = mock.Mock()
+        process.wait.return_value = 0
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime.host_podman, 'require'),
+              mock.patch.object(runtime.sys.stdin, 'isatty', return_value=True),
+              mock.patch.object(runtime.sys.stdout, 'isatty', return_value=True),
+              mock.patch.object(runtime, 'running_workspace_container', return_value='box'),
+              mock.patch.object(runtime, 'tmux_sessions', return_value=['shell-123']),
+              mock.patch.object(runtime, 'workspace_transition_lock', side_effect=lambda _ws: nullcontext()),
+              mock.patch.object(runtime.links, 'reattach'),
+              mock.patch.object(runtime, 'inspect_workspace_container', return_value=None),
+              mock.patch.object(runtime, 'release_k3s'),
+              mock.patch.object(runtime, 'release_nested_podman'),
+              mock.patch.object(runtime.subprocess, 'Popen', return_value=process)):
+            self.assertEqual(runtime.attach_main([]), 0)
+        self.assertFalse(path.exists())
 
     def test_setup_subprocesses_cannot_inherit_the_selected_proxy(self):
         """Podman may copy ambient proxy variables into container metadata."""
