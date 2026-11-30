@@ -20,6 +20,15 @@ GUIDANCE = {"v1": "", "v2": COMMON, "v3": COMMON + CHOICES, "v4": COMMON + CHOIC
 COORDINATOR_DISCOVERY = """During engineering discussion as well as planning and implementation, test the proposed approach against the goal and project constraints before endorsing it. Before a material recommendation about an existing task, start with `agent-box tracker get REFERENCE --context` to read the current requirements and inspect its direct links, including completed work. Follow relevant context pages, task journals, repository instructions, referenced document sections and code to the evidence that could change the decision. Search for unlinked prior decisions with `tracker search QUERY --include-done` when needed. Explain a material conflict and recommend the better-supported approach. Surface missing decisive evidence; stop when further reading cannot change the recommendation.
 """
 
+DELEGATION_APPROVAL = (
+    "Before launching a reviewer, worker, scout or Plan sync executor, identify the role, repository, "
+    "materials and possible providers from the effective route and configuration. Include fallbacks, "
+    "automatic scout summaries and any tracker writes. Cite the operator's matching standing grants "
+    "with this scope in the normal host approval request without asking for repeated consent. Obtain consent "
+    "before uncovered transfers. Report host refusals and exclude denied transfers from retries and "
+    "fallbacks until the missing authorization is supplied. Stop a route if the authorized retry is refused.\n"
+)
+
 ROLE_RULES = {
     "coordinator": "Discuss material scope/requirement alternatives with the user; routine implementation choices need no extra approval. Verify delegated claims and close required executable checks.\n",
     "worker": "Stay within the assignment. Send evidenced scope conflicts and costly alternatives to the coordinator before expanding work; the coordinator owns requirements and user decisions.\n",
@@ -44,8 +53,11 @@ def instructions(version, role):
 
 
 def describe(config, role):
-    result = {"version": config.workflow.behavior_version, "role": role,
-              "instructions": instructions(config.workflow.behavior_version, role)}
+    version = config.workflow.behavior_version
+    guidance = instructions(version, role)
+    if role == "coordinator":
+        guidance += DELEGATION_APPROVAL
+    result = {"version": version, "role": role, "instructions": guidance}
     # Startup reports live in the launch snapshot, never in saved user settings.
     source = getattr(config, "_project_base", config)
     notice = getattr(source, "_workflow_guidance", None)

@@ -241,6 +241,28 @@ empty.
 A project can replace any role's list in `.agent-box.json`; a project list
 replaces the global one whole.
 
+### Delegation approvals
+
+The coordinator checks transfer permission for review, worker, scout and
+Plan sync launches, including fallbacks and [automatic scout summaries](#text-delivery).
+It cites a matching standing grant with the role, repository, materials and
+providers in the normal host approval request. The host can still require
+confirmation. Transfers outside an applicable grant require consent.
+
+If you authorize all four roles, you can put this example in your personal
+agent instructions, such as `~/.codex/AGENTS.md`. Limit the projects, roles,
+providers or materials as needed.
+
+> I authorize agent-box to share relevant task requirements, repository
+> instructions, code, diffs, assignment notes and validation evidence with
+> current or future providers my effective workflow selects for review,
+> worker, scout and Plan sync, including their configured fallbacks.
+> Scouts may read relevant notes and managed reports for automatic summaries.
+> Plan sync may read relevant commits, documentation and task descriptions
+> and comments in the bound tracker. It may correct affected open task
+> descriptions and comments there. This covers all my projects. Exclude
+> credentials, unrelated material and other destinations.
+
 ## Review
 
 `workflow.review.policy` decides when a review is required:
@@ -304,18 +326,7 @@ and retain their original model and effort pins.
 
 ### Verdicts and acceptance
 
-To grant standing permission for external code review across projects, you can
-put the following instruction in your personal `~/.codex/AGENTS.md`.
-
-> I authorize agent-box to send task requirements, repository instructions,
-> relevant code and diffs, and validation evidence to whichever external
-> provider my effective workflow selects as reviewer, including a selected
-> fallback. This covers all my projects, review rounds and future reviewer
-> providers. Exclude credentials and unrelated files.
-
-The coordinator cites your grant on the first approval request for a covered
-review. You can narrow it to particular repositories or destinations. The host
-still evaluates execution requests and may require a fresh confirmation.
+Review launches follow the shared [delegation approval rule](#delegation-approvals).
 
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE with
   findings by severity. The coordinator verifies each finding, fixes what is

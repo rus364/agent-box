@@ -4,6 +4,8 @@
 
 - Review results identify the answering reviewer in `route`.
   `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.
+- Apply standing transfer permissions consistently to workflow delegates.
+  [Delegation approvals](docs/integrations/workflow.md#delegation-approvals)
 
 ## 0.4.1
 

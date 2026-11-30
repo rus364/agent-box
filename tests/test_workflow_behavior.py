@@ -87,7 +87,14 @@ class BehaviorConfigTests(unittest.TestCase):
                     self.assertEqual(workflow.main(["behavior", "--role", role]), 0)
                 result = json.loads(stdout.getvalue())
                 self.assertEqual((result["role"], result["version"]), (role, version))
-                self.assertEqual(result["instructions"], behavior.instructions(version, role))
+                guidance = behavior.instructions(version, role)
+                if role == "coordinator":
+                    self.assertTrue(result["instructions"].startswith(guidance))
+                    for subject in ("reviewer, worker, scout or Plan sync", "scout summaries", "fallbacks",
+                                    "standing grants", "uncovered transfers", "host refusals"):
+                        self.assertIn(subject, result["instructions"])
+                else:
+                    self.assertEqual(result["instructions"], guidance)
 
     def test_public_entrypoint_refuses_a_missing_role_without_workflow_opt_in(self):
         """The top-level CLI must preserve the explicit-role error before tracker work."""
