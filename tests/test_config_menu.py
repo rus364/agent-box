@@ -617,6 +617,20 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertNotIn("do-not-draw-this", "\n".join(screen.drawn))
         self.assertEqual(config.host.notifications.telegram_token, "do-not-draw-this")
 
+    def test_proxy_endpoint_editor_masks_credentials_before_accepting_the_value(self):
+        """A pasted URL can contain a password before URL validation runs."""
+        initial = Config()
+        endpoint = 'http://visible.example:8082'
+        initial.agents.proxy.url = endpoint
+        _, screen = self.edit(initial, [*select('agents'), '\n', *select('proxy', ('agents',)), '\n',
+                                        *select('url', ('agents', 'proxy')), '\n', '\x15',
+                                        *'http://some-user:secret-paste@proxy.example', '\n',
+                                        '\x1b', '\x1b', '\x1b'])
+        drawn = '\n'.join(screen.drawn)
+        self.assertIn(endpoint, drawn)
+        self.assertNotIn('secret-paste', drawn)
+        self.assertNotIn('some-user', drawn)
+
     def test_environment_values_are_visible_and_malformed_names_are_refused_while_editing(self):
         """env.set and env.forward hold no secrets by design.
 

@@ -1106,6 +1106,18 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.run_workflow("review", "1", *flags)
             provider.assert_not_called()
 
+    def test_invalid_proxy_is_refused_without_charging_the_review_budget(self):
+        """A bad local transport setting must be recoverable without manual budget changes."""
+        self.config.agents.proxy.enabled = True
+        self.config.agents.proxy.url = 'not-an-http-endpoint'
+        expected = self.budget()
+        with patch.object(workflow, 'run') as provider:
+            for _ in range(2):
+                with self.assertRaisesRegex(AgentBoxError, 'Agent HTTP proxy needs'):
+                    self.run_workflow('review', '1', '--managed')
+            provider.assert_not_called()
+        self.assertEqual(self.budget(), expected)
+
     def test_budget_decision_is_absolute_idempotent_and_preserves_acceptance(self):
         """Retrying a budget decision never grants more attempts or alters review evidence."""
         state = {"used": 3, "failures": 2, "pending": "existing-round", "annotation": "Preserved opaque state"}

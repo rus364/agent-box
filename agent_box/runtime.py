@@ -2771,11 +2771,16 @@ def retire_finished_handoff(path: Path, session: TmuxSession, container: str | N
     # A detached client can exit before its pane opens the file. Inspection
     # failures leave the handoff for the pane or for confirmed shutdown.
     with suppress(AgentBoxError, OSError):
-        if not path.exists() or (process is not None and process.poll() is None):
+        if not path.exists():
             return
         if container is not None and inspect_workspace_container(container) is None:
             path.unlink(missing_ok=True)
-        elif session.name not in tmux_sessions(container, host_root=host_root):
+            return
+        # Losing the host Podman client can leave its exec starting inside a
+        # live box. Only a successful exec confirms tmux received the command.
+        if process is not None and process.poll() != 0:
+            return
+        if session.name not in tmux_sessions(container, host_root=host_root):
             path.unlink(missing_ok=True)
 
 

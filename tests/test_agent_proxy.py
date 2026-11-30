@@ -249,7 +249,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
         path = runtime.session_environment_path(session, self.root / 'launch-env')
-        for rc, sessions, keep in ((130, [], False), (130, [session.name], True), (None, [], True)):
+        cases = ((0, {}, [], False), (0, {}, [session.name], True), (130, {}, [], True),
+                 (None, {}, [], True), (130, None, [], False))
+        for rc, container, sessions, keep in cases:
             process = mock.Mock()
             process.poll.side_effect = [None, rc]
             process.wait.side_effect = KeyboardInterrupt
@@ -262,13 +264,13 @@ class AgentProxyTests(IsolatedRuntimeTest):
                   mock.patch.object(runtime.kubeconfigs, 'sync', return_value=[]),
                   mock.patch.object(runtime.cloud, 'sync', return_value=[]),
                   mock.patch.object(runtime, 'container_has_workloads', return_value=True),
-                  mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
+                  mock.patch.object(runtime, 'inspect_workspace_container', return_value=container),
                   mock.patch.object(runtime, 'tmux_sessions', return_value=sessions) as list_panes,
                   mock.patch.object(runtime.subprocess, 'Popen', return_value=process),
                   self.assertRaises(KeyboardInterrupt)):
                 runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
                                                       pane_env=(path, session, self.proxy.environment()))
-            if rc is None:
+            if rc != 0:
                 list_panes.assert_not_called()
             self.assertEqual(path.exists(), keep)
             path.unlink(missing_ok=True)

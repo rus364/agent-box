@@ -587,11 +587,11 @@ class EditResult:
     open_project: bool = False
 
 
-def secret(path, value=None):
+def secret(path, value=None, *, editing=False):
     return ("token" in path[-1] and path[-1] not in ('auto_compact_token_limit', 'max_output_tokens')
             or path[-1] == "api_key"
             or path[:2] == ("agents", "proxy") and path[-1] in ("username", "password")
-            or path == ("agents", "proxy", "url") and isinstance(value, str) and "@" in value
+            or path == ("agents", "proxy", "url") and (editing or isinstance(value, str) and "@" in value)
             or json_field(path) and path[-1] in ('env', 'provider_options'))
 
 
@@ -1672,7 +1672,8 @@ def edit(config, *, project=None):
                     menu(screen, value, full)
                 else:
                     initial = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
-                    changed = input_value(screen, " / ".join(label_for(part, full[:index]) for index, part in enumerate(full)), initial, secret(full, value))
+                    changed = input_value(screen, " / ".join(label_for(part, full[:index]) for index, part in enumerate(full)),
+                                          initial, secret(full, value, editing=True))
                     if changed is not None:
                         try:
                             parsed = parse_value(changed, value)
