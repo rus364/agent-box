@@ -2591,6 +2591,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
+        retire_session_environments(spec.runtime_state.root / "launch-env")
         prepare_container_lifetime_state(
             spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state,
         )
@@ -2733,23 +2734,25 @@ def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState) -> TmuxSessio
     return TmuxSession(name=name, status_path=sessions / f"{name}.status")
 
 
-def session_environment_path(session: TmuxSession) -> Path:
+def write_session_environment(session: TmuxSession, environment: dict[str, str], *, directory: Path) -> Path:
     pid = os.getpid()
     identity = browser.process_identity(pid) or "0"
-    return session.status_path.with_suffix(f".{pid}.{identity}.env.json")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{session.name}.{pid}.{identity}.env.json"
+    # The pane starts only after this file is closed, so no staging file is needed.
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        json.dump(environment, stream, ensure_ascii=True)
+    return path
 
 
-def retire_session_environments(directory: Path, container: str | None, *, host_root: Path | None = None) -> None:
-    """Recover files a killed launcher could not clear before its pane opened them."""
+def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None:
+    """Only call after the container is gone or an explicit host stop."""
     for path in directory.glob("*.env.json"):
         match = re.fullmatch(r"((?:claude|codex)-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
         if match is None:
             continue
         name, pid, identity = match.groups()
-        if browser.process_identity(int(pid)) == identity:
-            continue
-        if (container is None and host_root is None
-                or not tmux_session_exists(container, name, host_root=host_root)):
+        if name in stopped_sessions or browser.process_identity(int(pid)) != identity:
             path.unlink(missing_ok=True)
 
 
@@ -3353,7 +3356,6 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
-    retire_session_environments(runtime_state.root / "sessions", existing.name if existing is not None else None)
     session = tmux_session(agent, runtime_state) if tmux_enabled(agent, options.tmux) else None
     # The session directory is already mounted; browser choice is per invocation.
     browser_dir = browser_session(config, workspace, runtime_state, agent)
@@ -3392,6 +3394,7 @@ def _runtime_main(
 
 
     proxy_file = None
+    launch_finished = False
     try:
         if agent == "shell":
             command = ["bash", "--login", *rest]
@@ -3449,14 +3452,14 @@ def _runtime_main(
             if proxy:
                 # A pane inherits the server's environment. The one-shot file
                 # overlays it without disturbing the existing env of later panes.
-                proxy_file = session_environment_path(session)
-                atomic_write_json(proxy_file, proxy, 0o600)
+                proxy_file = write_session_environment(session, proxy, directory=runtime_state.root / "launch-env")
                 runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                 command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
             command = session.wrap(command)
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
                                            **({"clipboard_input": True} if bridge else {}))
+        launch_finished = True
         if session is not None:
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
@@ -3471,7 +3474,8 @@ def _runtime_main(
         raise
     finally:
         # A detached pane may still be about to consume its environment.
-        if proxy_file is not None and proxy_file.exists() and not tmux_session_exists(spec.name, session.name):
+        if (launch_finished and proxy_file is not None and proxy_file.exists()
+                and not tmux_session_exists(spec.name, session.name)):
             proxy_file.unlink(missing_ok=True)
     channel_module.release_channel()
     raise SystemExit(rc)
@@ -3597,6 +3601,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             # be running; its snapshots and screenshots go with it.
             remove_browser_sessions(runtime_state)
             print(f"agent-box: removed workspace container {name}", file=sys.stderr)
+        retire_session_environments(runtime_state.root / "launch-env")
         links.stop(runtime_state.root.name)
         workspace_id = workspace_identity(workspace)
         sidecar = k3s.name(workspace_id)
@@ -4025,7 +4030,6 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     executable = str(Path(executable).resolve())
     root = HOST_SESSIONS_ROOT / workspace_identity(workspace)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    retire_session_environments(root, None, host_root=root)
     record_workspace_path(workspace_identity(workspace), str(workspace.host_root.resolve()))
     existing = tmux_sessions(None, host_root=root)
     if existing:
@@ -4033,11 +4037,9 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
               "return with 'agent-box --host attach'", file=sys.stderr)
     name = f"{agent}-{uuid.uuid4().hex[:12]}"
     session = TmuxSession(name, root / f"{name}.status")
-    env_path = session_environment_path(session)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
-    # POSIX environment bytes may be represented by surrogate escapes.
-    atomic_write_text(env_path, json.dumps(environment, ensure_ascii=True), 0o600)
+    env_path = write_session_environment(session, environment, directory=root)
     wrapped = session.wrap([sys.executable, str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable
@@ -4050,12 +4052,14 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     for key in ("LANG", "LC_ALL", "LC_CTYPE"):
         if locale_value := environment.get(key):
             server_env[key] = locale_value
+    launch_finished = False
     try:
         rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
+        launch_finished = True
         return session.finish(None, rc, host_root=root)
     finally:
         # A user can detach before the pane has consumed its environment.
-        if not tmux_session_exists(None, session.name, host_root=root):
+        if launch_finished and not tmux_session_exists(None, session.name, host_root=root):
             env_path.unlink(missing_ok=True)
 
 
@@ -4065,6 +4069,7 @@ def stop_host_sessions(root: Path) -> list[str]:
     if (root / "browser").exists():
         browser.stop(root.name, "host")
     if not names:
+        retire_session_environments(root)
         return []
     result = subprocess.run(tmux_argv("kill-server", host_root=root), capture_output=True, text=True,
                             env=host_tmux_env())
@@ -4074,6 +4079,7 @@ def stop_host_sessions(root: Path) -> list[str]:
         if re.fullmatch(r"(?:claude|codex)-[0-9a-f]{12}", name):
             (root / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
+    retire_session_environments(root, stopped_sessions=names)
     return names
 
 

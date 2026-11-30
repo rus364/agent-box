@@ -491,10 +491,11 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 raise AgentBoxError(f"Review round {pending} is still running managed execution; "
                                     "wait for its command to finish")
             streams = review_results.stream_path(WORKFLOW_STATE, repository_key(root), task.id, pending)
+            detail = f" Raw streams: {streams}." if streams.is_dir() else ""
             raise AgentBoxError(
                 f"Review round {pending} ended without a verdict, by failure or interruption; it spent no attempt "
-                f"and counts as failure {state.get('failures', 0)} of {REVIEW_FAILURE_LIMIT}. Raw streams, if the "
-                f"provider started: {streams}. Rerun workflow review {task.id}")
+                f"and counts as failure {state.get('failures', 0)} of {REVIEW_FAILURE_LIMIT}.{detail} "
+                f"Rerun workflow review {task.id}")
         elif record is not None:
             value, path = review_results.read(WORKFLOW_STATE, repository_key(root), record["receipt"])
         else:

@@ -170,15 +170,23 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 self.assertEqual(os.environ['USER_SETTING'], 'keep')
             self.assertEqual({name: os.environ[name] for name in proxy}, proxy)
 
-    def test_recovery_unlinks_abandoned_handoffs_and_keeps_pending_panes(self):
-        """A PID can be reused and a detached pane may still need its file."""
-        abandoned, launching, pane, unrelated = [self.root / name for name in (
+    def test_recovery_after_exit_unlinks_abandoned_handoffs_and_keeps_live_writers(self):
+        """A PID can be reused, and another launcher may be starting a new container."""
+        abandoned, launching, unrelated = [self.root / name for name in (
             'codex-111.111.123.env.json', 'claude-222.222.456.env.json',
-            'claude-333.333.789.env.json', 'notes.env.json')]
-        for path in (abandoned, launching, pane, unrelated):
+            'notes.env.json')]
+        for path in (abandoned, launching, unrelated):
             path.write_text('private')
-        with (mock.patch.object(runtime.browser, 'process_identity', side_effect={111: '1234', 222: '456', 333: ''}.get),
-              mock.patch.object(runtime, 'tmux_session_exists', side_effect=lambda _, name, **kw: name == 'claude-333')):
-            runtime.retire_session_environments(self.root, 'box')
+        with mock.patch.object(runtime.browser, 'process_identity', side_effect={111: '1234', 222: '456'}.get):
+            runtime.retire_session_environments(self.root)
         self.assertFalse(abandoned.exists())
-        self.assertTrue(all(path.exists() for path in (launching, pane, unrelated)))
+        self.assertTrue(all(path.exists() for path in (launching, unrelated)))
+
+    def test_host_stop_removes_the_stopped_panes_current_handoff(self):
+        """An explicit stop must clean even an environment file owned by a live launcher."""
+        session = runtime.TmuxSession('codex-123456789abc', self.root / 'codex-123456789abc.status')
+        env_file = runtime.write_session_environment(session, self.proxy.environment(), directory=self.root)
+        with (mock.patch.object(runtime, 'tmux_sessions', return_value=[session.name]),
+              mock.patch.object(runtime.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0))):
+            self.assertEqual(runtime.stop_host_sessions(self.root), [session.name])
+        self.assertFalse(env_file.exists())
