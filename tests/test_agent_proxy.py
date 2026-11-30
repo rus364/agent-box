@@ -43,14 +43,29 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.assertNotIn(self.proxy.username, shown)
         self.assertNotIn(self.proxy.password, shown)
 
-    def test_invalid_enabled_proxy_stops_without_exposing_the_url(self):
-        """A typo must fail launch instead of reverting silently to a direct route."""
+    def test_inline_credentials_are_rejected_and_masked_even_when_disabled(self):
+        """The menu and CLI output must keep a mistaken paste private."""
         self.proxy.url = 'http://inline-user:inline-password@proxy.example'
         with self.assertRaisesRegex(AgentBoxError, 'Enter credentials separately') as error:
             self.proxy.environment()
         self.assertNotIn('inline-password', str(error.exception))
         self.proxy.enabled = False
         self.assertEqual(self.proxy.environment(), {})
+        self.assertTrue(config_menu.validate(self.config))
+        values = self.config.to_dict()
+        self.assertNotIn('inline-password', str(list(cli._show_rows(values))))
+        proposal = {'set': {'agents.proxy.url': 'http://proxy.example'}, 'reset': []}
+        valid = Config.from_dict(values)
+        valid.agents.proxy.url = 'http://proxy.example'
+        self.assertNotIn('inline-password', str(cli._change_lines(values, valid.to_dict(), proposal)))
+        path = self.root / 'config.json'
+        path.write_text(json.dumps(values))
+        with (mock.patch('agent_box.config.CONFIG_FILE', path),
+              mock.patch.object(project_config, 'load', return_value={})):
+            fields = cli.config_description('agents.proxy')['fields']
+        endpoint = next(field for field in fields if field['path'] == 'agents.proxy.url')
+        self.assertEqual(endpoint['global'], '<redacted>')
+        self.assertEqual(endpoint['effective'], '<redacted>')
 
     def test_native_agents_receive_matching_values_by_process(self):
         """Both native entry points should override conflicting inherited settings."""
@@ -94,8 +109,14 @@ class AgentProxyTests(IsolatedRuntimeTest):
                         self.assertEqual(env[name], value)
 
     def test_workspace_tmux_replaces_stale_proxy_and_consumes_the_private_file(self):
-        """The pane must receive the current proxy instead of the first launch's values."""
+        """The one-shot overlay leaves the legacy environment for later disabled launches."""
+        self.config.box.env.set['HTTPS_PROXY'] = 'http://old:80'
+
         def launch(spec, workspace, command, invocation, env, **kwargs):
+            self.assertIn('HTTPS_PROXY=http://old:80', invocation)
+            if not self.proxy.enabled:
+                self.assertNotIn('--overlay', command)
+                return 0
             idx = command.index('--overlay')
             path = Path(command[idx + 1])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -123,8 +144,10 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_session_exists', return_value=False),
               mock.patch.object(runtime, 'announce_existing_sessions'),
               mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
-              mock.patch.object(runtime, 'launch_in_workspace_container', side_effect=launch) as invoke,
-              self.assertRaises(SystemExit) as exit_code):
-            runtime.runtime_main(['claude'], runtime.PACKAGE_ROOT)
-        self.assertEqual(exit_code.exception.code, 0)
-        invoke.assert_called_once()
+              mock.patch.object(runtime, 'launch_in_workspace_container', side_effect=launch) as invoke):
+            for enabled in (True, False):
+                self.proxy.enabled = enabled
+                with self.assertRaises(SystemExit) as exit_code:
+                    runtime.runtime_main(['claude'], runtime.PACKAGE_ROOT)
+                self.assertEqual(exit_code.exception.code, 0)
+        self.assertEqual(invoke.call_count, 2)

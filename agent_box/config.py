@@ -1231,6 +1231,9 @@ class WorkflowConfig:
         return result
 
 
+AGENT_PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")
+
+
 @dataclass
 class AgentProxyConfig:
     """Opt-in launch environment for Claude and Codex in either mode."""
@@ -1254,7 +1257,7 @@ class AgentProxyConfig:
         })
 
     def validate(self) -> list[str]:
-        if not self.enabled:
+        if not self.url and not self.enabled:
             return []
         try:
             url = urlsplit(self.url)

@@ -281,11 +281,11 @@ def _show_value(value, hidden: bool) -> str:
     return str(value) if value != "" else "(not set)"
 
 
-def _hidden(at) -> bool:
+def _hidden(at, value=None) -> bool:
     from . import config_menu
     # A command line routinely carries a bearer token and a literal env value
     # may be one despite its help; the menu shows both for editing.
-    return config_menu.secret(at) or at == ("agents", "claude", "statusline", "command") or at[:2] == ("box", "env")
+    return config_menu.secret(at, value) or at == ("agents", "claude", "statusline", "command") or at[:2] == ("box", "env")
 
 
 def _show_rows(data, path=(), tree=None):
@@ -305,12 +305,12 @@ def _show_rows(data, path=(), tree=None):
     for key in config_menu.menu_keys(data, path, include_storage=True):
         value, at = data[key], (*path, key)
         if leaf(value, at):
-            shown = _show_value(model_values[key] if model_values is not None else value, _hidden(at))
+            shown = _show_value(model_values[key] if model_values is not None else value, _hidden(at, value))
             if model_values is not None and value is None:
                 shown += f" [{config_menu.model_source(data, key, model_values[key], path, tree)}]"
             yield len(path), key, shown, at
         elif len(at) > 2 and all(leaf(item, (*at, name)) for name, item in value.items()):
-            yield len(path), key, "; ".join(f"{name} {_show_value(item, _hidden((*at, name)))}"
+            yield len(path), key, "; ".join(f"{name} {_show_value(item, _hidden((*at, name), item))}"
                                              for name, item in value.items()), at
         else:
             yield len(path), key, None, at
@@ -420,12 +420,11 @@ def config_description(prefix: str = "") -> dict:
                         entry["choices"] = list(choices)
                     if config_menu.candidate_list(full):
                         entry["suggestions"] = {provider: list(models) for provider, models in BUNDLED_MODELS.items()}
-                    hidden = _hidden(full)
                     layers = {layer: _lookup(values, full) for layer, values in
                               (("default", defaults), ("global", known), ("project", project))}
                     for layer, found in layers.items():
                         if found is not _MISSING:
-                            entry[layer] = _masked(found, hidden)
+                            entry[layer] = _masked(found, _hidden(full, found))
                     layered = layers["project"] if layers["project"] is not _MISSING else layers["global"]
                     # Project identity has no Config field: the file sets it, or the session's --project.
                     underlying, effective = _lookup(unlaunched, full), _lookup(actual, full)
@@ -443,12 +442,12 @@ def config_description(prefix: str = "") -> dict:
                     elif effective is _MISSING:
                         entry["source"] = "unset"
                     elif effective is None and model_values is not None:
-                        entry["effective"] = _masked(shown, hidden)
+                        entry["effective"] = _masked(shown, _hidden(full, shown))
                         source = config_menu.model_source(data, key, shown, at, tree)
                         entry["source"] = {"API": "model list", "inherited": "model defaults",
                                            "adjusted": "effort settings", "API limits": "model list limits"}[source]
                     else:
-                        entry["effective"] = _masked(effective, hidden)
+                        entry["effective"] = _masked(effective, _hidden(full, effective))
                         if effective != underlying or bound:
                             entry["source"] = "session"
                         elif layers["project"] is not _MISSING:
@@ -630,8 +629,8 @@ def _change_lines(before: dict, after: dict, proposal: dict) -> list[str]:
         path = config_proposal.setting_path(before, dotted)
         old, new = _lookup(before, path), _lookup(after, path)
         if old != new:
-            lines += [f"- {dotted} = {json.dumps(old, ensure_ascii=False)}",
-                      f"+ {dotted} = {json.dumps(new, ensure_ascii=False)}"]
+            lines += [f"- {dotted} = {json.dumps(_masked(old, _hidden(path, old)), ensure_ascii=False)}",
+                      f"+ {dotted} = {json.dumps(_masked(new, _hidden(path, new)), ensure_ascii=False)}"]
     return lines
 
 

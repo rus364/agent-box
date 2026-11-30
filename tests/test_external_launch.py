@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import ANY, patch, Mock
 
 from agent_box import cli as cli_module, external_launch as ext, runtime, provider_runner
-from agent_box.config import Config
+from agent_box.config import AgentProxyConfig, Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 from test_external_config import external_config
@@ -15,6 +15,25 @@ from test_runtime import IsolatedRuntimeTest
 
 
 class ExternalProcessTests(unittest.TestCase):
+    def test_shared_proxy_takes_precedence_over_external_model_and_endpoint_env(self):
+        """An external provider cannot split the shared uppercase and lowercase settings."""
+        proxy = AgentProxyConfig(True, 'http://proxy.example:8082').environment()
+        config = external_config()
+        for agent in ('claude', 'codex'):
+            endpoint = getattr(config.agents.external_apis['deepseek'], agent)
+            endpoint.env['HTTPS_PROXY'] = 'http://provider.example'
+            endpoint.models['external-small']['env'] = {'no_proxy': '*', 'KEEP_ME': 'value'}
+            for preserve in (True, False):
+                with self.subTest(agent=agent, preserve=preserve), tempfile.TemporaryDirectory() as temp:
+                    command, env = ext.prepare([agent], 'deepseek', agent, config, temp, proxy,
+                                               preserve_proxy=preserve)
+                    self.assertEqual(env['KEEP_ME'], 'value')
+                    self.assertEqual(env['HTTPS_PROXY'], proxy['HTTPS_PROXY'] if preserve else 'http://provider.example')
+                    self.assertEqual(env['no_proxy'], proxy['no_proxy'] if preserve else '*')
+                    if agent == 'claude':
+                        settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())
+                        self.assertEqual('HTTPS_PROXY' in settings['env'], not preserve)
+
     def test_exec_config_flags_share_one_scope_without_consuming_option_values_or_prompt(self):
         """Exec-level -c must not discard API/auth/catalog overrides in the installed CLI."""
         args = ['-c', 'web_search="cached"', 'exec', '--ignore-user-config',
@@ -295,6 +314,7 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
         """An occupied RC slot must never be inspected by the external launcher."""
         config = external_config()
         config.agents.codex.remote_control = config.agents.claude.remote_control = True
+        config.agents.proxy = AgentProxyConfig(True, 'http://proxy.example:8082')
         for cli in ('codex', 'claude'):
             for host in (True, False):
                 with self.subTest(cli=cli, host=host), \
@@ -320,6 +340,7 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                             runtime.runtime_main([cli], runtime.PACKAGE_ROOT, api_provider='deepseek')
                         command = container.call_args.args[2]
                     self.assertIn('_external', command)
+                    self.assertIn('--preserve-proxy', command)
                     self.assertNotIn('private-api-key', str(command))
                     rc.assert_not_called()
                     if host:

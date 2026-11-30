@@ -168,9 +168,10 @@ remain directly reachable. The default list covers localhost and loopback.
 
 The setting applies to new Claude and Codex processes, in workspace boxes and
 with `--host`. Both cases of `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` are
-set for the launch. For a shared endpoint, use a host address reachable from
-both modes. Protocols and tools that ignore these variables can still connect
-directly. Desktop browser traffic and host image pulls use their own settings.
+set for the launch and take precedence over external API model and endpoint
+environment overrides. Use a proxy address reachable from both modes.
+Protocols and tools that ignore these variables can still connect directly.
+Desktop browser traffic and host image pulls use their own settings.
 
 ## Extra environment variables
 

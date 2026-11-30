@@ -2940,11 +2940,10 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     # current process environment. Snapshot only after that deliberate
     # discovery so podman exec can inherit the name it forwards.
     env = dict(os.environ)
-    if proxy:
+    if proxy and not tmux:
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in proxy]
-        if not tmux:
-            env.update(proxy)
-            forwarded.extend(f"--env={name}" for name in proxy)
+        env.update(proxy)
+        forwarded.extend(f"--env={name}" for name in proxy)
     if config.host.notifications.usable and agent in {"claude", "codex"}:
         env[notify_module.NOTIFY_TOKEN_ENV] = config.host.notifications.telegram_token
         env[notify_module.NOTIFY_CHAT_ID_ENV] = config.host.notifications.telegram_chat_id
@@ -3380,7 +3379,7 @@ def runtime_main(
             command[1:1] = [arg for override in browser_codex_overrides(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         if api_provider:
-            command = external_command(command, agent, api_provider, container=True)
+            command = external_command(command, agent, api_provider, container=True, preserve_proxy=bool(proxy))
         elif remote_control_invocation(agent, rest):
             command = remote_control_command(command, agent, config, container=True)
         if existing is None:
@@ -3404,7 +3403,7 @@ def runtime_main(
             announce_existing_sessions(spec.name)
             if proxy:
                 # A pane inherits the server's environment. The one-shot file
-                # carries this launch's credentials without retaining them there.
+                # overlays it without disturbing the existing env of later panes.
                 proxy_file = session.status_path.with_suffix(".proxy.json")
                 atomic_write_json(proxy_file, proxy, 0o600)
                 runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
@@ -3838,8 +3837,8 @@ def host_main(
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
-        if agent in {"claude", "codex"}:
-            env.update(config.agents.proxy.environment())
+        proxy = config.agents.proxy.environment() if agent in {"claude", "codex"} else {}
+        env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
         env.pop(CLAUDE_SAFE_MODE_ENV, None)
@@ -3891,7 +3890,7 @@ def host_main(
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         if api_provider:
-            command = external_command(command, agent, api_provider, container=False)
+            command = external_command(command, agent, api_provider, container=False, preserve_proxy=bool(proxy))
         elif remote_control_invocation(agent, rest):
             command = remote_control_command(command, agent, config, container=False)
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
@@ -3908,9 +3907,10 @@ def host_main(
             host_k3s.release(*reservation, pending=True)
 
 
-def external_command(command: list[str], agent: str, name: str, *, container: bool) -> list[str]:
+def external_command(command: list[str], agent: str, name: str, *, container: bool,
+                     preserve_proxy: bool = False) -> list[str]:
     launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
-    return [*launcher, "_external", name, agent, *command]
+    return [*launcher, "_external", name, agent, *(["--preserve-proxy"] if preserve_proxy else []), *command]
 
 
 def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool) -> list[str]:
