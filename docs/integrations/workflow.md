@@ -555,8 +555,8 @@ metadata where returned. Captured originals keep their existing storage/receipt
 meaning. Review verdict and finding bullets and Plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
-Saved summaries are reused by inspect/result reads without paid calls. Explicit
-review reconciliation may create a missing summary once; it never reruns the reviewer.
+Inspect and result reads reuse saved summaries. Explicit review or Plan sync
+reconciliation can create missing summaries while reusing the original answer.
 Native final answers remain direct and are exempt from this report guard.
 
 `text write` always preserves exact UTF-8 and refuses excess input; it never calls

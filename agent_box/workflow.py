@@ -1886,7 +1886,7 @@ def parser():
                         "records nothing. A worker needs the task branch",
             "review": "Apply review policy to the clean task scope and run a required review on the first available "
                       "reviewer candidate; --native writes the input for a native reviewer, --result records its answer",
-            "review-result": "Read a private completed result or retry reconciliation without a model call or attempt",
+            "review-result": "Read a private completed result or apply it without spending another review attempt",
             "validate": f"Run the project validation command on the clean task scope: {VALIDATE_FORM}",
             "approve": "Record the user's explicit acceptance of the current head instead of a required review",
         }.get(name)
@@ -1895,7 +1895,8 @@ def parser():
                          else "Canonical task ID returned by tracker get/resolve")
         if name == "review-result":
             cmd.add_argument("--round", help="Saved round identifier; defaults to the last received result")
-            cmd.add_argument("--reconcile", action="store_true", help="Apply a still-pending result to its original scope")
+            cmd.add_argument("--reconcile", action="store_true", help="Apply the saved result to its original scope. "
+                             "An uncached oversized managed report may use a scout.")
         if name == "review-budget":
             cmd.add_argument("--limit", type=int, help="Absolute task review attempt ceiling, including attempts already used")
             cmd.add_argument("--reason", required=True, help="The user's explicit decision; also clears the failure streak")
@@ -1905,7 +1906,9 @@ def parser():
             mode.add_argument("--managed", action="store_true", help="Run the selected candidate and fallbacks managed, without a native handoff")
             mode.add_argument("--result", metavar="FILE", help="Record the native agent's unchanged Markdown answer")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
-            mode.add_argument("--reconcile", metavar="FILE", help="After executor stops and live-task checks, record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED line; no model call")
+            mode.add_argument("--reconcile", metavar="FILE", help="After the executor stops and tasks are checked, "
+                              "record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED "
+                              "line. Oversized managed reports may use a scout.")
             cmd.add_argument("--event", choices=("manual", "before", "after", "plan"), default="manual",
                              help="Manual always runs; other events follow Workflow Plan sync settings")
             cmd.add_argument("--output", choices=("inline", "reference"), default="inline",

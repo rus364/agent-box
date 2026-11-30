@@ -107,6 +107,15 @@ class BehaviorConfigTests(unittest.TestCase):
                 for role in behavior.ROLES:
                     self.assertIn(role, result.stderr)
 
+    def test_reconciliation_help_discloses_the_possible_scout(self):
+        """Recovery approval must account for a scout receiving oversized reports."""
+        for command in ("review-result", "sync"):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    self.assertRaises(SystemExit) as result:
+                workflow.parser().parse_args([command, "--help"])
+            self.assertEqual(result.exception.code, 0)
+            self.assertIn("may use a scout", " ".join(stdout.getvalue().split()), command)
+
     def test_v3_introduces_the_viable_alternatives_rule_for_every_role(self):
         """v2 must stay exactly as released; v3 adds the rule against strawman options to all roles."""
         for role in behavior.ROLES:
