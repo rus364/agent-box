@@ -1885,7 +1885,8 @@ def parser():
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
                         "records nothing. A worker needs the task branch",
             "review": "Apply review policy to the clean task scope and run a required review on the first available "
-                      "reviewer candidate; --native writes the input for a native reviewer, --result records its answer",
+                      "reviewer candidate. New cloud requests post task descriptions and any brief to the GitHub PR. "
+                      "--native writes the input for a native reviewer and --result records its answer.",
             "review-result": "Read a private completed result or apply it without spending another review attempt",
             "validate": f"Run the project validation command on the clean task scope: {VALIDATE_FORM}",
             "approve": "Record the user's explicit acceptance of the current head instead of a required review",

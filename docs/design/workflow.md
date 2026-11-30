@@ -417,7 +417,8 @@ would also need to earn back its own usage while preserving review coverage.
   one; the wait budget ends it if the request never appears.
 - The request quotes the task descriptions and the brief, because the bot reads
   only this comment and a PR body is the author's summary, not the
-  requirements. Quoted mentions are defused, so a card naming `@claude` cannot
+  requirements. Approval for publication includes GitHub and the PR's audience.
+  Quoted mentions are defused, so a card naming `@claude` cannot
   start a second, paid review. A request over GitHub's comment limit is refused
   before publishing.
 - Pins the bot cannot honour are refused first: `github_model`/`github_effort`

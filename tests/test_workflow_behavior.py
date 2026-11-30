@@ -92,7 +92,7 @@ class BehaviorConfigTests(unittest.TestCase):
                     self.assertTrue(result["instructions"].startswith(guidance))
                     for subject in ("reviewer, worker, scout or Plan sync", "scout summaries",
                                     "session pins and fallbacks", "during recovery", "standing grants",
-                                    "uncovered transfers", "host refusals"):
+                                    "GitHub and the pull request audience", "uncovered transfers", "host refusals"):
                         self.assertIn(subject, result["instructions"])
                 else:
                     self.assertEqual(result["instructions"], guidance)
@@ -107,16 +107,21 @@ class BehaviorConfigTests(unittest.TestCase):
                 for role in behavior.ROLES:
                     self.assertIn(role, result.stderr)
 
-    def test_reconciliation_help_discloses_the_possible_scout(self):
-        """Recovery approval must account for a scout receiving oversized reports."""
-        for command, detail in (("review-result", "summary is missing or too large"), ("sync", "report or FILE")):
+    def test_workflow_help_discloses_additional_transfer_destinations(self):
+        """Approval needs to account for automatic scouts and cloud PR readers."""
+        cases = {
+            "review-result": ("may use a scout", "summary is missing or too large"),
+            "sync": ("may use a scout", "report or FILE"),
+            "review": ("post task descriptions and any brief", "GitHub PR"),
+        }
+        for command, details in cases.items():
             with contextlib.redirect_stdout(io.StringIO()) as stdout, \
                     self.assertRaises(SystemExit) as result:
                 workflow.parser().parse_args([command, "--help"])
             self.assertEqual(result.exception.code, 0)
             help_text = " ".join(stdout.getvalue().split())
-            self.assertIn("may use a scout", help_text, command)
-            self.assertIn(detail, help_text, command)
+            for detail in details:
+                self.assertIn(detail, help_text, command)
 
     def test_v3_introduces_the_viable_alternatives_rule_for_every_role(self):
         """v2 must stay exactly as released; v3 adds the rule against strawman options to all roles."""

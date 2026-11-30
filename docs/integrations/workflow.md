@@ -247,7 +247,7 @@ The coordinator checks transfer permission for review, worker, scout and
 Plan sync launches, including fallbacks and [automatic scout summaries](#text-delivery)
 during launch or recovery.
 It cites a matching standing grant with the role, repository, materials and
-providers in the normal host approval request. The host can still require
+recipients in the normal host approval request. The host can still require
 confirmation. Transfers outside an applicable grant require consent.
 
 If you authorize all four roles, you can put this example in your personal
@@ -353,9 +353,11 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
 With `workflow.review.github_provider` set to `codex` or `claude` in GitHub
 merge mode, the parent's review defaults to its pull request. Before the
 opening round, `finish` asks only for validation. `ab-pr` opens the pull request, and
-`workflow review PARENT` posts one `@codex review` or `@claude review` request
-for the exact head, and every later run reads the bot's answer back into the
-same budget. `workflow review PARENT --managed` runs configured local reviewer
+`workflow review PARENT` posts one `@codex review` or `@claude review` comment
+for the exact head, with the task descriptions and any brief. Include the bot,
+GitHub and everyone who can read the PR in the
+[approval scope](#delegation-approvals). Later runs read the bot's answer back into
+the same budget. `workflow review PARENT --managed` runs configured local reviewer
 candidates in that same budget and saves the local result. With [final review](#final-reviewer)
 enabled, the bot's PASS starts the local final stage. Subtasks keep their
 local rounds. Silence is never acceptance:
