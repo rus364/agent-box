@@ -167,7 +167,10 @@ def save_private(kind, suffix, write):
     ``write(path, reference)`` creates the artifact; the returned reference is
     relative to workflow state, the form diagnostics name it by.
     """
-    target = WORKFLOW_STATE / kind
+    from .workflow_state import scratch
+    target = scratch(WORKFLOW_STATE) / kind
+    if target.is_symlink():
+        raise AgentBoxError(f"Refusing a linked workflow artifact directory: {target}")
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
     target.chmod(0o700)
     # A blocking local lock keeps retention bounded even for overlapping scouts.
@@ -180,7 +183,7 @@ def save_private(kind, suffix, write):
             if index >= DIAGNOSTIC_MAX_FILES - 1 or now - path.lstat().st_mtime > DIAGNOSTIC_MAX_AGE:
                 path.unlink()
         ident = uuid.uuid4().hex + suffix
-        reference = f"{kind}/{ident}"
+        reference = str((target / ident).relative_to(WORKFLOW_STATE))
         write(target / ident, reference)
         return reference
     finally:

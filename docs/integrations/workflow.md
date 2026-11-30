@@ -250,6 +250,13 @@ role, repository, files and recipients, including fallbacks and
 transfers. Plan sync `--native` reads the bound tracker and saves the assignment.
 Spawning the executor gives it access to that assignment.
 
+New local interactive Codex sessions launched by agent-box in a bound checkout
+get writable handoffs, review inputs and Plan sync records under their own
+`workspaces/<checkout>`, `review-inputs/<checkout>` and `plan-sync/<checkout>` directories. File locks are
+prepared at launch. Review acceptance, global vendor balancing and external
+transfers retain their existing permission checks. Remote Control, resumed,
+relocated and independent sessions keep their own permissions.
+
 If you authorize all four roles, you can put this example in your personal
 agent instructions, such as `~/.codex/AGENTS.md`. Limit the projects, roles,
 providers or materials as needed.
@@ -487,7 +494,8 @@ agent-box workflow sync TASK --output reference
 ```
 
 Callers choose no storage path. Records live under the existing shared workflow
-state directory in `texts/`, with atomic publication and collision-checked IDs.
+state directory in `texts/` or the session checkout’s `workspaces/<checkout>/texts/`.
+IDs locate their pages from either mount, including after the session ends.
 Container use requires the existing workflow/tracker bind mount; an old or unmounted
 session fails explicitly rather than storing a hidden local copy. `text locate`
 checks integrity, expiry and the current limit without cleanup or write privileges.

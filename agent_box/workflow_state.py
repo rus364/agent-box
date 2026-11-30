@@ -2,7 +2,9 @@
 import fcntl
 import hashlib
 import os
+import stat
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from .atomicio import atomic_write_json, read_json
@@ -12,6 +14,78 @@ from .paths import WORKFLOW_STATE
 
 
 BALANCE_FORMAT = Schema("workflow balance counters")
+
+
+SCOPED_STORAGE_ENV = "AGENT_BOX_SCOPED_WORKFLOW_STORAGE"
+
+
+def repository_key(root):
+    return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:24]
+
+
+@lru_cache(maxsize=8)
+def _cwd_key(cwd):
+    from .repo_binding import repository_root
+    return repository_key(repository_root(cwd, fallback=True))
+
+
+def checkout_key():
+    # A coordinator may cd into another checkout. Its data must stay with that checkout.
+    return _cwd_key(Path.cwd()) if os.environ.get(SCOPED_STORAGE_ENV) == "1" else ""
+
+
+def scratch(state, key=None):
+    key = checkout_key() if key is None else key
+    if not key:
+        return state
+    path = state / "workspaces" / key
+    if path.resolve() != path.absolute():
+        raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
+    return path
+
+
+def _lock_path(state, scope, purpose):
+    key = "global" if scope is None else repository_key(scope)
+    return state / "locks" / f"{key}-{purpose}.lock"
+
+
+@contextmanager
+def _open_lock(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, flags | os.O_CREAT, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise AgentBoxError(f"Expected an owned regular workflow lock: {path}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def prepare_checkout(state, root, scout_limit):
+    """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
+    key = repository_key(root)
+    roots = [Path(kind) / key for kind in ("workspaces", "review-inputs", "plan-sync")]
+    for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
+        path = state / relative
+        if path.resolve() != path.absolute():
+            raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = path.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise AgentBoxError(f"Workflow storage must be owned and writable only by its user: {path}")
+    locks = [(root, name) for name in ("work", "review", "review-budget", "review-result")]
+    locks.extend((root, f"scout-{index}") for index in range(scout_limit))
+    locks.append(("/", "texts"))
+    for scope, purpose in locks:
+        path = _lock_path(state, scope, purpose)
+        with _open_lock(path):
+            pass
+    return roots
 
 
 def weighted_turn(weights, credits):
@@ -73,19 +147,13 @@ def balance_vendor(role, tier, weights):
 @contextmanager
 def lock(scope, purpose, *, blocking=False):
     """A None scope shares one lock even when host and box mount state at different paths."""
-    key = "global" if scope is None else hashlib.sha256(str(Path(scope).resolve()).encode()).hexdigest()[:24]
-    directory = WORKFLOW_STATE / "locks"
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = directory / f"{key}-{purpose}.lock"
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
+    path = _lock_path(WORKFLOW_STATE, scope, purpose)
+    with _open_lock(path) as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
             raise AgentBoxError(f"Another local {purpose} operation owns {scope}") from None
         yield
-    finally:
-        os.close(fd)
 
 
 @contextmanager

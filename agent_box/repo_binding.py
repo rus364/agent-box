@@ -79,7 +79,7 @@ class Binding:
             raise AgentBoxError(f"Incomplete repository binding: {root / BINDING_FILE}; run ab-setup") from None
 
     @classmethod
-    def session(cls, root: Path):
+    def session(cls, root: Path, *, launch=None, config=None):
         """The binding this session works in: the file, then --tracker/--project.
 
         Setup and adoption keep reading :meth:`load`, because they compare and
@@ -87,12 +87,13 @@ class Binding:
         """
         from .launch_options import session_overrides
         from .project_config import load
-        launch = session_overrides()
+        if launch is None:
+            launch = session_overrides()
         data = load(root / BINDING_FILE).get("tracker", {})
         if not launch.keys() & {"tracker", "project"}:
             return cls.load(root) if "project" in data else None
         from .config import effective_config
-        provider = data.get("provider") or effective_config().tracker.provider
+        provider = data.get("provider") or (config or effective_config()).tracker.provider
         server = launch.get("tracker") or data.get("connections", {}).get(provider, {}).get("url")
         project = launch.get("project") or data.get("project")
         if not server or not project:

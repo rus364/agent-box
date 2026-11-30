@@ -463,7 +463,7 @@ would also need to earn back its own usage while preserving review coverage.
   the task Done. When agent-box supplies an authenticated proxy, it skips raw
   review stream retention and captures stdout and stderr in unnamed files.
 - Any failed managed run, workers and scouts included, writes
-  `WORKFLOW_STATE/provider-failures/<id>.json` (0700/0600) with safe metadata and
+  `provider-failures/<id>.json` under workflow storage or its per-checkout handoff directory (0700/0600) with safe metadata and
   base64 prefixes: up to 1 MiB each of stdout and the final result file and
   64 KiB of stderr, from responses limited to 4 MiB. Prompts and commands are
   not kept. Runs with an authenticated agent-box proxy retain only metadata.

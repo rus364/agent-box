@@ -17,12 +17,19 @@ from .atomicio import atomic_write_bytes, atomic_write_json
 from .config import effective_config
 from .errors import AgentBoxError
 from .paths import WORKFLOW_TEXTS
-from .workflow_state import lock
+from .workflow_state import checkout_key, lock, scratch
 
 
 PAGE_BYTES = 4096
 METADATA_BYTES = 2048
-IDENTIFIER = re.compile(r"[0-9a-f]{16}")
+IDENTIFIER = re.compile(r"(?:(?P<checkout>[0-9a-f]{24})-)?[0-9a-f]{16}")
+
+
+def text_store(key):
+    store = scratch(WORKFLOW_TEXTS.parent, key) / "texts" if key else WORKFLOW_TEXTS
+    if store.is_symlink():
+        raise AgentBoxError("Text storage directory is a symlink; leaving it untouched")
+    return store
 
 
 def check_size(size, settings, label="text", *, lower_bound=False):
@@ -58,8 +65,6 @@ def require_store(config):
             raise AgentBoxError(f"Cannot verify shared workflow storage: {exc}") from exc
         if mount not in mounts:
             raise AgentBoxError("Shared workflow storage is not mounted; stop/relaunch the workspace")
-    if WORKFLOW_TEXTS.is_symlink():
-        raise AgentBoxError("Text storage directory is a symlink; leaving it untouched")
 
 
 def chunks(raw, size):
@@ -131,9 +136,10 @@ def metadata_at(directory):
 def cleanup(now=None):
     """Only complete, recognized records are ours to prune; surprises survive."""
     now = time.time() if now is None else now
-    if not WORKFLOW_TEXTS.exists():
+    store = text_store(checkout_key())
+    if not store.exists():
         return
-    for directory in WORKFLOW_TEXTS.iterdir():
+    for directory in store.iterdir():
         if not IDENTIFIER.fullmatch(directory.name):
             continue
         try:
@@ -156,7 +162,7 @@ def cleanup(now=None):
 
 def prepare(config):
     """Coordinator preparation prunes old deliveries even when this run uses stdin."""
-    if WORKFLOW_TEXTS.exists():
+    if text_store(checkout_key()).exists():
         require_store(config)
         # The shared store may have different host/container paths; its lock key must not.
         with lock("/", "texts", blocking=True):
@@ -172,12 +178,16 @@ def publish(text, config, *, page_bytes=PAGE_BYTES):
     require_store(config)
     # Validate paging before creating any files, even for an empty record.
     list(chunks(raw, page_bytes))
-    WORKFLOW_TEXTS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = checkout_key()
+    store = text_store(key)
+    store.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock("/", "texts", blocking=True):
         cleanup()
         for _ in range(32):
             ident = secrets.token_hex(8)
-            directory = WORKFLOW_TEXTS / ident
+            if key:
+                ident = f"{key}-{ident}"
+            directory = store / ident
             if not directory.exists() and not directory.is_symlink():
                 break
         else:
@@ -188,7 +198,7 @@ def publish(text, config, *, page_bytes=PAGE_BYTES):
                     "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
                     "created_at": now, "expires_at": now + days * 86400,
                     "page_bytes": page_bytes, "pages": len(pages)}
-        pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=WORKFLOW_TEXTS))
+        pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=store))
         try:
             atomic_write_bytes(pending / "source.txt", raw, 0o400)
             for name, content in pages:
@@ -203,10 +213,11 @@ def publish(text, config, *, page_bytes=PAGE_BYTES):
 
 def locate(ident, config):
     """Issue a checked locator without locks, writes or cleanup from a read-only role."""
-    if not IDENTIFIER.fullmatch(ident):
-        raise AgentBoxError("Invalid text ID: expected 16 lowercase hexadecimal characters")
+    match = IDENTIFIER.fullmatch(ident)
+    if not match:
+        raise AgentBoxError("Invalid text ID")
     require_store(config)
-    directory = WORKFLOW_TEXTS / ident
+    directory = text_store(match["checkout"]) / ident
     try:
         metadata = metadata_at(directory)
         if metadata["expires_at"] <= time.time():

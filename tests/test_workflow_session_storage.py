@@ -1,0 +1,118 @@
+"""Writable handoffs belong to one local coordinator checkout."""
+from contextlib import ExitStack, chdir
+import os
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_box import runtime, text_delivery, workflow_state
+from agent_box.config import Config
+from agent_box.workspace import Workspace
+from test_runtime import IsolatedRuntimeTest
+
+
+BINDING = '{"version":2,"tracker":{"project":"1","provider":"github","connections":{"github":{"url":"https://api.github.com"}}}}'
+
+
+class WorkflowSessionStorageTests(IsolatedRuntimeTest):
+    def test_two_checkouts_share_no_writable_records_and_locators_survive_session_exit(self):
+        """Both mount paths name the same checkout without opening a sibling or the global store."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "state"
+            settings = Config()
+            settings.workflow.enabled = True
+            settings._session_container = False
+            with patch.object(runtime, "WORKFLOW_STATE", state), patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                    patch.object(text_delivery, "WORKFLOW_TEXTS", state / "texts"):
+                for checkout in ("one", "two"):
+                    (root / checkout).mkdir()
+                    (root / checkout / ".agent-box.json").write_text(BINDING)
+                directories = runtime.codex_workflow_storage(settings, [], root / "one", state)
+                second = runtime.codex_workflow_storage(settings, [], root / "two", state)
+                self.assertTrue(directories)
+                self.assertFalse(set(directories) & set(second))
+                self.assertNotIn(state, directories)
+                self.assertTrue(all(path.is_dir() for path in directories))
+                with chdir(root / "one"), patch.dict(os.environ, {workflow_state.SCOPED_STORAGE_ENV: "1"}):
+                    item = text_delivery.publish("scoped handoff", settings)
+                    with chdir(root / "two"):
+                        other = text_delivery.publish("another handoff", settings)
+                        self.assertFalse(any(path in Path(other["path"]).parents for path in directories))
+                self.assertTrue(any(path in Path(item["path"]).parents for path in directories))
+                self.assertEqual(text_delivery.locate(item["id"], settings), item)
+                container = Path("/container/workflow")
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], root / "one", container),
+                                 [container / path.relative_to(state) for path in directories])
+
+    def test_host_launch_appends_roots_and_preserves_explicit_user_options(self):
+        """The ordinary launcher must set both the storage mode and additive CLI directories."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "state"
+            (root / ".agent-box.json").write_text(BINDING)
+            settings = Config()
+            settings.workflow.enabled = True
+            with patch.object(runtime, "WORKFLOW_STATE", state), \
+                    patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)), \
+                    patch.object(runtime, "launch_config", return_value=settings), \
+                    patch.object(runtime, "session_runtime", return_value=root / "config.json"), \
+                    patch.object(runtime, "tmux_enabled", return_value=False), \
+                    patch.object(runtime, "prepare_repository_guidance"), \
+                    patch.object(runtime.shutil, "which", return_value="/usr/bin/codex"), \
+                    patch.object(runtime.subprocess, "call", return_value=0) as call:
+                self.assertEqual(runtime.host_main("codex", ["--add-dir", str(root / "user")]), 0)
+            argv = call.call_args.args[0]
+            paths = {Path(argv[i + 1]) for i, arg in enumerate(argv) if arg == "--add-dir"}
+            key = workflow_state.repository_key(root)
+            self.assertEqual(paths, {state / "workspaces" / key, state / "plan-sync" / key, state / "review-inputs" / key, root / "user"})
+            self.assertEqual(call.call_args.kwargs["env"][workflow_state.SCOPED_STORAGE_ENV], "1")
+
+    def test_box_tmux_receives_its_own_paths_and_storage_mode(self):
+        """A new pane must receive the current mount paths even when the tmux server predates this session."""
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp)
+            (root / ".agent-box.json").write_text(BINDING)
+            config = Config()
+            config.workflow.enabled = True
+            for name, value in (("launch_config", config), ("resolved_workspace", Workspace(root, root)),
+                                ("session_runtime", root / "snapshot.json"), ("tracker_mounts", [(root, root, False)]),
+                                ("ensure_workspace_image", "fixture"), ("tmux_enabled", True)):
+                stack.enter_context(patch.object(runtime, name, return_value=value))
+            for name in ("prepare_network", "prepare_k3s", "workspace_container_spec", "announce_existing_sessions"):
+                stack.enter_context(patch.object(runtime, name))
+            stack.enter_context(patch.object(runtime.host_podman, "require"))
+            stack.enter_context(patch.object(runtime, "CONTAINER_WORKFLOW_STATE", Path("/mounted/workflow")))
+            invoke = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
+            with self.assertRaises(SystemExit) as exited:
+                runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT)
+            self.assertEqual(exited.exception.code, 0)
+            command = invoke.call_args.args[2]
+            self.assertIn("new-session", command)
+            index = command.index("codex")
+            self.assertEqual(command[index - 2:index], ["env", f"{workflow_state.SCOPED_STORAGE_ENV}=1"])
+            paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
+            key = workflow_state.repository_key(root)
+            self.assertEqual(paths, {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "review-inputs", "plan-sync")})
+
+    def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
+        """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "state"
+            settings = Config()
+            settings.workflow.enabled = True
+            with patch.object(runtime, "WORKFLOW_STATE", state):
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], root, state), [])
+                (root / ".agent-box.json").write_text(BINDING)
+                for flags in (["exec", "hello"], ["resume"], ["fork"], ["--cd", str(root)],
+                              ["--remote=ws://peer"], ["--worktree"]):
+                    with self.subTest(flags=flags):
+                        self.assertEqual(runtime.codex_workflow_storage(settings, flags, root, state), [])
+                self.assertFalse(state.exists())
+                state.mkdir()
+                (state / "workspaces").symlink_to(root)
+                with patch.object(runtime, "warn") as warn:
+                    self.assertEqual(runtime.codex_workflow_storage(settings, [], root, state), [])
+                    warn.assert_called_once()
+                self.assertFalse((state / "plan-sync").exists())

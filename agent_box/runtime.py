@@ -33,7 +33,7 @@ from pathlib import Path
 import tomllib
 import urllib.parse
 
-from . import personal_browser, clipboard
+from . import personal_browser, clipboard, workflow_state
 from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
@@ -232,6 +232,29 @@ def codex_runtime_overrides() -> list[str]:
         overrides.append(codex_disable(["mcp_servers", name, "enabled"]))
     overrides.extend(_plugin_mcp_overrides(data))
     return sorted(set(overrides))
+
+
+def codex_workflow_storage(config, rest, cwd, destination):
+    """Add only local handoff storage to new interactive sessions of a bound checkout."""
+    if not config.workflow.enabled or not host_interactive_invocation("codex", rest):
+        return []
+    # Resume, remote, and worktree selectors can start somewhere other than cwd.
+    if config.agents.codex.remote_control or any(
+        arg in ("resume", "fork", "--worktree", "--remote", "--cd")
+        or arg.startswith(("-C", "-w", "--worktree=", "--remote=", "--cd="))
+        for arg in rest
+    ):
+        return []
+    from .repo_binding import Binding, repository_root
+    try:
+        root = repository_root(cwd, fallback=True)
+        if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
+            return []
+        roots = workflow_state.prepare_checkout(WORKFLOW_STATE, root, config.workflow.scout.limit)
+    except (AgentBoxError, OSError) as exc:
+        warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
+        return []
+    return [destination / relative for relative in roots]
 
 
 def codex_workflow_overrides(rest: list[str], config: Config) -> list[str]:
@@ -3492,13 +3515,19 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         else:
+            roots = codex_workflow_storage(config, rest, workspace.cwd, CONTAINER_WORKFLOW_STATE)
             command = codex_command(rest, config, browser_dir)
+            if roots:
+                command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
             command[1:1] = [arg for override in browser_codex_overrides(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         if api_provider:
             command = external_command(command, agent, api_provider, container=True)
         elif remote_control_invocation(agent, rest):
             command = remote_control_command(command, agent, config, container=True)
+        if agent == "codex" and roots:
+            # A reused tmux server retains the environment of its first client.
+            command = ["env", f"{workflow_state.SCOPED_STORAGE_ENV}=1", *command]
         if existing is None:
             prepare_network(config)
             prepare_k3s(config, workspace, runtime_state)
@@ -4017,6 +4046,12 @@ def _host_main(
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
+        env.pop(workflow_state.SCOPED_STORAGE_ENV, None)
+        if agent == "codex":
+            roots = codex_workflow_storage(config, rest, workspace.cwd, WORKFLOW_STATE)
+            if roots:
+                env[workflow_state.SCOPED_STORAGE_ENV] = "1"
+                command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
         elif remote_control_invocation(agent, rest):

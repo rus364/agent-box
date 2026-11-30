@@ -46,7 +46,7 @@ from .routing import eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
-from .workflow_state import balance_vendor, lock, scout_slot
+from .workflow_state import balance_vendor, lock, repository_key, scout_slot
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -241,10 +241,6 @@ def scope(root, base):
     """Acceptance belongs to code alone: editing, checking or re-parenting a card keeps it."""
     gw.require_clean(root)
     return scope_fingerprint(gw.head_sha(root), gw.base_commit(root, base))
-
-
-def repository_key(root):
-    return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:24]
 
 
 def evidence_path(root, task):
