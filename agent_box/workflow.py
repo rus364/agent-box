@@ -508,6 +508,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 if len(cached.encode("utf-8")) > config.workflow.text_max_bytes and reconcile and state is not None:
                     from .text_summary import compact
                     from .provider_runner import VERDICT_LINE, FINDING
+                    binding.require_task_projects(adapter, [adapter.get(task.id)])
                     protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
                     text, summary = compact(report, config, root, label="reviewer report", protected=protected)
                     parsed = review_report(text)

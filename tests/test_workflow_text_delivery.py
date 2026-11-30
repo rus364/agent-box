@@ -454,6 +454,20 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(self.review_brief.read_text(), source)
 
+    def test_review_recovery_cannot_send_a_moved_tasks_report_to_a_scout(self):
+        """A receipt survives a tracker move, but starting a new scout still needs a task in scope."""
+        report = "Verdict: PASS\n" + "x" * 70000
+        self.config.workflow.text_max_bytes = 100000
+        with patch.object(workflow, "run", return_value=answer(report)):
+            result = self.run_workflow("review", "1", "--managed")
+        self.task.project = "unrelated"
+        self.config.workflow.text_max_bytes = 65536
+        with patch.object(workflow, "run", return_value="Verdict: PASS") as run:
+            with self.assertRaisesRegex(AgentBoxError, "outside the repository binding"):
+                self.run_workflow("review-result", "1", "--reconcile")
+            run.assert_not_called()
+        self.assertTrue(Path(result["result_path"]).is_file())
+
     def test_report_summaries_keep_originals_and_recovery_reads_do_not_call_models(self):
         """A paid summary is saved once; review identity and Plan sync outcome still come from the original."""
         finding = "- [HIGH] change.py:1 — Preserve the boundary."
