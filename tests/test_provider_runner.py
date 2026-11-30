@@ -12,6 +12,25 @@ from unittest.mock import patch
 
 
 class ProviderRunnerTests(unittest.TestCase):
+    def test_builtin_managed_launch_reads_the_saved_proxy(self):
+        """Workflow from a host shell must use the same opt-in proxy as an interactive CLI."""
+        from agent_box import config, provider_runner
+        settings = config.Config()
+        settings.agents.proxy = config.AgentProxyConfig(True, 'http://proxy.example:8082')
+
+        def popen(command, **kwargs):
+            for name, value in settings.agents.proxy.environment().items():
+                self.assertEqual(kwargs['env'][name], value)
+                self.assertNotIn(value, command)
+            kwargs['stdout'].write(json.dumps({'result': 'Done'}))
+            return unittest.mock.Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(config, 'effective_config', return_value=settings),
+              patch.object(provider_runner.subprocess, 'Popen', side_effect=popen)):
+            route = {'provider': 'claude', 'model': 'sonnet', 'effort': 'high'}
+            self.assertEqual(provider_runner.run(route, 'worker', root, 'brief'), 'Done')
+
     def test_sync_marker_reaches_only_child_environment_after_provider_preparation(self):
         """Both CLIs and API routes must identify nested sync without marking the coordinator or other roles."""
         from agent_box import config, external_launch, provider_runner as r

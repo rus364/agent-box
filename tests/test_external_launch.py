@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import ANY, patch, Mock
 
 from agent_box import cli as cli_module, external_launch as ext, runtime, provider_runner
-from agent_box.config import AgentProxyConfig, Config
+from agent_box.config import AGENT_PROXY_ACTIVE, AgentProxyConfig, Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 from test_external_config import external_config
@@ -25,8 +25,8 @@ class ExternalProcessTests(unittest.TestCase):
             endpoint.models['external-small']['env'] = {'no_proxy': '*', 'KEEP_ME': 'value'}
             for preserve in (True, False):
                 with self.subTest(agent=agent, preserve=preserve), tempfile.TemporaryDirectory() as temp:
-                    command, env = ext.prepare([agent], 'deepseek', agent, config, temp, proxy,
-                                               preserve_proxy=preserve)
+                    inherited = {**proxy, AGENT_PROXY_ACTIVE: '1' if preserve else '0'}
+                    command, env = ext.prepare([agent], 'deepseek', agent, config, temp, inherited)
                     self.assertEqual(env['KEEP_ME'], 'value')
                     self.assertEqual(env['HTTPS_PROXY'], proxy['HTTPS_PROXY'] if preserve else 'http://provider.example')
                     self.assertEqual(env['no_proxy'], proxy['no_proxy'] if preserve else '*')
@@ -290,13 +290,17 @@ class ExternalProcessTests(unittest.TestCase):
     def test_managed_runner_uses_shared_api_preparation_and_keeps_the_answer(self):
         """Managed calls need the same auth boundary without an interactive RC wrapper."""
         config = external_config()
+        config.agents.proxy = AgentProxyConfig(True, 'http://proxy.example:8082')
         report = '## Done\nEdited.' 
         for cli in ('codex', 'claude'):
+            getattr(config.agents.external_apis['deepseek'], cli).env['https_proxy'] = 'http://wrong.example'
             def popen(command, **kwargs):
                 self.assertNotIn('_session', command)
                 self.assertNotIn('private-api-key', str(command))
                 key = ext.API_ENV if cli == 'codex' else 'ANTHROPIC_API_KEY'
                 self.assertEqual(kwargs['env'][key], 'private-api-key')
+                for name, value in config.agents.proxy.environment().items():
+                    self.assertEqual(kwargs['env'][name], value)
                 if cli == 'codex':
                     Path(command[command.index('-o') + 1]).write_text(report)
                 else:
@@ -314,7 +318,6 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
         """An occupied RC slot must never be inspected by the external launcher."""
         config = external_config()
         config.agents.codex.remote_control = config.agents.claude.remote_control = True
-        config.agents.proxy = AgentProxyConfig(True, 'http://proxy.example:8082')
         for cli in ('codex', 'claude'):
             for host in (True, False):
                 with self.subTest(cli=cli, host=host), \
@@ -340,7 +343,6 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                             runtime.runtime_main([cli], runtime.PACKAGE_ROOT, api_provider='deepseek')
                         command = container.call_args.args[2]
                     self.assertIn('_external', command)
-                    self.assertIn('--preserve-proxy', command)
                     self.assertNotIn('private-api-key', str(command))
                     rc.assert_not_called()
                     if host:

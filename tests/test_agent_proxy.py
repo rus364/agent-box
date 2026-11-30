@@ -85,9 +85,10 @@ class AgentProxyTests(IsolatedRuntimeTest):
                     self.assertEqual(env['NO_PROXY'], 'localhost,127.0.0.1,::1')
                     self.assertNotIn('p%40ss', str(launch.call_args.args))
 
-    def test_workspace_agents_override_legacy_proxy_without_exposing_credentials(self):
-        """Podman receives only names even when an existing workspace gets a fresh launch."""
+    def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
+        """An inherited proxy is complete even when the snapshot has no proxy settings."""
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})
+        proxy = self.proxy.environment()
         with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
               mock.patch.object(runtime, 'load_config', return_value=self.config),
               mock.patch.object(project_config, 'load', return_value={}),
@@ -96,24 +97,31 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_enabled', return_value=False),
               mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
               mock.patch.object(runtime, 'launch_in_workspace_container', return_value=0) as launch):
-            for agent in ('claude', 'codex', 'shell'):
-                with self.subTest(agent=agent), self.assertRaises(SystemExit) as exit_code:
+            for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('shell', False)):
+                self.proxy.enabled = not inherited
+                with (self.subTest(agent=agent, inherited=inherited),
+                      mock.patch.dict(os.environ, proxy if inherited else {}),
+                      self.assertRaises(SystemExit) as exit_code):
                     runtime.runtime_main([agent], runtime.PACKAGE_ROOT)
                 self.assertEqual(exit_code.exception.code, 0)
                 args, env = launch.call_args.args[3:]
                 if agent == 'shell':
-                    self.assertIn('NO_PROXY=*', args)
+                    self.assertIn('NO_PROXY', args)
+                    self.assertEqual(env['NO_PROXY'], '*')
                 else:
-                    for name, value in self.proxy.environment().items():
+                    for name, value in proxy.items():
                         self.assertEqual([arg for arg in args if arg.partition('=')[0] == name], [name])
                         self.assertEqual(env[name], value)
 
     def test_workspace_tmux_replaces_stale_proxy_and_consumes_the_private_file(self):
         """The one-shot overlay leaves the legacy environment for later disabled launches."""
-        self.config.box.env.set['HTTPS_PROXY'] = 'http://old:80'
+        legacy = 'http://old-user:old-secret@old:80'
+        self.config.box.env.set['HTTPS_PROXY'] = legacy
 
         def launch(spec, workspace, command, invocation, env, **kwargs):
-            self.assertIn('HTTPS_PROXY=http://old:80', invocation)
+            self.assertIn('HTTPS_PROXY', invocation)
+            self.assertNotIn('old-secret', str(invocation))
+            self.assertEqual(env['HTTPS_PROXY'], legacy)
             if not self.proxy.enabled:
                 self.assertNotIn('--overlay', command)
                 return 0
@@ -121,7 +129,6 @@ class AgentProxyTests(IsolatedRuntimeTest):
             path = Path(command[idx + 1])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertNotIn(self.proxy.password, str(command))
-            self.assertNotIn('HTTPS_PROXY', invocation)
             self.assertNotEqual(env.get('HTTPS_PROXY'), self.proxy.environment()['HTTPS_PROXY'])
             pane_env = {**os.environ, 'HTTPS_PROXY': 'http://old:80', 'KEEP_ME': 'unchanged'}
             received = subprocess.check_output([

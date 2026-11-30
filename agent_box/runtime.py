@@ -40,6 +40,7 @@ from . import k3s, browser, host_k3s
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
+from .config import AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError
@@ -2940,6 +2941,11 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     # current process environment. Snapshot only after that deliberate
     # discovery so podman exec can inherit the name it forwards.
     env = dict(os.environ)
+    for index, item in enumerate(forwarded):
+        name, sep, value = item[6:].partition("=")
+        if sep and name in AGENT_PROXY_VARIABLES:
+            env[name] = value
+            forwarded[index] = f"--env={name}"
     if proxy and not tmux:
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in proxy]
         env.update(proxy)
@@ -3283,7 +3289,7 @@ def runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
-    proxy = config.agents.proxy.environment() if agent in {"claude", "codex"} else {}
+    proxy = config.agents.proxy.environment(os.environ) if agent in {"claude", "codex"} else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:
@@ -3379,7 +3385,7 @@ def runtime_main(
             command[1:1] = [arg for override in browser_codex_overrides(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         if api_provider:
-            command = external_command(command, agent, api_provider, container=True, preserve_proxy=bool(proxy))
+            command = external_command(command, agent, api_provider, container=True)
         elif remote_control_invocation(agent, rest):
             command = remote_control_command(command, agent, config, container=True)
         if existing is None:
@@ -3832,12 +3838,12 @@ def host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env = builtin_environment(os.environ)
         env[PRESSURE_REAP_OPT_OUT] = "1"
+        proxy = config.agents.proxy.environment(env) if agent in {"claude", "codex"} else {}
         # ``box.env.set`` states what a session should have; a host session is still a
         # session. ``box.env.forward`` has nothing to do here -- host mode already
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
-        proxy = config.agents.proxy.environment() if agent in {"claude", "codex"} else {}
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
@@ -3890,7 +3896,7 @@ def host_main(
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         if api_provider:
-            command = external_command(command, agent, api_provider, container=False, preserve_proxy=bool(proxy))
+            command = external_command(command, agent, api_provider, container=False)
         elif remote_control_invocation(agent, rest):
             command = remote_control_command(command, agent, config, container=False)
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
@@ -3907,10 +3913,9 @@ def host_main(
             host_k3s.release(*reservation, pending=True)
 
 
-def external_command(command: list[str], agent: str, name: str, *, container: bool,
-                     preserve_proxy: bool = False) -> list[str]:
+def external_command(command: list[str], agent: str, name: str, *, container: bool) -> list[str]:
     launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
-    return [*launcher, "_external", name, agent, *(["--preserve-proxy"] if preserve_proxy else []), *command]
+    return [*launcher, "_external", name, agent, *command]
 
 
 def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool) -> list[str]:

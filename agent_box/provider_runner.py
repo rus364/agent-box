@@ -314,6 +314,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     rejected alternative: a killed runner copies nothing, and a kill is exactly
     what the streams have to explain.
     """
+    from .config import effective_config
     from .external_launch import builtin_environment, prepare
     env = builtin_environment(os.environ)
     for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE"):
@@ -343,10 +344,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         try:
             command = build_command(route, role, Path(root), result, read_paths)
+            api_config = effective_config(include_project=bool(route.get("api_provider")))
+            env.update(api_config.agents.proxy.environment(env))
             if route.get("api_provider"):
-                from .config import effective_config
                 from .external_launch import check_model_effort, check_route
-                api_config = effective_config()
                 try:
                     check_route(api_config, route)
                     check_model_effort(api_config, route)

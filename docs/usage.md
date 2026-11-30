@@ -166,10 +166,11 @@ endpoint that supports CONNECT, enter optional Basic credentials separately,
 then enable the setting. Use **Bypass proxy for** to list hosts that should
 remain directly reachable. The default list covers localhost and loopback.
 
-The setting applies to new Claude and Codex processes, in workspace boxes and
-with `--host`. Both cases of `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` are
-set for the launch and take precedence over external API model and endpoint
-environment overrides. Use a proxy address reachable from both modes.
+The setting applies to new Claude and Codex processes in workspace boxes,
+with `--host`, and in managed workflow launches. Both cases of `HTTP_PROXY`,
+`HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
+external API model and endpoint environment overrides. Use a proxy address
+reachable from both modes.
 Protocols and tools that ignore these variables can still connect directly.
 Desktop browser traffic and host image pulls use their own settings.
 

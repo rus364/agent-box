@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1232,6 +1233,7 @@ class WorkflowConfig:
 
 
 AGENT_PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")
+AGENT_PROXY_ACTIVE = "AGENT_BOX_AGENT_PROXY"
 
 
 @dataclass
@@ -1274,8 +1276,11 @@ class AgentProxyConfig:
             return ["Agent HTTP proxy credentials or bypass list contain an invalid character."]
         return []
 
-    def environment(self) -> dict[str, str]:
+    def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
         if not self.enabled:
+            # Nested launches have the selected environment, but cannot read the host settings.
+            if inherited and inherited.get(AGENT_PROXY_ACTIVE) == "1":
+                return {key: inherited[key] for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE) if key in inherited}
             return {}
         if errors := self.validate():
             from .errors import AgentBoxError
@@ -1286,7 +1291,7 @@ class AgentProxyConfig:
             url = url._replace(netloc=f"{account}@{url.netloc}")
         proxy = urlunsplit(url)
         return {"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
-                "NO_PROXY": self.no_proxy, "no_proxy": self.no_proxy}
+                "NO_PROXY": self.no_proxy, "no_proxy": self.no_proxy, AGENT_PROXY_ACTIVE: "1"}
 
 
 @dataclass

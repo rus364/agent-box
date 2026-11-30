@@ -12,6 +12,7 @@ import tempfile
 import tomllib
 
 from .atomicio import atomic_write_json
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_VARIABLES
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, CODEX_OWNED_CONFIG, codex_options, model_default_effort, model_effort_error,
                               model_settings, toml_string, valid_model, valid_name)
@@ -267,8 +268,7 @@ def catalog(models):
     } for i, (model, spec) in enumerate(models.items())]}
 
 
-def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False,
-            preserve_proxy=False):
+def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
     explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=model is not None)
@@ -280,9 +280,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     default_effort = model_default_effort(endpoint, settings, cli)
     original = builtin_environment(environment)
     custom_env = {**endpoint.env, **settings['env']}
-    if preserve_proxy:
-        from .config import AGENT_PROXY_VARIABLES
-        for key in AGENT_PROXY_VARIABLES:
+    if original.get(AGENT_PROXY_ACTIVE) == "1":
+        for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
             custom_env.pop(key, None)
     if cli == 'claude':
         # Native env overrides are deliberate. Discovery supplies defaults only;
@@ -380,17 +379,14 @@ def model_option(args, cli):
 
 
 def main(args):
-    preserve_proxy = args[2:3] == ['--preserve-proxy']
-    if len(args) < 3 + preserve_proxy:
+    if len(args) < 3:
         raise AgentBoxError('Invalid internal external launch')
-    name, cli = args[:2]
-    command = args[3:] if preserve_proxy else args[2:]
+    name, cli, *command = args
     from .config import effective_config
     from . import host_k3s
     config = effective_config(include_project=False)
     with tempfile.TemporaryDirectory(prefix='ab-api-', dir=SESSION_TEMP_ROOT) as temp:
-        command, env = prepare(command, name, cli, config, temp, os.environ, terminal=sys.stdout.isatty(),
-                               preserve_proxy=preserve_proxy)
+        command, env = prepare(command, name, cli, config, temp, os.environ, terminal=sys.stdout.isatty())
         process = host_k3s.popen(command, env=env)
         previous = {}
         def forward(signum, frame):
