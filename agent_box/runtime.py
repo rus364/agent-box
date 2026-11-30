@@ -3510,7 +3510,12 @@ def _runtime_main(
                 command = ["env", marker, *command]
         if session is not None:
             announce_existing_sessions(spec.name)
-            if proxy:
+            if agent == "shell":
+                # The path is safe in argv and must come from this launch,
+                # even if tmux inherited a pointer from an earlier client.
+                command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
+                           *(f"{name}={value}" for name, value in proxy.items()), *command]
+            elif proxy:
                 # A pane inherits the server's environment. The one-shot file
                 # overlays it without disturbing the existing env of later panes.
                 proxy_file = session_environment_path(session, runtime_state.root / "launch-env")

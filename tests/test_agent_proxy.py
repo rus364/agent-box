@@ -9,7 +9,7 @@ import sys
 from unittest import mock
 
 from agent_box import cli, config_menu, project_config, runtime
-from agent_box.config import AGENT_PROXY_FILE
+from agent_box.config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE
 from agent_box.config import AgentProxyConfig, Config, load_config, migrate_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -200,6 +200,46 @@ class AgentProxyTests(IsolatedRuntimeTest):
                     runtime.runtime_main(['claude'], runtime.PACKAGE_ROOT)
                 self.assertEqual(exit_code.exception.code, 0)
         self.assertEqual(invoke.call_count, 2)
+
+    def test_workspace_tmux_shell_selects_or_clears_proxy_for_each_new_pane(self):
+        """A reused tmux server cannot pin a shell to an older proxy selection."""
+        old_path = self.root / 'old-proxy.env.json'
+        server_env = {**os.environ, AGENT_PROXY_FILE: str(old_path), AGENT_PROXY_ACTIVE: '1',
+                      'KEEP_ME': 'unchanged'}
+        retired = []
+
+        def launch(spec, workspace, command, invocation, env, **kwargs):
+            self.assertNotIn('pane_env', kwargs)
+            self.assertNotIn(AGENT_PROXY_FILE, invocation)
+            settings = kwargs.get('shell_proxy')
+            if settings is not None:
+                runtime.write_session_environment(*settings)
+                retired.append(settings[0])
+            env_setup = command[command.index('env'):command.index('--login') - 1]
+            received = json.loads(subprocess.check_output([
+                *env_setup, sys.executable, '-c', 'import json, os; print(json.dumps(dict(os.environ)))',
+            ], env=server_env, text=True))
+            self.assertNotIn(AGENT_PROXY_ACTIVE, received)
+            self.assertEqual(received['KEEP_ME'], 'unchanged')
+            self.assertNotIn(self.proxy.environment().get('HTTPS_PROXY'), received.values())
+            self.assertEqual(AgentProxyConfig().environment(received), self.proxy.environment())
+            return 0
+
+        with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
+              mock.patch.object(runtime, 'load_config', return_value=self.config),
+              mock.patch.object(project_config, 'load', return_value={}),
+              mock.patch.object(runtime.host_podman, 'require'),
+              mock.patch.object(runtime, 'existing_workspace_spec', return_value=self.existing),
+              mock.patch.object(runtime, 'tmux_enabled', return_value=True),
+              mock.patch.object(runtime, 'tmux_session_exists', return_value=False),
+              mock.patch.object(runtime, 'announce_existing_sessions'),
+              mock.patch.object(runtime, 'launch_in_workspace_container', side_effect=launch)):
+            for endpoint in ('http://one.example:8082', 'http://two.example:8082', ''):
+                self.proxy.enabled, self.proxy.url = bool(endpoint), endpoint
+                with self.subTest(endpoint=endpoint), self.assertRaises(SystemExit) as result:
+                    runtime.runtime_main(['shell'], runtime.PACKAGE_ROOT)
+                self.assertEqual(result.exception.code, 0)
+        self.assertEqual(len(set(retired)), 2)
 
     def test_workspace_admission_failure_never_publishes_pane_credentials(self):
         """A failed broker reattach leaves the running box without a new secret file."""
