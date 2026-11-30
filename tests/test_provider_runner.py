@@ -259,11 +259,14 @@ class FailureDiagnosticsTests(unittest.TestCase):
                         usage[key] = values["value"]
                     event = {"type": "turn.completed", "usage": usage}
                     path.write_text(json.dumps(event) + "\n")
-                    for metadata in (self.r.response_metadata(event), self.r.codex_usage(path)):
+                    with path.open('rb') as stream:
+                        captured = self.r.codex_usage(stream)
+                    for metadata in (self.r.response_metadata(event), captured):
                         self.assertEqual(metadata["usage"][key], expected)
                         self.assertNotIn("secret", json.dumps(metadata))
             path.write_text((json.dumps({"type": "turn.completed", "usage": {key: 10**15}}) + "\n") * 2)
-            self.assertIsNone(self.r.codex_usage(path)["usage"][key])
+            with path.open('rb') as stream:
+                self.assertIsNone(self.r.codex_usage(stream)["usage"][key])
 
     def test_missing_success_counters_remain_unknown(self):
         """No usage event or envelope value must not turn into zero cost/tokens."""
@@ -305,10 +308,19 @@ class FailureDiagnosticsTests(unittest.TestCase):
         options = config.Config()
         options.agents.proxy = config.AgentProxyConfig(True, 'http://proxy.example', 'user', 'proxy-secret')
         url = options.agents.proxy.environment()['HTTPS_PROXY']
+        def start(_command, *, stdout, stderr, **kwargs):
+            for stream in (stdout, stderr):
+                self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
+            stderr.write(url)
+            return unittest.mock.Mock(returncode=1)
+
         with (patch.object(config, 'effective_config', return_value=options),
               patch.object(self.r, 'RESPONSE_LIMIT', 1024)):
             streams = unittest.mock.Mock()
-            failure = self.fail_response(b'CONNECT failed', stderr=url.encode(), code=1, streams=streams)
+            with (patch.object(self.r.subprocess, 'Popen', side_effect=start),
+                  self.assertRaises(self.r.ProviderFailure) as caught):
+                self.r.run(self.route, 'reviewer', self.root, 'private prompt', streams=streams)
+            failure = caught.exception
             streams.assert_not_called()
             data = json.loads((self.state / failure.diagnostic['artifact']).read_text())
             self.assertEqual(data['streams'], {})

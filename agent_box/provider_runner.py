@@ -282,27 +282,27 @@ def build_command(route, role, root, result_path, read_paths=()):
     return command
 
 
-def codex_usage(path):
+def codex_usage(stream):
     """Read turn counters from JSONL; the final report file contains no usage."""
     totals = {}
-    with path.open("rb") as stream:
-        while line := stream.readline(RESPONSE_LIMIT + 1):
-            if len(line) > RESPONSE_LIMIT:
-                while line and not line.endswith(b"\n"):
-                    line = stream.readline(RESPONSE_LIMIT + 1)
-                continue
-            try:
-                event = json.loads(line)
-            except (ValueError, UnicodeError, RecursionError):
-                continue
-            if not isinstance(event, dict) or event.get("type") != "turn.completed":
-                continue
-            usage = response_metadata(event)["usage"] or {}
-            for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                        "reasoning_output_tokens"):
-                value = usage.get(key)
-                if value is not None:
-                    totals[key] = totals.get(key, 0) + value
+    stream.seek(0)
+    while line := stream.readline(RESPONSE_LIMIT + 1):
+        if len(line) > RESPONSE_LIMIT:
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(RESPONSE_LIMIT + 1)
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            continue
+        usage = response_metadata(event)["usage"] or {}
+        for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                    "reasoning_output_tokens"):
+            value = usage.get(key)
+            if value is not None:
+                totals[key] = totals.get(key, 0) + value
     return response_metadata({"usage": totals or None})
 
 
@@ -339,13 +339,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         reviewer = role == "reviewer"
         output_directory = streams() if streams is not None else directory
         result = output_directory / "result.json"
-        def record(exc):
+        def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
-            for name, path in (("stdout", output_directory / "stdout"), ("stderr", output_directory / "stderr"),
-                               ("result", result)):
-                metadata[name + "_bytes"] = path.stat().st_size if path.exists() else None
+            for name, stream in (("stdout", stdout), ("stderr", stderr)):
+                metadata[name + "_bytes"] = os.fstat(stream.fileno()).st_size if stream is not None else None
+            metadata["result_bytes"] = result.stat().st_size if result.exists() else None
             try:
                 metadata["artifact"] = save_failure(metadata, None if authenticated_urls else output_directory)
             except OSError:
@@ -378,7 +378,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             scratch = directory / "tmp"
             scratch.mkdir(mode=0o700)
             env["TMPDIR"] = str(scratch)
-        with (output_directory / "stdout").open("w+") as stdout, (output_directory / "stderr").open("w+") as stderr:
+        def capture(name):
+            if authenticated_urls:
+                return tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=output_directory)
+            return (output_directory / name).open("w+", encoding="utf-8")
+
+        with capture("stdout") as stdout, capture("stderr") as stderr:
             try:
                 # The CLI runs in its own session, so a signal to this process
                 # alone would leave it spending unobserved; the default SIGTERM
@@ -413,14 +418,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 stderr.flush()
                 if route["provider"] == "codex" and not result.exists() and not process.returncode:
                     invalid("response", "Codex wrote no final message")
-                source = result if route["provider"] == "codex" and result.exists() else output_directory / "stdout"
-                metadata["response_source"] = "result-file" if source == result else "stdout"
-                with source.open("rb") as stream:
-                    output = stream.read(RESPONSE_LIMIT + 1)
+                if route["provider"] == "codex" and result.exists():
+                    metadata["response_source"] = "result-file"
+                    with result.open("rb") as stream:
+                        output = stream.read(RESPONSE_LIMIT + 1)
+                else:
+                    metadata["response_source"] = "stdout"
+                    stdout.buffer.seek(0)
+                    output = stdout.buffer.read(RESPONSE_LIMIT + 1)
                 if len(output) > RESPONSE_LIMIT and not process.returncode:
                     invalid("response", "response exceeds 4 MiB limit")
-                with (output_directory / "stderr").open("rb") as stream:
-                    error = stream.read(STDERR_LIMIT)
+                stderr.buffer.seek(0)
+                error = stderr.buffer.read(STDERR_LIMIT)
                 try:
                     output = output.decode("utf-8")
                 except UnicodeDecodeError:
@@ -435,7 +444,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if reviewer:
                     report = {**review_report(report), "text": report}
                 if route["provider"] == "codex":
-                    metadata.update(codex_usage(output_directory / "stdout"))
+                    metadata.update(codex_usage(stdout.buffer))
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
                 if on_completed is not None:
@@ -444,7 +453,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             except ProviderFailure as exc:
                 stdout.flush()
                 stderr.flush()
-                record(exc)
+                record(exc, stdout, stderr)
                 raise
             finally:
                 stdout.flush()
