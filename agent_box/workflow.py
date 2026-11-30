@@ -2325,7 +2325,7 @@ def scout_diagnostics(config):
                            "are not reconfigured."}
 
 
-def delegate(args, root, adapter, config):
+def delegate(args, root, binding, adapter, config):
     """Return a native handoff or launch one managed worker or scout for its answer.
 
     Nothing about the run is recorded: the coordinator reads the answer and
@@ -2336,6 +2336,7 @@ def delegate(args, root, adapter, config):
     if args.provider and not args.native:
         raise AgentBoxError("--provider names the session of a native run; pass it with --native")
     task = adapter.get(args.task)
+    binding.require_task_projects(adapter, [task])
     tier = config.workflow.effective_tier(task.tier) if args.role == "worker" else None
     path, models = config.workflow.models_for(args.role, tier)
     if args.model is None and delegation_off(config.workflow, args.role, path):
@@ -2449,6 +2450,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             saved["review"] = {"verdict": "SKIPPED", "reason": "Configured review policy"}
             save_evidence(root, task, saved)
         return {**saved, "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
+    binding.require_task_projects(adapter, [parent, task] if task.id != parent.id else tasks)
     brief = read_brief(args.brief) if args.brief else None
     supported_spawns = {tuple(pair) for pair in args.project_native}
     from .text_delivery import prepare
@@ -2692,7 +2694,7 @@ def dispatch(args):
                     native=args.native, managed=args.managed, result_file=args.result, reconcile_file=args.reconcile,
                     provider=args.provider)
     if args.command == "delegate":
-        return delegate(args, root, adapter, config)
+        return delegate(args, root, binding, adapter, config)
     if args.command == "review" and args.result is not None:
         # Recording needs no clean scope: application reports a dirty tree or wrong branch as blocked.
         return native_result(args, root, binding, adapter, config, adapter.get(args.task))

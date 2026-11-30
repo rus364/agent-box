@@ -53,6 +53,17 @@ class ReviewWorkflowTests(WorkflowCase):
         super().setUp()
         self.config.workflow.review.policy = "always"
 
+    def test_foreign_child_is_not_packaged_for_parent_review(self):
+        """A tracker hierarchy can cross the repository binding; review would send its description."""
+        other = Task("2", "unrelated", "Separate project")
+        self.task.children = [other.id]
+        self.adapter.get.side_effect = {self.task.id: self.task, other.id: other}.__getitem__
+        with patch.object(workflow, "run") as run:
+            with self.assertRaisesRegex(AgentBoxError, "outside the repository binding"):
+                self.run_workflow("review", self.task.id, "--managed")
+            run.assert_not_called()
+        self.assertEqual(self.budget()["used"], 0)
+
     def budget(self):
         return workflow.read_review_budget(self.root, BINDING, self.task, self.config.workflow.review.max_rounds)
 

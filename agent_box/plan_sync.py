@@ -247,6 +247,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         raise AgentBoxError("--provider names the session of a native run; pass it with --native")
     settings = config.workflow.sync
     if reconcile_file is not None:
+        binding.require_task_projects(adapter, [task])
         with lock(root, "work"):
             result = last_result(root, task)
             if not result or result.get("status") not in PENDING:
@@ -284,8 +285,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     if not models:
         raise AgentBoxError(f"Configure {path} before Plan sync; it requires a separate agent")
     parent = root_task(task, adapter.get)
-    if task.project not in set(adapter.subtree(binding.project, binding.recursive)):
-        raise AgentBoxError("Plan sync source is outside the repository binding")
+    binding.require_task_projects(adapter, [task, parent] if settings.scope == "parent" else [task])
     target = (f"parent tree {parent.id}" if settings.scope == "parent" else
               f"project {binding.project}; recursive={str(binding.recursive).lower()}")
     prompt = (RULES + f"\nAssigned role: sync executor\nSource: {task.id}\nRead: agent-box tracker get {task.url or task.id} --no-comments\nEvent: {event}\nScope: {target}\n"

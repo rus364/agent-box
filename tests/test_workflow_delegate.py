@@ -44,6 +44,33 @@ class DelegateCommandTests(WorkflowCase):
     def delegate(self, role, *flags, brief=None):
         return self.run_workflow("delegate", "1", "--role", role, "--brief", str(brief or self.review_brief), *flags)
 
+    def test_foreign_task_never_reaches_a_delegate_or_its_summary_scout(self):
+        """A readable canonical ID alone does not place that task inside the bound project."""
+        self.task.project = "unrelated"
+        for role in ("scout", "worker"):
+            for mode in ("--managed", "--native"):
+                with self.subTest(role=role, mode=mode), patch.object(workflow, "read_brief") as brief, \
+                        patch.object(workflow, "run") as run:
+                    with self.assertRaisesRegex(AgentBoxError, "outside the repository binding"):
+                        self.delegate(role, mode)
+                    brief.assert_not_called()
+                    run.assert_not_called()
+
+    def test_recursive_binding_includes_only_its_tracker_subprojects(self):
+        """The same canonical ID may be in an authorized subproject or a readable sibling."""
+        binding = copy.copy(BINDING)
+        binding.recursive = True
+        self.task.project = "child"
+        self.adapter.subtree.return_value = [binding.project, self.task.project]
+        with patch.object(workflow.Binding, "session", return_value=binding), \
+                patch.object(workflow, "run", return_value=ANSWER) as run:
+            self.delegate("scout", "--managed")
+            run.assert_called_once()
+            self.adapter.subtree.return_value = [binding.project]
+            with self.assertRaisesRegex(AgentBoxError, "outside the repository binding"):
+                self.delegate("scout", "--managed")
+            run.assert_called_once()
+
     def test_one_launch_model_runs_workers_and_scouts_managed_even_with_empty_lists(self):
         """An explicit choice supplies the candidate without requiring saved models or an installed native profile."""
         for role in ("worker", "scout"):
