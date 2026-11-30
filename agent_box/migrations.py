@@ -98,12 +98,16 @@ def _original(path):
 
 
 @contextmanager
-def _lock(path):
-    # Locks and private backups stay out of repository worktrees. The inode
-    # survives each operation so another writer cannot lock a replacement.
-    directory = MIGRATION_STATE / hashlib.sha256(str(path.absolute()).encode()).hexdigest()
+def _lock(path, schema):
+    # Both mount paths must lock the same workflow records without host-home access.
+    if schema in (PLAN_SYNC, REVIEW_BUDGET, WORKFLOW_EVIDENCE):
+        directory = path.parent
+        lock_name = ".workflow-write.lock"
+    else:
+        directory = MIGRATION_STATE / hashlib.sha256(str(path.absolute()).encode()).hexdigest()
+        lock_name = "write.lock"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(directory / "write.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(directory / lock_name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield directory
@@ -124,7 +128,7 @@ def write(path, data, schema, *, validate=None, mode=0o600, expected=None):
     result = schema.prepare({schema.key: schema.version, **data})
     if validate:
         validate(result)
-    with _lock(path) as directory:
+    with _lock(path, schema) as directory:
         original = _original(path)
         if expected is not None and original != expected:
             raise AgentBoxError(f"{path} changed during migration; nothing written; retry")

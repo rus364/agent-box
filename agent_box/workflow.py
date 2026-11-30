@@ -1905,7 +1905,7 @@ def parser():
             cmd.add_argument("--reason", required=True, help="The user's explicit decision; also clears the failure streak")
         if name == "sync":
             mode = cmd.add_mutually_exclusive_group()
-            mode.add_argument("--native", action="store_true", help="Return a short assignment for the configured native profile")
+            mode.add_argument("--native", action="store_true", help="Read the tracker and save the native assignment locally; the coordinator starts the executor")
             mode.add_argument("--managed", action="store_true", help="Run the selected candidate and fallbacks managed, without a native handoff")
             mode.add_argument("--result", metavar="FILE", help="Record the native agent's unchanged Markdown answer")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
@@ -2348,7 +2348,6 @@ def delegate(args, root, binding, adapter, config):
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
             raise AgentBoxError(f"Switch to task branch {branch} before delegating a worker")
-    launch_config, selected = config, None
     if args.model is not None:
         # Keep this pin out of subsequent launches and the configured text-summary scout route.
         launch_config = copy.deepcopy(config)
@@ -2357,9 +2356,9 @@ def delegate(args, root, binding, adapter, config):
                               "--brief", args.brief, "--model", args.model, "--managed", "--output", args.output])
         # Validate the explicit choice before an oversized brief can trigger a summary model call.
         selected = candidates(launch_config, args.role, tier)
-        model_route = None if args.managed else model_native_route(
+        route = None if args.managed else model_native_route(
             config, args.role, tier, selected, managed, args.provider)
-        if args.native and not model_route:
+        if args.native and not route:
             raise AgentBoxError(f"--model {args.model} matches no installed native profile of this session "
                                 f"for the {args.role}; run {managed}")
     elif not models:
@@ -2370,6 +2369,10 @@ def delegate(args, root, binding, adapter, config):
                             behavior_version=config.workflow.behavior_version)
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
+    if args.native and args.model is None:
+        route = execution(config, args.role, tier, task.id)
+        native_provider(route, args.provider)
+        require_native_reserve(config.workflow, route, models[0])
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
@@ -2377,15 +2380,9 @@ def delegate(args, root, binding, adapter, config):
                              behavior_version=config.workflow.behavior_version)
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
-    if args.model is not None:
-        route = model_route
-    elif args.native:
-        route = execution(config, args.role, tier, task.id)
-        native_provider(route, args.provider)
-        require_native_reserve(config.workflow, route, models[0])
-    else:
-        selected = selected or candidates(launch_config, args.role, tier)
-        route = None if args.managed else launch_native_route(launch_config, args.role, tier, task.id, selected)
+    if args.model is None and not args.native:
+        selected = candidates(config, args.role, tier)
+        route = None if args.managed else launch_native_route(config, args.role, tier, task.id, selected)
     if route:
         artifact = text_delivery.publish(prompt, config)
         return {"task": task.id, "role": args.role, "route": route, "input": artifact,

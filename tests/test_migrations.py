@@ -32,6 +32,17 @@ class MigrationTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.schema = migrations.Schema("example", 3, {1: move_flag, 2: nest_flag})
 
+    def test_workflow_records_need_only_their_own_storage(self):
+        """A writable project record must not need separate access to global migration state."""
+        self.state.write_text("unavailable")
+        for schema in (migrations.PLAN_SYNC, migrations.REVIEW_BUDGET, migrations.WORKFLOW_EVIDENCE):
+            with self.subTest(schema=schema.name):
+                path = self.root / (schema.name + ".json")
+                migrations.write(path, {"n": 1}, schema)
+                migrations.write(path, {"n": 2}, schema)
+                self.assertEqual(migrations.read(path, schema), {"n": 2})
+        self.assertEqual(self.state.read_text(), "unavailable")
+
     def test_registered_steps_convert_a_copy_and_keep_false_and_empty_values(self):
         """Future converters must preserve values without mutating their input."""
         old = {"format_version": 1, "old_flag": False, "items": [], "text": ""}

@@ -508,6 +508,19 @@ class DelegateCommandTests(WorkflowCase):
                                                           "--brief FILE --output reference$"):
                     self.run_workflow("delegate", "1", "--role", role, "--brief", str(self.review_brief), "--native")
 
+    def test_unavailable_native_route_does_not_send_oversized_notes_to_a_scout(self):
+        """The coordinator can select another route without first paying to disclose the same brief."""
+        self.config.workflow.text_max_bytes = 16 * 1024
+        self.review_brief.write_text("assignment " * 4096)
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [candidate("claude", "opener", "high")]
+        install_profiles(self.config)
+        for role in ("worker", "scout"):
+            with self.subTest(role=role), routing_session("codex"), patch.object(workflow, "execute") as execute:
+                with self.assertRaisesRegex(AgentBoxError, "route is managed"):
+                    self.delegate(role, "--native")
+                execute.assert_not_called()
+
     def test_explicit_native_delegates_respect_the_reserve_before_publishing_a_handoff(self):
         """Native profiles cannot skip headroom checks or consume a turn while refusing the opener."""
         self.config.workflow.reserve_percent = 12

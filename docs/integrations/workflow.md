@@ -243,12 +243,12 @@ replaces the global one whole.
 
 ### Delegation approvals
 
-The coordinator checks transfer permission for review, worker, scout and
-Plan sync launches, including fallbacks and [automatic scout summaries](#text-delivery)
-during launch or recovery.
-It cites a matching standing grant with the role, repository, materials and
-recipients in the normal host approval request. The host can still require
-confirmation. Transfers outside an applicable grant require consent.
+Native and managed delegates use the session's existing permissions. If the host
+requires approval, cite the task authorization or standing grant covering the
+role, repository, files and recipients, including fallbacks and
+[automatic scout summaries](#text-delivery). Ask for consent for uncovered
+transfers. Plan sync `--native` reads the bound tracker and saves the assignment.
+Spawning the executor gives it access to that assignment.
 
 If you authorize all four roles, you can put this example in your personal
 agent instructions, such as `~/.codex/AGENTS.md`. Limit the projects, roles,
