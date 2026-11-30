@@ -271,3 +271,20 @@ class AgentProxyTests(IsolatedRuntimeTest):
             runtime.host_tmux_launch(self.workspace, 'codex', ['/bin/false'],
                                      self.proxy.environment(), '/usr/bin/tmux')
         self.assertFalse(list(self.root.rglob('*.env.json')))
+
+    def test_host_interruption_retires_only_a_confirmed_unused_handoff(self):
+        """Ctrl+C can arrive before or after tmux creates the pane."""
+        name = 'codex-123456789abc'
+        for sessions, keep in (([], False), ([name], True), (AgentBoxError('unknown state'), True)):
+            with (self.subTest(sessions=sessions),
+                  mock.patch.object(runtime, 'HOST_SESSIONS_ROOT', self.root),
+                  mock.patch.object(runtime.uuid, 'uuid4', return_value=mock.Mock(hex='123456789abc')),
+                  mock.patch.object(runtime, 'tmux_sessions', side_effect=[[], sessions]),
+                  mock.patch.object(runtime.subprocess, 'call', side_effect=KeyboardInterrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                runtime.host_tmux_launch(self.workspace, 'codex', ['/bin/false'],
+                                         self.proxy.environment(), '/usr/bin/tmux')
+            handoffs = list(self.root.rglob('*.env.json'))
+            self.assertEqual(len(handoffs), int(keep))
+            for path in handoffs:
+                path.unlink()

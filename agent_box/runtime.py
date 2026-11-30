@@ -4094,8 +4094,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         raise
     finally:
         # A user can detach before the pane has consumed its environment.
-        if launch_finished:
-            retire_finished_handoff(env_path, session, None, host_root=root)
+        retire_finished_handoff(env_path, session, None, host_root=root)
 
 
 def stop_host_sessions(root: Path) -> list[str]:
