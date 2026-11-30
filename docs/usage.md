@@ -171,10 +171,12 @@ with `--host`, and in managed workflow launches. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
 external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.
-From `agent-box shell`, use `agent-box claude`, `agent-box codex`, or a managed
-`agent-box workflow` launch to read the settings from a private file that
-agent-box clears after workspace shutdown. To proxy other shell commands, set
-the standard proxy variables in the caller and pass their names with `--env NAME`.
+From `agent-box shell`, use `agent-box --host claude` or `agent-box --host codex`
+to launch in the current workspace. These commands and managed
+`agent-box workflow` launches read a private file that the workspace clears
+on shutdown. Starting another box from that shell requires nested Podman.
+To proxy other shell commands, set the standard proxy variables in the caller
+and pass their names with `--env NAME`.
 Protocols and tools that ignore these variables can still connect directly.
 Desktop browser traffic and host image pulls use their own settings.
 For managed launches with proxy credentials, failure artifacts retain error
