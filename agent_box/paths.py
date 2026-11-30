@@ -49,7 +49,7 @@ HOST_HOME = passwd_home()
 CONTAINER_LAUNCHER_ROOT = Path("/usr/local/lib/agent-box")
 
 
-def env_path(name: str, default: Path) -> Path:
+def env_path(name: str, default: Path, environ=None) -> Path:
     """Read an absolute-path environment variable, falling back safely.
 
     ``Path(os.environ.get(name, "")).expanduser()`` is a classic trap:
@@ -59,7 +59,7 @@ def env_path(name: str, default: Path) -> Path:
     previously caused ``agent-box`` to write real state (e.g. synced Claude
     skills) into whatever directory it happened to be invoked from.
     """
-    value = os.environ.get(name)
+    value = (os.environ if environ is None else environ).get(name)
     if value is None or not value.strip():
         return default
     return expand_user(value)
@@ -139,7 +139,7 @@ def links_runtime_root() -> Path:
 
 LINKS_RUNTIME_DIR = links_runtime_root()
 
-def launcher_state_root(shared: Path) -> Path:
+def launcher_state_root(shared: Path, environ=None) -> Path:
     """Keep nested builds and workspace records outside their parent's mounts.
 
     Podman creates missing bind parents as root. Even a writable parent would
@@ -147,16 +147,22 @@ def launcher_state_root(shared: Path) -> Path:
     suffix keeps the local directory stable for this box without aliasing a
     mounted parent launcher directory. Explicit test/user overrides still win.
     """
-    if os.environ.get("AGENT_BOX_STATE_DIR", "").strip() or not Path("/run/.containerenv").is_file():
+    env = os.environ if environ is None else environ
+    if env.get("AGENT_BOX_STATE_DIR", "").strip() or not Path("/run/.containerenv").is_file():
         return shared
     namespace = Path("/proc/self/ns/mnt").stat().st_ino
     return HOST_HOME / ".local/share" / f"agent-box-launcher-{namespace}"
 
 
-# Notification hooks keep the existing shared mount; launcher state is local
-# to the container. Forwarded workflow state retains its explicit path below.
-_SHARED_STATE_ROOT = env_path("AGENT_BOX_STATE_DIR", XDG_DATA_HOME / "agent-box")
-STATE_ROOT = launcher_state_root(_SHARED_STATE_ROOT)
+def state_roots(environ):
+    """Use the launching or child environment for shared, launcher and workflow state."""
+    data = env_path("XDG_DATA_HOME", HOST_HOME / ".local/share", environ)
+    shared = env_path("AGENT_BOX_STATE_DIR", data / "agent-box", environ)
+    local = launcher_state_root(shared, environ)
+    return shared, local, env_path("AGENT_BOX_WORKFLOW_STATE", local / "workflow", environ)
+
+
+_SHARED_STATE_ROOT, STATE_ROOT, WORKFLOW_STATE = state_roots(os.environ)
 CONFIG_ROOT = env_path("AGENT_BOX_CONFIG_DIR", XDG_CONFIG_HOME / "agent-box")
 HOST_SESSIONS_ROOT = STATE_ROOT / "runtime/host-sessions"
 HOST_TMUX_CONFIG = Path(__file__).with_name("tmux.conf")
@@ -215,8 +221,6 @@ AGENT_SKILLS_DIR = AGENTS_DIR / "skills"
 # The skills agent-box ships and installs itself, inside the package.
 MANAGED_SKILLS_SOURCE = Path(__file__).resolve().parent / "skills"
 
-# Workflow scratch, locks, evidence and import journals; never a task database.
-WORKFLOW_STATE = env_path("AGENT_BOX_WORKFLOW_STATE", STATE_ROOT / "workflow")
 # Nonsecret policy is exposed by default so config consumers agree even when
 # tracker/workflow are disabled; their credential directory remains opt-in.
 POLICY_RUNTIME_DIR = STATE_ROOT / "runtime/policy"

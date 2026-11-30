@@ -66,7 +66,7 @@ def _open_lock(path):
         os.close(fd)
 
 
-def prepare_checkout(state, root, scout_limit):
+def prepare_checkout(state, root, scout_limit, *, default_state=None):
     """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
     key = repository_key(root)
     roots = [Path(kind) / key for kind in ("workspaces", "review-inputs", "plan-sync")]
@@ -82,7 +82,7 @@ def prepare_checkout(state, root, scout_limit):
                 raise AgentBoxError(f"Workflow storage belongs to another user: {path}")
             if info.st_mode & 0o022:
                 # Older creation paths inherited umask. Only tighten agent-box directories.
-                if path == state and state != STATE_ROOT / "workflow":
+                if path == state and state != (default_state or STATE_ROOT / "workflow"):
                     raise AgentBoxError(f"Custom workflow storage is writable by other users: {path}")
                 os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
         finally:

@@ -77,6 +77,7 @@ from .paths import (
     NOTIFY_CREDENTIALS,
     NOTIFY_STATE_ROOT,
     STATE_ROOT,
+    state_roots,
     TOOLS_REFRESH_FILE,
     TRACKER_RUNTIME_DIR,
     POLICY_RUNTIME_DIR,
@@ -234,27 +235,23 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
-def codex_workflow_storage(config, rest, cwd, destination):
-    """Add only local handoff storage to new interactive sessions of a bound checkout."""
-    if not config.workflow.enabled or not host_interactive_invocation("codex", rest):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, api_provider="", default_state=None):
+    """Add local handoff storage only to sessions that start in this checkout."""
+    if not config.workflow.enabled or not host_interactive_invocation("codex", rest, fresh=True):
         return []
-    # Resume, remote, and worktree selectors can start somewhere other than cwd.
-    if config.agents.codex.remote_control or any(
-        arg in ("resume", "fork", "--worktree", "--remote", "--cd")
-        or arg.startswith(("-C", "-w", "--worktree=", "--remote=", "--cd="))
-        for arg in rest
-    ):
+    if not api_provider and config.agents.codex.remote_control and remote_control_invocation("codex", rest):
         return []
     from .repo_binding import Binding, repository_root
     try:
         root = repository_root(cwd, fallback=True)
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
             return []
-        roots = workflow_state.prepare_checkout(WORKFLOW_STATE, root, config.workflow.scout.limit)
+        roots = workflow_state.prepare_checkout(source, root, config.workflow.scout.limit,
+                                                default_state=default_state)
     except (AgentBoxError, OSError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []
-    return [destination / relative for relative in roots]
+    return [(destination or source) / relative for relative in roots]
 
 
 def codex_workflow_overrides(rest: list[str], config: Config) -> list[str]:
@@ -3515,7 +3512,8 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         else:
-            roots = codex_workflow_storage(config, rest, workspace.cwd, CONTAINER_WORKFLOW_STATE)
+            roots = codex_workflow_storage(config, rest, workspace.cwd, WORKFLOW_STATE,
+                                           destination=CONTAINER_WORKFLOW_STATE, api_provider=api_provider)
             command = codex_command(rest, config, browser_dir)
             if roots:
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
@@ -4048,8 +4046,12 @@ def _host_main(
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         env.pop(workflow_state.SCOPED_STORAGE_ENV, None)
         if agent == "codex":
-            roots = codex_workflow_storage(config, rest, workspace.cwd, WORKFLOW_STATE)
+            _, local, state = state_roots(env)
+            state = workspace.cwd / state
+            roots = codex_workflow_storage(config, rest, workspace.cwd, state,
+                                           default_state=workspace.cwd / local / "workflow", api_provider=api_provider)
             if roots:
+                env["AGENT_BOX_WORKFLOW_STATE"] = str(state)
                 env[workflow_state.SCOPED_STORAGE_ENV] = "1"
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
@@ -4091,7 +4093,7 @@ def remote_control_invocation(agent: str, rest: list[str]) -> bool:
     return host_interactive_invocation(agent, rest)
 
 
-def host_interactive_invocation(agent: str, rest: list[str], *, batch=False) -> bool:
+def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fresh=False) -> bool:
     """Keep batch and management commands direct even at a real terminal."""
     flags = rest[:rest.index("--")] if "--" in rest else rest
     if agent == "claude":
@@ -4114,17 +4116,25 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False) -> 
     commands = {"agents", "exec", "e", "review", "login", "logout", "mcp", "plugin",
                 "app-server", "remote-control", "completion", "update", "doctor", "sandbox",
                 "debug", "apply", "a", "queue", "archive", "delete", "migrate-rollouts",
-                "unarchive", "cloud", "exec-server", "features", "help"}
+                "unarchive", "cloud", "exec-server", "features", "migrate-nfs-db", "help"}
     if batch:
         commands -= {"exec", "e", "review"}
+    if fresh:
+        commands.update(("resume", "fork"))
     skip = False
     for arg in flags:
         if skip:
             skip = False
+        elif fresh and (arg.partition("=")[0] in ("--worktree", "--remote", "--cd")
+                        or arg.startswith(("-C", "-w"))):
+            return False
         elif arg in values:
             skip = True
         elif not arg.startswith("-"):
-            return arg not in commands
+            if arg in commands:
+                return False
+            if not fresh:
+                return True
     return True
 
 

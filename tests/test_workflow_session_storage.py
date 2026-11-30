@@ -43,7 +43,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertTrue(any(path in Path(item["path"]).parents for path in directories))
                 self.assertEqual(text_delivery.locate(item["id"], settings), item)
                 container = Path("/container/workflow")
-                self.assertEqual(runtime.codex_workflow_storage(settings, [], root / "one", container),
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], root / "one", state, destination=container),
                                  [container / path.relative_to(state) for path in directories])
 
     def test_shared_umask_does_not_disable_owned_handoffs_or_chmod_a_custom_root(self):
@@ -74,7 +74,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             (root / ".agent-box.json").write_text(BINDING)
             settings = Config()
             settings.workflow.enabled = True
-            with patch.object(runtime, "WORKFLOW_STATE", state), \
+            settings.box.env.set["AGENT_BOX_WORKFLOW_STATE"] = str(state)
+            with patch.object(runtime, "WORKFLOW_STATE", root / "launcher-state"), \
                     patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)), \
                     patch.object(runtime, "launch_config", return_value=settings), \
                     patch.object(runtime, "session_runtime", return_value=root / "config.json"), \
@@ -88,6 +89,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             key = workflow_state.repository_key(root)
             self.assertEqual(paths, {state / "workspaces" / key, state / "plan-sync" / key, state / "review-inputs" / key, root / "user"})
             self.assertEqual(call.call_args.kwargs["env"][workflow_state.SCOPED_STORAGE_ENV], "1")
+            self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"], str(state))
+            self.assertTrue(all(path.is_dir() for path in paths - {root / "user"}))
+            self.assertFalse((root / "launcher-state").exists())
 
     def test_box_tmux_receives_its_own_paths_and_storage_mode(self):
         """A new pane must receive the current mount paths even when the tmux server predates this session."""
@@ -115,6 +119,26 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
             key = workflow_state.repository_key(root)
             self.assertEqual(paths, {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "review-inputs", "plan-sync")})
+
+    def test_local_external_launch_and_option_values_are_not_session_selectors(self):
+        """Only an actual remote connection, resume, or relocation must suppress handoffs."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / ".agent-box.json").write_text(BINDING)
+            settings = Config()
+            settings.workflow.enabled = True
+            settings.agents.codex.remote_control = True
+            with patch.object(runtime, "remote_control_invocation", return_value=True):
+                self.assertFalse(runtime.codex_workflow_storage(settings, [], root, root / "state"))
+                self.assertTrue(runtime.codex_workflow_storage(settings, [], root, root / "state",
+                                                              api_provider="test-api"))
+            settings.agents.codex.remote_control = False
+            for flags in (["-p", "resume"], ["--model", "fork"], ["--", "resume"], ["--profile=resume"]):
+                with self.subTest(flags=flags):
+                    self.assertTrue(runtime.codex_workflow_storage(settings, flags, root, root / "state"))
+            for flags in (["-p", "mine", "resume"], ["a prompt", "resume"], ["a prompt", "--cd=elsewhere"], ["migrate-nfs-db"]):
+                with self.subTest(flags=flags):
+                    self.assertFalse(runtime.codex_workflow_storage(settings, flags, root, root / "state"))
 
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""
