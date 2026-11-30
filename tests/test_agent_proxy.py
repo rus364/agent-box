@@ -115,6 +115,18 @@ class AgentProxyTests(IsolatedRuntimeTest):
                         self.assertEqual([arg for arg in args if arg.partition('=')[0] == name], [name])
                         self.assertEqual(env[name], value)
 
+    def test_nested_shell_preserves_only_explicitly_forwarded_proxy_values(self):
+        """A shell can opt in by name without sharing the credentials with container setup."""
+        self.config.box.env.forward.append('HTTPS_PROXY')
+        selected = self.proxy.environment()
+        with mock.patch.dict(os.environ, selected), runtime.separate_agent_proxy() as inherited:
+            args, env = runtime.invocation_env(self.config, 'shell', inherited_proxy=inherited)
+            self.assertNotIn('HTTPS_PROXY', os.environ)
+        self.assertIn('HTTPS_PROXY', args)
+        self.assertEqual(env['HTTPS_PROXY'], selected['HTTPS_PROXY'])
+        for name in selected.keys() - {'HTTPS_PROXY'}:
+            self.assertNotIn(name, env)
+
     def test_workspace_tmux_replaces_stale_proxy_and_consumes_the_private_file(self):
         """The one-shot overlay leaves the legacy environment for later disabled launches."""
         legacy = 'http://old-user:old-secret@old:80'
@@ -132,7 +144,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
             path = Path(command[idx + 1])
             self.assertFalse(path.exists())
             self.assertEqual(kwargs['pane_env'][0], path)
-            runtime.write_session_environment(*kwargs['pane_env'])
+            runtime.write_session_environment(path, kwargs['pane_env'][2])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertNotIn(self.proxy.password, str(command))
             self.assertNotEqual(env.get('HTTPS_PROXY'), self.proxy.environment()['HTTPS_PROXY'])
@@ -186,7 +198,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.subprocess, 'Popen') as spawn,
               self.assertRaisesRegex(AgentBoxError, 'broker busy')):
             runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
-                                                  pane_env=(path, self.proxy.environment()))
+                                                  pane_env=(path, session, self.proxy.environment()))
         spawn.assert_not_called()
         self.assertFalse(path.exists())
 
@@ -212,8 +224,39 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.subprocess, 'Popen', side_effect=fail),
               self.assertRaisesRegex(FileNotFoundError, 'podman missing')):
             runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
-                                                  pane_env=(path, self.proxy.environment()))
+                                                  pane_env=(path, session, self.proxy.environment()))
         self.assertFalse(path.exists())
+
+    def test_interrupted_workspace_checks_exec_and_pane_before_retiring_credentials(self):
+        """A Podman exec still starting a pane needs its handoff after the launcher is interrupted."""
+        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec.name = 'box'
+        spec.runtime_state.root = self.root
+        session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
+        path = runtime.session_environment_path(session, self.root / 'launch-env')
+        for rc, sessions, keep in ((130, [], False), (130, [session.name], True), (None, [], True)):
+            process = mock.Mock()
+            process.poll.side_effect = [None, rc]
+            process.wait.side_effect = KeyboardInterrupt
+            with (self.subTest(rc=rc, sessions=sessions),
+                  mock.patch.object(runtime, 'workspace_transition_lock', side_effect=lambda _ws: nullcontext()),
+                  mock.patch.object(runtime.host_k3s, 'verify'),
+                  mock.patch.object(runtime.host_k3s, 'record_box'),
+                  mock.patch.object(runtime, 'ensure_workspace_container'),
+                  mock.patch.object(runtime.registries, 'sync', return_value=[]),
+                  mock.patch.object(runtime.kubeconfigs, 'sync', return_value=[]),
+                  mock.patch.object(runtime.cloud, 'sync', return_value=[]),
+                  mock.patch.object(runtime, 'container_has_workloads', return_value=True),
+                  mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
+                  mock.patch.object(runtime, 'tmux_sessions', return_value=sessions) as list_panes,
+                  mock.patch.object(runtime.subprocess, 'Popen', return_value=process),
+                  self.assertRaises(KeyboardInterrupt)):
+                runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
+                                                      pane_env=(path, session, self.proxy.environment()))
+            if rc is None:
+                list_panes.assert_not_called()
+            self.assertEqual(path.exists(), keep)
+            path.unlink(missing_ok=True)
 
     def test_setup_subprocesses_cannot_inherit_the_selected_proxy(self):
         """Podman may copy ambient proxy variables into container metadata."""

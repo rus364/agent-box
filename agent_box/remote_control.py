@@ -297,11 +297,11 @@ class UnixRpc(Rpc):
                 return json.loads(message)
 
 
-def preflight(server: list[str], cwd: Path, log) -> None:
+def preflight(server: list[str], cwd: Path) -> None:
     """Ask Codex for effective layered config/auth without enrolling in RC."""
     env = dict(os.environ, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
     process = host_k3s.popen([*server, "--stdio"], cwd=cwd, env=env,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     try:
         def write(data):
@@ -409,34 +409,33 @@ def run_codex(command: list[str]) -> int:
         server, client, cwd = codex_commands(command)
         with codex_slot() as lock, tempfile.TemporaryDirectory(prefix="ab-rc-", dir=SESSION_TEMP_ROOT) as temp:
             directory = Path(temp)
-            # Never expose provider stderr/config replies: they can contain URLs,
-            # user configuration or credentials. The file is private and transient.
-            with (directory / "server.log").open("w+b") as log:
-                preflight(server, cwd, log)
-                endpoint = directory / "server.sock"
-                process = host_k3s.popen([*server, "--listen", f"unix://{endpoint}", "--remote-control"],
-                                           cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                           start_new_session=True, pass_fds=(lock,))
-                try:
-                    deadline = time.monotonic() + START_TIMEOUT
-                    while not endpoint.exists():
-                        if process.poll() is not None or time.monotonic() >= deadline:
-                            raise Unavailable("Codex Remote Control server could not start")
-                        time.sleep(0.05)
-                    with socket.socket(socket.AF_UNIX) as connection:
-                        connection.settimeout(START_TIMEOUT)
-                        connection.connect(str(endpoint))
-                        rpc = UnixRpc(connection)
-                        rpc.initialize()
-                        status = connected_status(rpc)
-                        pairing_notice(rpc, status)
-                    args, tail = options(client)
-                    client = [client[0], *args, "--remote", f"unix://{endpoint}", *tail]
-                    print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
-                    client_started = True
-                    return wait_for_client(client, process)
-                finally:
-                    stop(process, group=True)
+            # Provider diagnostics may contain authenticated proxy URLs.
+            preflight(server, cwd)
+            endpoint = directory / "server.sock"
+            process = host_k3s.popen([*server, "--listen", f"unix://{endpoint}", "--remote-control"],
+                                       cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL,
+                                       start_new_session=True, pass_fds=(lock,))
+            try:
+                deadline = time.monotonic() + START_TIMEOUT
+                while not endpoint.exists():
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise Unavailable("Codex Remote Control server could not start")
+                    time.sleep(0.05)
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.settimeout(START_TIMEOUT)
+                    connection.connect(str(endpoint))
+                    rpc = UnixRpc(connection)
+                    rpc.initialize()
+                    status = connected_status(rpc)
+                    pairing_notice(rpc, status)
+                args, tail = options(client)
+                client = [client[0], *args, "--remote", f"unix://{endpoint}", *tail]
+                print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
+                client_started = True
+                return wait_for_client(client, process)
+            finally:
+                stop(process, group=True)
     except (Unavailable, OSError, ValueError, KeyError) as exc:
         if client_started:
             raise

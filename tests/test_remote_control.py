@@ -228,6 +228,8 @@ def response(message):
     else: return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
     return {'id':message['id'], 'result':result}
 if 'app-server' in args:
+    if os.environ.get('RC_TEST_LOG_PROXY'):
+        print(os.environ['HTTPS_PROXY'], file=sys.stderr, flush=True)
     if '--stdio' in args:
         event('preflight', disabled=os.environ.get('CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'))
         for line in sys.stdin:
@@ -348,6 +350,17 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(self.wait_event('preflight')['disabled'], '1')
         self.assertEqual(self.launch().wait(timeout=10), 23)
         self.assertEqual(len([e for e in self.events() if e['kind'] == 'server']), 2)
+
+    def test_proxy_diagnostics_are_not_written_to_a_session_file(self):
+        """Raw app-server errors may echo the proxy URL while a session is still running."""
+        proxy = 'http://test-user:test-secret@proxy.example:8082'
+        process = self.launch(RC_TEST_WAIT='1', RC_TEST_LOG_PROXY='1', HTTPS_PROXY=proxy)
+        self.wait_event('client')
+        directory = Path(self.wait_event('server')['path']).parent
+        self.assertFalse(any(path.is_file() for path in directory.iterdir()))
+        process.terminate()
+        self.assertEqual(process.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertNotIn(proxy.encode(), process.stderr.read())
 
     def test_second_session_falls_back_and_does_not_stop_the_first(self):
         """One slot is shared by all launchers using the same Codex home."""

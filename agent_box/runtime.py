@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1734,7 +1734,7 @@ PROVIDER_TRANSPORT_ENV = (
 )
 
 
-def user_env(config: Config) -> list[str]:
+def user_env(config: Config, *, environment=None) -> list[str]:
     """``--env`` flags for the variables the user asked agent-box to pass.
 
     Two spellings, matching the two halves of ``config.box.env``. A forwarded
@@ -1752,9 +1752,10 @@ def user_env(config: Config) -> list[str]:
     written in the config file would make the file a suggestion.
     """
     assignments = config.box.env.set
+    environment = os.environ if environment is None else environment
     names = [
         name for name in config.box.env.forward
-        if name not in assignments and os.environ.get(name)
+        if name not in assignments and environment.get(name)
     ]
     return [
         *(f"--env={name}" for name in names),
@@ -2764,11 +2765,11 @@ def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None
 
 
 def retire_finished_handoff(path: Path, session: TmuxSession, container: str | None,
-                            *, host_root: Path | None = None) -> None:
+                            *, host_root: Path | None = None, process=None) -> None:
     # A detached client can exit before its pane opens the file. Inspection
     # failures leave the handoff for the pane or for confirmed shutdown.
     with suppress(AgentBoxError, OSError):
-        if not path.exists():
+        if not path.exists() or (process is not None and process.poll() is None):
             return
         if container is not None and inspect_workspace_container(container) is None:
             path.unlink(missing_ok=True)
@@ -2908,11 +2909,11 @@ def cleanup_workspace_container_if_idle(name: str) -> None:
 def launch_in_workspace_container(
     spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str], extra_env: list[str],
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
-    pane_env: tuple[Path, dict[str, str]] | None = None,
+    pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     # Per-invocation terminal eligibility, never a saved configuration choice.
-    with clipboard.launcher(spec.name if clipboard_input else "") as start:
+    with ExitStack() as handoffs, clipboard.launcher(spec.name if clipboard_input else "") as start:
         with workspace_transition_lock(workspace):
             host_k3s.verify(spec.creation_config, spec.runtime_state.root)
             if not spec.admitted_id:
@@ -2940,13 +2941,16 @@ def launch_in_workspace_container(
                 warn(problem)
             argv = exec_argv(spec.name, workspace, command, extra_env)
             if pane_env is not None:
-                write_session_environment(*pane_env)
+                path, session, environment = pane_env
+                write_session_environment(path, environment)
             try:
                 process = start(argv, env=process_env)
             except (OSError, subprocess.SubprocessError):
                 if pane_env is not None:
-                    pane_env[0].unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 raise
+            if pane_env is not None:
+                handoffs.callback(retire_finished_handoff, path, session, spec.name, process=process)
             # The keeper takes this same advisory lock before it makes its final
             # idle-to-exit decision. Holding it until a real non-keeper process is
             # visible makes admission and shutdown mutually exclusive.
@@ -2979,7 +2983,7 @@ PRESSURE_REAP_OPT_OUT = "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"
 
 
 def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None = None,
-                   tmux: bool = False) -> tuple[list[str], dict[str, str]]:
+                   tmux: bool = False, inherited_proxy: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
     """Per-exec env flags and the host environment from which named values flow.
 
     Secret values are placed in Popen's environment and forwarded by *name*,
@@ -2988,11 +2992,14 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     boundary: same-UID peers can inspect each other's /proc environment on
     ordinary Linux/Podman setups.
     """
-    forwarded = [*github_env(config), *provider_env(config), *user_env(config)]
+    forwarded = [*github_env(config), *provider_env(config)]
     # github_env may obtain a token from `gh auth token` and add it to the
     # current process environment. Snapshot only after that deliberate
     # discovery so podman exec can inherit the name it forwards.
     env = dict(os.environ)
+    if inherited_proxy:
+        env.update({name: inherited_proxy[name] for name in config.box.env.forward if name in inherited_proxy})
+    forwarded.extend(user_env(config, environment=env))
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
         if sep and name in AGENT_PROXY_VARIABLES:
@@ -3423,7 +3430,6 @@ def _runtime_main(
 
 
     pane_env = None
-    launch_finished = False
     try:
         if agent == "shell":
             command = ["bash", "--login", *rest]
@@ -3466,7 +3472,8 @@ def _runtime_main(
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image)
         else:
             spec = existing
-        invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None)
+        invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
+                                                 inherited_proxy=inherited_proxy)
         # Channel/workflow values are invocation policy, not box identity.
         invocation += extra_env
         if claude_safe_mode_invocation(agent, rest):
@@ -3482,7 +3489,7 @@ def _runtime_main(
                 # A pane inherits the server's environment. The one-shot file
                 # overlays it without disturbing the existing env of later panes.
                 proxy_file = session_environment_path(session, runtime_state.root / "launch-env")
-                pane_env = (proxy_file, proxy)
+                pane_env = (proxy_file, session, proxy)
                 runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                 command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
             command = session.wrap(command)
@@ -3490,7 +3497,6 @@ def _runtime_main(
         rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
                                            **({"clipboard_input": True} if bridge else {}),
                                            **({"pane_env": pane_env} if pane_env is not None else {}))
-        launch_finished = True
         if session is not None:
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
@@ -3503,10 +3509,6 @@ def _runtime_main(
         if isinstance(exc, MountError):
             raise AgentBoxError(str(exc)) from exc
         raise
-    finally:
-        # A detached pane may still be about to consume its environment.
-        if launch_finished and pane_env is not None:
-            retire_finished_handoff(pane_env[0], session, spec.name)
     channel_module.release_channel()
     raise SystemExit(rc)
 
