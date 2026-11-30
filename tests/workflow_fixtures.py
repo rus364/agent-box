@@ -155,6 +155,7 @@ class WorkflowCase(unittest.TestCase):
         install_profiles(self.config)
         self.adapter = Mock()
         self.adapter.get.return_value = self.task
+        self.adapter.subtree.return_value = [BINDING.project]
         self.adapter.resolve.side_effect = lambda reference, *args, **kwargs: self.adapter.get(reference)
         self.adapter.identity.return_value = {"id": 1}
         self.report = Path(self.directory.name) / "report.md"

@@ -56,6 +56,16 @@ class DelegateCommandTests(WorkflowCase):
                     brief.assert_not_called()
                     run.assert_not_called()
 
+    def test_nonrecursive_project_name_accepts_its_canonical_task(self):
+        """A session can select a project by name even when its tasks carry numeric IDs."""
+        binding = copy.copy(BINDING)
+        binding.project = "My Project"
+        with patch.object(workflow.Binding, "session", return_value=binding), \
+                patch.object(workflow, "run", return_value=ANSWER) as run:
+            self.delegate("scout", "--managed")
+            self.adapter.subtree.assert_called_with("My Project", False)
+            run.assert_called_once()
+
     def test_recursive_binding_includes_only_its_tracker_subprojects(self):
         """The same canonical ID may be in an authorized subproject or a readable sibling."""
         binding = copy.copy(BINDING)

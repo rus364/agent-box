@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from agent_box import runtime, text_delivery, workflow_state
 from agent_box.config import Config
+from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
 
@@ -44,6 +45,26 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 container = Path("/container/workflow")
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], root / "one", container),
                                  [container / path.relative_to(state) for path in directories])
+
+    def test_shared_umask_does_not_disable_owned_handoffs_or_chmod_a_custom_root(self):
+        """Previously created package directories can be tightened without claiming a shared custom root."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "workflow"
+            inputs = state / "review-inputs"
+            inputs.mkdir(parents=True)
+            for path in (state, inputs):
+                path.chmod(0o775)
+            with patch.object(workflow_state, "STATE_ROOT", root):
+                directories = workflow_state.prepare_checkout(state, root, 1)
+                self.assertTrue(all((state / path).is_dir() for path in directories))
+                self.assertTrue(all(path.stat().st_mode & 0o777 == 0o755 for path in (state, inputs)))
+                custom = root / "shared"
+                custom.mkdir()
+                custom.chmod(0o775)
+                with self.assertRaisesRegex(AgentBoxError, "Custom workflow storage"):
+                    workflow_state.prepare_checkout(custom, root, 1)
+                self.assertEqual(custom.stat().st_mode & 0o777, 0o775)
 
     def test_host_launch_appends_roots_and_preserves_explicit_user_options(self):
         """The ordinary launcher must set both the storage mode and additive CLI directories."""

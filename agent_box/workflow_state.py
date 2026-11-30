@@ -10,7 +10,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, read_json
 from .errors import AgentBoxError
 from .migrations import Schema
-from .paths import WORKFLOW_STATE
+from .paths import STATE_ROOT, WORKFLOW_STATE
 
 
 BALANCE_FORMAT = Schema("workflow balance counters")
@@ -75,9 +75,18 @@ def prepare_checkout(state, root, scout_limit):
         if path.resolve() != path.absolute():
             raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = path.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise AgentBoxError(f"Workflow storage must be owned and writable only by its user: {path}")
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid():
+                raise AgentBoxError(f"Workflow storage belongs to another user: {path}")
+            if info.st_mode & 0o022:
+                # Older creation paths inherited umask. Only tighten agent-box directories.
+                if path == state and state != STATE_ROOT / "workflow":
+                    raise AgentBoxError(f"Custom workflow storage is writable by other users: {path}")
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
+        finally:
+            os.close(fd)
     locks = [(root, name) for name in ("work", "review", "review-budget", "review-result")]
     locks.extend((root, f"scout-{index}") for index in range(scout_limit))
     locks.append(("/", "texts"))

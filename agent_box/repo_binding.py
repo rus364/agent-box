@@ -62,7 +62,7 @@ class Binding:
     def require_task_projects(self, adapter, tasks):
         """A provider may read canonical IDs beyond the project this repository delegates from."""
         projects = {task.project for task in tasks} - {self.project}
-        if projects and (not self.recursive or projects.difference(adapter.subtree(self.project, True))):
+        if projects and projects.difference(adapter.subtree(self.project, self.recursive)):
             raise AgentBoxError("Workflow task is outside the repository binding")
 
     @classmethod
