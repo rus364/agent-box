@@ -40,8 +40,7 @@ from . import k3s, browser, host_k3s
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_SHELL_BYPASS, AGENT_PROXY_SHELL_URL
-from .config import AGENT_PROXY_SHELL_VARIABLES, AGENT_PROXY_VARIABLES
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError
@@ -2594,6 +2593,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
         retire_session_environments(spec.runtime_state.root / "launch-env")
+        retire_shell_proxy_files(spec.runtime_state)
         prepare_container_lifetime_state(
             spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state,
         )
@@ -2766,6 +2766,13 @@ def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None
             path.unlink(missing_ok=True)
 
 
+def retire_shell_proxy_files(runtime_state: WorkspaceRuntimeState) -> None:
+    """The box is gone, so no shell or its descendants can read their file."""
+    for path in (runtime_state.root / "agent-proxy").glob("*.env.json"):
+        if re.fullmatch(r"[0-9a-f]{32}\.env\.json", path.name):
+            path.unlink(missing_ok=True)
+
+
 def retire_finished_handoff(path: Path, session: TmuxSession, container: str | None,
                             *, host_root: Path | None = None, process=None) -> None:
     # A detached client can exit before its pane opens the file. Inspection
@@ -2900,23 +2907,22 @@ def container_has_workloads(name: str) -> bool | None:
     return bool(parse_top_workloads(result.stdout))
 
 
-def cleanup_workspace_container_if_idle(name: str) -> None:
-    """Remove only a verified idle container; inspection failure is fail-safe."""
+def cleanup_workspace_container_if_idle(name: str) -> bool:
+    """Report confirmed absence, removing a verified idle container if needed."""
     current = inspect_workspace_container(name)
     if current is None:
-        return
-    if current.get("State", {}).get("Status") != "running":
+        return True
+    if current.get("State", {}).get("Status") != "running" or container_has_workloads(name) is False:
         remove_workspace_container_then_confirm_absent(name)
-        return
-    workloads = container_has_workloads(name)
-    if workloads is False:
-        remove_workspace_container_then_confirm_absent(name)
+        return True
+    return False
 
 
 def launch_in_workspace_container(
     spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str], extra_env: list[str],
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
+    shell_proxy: tuple[Path, dict[str, str]] | None = None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     # Per-invocation terminal eligibility, never a saved configuration choice.
@@ -2947,14 +2953,19 @@ def launch_in_workspace_container(
                             *cloud.sync(spec.creation_config, spec.runtime_state.root.name)]:
                 warn(problem)
             argv = exec_argv(spec.name, workspace, command, extra_env)
-            if pane_env is not None:
-                path, session, environment = pane_env
-                write_session_environment(path, environment)
+            written = []
             try:
+                if shell_proxy is not None:
+                    write_session_environment(*shell_proxy)
+                    written.append(shell_proxy[0])
+                if pane_env is not None:
+                    path, session, environment = pane_env
+                    write_session_environment(path, environment)
+                    written.append(path)
                 process = start(argv, env=process_env)
             except (OSError, subprocess.SubprocessError):
-                if pane_env is not None:
-                    path.unlink(missing_ok=True)
+                for written_path in written:
+                    written_path.unlink(missing_ok=True)
                 raise
             if pane_env is not None:
                 handoffs.callback(retire_finished_handoff, path, session, spec.name, process=process)
@@ -2968,7 +2979,11 @@ def launch_in_workspace_container(
         rc = process.wait()
     try:
         with workspace_transition_lock(workspace):
-            cleanup_workspace_container_if_idle(spec.name)
+            gone = cleanup_workspace_container_if_idle(spec.name)
+            if gone is True:
+                if pane_env is not None:
+                    pane_env[0].unlink(missing_ok=True)
+                retire_shell_proxy_files(spec.runtime_state)
             release_k3s(workspace, spec.creation_config, spec.runtime_state)
             release_nested_podman(workspace, spec.creation_config)
     except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
@@ -3009,7 +3024,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     forwarded.extend(user_env(config, environment=env))
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
-        if sep and name in (*AGENT_PROXY_VARIABLES, *AGENT_PROXY_SHELL_VARIABLES):
+        if sep and name in AGENT_PROXY_VARIABLES:
             env[name] = value
             forwarded[index] = f"--env={name}"
     if proxy and not tmux:
@@ -3320,7 +3335,7 @@ def claude_channel_args(
 @contextmanager
 def separate_agent_proxy():
     """Keep inherited CLI credentials out of Podman's implicit container environment."""
-    names = AGENT_PROXY_SHELL_VARIABLES
+    names = (AGENT_PROXY_FILE,)
     if os.environ.get(AGENT_PROXY_ACTIVE) == "1":
         names += (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE)
     inherited = {name: os.environ.pop(name) for name in names if name in os.environ}
@@ -3375,9 +3390,6 @@ def _runtime_main(
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
     proxy = config.agents.proxy.environment(inherited_proxy) if agent != "doctor" else {}
-    if agent == "shell":
-        url = proxy.get("https_proxy") or proxy.get("HTTPS_PROXY")
-        proxy = {AGENT_PROXY_SHELL_URL: url, AGENT_PROXY_SHELL_BYPASS: proxy.get("no_proxy", "")} if url else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:
@@ -3439,8 +3451,12 @@ def _runtime_main(
         extra_env += [f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}"]
     extra_env += [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
 
-
     pane_env = None
+    shell_proxy = None
+    if agent == "shell" and proxy:
+        path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
+        shell_proxy = (path, proxy)
+        proxy = {AGENT_PROXY_FILE: str(path)}
     try:
         if agent == "shell":
             command = ["bash", "--login", *rest]
@@ -3507,7 +3523,8 @@ def _runtime_main(
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
                                            **({"clipboard_input": True} if bridge else {}),
-                                           **({"pane_env": pane_env} if pane_env is not None else {}))
+                                           **({"pane_env": pane_env} if pane_env is not None else {}),
+                                           **({"shell_proxy": shell_proxy} if shell_proxy is not None else {}))
         if session is not None:
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
@@ -3645,6 +3662,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             remove_browser_sessions(runtime_state)
             print(f"agent-box: removed workspace container {name}", file=sys.stderr)
         retire_session_environments(runtime_state.root / "launch-env")
+        retire_shell_proxy_files(runtime_state)
         links.stop(runtime_state.root.name)
         workspace_id = workspace_identity(workspace)
         sidecar = k3s.name(workspace_id)

@@ -330,15 +330,17 @@ class FailureDiagnosticsTests(unittest.TestCase):
             streams.assert_not_called()
 
     def test_managed_agents_read_proxy_settings_from_workspace_shells(self):
-        """The shell forwards launcher values without making its ordinary commands use a proxy."""
+        """Only agent launches read the private proxy file supplied to workspace shells."""
         from agent_box import config
-        url = 'http://test-user:test-secret@proxy.example:8082'
-        bootstrap = {config.AGENT_PROXY_SHELL_URL: url, config.AGENT_PROXY_SHELL_BYPASS: 'localhost'}
+        selected = config.AgentProxyConfig(True, 'http://proxy.example:8082', 'test-user', 'test-secret', 'localhost')
+        secret_file = self.root / 'shell-proxy.json'
+        secret_file.write_text(json.dumps(selected.environment()))
+        bootstrap = {config.AGENT_PROXY_FILE: str(secret_file)}
 
         def start(command, *, env, stdout, **kwargs):
             self.assertFalse(bootstrap.keys() & env.keys())
-            for name in config.AGENT_PROXY_VARIABLES:
-                self.assertEqual(env[name], 'localhost' if name.lower() == 'no_proxy' else url)
+            for name, value in selected.environment().items():
+                self.assertEqual(env[name], value)
             if command[0] == 'codex':
                 Path(command[command.index('-o') + 1]).write_text(self.text)
             else:

@@ -9,7 +9,7 @@ import sys
 from unittest import mock
 
 from agent_box import cli, config_menu, project_config, runtime
-from agent_box.config import AGENT_PROXY_SHELL_BYPASS, AGENT_PROXY_SHELL_URL
+from agent_box.config import AGENT_PROXY_FILE
 from agent_box.config import AgentProxyConfig, Config, load_config, migrate_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -111,10 +111,18 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 if agent == 'shell':
                     self.assertIn('NO_PROXY', args)
                     self.assertEqual(env['NO_PROXY'], '*')
-                    self.assertIn(AGENT_PROXY_SHELL_URL, args)
+                    self.assertIn(AGENT_PROXY_FILE, args)
                     self.assertNotIn(self.proxy.password, str(args))
-                    shell = {key: env[key] for key in (AGENT_PROXY_SHELL_URL, AGENT_PROXY_SHELL_BYPASS)}
+                    self.assertNotIn(proxy['https_proxy'], env.values())
+                    shell = {AGENT_PROXY_FILE: env[AGENT_PROXY_FILE]}
+                    secret_file, values = launch.call_args.kwargs['shell_proxy']
+                    self.assertEqual(secret_file, Path(env[AGENT_PROXY_FILE]))
+                    runtime.write_session_environment(secret_file, values)
+                    self.assertEqual(stat.S_IMODE(secret_file.stat().st_mode), 0o600)
                     self.assertEqual(AgentProxyConfig().environment(shell), proxy)
+                    runtime.retire_shell_proxy_files(runtime.workspace_runtime_state(self.workspace))
+                    with self.assertRaisesRegex(AgentBoxError, 'Cannot read workspace agent proxy credentials'):
+                        AgentProxyConfig().environment(shell)
                     self.assertNotIn('http_proxy', args)
                 else:
                     for name, value in proxy.items():
@@ -135,7 +143,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_shell_credentials_are_removed_while_configuring_the_workspace(self):
         """The shell's agent settings must not be present when Podman creates infrastructure."""
-        bootstrap = {AGENT_PROXY_SHELL_URL: self.proxy.environment()['https_proxy'], AGENT_PROXY_SHELL_BYPASS: ''}
+        bootstrap = {AGENT_PROXY_FILE: str(self.root / 'launch.env.json')}
         with mock.patch.dict(os.environ, bootstrap):
             with runtime.separate_agent_proxy() as inherited:
                 self.assertEqual(inherited, bootstrap)
@@ -274,6 +282,35 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 list_panes.assert_not_called()
             self.assertEqual(path.exists(), keep)
             path.unlink(missing_ok=True)
+
+    def test_failed_workspace_exec_removes_handoff_after_confirmed_container_removal(self):
+        """The idle cleanup can confirm removal after an ambiguous Podman client exit."""
+        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec.name = 'box'
+        spec.runtime_state.root = self.root
+        session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
+        path = runtime.session_environment_path(session, self.root / 'launch-env')
+        shell_path = self.root / 'agent-proxy' / ('a' * 32 + '.env.json')
+        process = mock.Mock()
+        process.poll.return_value = process.wait.return_value = 125
+        with (mock.patch.object(runtime, 'workspace_transition_lock', side_effect=lambda _ws: nullcontext()),
+              mock.patch.object(runtime.host_k3s, 'verify'),
+              mock.patch.object(runtime.host_k3s, 'record_box'),
+              mock.patch.object(runtime, 'ensure_workspace_container'),
+              mock.patch.object(runtime.registries, 'sync', return_value=[]),
+              mock.patch.object(runtime.kubeconfigs, 'sync', return_value=[]),
+              mock.patch.object(runtime.cloud, 'sync', return_value=[]),
+              mock.patch.object(runtime, 'inspect_workspace_container', return_value={}),
+              mock.patch.object(runtime, 'cleanup_workspace_container_if_idle', return_value=True),
+              mock.patch.object(runtime, 'release_k3s'),
+              mock.patch.object(runtime, 'release_nested_podman'),
+              mock.patch.object(runtime.subprocess, 'Popen', return_value=process)):
+            result = runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
+                                                           pane_env=(path, session, self.proxy.environment()),
+                                                           shell_proxy=(shell_path, self.proxy.environment()))
+        self.assertEqual(result, 125)
+        self.assertFalse(path.exists())
+        self.assertFalse(shell_path.exists())
 
     def test_setup_subprocesses_cannot_inherit_the_selected_proxy(self):
         """Podman may copy ambient proxy variables into container metadata."""
