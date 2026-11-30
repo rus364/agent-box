@@ -22,10 +22,11 @@ COORDINATOR_DISCOVERY = """During engineering discussion as well as planning and
 
 DELEGATION_APPROVAL = (
     "Before launching a reviewer, worker, scout or Plan sync executor, identify the role, repository, "
-    "materials and possible providers from the effective route and configuration. Include fallbacks, "
-    "automatic scout summaries and any tracker writes. Cite the operator's matching standing grants "
-    "with this scope in the normal host approval request without asking for repeated consent. Obtain consent "
-    "before uncovered transfers. Report host refusals and exclude denied transfers from retries and "
+    "materials and possible providers from effective routing, including session pins and fallbacks. "
+    "Account for tracker writes and automatic scout summaries, including during recovery. "
+    "Cite the operator's matching standing grants with this scope in the normal host approval request "
+    "without asking for repeated consent. Obtain consent before uncovered transfers. "
+    "Report host refusals and exclude denied transfers from retries and "
     "fallbacks until the missing authorization is supplied. Stop a route if the authorized retry is refused.\n"
 )
 

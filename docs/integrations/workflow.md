@@ -244,7 +244,8 @@ replaces the global one whole.
 ### Delegation approvals
 
 The coordinator checks transfer permission for review, worker, scout and
-Plan sync launches, including fallbacks and [automatic scout summaries](#text-delivery).
+Plan sync launches, including fallbacks and [automatic scout summaries](#text-delivery)
+during launch or recovery.
 It cites a matching standing grant with the role, repository, materials and
 providers in the normal host approval request. The host can still require
 confirmation. Transfers outside an applicable grant require consent.
@@ -258,10 +259,10 @@ providers or materials as needed.
 > current or future providers my effective workflow selects for review,
 > worker, scout and Plan sync, including their configured fallbacks.
 > Scouts may read relevant notes and managed reports for automatic summaries.
-> Plan sync may read relevant commits, documentation and task descriptions
-> and comments in the bound tracker. It may correct affected open task
-> descriptions and comments there. This covers all my projects. Exclude
-> credentials, unrelated material and other destinations.
+> Plan sync may read relevant commits, documentation, and the bound tracker's
+> task descriptions and comments. It may update affected open task
+> descriptions and append journal comments with the tracker CLI. This covers
+> all my projects. Exclude credentials, unrelated material and other destinations.
 
 ## Review
 
@@ -539,9 +540,10 @@ metadata-only changes still have a patch range. Start with the index when
 available. Otherwise use the inventory with the recorded Git range or locate
 patch headers. Read exact source and diff ranges on demand.
 
-Oversized supplemental notes and captured managed reports get one summary using
-`workflow.scout.models` and its existing ordered fallback route. This synchronous
-step uses managed execution, including when preparing a native target assignment.
+Oversized supplemental notes and captured managed reports get one managed summary
+from the effective scout route. A session `--scout` pin takes precedence over
+`workflow.scout.models` and its fallbacks. This step can run while preparing
+a native assignment or reconciling a managed result.
 Only the scout may read the oversized source, through temporary bounded pages;
 its source is capped at the existing 4 MiB managed-response bound. Its own short
 assignment and final summary obey the normal delivery limit. No recursive summary
@@ -690,12 +692,13 @@ which records nothing.
   `--round=ROUND` and cannot be applied to a replacement round.
 - **A review answer could not be applied** (dirty tree, wrong branch, tracker
   error): restore a clean checkout of the task branch and run
-  `workflow review-result TASK --round=ROUND --reconcile`; no model runs and
-  no attempt is spent.
+  `workflow review-result TASK --round=ROUND --reconcile` to reuse the saved
+  verdict without spending an attempt. An uncached oversized managed report
+  can invoke a scout under the [delegation approval rule](#delegation-approvals).
 - **Plan sync ended BLOCKED or ERROR:** it may have written part of its
   changes. Reread the affected tasks, then record what you verified with
   `workflow sync TASK --reconcile REPORT`, or resolve the decision with
-  `ab-interview`.
+  `ab-interview`. Reconciliation can also summarize oversized managed reports.
 - **A new clone or another machine has no recorded acceptance:** on the task
   branch run `workflow validate`, get the review the policy asks for, then
   rerun the landing command.
