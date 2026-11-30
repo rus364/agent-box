@@ -139,6 +139,28 @@ class TextStoreTests(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in (future, unknown, linked)))
         self.assertEqual((unknown / "user-owned").read_text(), "preserve")
 
+    def test_malformed_record_in_another_checkout_cannot_abort_launcher_cleanup(self):
+        """Retain unreadable metadata while pruning valid expired neighbors."""
+        state = self.store.parent
+        key = "f" * 24
+        store = state / "workspaces" / key / "texts"
+        with patch.object(text_delivery, "checkout_key", return_value=key), \
+                patch.object(text_delivery.time, "time", return_value=1):
+            expired, huge, nested = [text_delivery.publish("fixture", self.config) for _ in range(3)]
+        huge_record = store / huge["id"] / "record.json"
+        value = json.loads(huge_record.read_bytes())
+        value["expires_at"] = 10 ** 400
+        huge_record.chmod(0o600)
+        huge_record.write_text(json.dumps(value))
+        nested_record = store / nested["id"] / "record.json"
+        nested_record.chmod(0o600)
+        nested_record.write_text("[" * 1800 + "]" * 1800)
+        with patch.object(text_delivery.time, "time", return_value=expired["expires_at"] + 1):
+            text_delivery.prune_checkout_texts(state)
+        self.assertFalse(Path(expired["path"]).exists())
+        self.assertTrue(huge_record.exists())
+        self.assertTrue(nested_record.exists())
+
     def test_missing_invalid_ids_and_damaged_pages_fail_without_returning_a_prefix(self):
         """A valid first page cannot conceal a missing or modified remainder."""
         for ident in ("../outside", "", "A" * 16, "a" * 16):

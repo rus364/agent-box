@@ -454,6 +454,18 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(self.review_brief.read_text(), source)
 
+    def test_scoped_native_review_reads_the_same_protected_text_as_its_round(self):
+        """A writable checkout must never contain the assignment pages that decide review acceptance."""
+        from agent_box import workflow_state
+        with patch.object(text_delivery, "checkout_key", return_value=workflow_state.repository_key(self.root)):
+            opened = self.native_round()
+            artifact = opened["input"]
+            self.assertEqual(Path(artifact["path"]).parent.parent, text_delivery.WORKFLOW_TEXTS)
+            self.assertEqual(text_delivery.locate(artifact["id"], self.config), artifact)
+            package = workflow.review_evidence_path(self.root, self.task.id, opened["round"])
+            self.assertEqual(delivered_bytes(artifact), (package / "handoff.txt").read_bytes())
+            self.native_result()
+
     def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
         """A summary provider must receive only bytes that match the prepared review package."""
         directory = self.root / "fixture-evidence"

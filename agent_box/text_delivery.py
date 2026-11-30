@@ -3,7 +3,6 @@ import argparse
 from contextlib import contextmanager, suppress
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -120,7 +119,10 @@ def metadata_at(directory):
 def checked_metadata(raw, ident):
     if len(raw) > 4096:
         raise AgentBoxError("Text metadata is too large")
-    metadata = json.loads(raw)
+    try:
+        metadata = json.loads(raw)
+    except RecursionError:
+        raise AgentBoxError("Invalid text record metadata") from None
     if not isinstance(metadata, dict) or metadata.get("kind") != "agent-box-text":
         raise AgentBoxError("Text record is not owned by agent-box")
     if type(metadata.get("format_version")) is not int or metadata["format_version"] != 1:
@@ -129,7 +131,7 @@ def checked_metadata(raw, ident):
             or any(type(metadata.get(key)) is not int or metadata[key] < 0 for key in ("bytes", "pages"))
             or not 1 <= metadata["pages"] <= max(1, metadata["bytes"])
             or type(metadata.get("page_bytes")) is not int or not 256 <= metadata["page_bytes"] <= PAGE_BYTES
-            or any(type(metadata.get(key)) not in (int, float) or not math.isfinite(metadata[key])
+            or any(type(metadata.get(key)) not in (int, float) or not -sys.float_info.max <= metadata[key] <= sys.float_info.max
                    for key in ("created_at", "expires_at"))
             or metadata["expires_at"] < metadata["created_at"]
             or not isinstance(metadata.get("sha256"), str)
@@ -197,11 +199,11 @@ def prune_checkout_texts(state):
         _prune_all(state, time.time())
 
 
-def cleanup(now=None):
+def cleanup(now=None, *, protected=False):
     now = time.time() if now is None else now
     key = checkout_key()
-    if key:
-        _prune_texts(text_store(key), now)
+    if protected or key:
+        _prune_texts(text_store(None if protected else key), now)
     else:
         _prune_all(WORKFLOW_TEXTS.parent, now)
 
@@ -216,7 +218,7 @@ def prepare(config):
             cleanup()
 
 
-def publish(text, config, *, page_bytes=PAGE_BYTES):
+def publish(text, config, *, page_bytes=PAGE_BYTES, protected=False):
     raw = text.encode("utf-8")
     check_size(len(raw), config.workflow)
     days = config.workflow.text_retention_days
@@ -225,11 +227,11 @@ def publish(text, config, *, page_bytes=PAGE_BYTES):
     require_store(config)
     # Validate paging before creating any files, even for an empty record.
     list(chunks(raw, page_bytes))
-    key = checkout_key()
+    key = None if protected else checkout_key()
     store = text_store(key)
     store.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock("/", "texts", blocking=True):
-        cleanup()
+        cleanup(protected=protected)
         for _ in range(32):
             ident = secrets.token_hex(8)
             if key:

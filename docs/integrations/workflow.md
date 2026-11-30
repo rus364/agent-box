@@ -252,8 +252,8 @@ Spawning the executor gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs and Plan sync records under `workspaces/<checkout>` and
-`plan-sync/<checkout>`. Opening a review writes its protected evidence package,
-acceptance record and round budget and can require host approval. Global balancing, external transfers, and provider credentials keep their existing
+`plan-sync/<checkout>`. Opening a review writes protected assignment pages, evidence and budget records
+and can require host approval. Global balancing, external transfers, and provider credentials keep their existing
 controls. A local fallback gets the same handoff storage. Connected Remote Control, resumed,
 relocated and independent sessions keep their own permissions.
 

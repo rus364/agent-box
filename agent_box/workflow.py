@@ -2495,7 +2495,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                     descriptor["native"] = {**expected, "managed": managed_retry}
                 bind_delegation_input(root, descriptor, prompt, local_evidence=True)
                 from .text_delivery import publish
-                artifact = publish(prompt, config)
+                # The reviewer reads these pages before the protected round accepts its answer.
+                artifact = publish(prompt, config, protected=True)
                 budget = start_review(root, binding, task, limit, round_id, fingerprint, "native",
                                       settings=settings, final_review=final)
             except BaseException:
