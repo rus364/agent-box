@@ -25,6 +25,7 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
 | Worker | Two of eight read-only trials claimed an edit. Comparing the file and running the public command caught both. Two alternative evidence prompts showed no repeatable advantage. [Trial results](https://github.com/rus364/agent-box/issues/123) |
 | Reviewer | Both handoffs found all four seeded defects per arm. A navigation note lowered median output tokens but did not consistently reduce returned tool bytes. [Trial results](https://github.com/rus364/agent-box/issues/126) |
 | Plan sync recovery | All 15 configured-route trials produced the expected state and outcome, including a refused write and an uncertain save. Additional diagnostic reads affected efficiency. [Trial results](https://github.com/rus364/agent-box/issues/127) |
+| Plan sync discovery | A distinctive-term hint reduced calls from 169 to 148 over six pairs. Uncached input rose in five pairs, including both history controls. [Trial results](https://github.com/rus364/agent-box/issues/128) |
 
 ## Branches and base
 
