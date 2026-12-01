@@ -489,7 +489,7 @@ class InspectTests(unittest.TestCase):
                 self.assertEqual(self.snapshot(), before)
         external = Path(self.temporary.name) / "review-brief.md"
         brief.rename(external)
-        opened = self.dispatch("review", "1", "--native", "--brief", str(external))
+        opened = self.dispatch("review", "1", "--native", "--provider", "claude", "--brief", str(external))
         self.assertEqual(opened["scope"], self.scope)
         self.assertEqual(opened["review_budget"]["used"], 1)
 

@@ -333,8 +333,8 @@ would also need to earn back its own usage while preserving review coverage.
   installed file against the rendering from the saved list at the effective
   path. An empty project tier selects the saved role profile. A project Codex
   reviewer can use `ab-reviewer-project` when the shared profile does not match.
-  It pins the reviewer's instructions and leaves model and effort unset so
-  Codex can apply the review handoff's explicit spawn options. The coordinator
+  An empty reviewer list also uses this profile on Codex, without spawn options.
+  It disables automatic memories and leaves model and effort unset. The coordinator
   confirms the supported pairs with `--project-native MODEL EFFORT` before a
   project-profile round can open. The round
   checks both settings when the answer is submitted. Other roles and CLIs

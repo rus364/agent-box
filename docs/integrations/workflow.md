@@ -201,8 +201,10 @@ empty.
   inspect reports `self` with that reason and `workflow delegate` refuses. A
   launch pin or one-launch `--model` still delegates, and oversized-text
   summaries still use the scout models. An empty reviewer list means a
-  fresh native reviewer. Codex uses the unpinned `ab-reviewer-project` profile
-  for this route. Native and managed Codex reviewers disable automatic memories.
+  fresh native reviewer in a separate agent. Codex uses the unpinned `ab-reviewer-project` profile
+  for this route. Outside a detected session, pass `--provider codex|claude`.
+  Native and managed Codex reviewers disable automatic memories and can still
+  read assigned repository and tracker evidence.
   Plan sync needs a configured list.
 - **Any CLI may serve any role.** A model of the other CLI than the
   coordinator's runs as a managed `codex exec` or `claude -p` process; a

@@ -146,7 +146,7 @@ class WorkflowGitTests(unittest.TestCase):
                  patch.object(workflow, "make_adapter", return_value=adapter), \
                  patch.object(workflow, "resolve", return_value=(task, info, {}, "main")), \
                  patch.object(workflow, "candidates", return_value=route), patch.object(workflow, "WORKFLOW_STATE", Path(temporary) / "state"):
-                workflow.dispatch(workflow.parser().parse_args(["review", "1", "--native", "--brief", str(brief)]))
+                workflow.dispatch(workflow.parser().parse_args(["review", "1", "--native", "--provider", "claude", "--brief", str(brief)]))
                 (root / "change.py").write_text("value = 2\n")
                 result = workflow.dispatch(workflow.parser().parse_args([
                     "review", "1", "--result", str(report), "--provider", "claude", "--model", "exact-model"]))

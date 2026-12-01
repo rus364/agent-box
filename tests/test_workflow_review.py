@@ -635,6 +635,18 @@ class ReviewWorkflowTests(WorkflowCase):
         result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex", "--model", "any")
         self.assertEqual(result["route"]["model"], "any")
 
+    def test_empty_list_rejects_edited_codex_profile_and_keeps_claude_unpinned(self):
+        """An edited Codex profile may enable memories; Claude needs no Codex profile."""
+        self.config.workflow.review.models = []
+        path = runtime.CODEX_HOME / "agents/ab-reviewer-project.toml"
+        path.write_text(path.read_text().replace("features.memories = false", "features.memories = true"))
+        self.run_as("codex")
+        with self.assertRaisesRegex(AgentBoxError, "Independent Codex review requires"):
+            self.native_round()
+        self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+        self.run_as("claude")
+        self.assertNotIn("profile", self.native_round())
+
     def test_a_native_answer_without_exactly_one_verdict_line_is_a_failure_like_a_managed_one(self):
         """A native round is counted from its start, so neither a bad answer nor an abandoned reviewer retries forever."""
         for count, text in ((1, "Looks fine to me.\n"), (2, "Verdict: PASS\nVerdict: NEEDS_WORK\n")):

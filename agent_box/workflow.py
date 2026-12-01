@@ -2570,7 +2570,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 from .agent_profiles import installed_profile_matches
                 if not installed_profile_matches(runtime.CODEX_HOME, "codex", "reviewer", PROJECT_REVIEWER_TIER, None, None):
                     raise AgentBoxError(f"Independent Codex review requires the current {PROJECT_REVIEWER_PROFILE} profile; "
-                                        "restore it with agent-box config apply or configure a managed reviewer")
+                                        "install it with agent-box config apply (move any custom profile aside first), or configure a managed reviewer")
                 profile = PROJECT_REVIEWER_PROFILE
             return open_native(route, None, profile)
 

@@ -518,7 +518,7 @@ class CloudReviewTests(LandingCase):
         rounds = workflow.review_evidence_path(self.root, "7", "round").parent
         published = [path.read_text() for path in rounds.glob("*/handoff.txt")]
         self.assertTrue(published)
-        self.dispatch(["review", "7", "--native"])
+        self.dispatch(["review", "7", "--native", "--provider", "claude"])
         kept = [path.read_text() for path in rounds.glob("*/handoff.txt")]
         for text in published:
             self.assertIn(text, kept)
@@ -976,7 +976,7 @@ class CloudReviewTests(LandingCase):
 
     def test_the_local_route_still_answers_when_the_user_asks_for_it(self):
         """A bot that never answers must leave the user a way through, not a dead end."""
-        opened = self.review("--native")
+        opened = self.review("--native", "--provider", "claude")
         self.assertIn("message", opened)
         self.assertIsNone(self.published())
 

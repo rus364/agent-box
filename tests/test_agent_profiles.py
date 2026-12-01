@@ -146,16 +146,22 @@ class AgentProfileTests(unittest.TestCase):
             self.assertEqual(tomllib.loads((codex / "agents/ab-reviewer-3.toml").read_text())["model"], "reviewer-tier3")
             project = tomllib.loads((codex / "agents/ab-reviewer-project.toml").read_text())
             shared = tomllib.loads((codex / "agents/ab-reviewer.toml").read_text())
-            for path in (codex / "agents").glob("*.toml"):
-                with self.subTest(profile=path.name):
-                    fields = tomllib.loads(path.read_text()).get("features", {})
-                    self.assertIs(fields.get("memories"), False if "reviewer" in path.name else None)
             self.assertNotIn("model", project)
             self.assertNotIn("model_reasoning_effort", project)
             self.assertEqual(project["sandbox_mode"], "read-only")
             self.assertEqual(project["developer_instructions"], shared["developer_instructions"])
             self.assertTrue(tomllib.loads((codex / "agents/ab-scout.toml").read_text())["description"].startswith(
                 "agent-box scout on codex scout-model, candidate 1 of 1."))
+
+    def test_only_codex_reviewer_profiles_override_automatic_memory(self):
+        """Every independent review starts without automatic memories; other roles inherit the choice."""
+        spec = entry("codex", "agent-model", "high")
+        for role in ("reviewer", "scout", "worker", "sync"):
+            tiers = (None, "3", "project") if role == "reviewer" else (None,)
+            for tier in tiers:
+                with self.subTest(role=role, tier=tier):
+                    profile = tomllib.loads(body("codex", role, tier, None if tier == "project" else spec))
+                    self.assertIs(profile.get("features", {}).get("memories"), False if role == "reviewer" else None)
 
     def test_a_fallback_profile_names_its_candidate_and_when_it_may_be_spawned(self):
         """Each provider's profile shares one name, so the agent list must show which candidate it pins.

@@ -111,11 +111,20 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(role=role, provider=provider):
                     command = r.build_command({"provider": provider, "model": "m", "effort": "high"},
                                               role, root, result)
-                    self.assertEqual(("--disable", "memories") in list(zip(command, command[1:])),
-                                     provider == "codex" and role == "reviewer")
                     self.assertIn(flag, command)
                     self.assertFalse({"--output-schema", "--json-schema"} & set(command))
                     self.assertFalse({"resume", "--resume", "--continue", "--fork-session", "--session-id"} & set(command))
+
+    def test_only_managed_codex_review_disables_automatic_memories(self):
+        """Independent review excludes remembered context while other roles keep operator settings."""
+        r = importlib.import_module("agent_box.provider_runner")
+        for role in ("reviewer", "worker", "scout", "sync"):
+            for provider in ("codex", "claude"):
+                with self.subTest(role=role, provider=provider):
+                    command = r.build_command({"provider": provider, "model": "m", "effort": "high"},
+                                              role, Path("/tmp"), Path("/tmp/result.json"))
+                    self.assertEqual(("--disable", "memories") in list(zip(command, command[1:])),
+                                     provider == "codex" and role == "reviewer")
 
     def test_expired_oauth_is_authentication_failure_not_a_review(self):
         r = importlib.import_module("agent_box.provider_runner")
