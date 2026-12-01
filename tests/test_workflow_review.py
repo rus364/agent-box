@@ -398,6 +398,17 @@ class ReviewWorkflowTests(WorkflowCase):
                                      ("gpt-6-luna", "max", "PASS"))
             run.assert_not_called()
 
+    def test_project_candidates_share_one_profile_check_per_routing_decision(self):
+        """All candidate pairs use the same file, but a later inspection must see a changed profile."""
+        self.set_project_review_models([candidate("codex", "first", "high"), candidate("codex", "second", "medium")])
+        with routing_session("codex"), patch.object(workflow, "installed_project_reviewer",
+                                                   side_effect=[True, False]) as verify:
+            first = workflow.execution(self.config, "reviewer", None, "1")
+            self.assertEqual([pair["model"] for pair in first["project_spawn_options"]], ["first", "second"])
+            second = workflow.execution(self.config, "reviewer", None, "1")
+            self.assertNotIn("project_spawn_options", second)
+            self.assertEqual(verify.call_count, 2)
+
     def test_a_project_codex_reviewer_keeps_the_reserve_and_the_managed_escape(self):
         """The project profile cannot bypass reserve, and rejecting explicit spawn options keeps the same pick managed."""
         self.set_project_review_models([candidate("codex", "gpt-6-luna", "max"), *self.config.workflow.review.models])

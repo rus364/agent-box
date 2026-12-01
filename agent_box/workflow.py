@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2153,7 +2154,13 @@ def native_candidate_limitation(candidate):
     return native_limitation(provider, candidate.get("speed", "inherit"))
 
 
-def native_profile(config, role, tier, candidate):
+def installed_project_reviewer():
+    from . import runtime
+    from .agent_profiles import installed_profile_matches
+    return installed_profile_matches(runtime.CODEX_HOME, "codex", "reviewer", PROJECT_REVIEWER_TIER, None, None)
+
+
+def native_profile(config, role, tier, candidate, project_reviewer=installed_project_reviewer):
     """Name the installed profile only when it can run this exact candidate."""
     from . import runtime
     from .agent_profiles import installed_profile_matches, profile_candidate, profile_name
@@ -2179,7 +2186,7 @@ def native_profile(config, role, tier, candidate):
             and installed_profile_matches(home, provider, role, profile_tier, profile, models)):
         return profile_name(role, profile_tier)
     if (role == "reviewer" and provider == "codex" and path in getattr(config, "_project_review_lists", ())
-            and installed_profile_matches(home, provider, role, PROJECT_REVIEWER_TIER, None, None)):
+            and project_reviewer()):
         return PROJECT_REVIEWER_PROFILE
     return None
 
@@ -2226,14 +2233,16 @@ def execution(config, role, tier, task_id, authors=None):
     # A rotation, or a sole weighted vendor that does not open the list, changes the opener.
     balanced = not path.startswith("--") and (len(weights) > 1 or bool(weights) and vendor(first) not in weights)
     limitation = native_candidate_limitation(first)
-    if not balanced and (profile := native_profile(config, role, tier, first)):
+    # All project model/effort pairs share one unpinned reviewer profile.
+    project_reviewer = cache(installed_project_reviewer)
+    if not balanced and (profile := native_profile(config, role, tier, first, project_reviewer)):
         native[first["provider"]] = profile
     provider = session_provider()
     project_options = []
     if role == "reviewer" and path in getattr(config, "_project_review_lists", ()):
         project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
                            if spec["provider"] == "codex"
-                           and native_profile(config, role, tier, spec) == PROJECT_REVIEWER_PROFILE]
+                           and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
     return {"mode": "delegate", "models": path, "native": native,
             **({"project_spawn_options": project_options} if project_options else {}),
             **({"balanced": True} if balanced else {}),
@@ -2566,9 +2575,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         if route["mode"] == "native":
             profile = None
             if native_session_provider(args.provider) == "codex":
-                from . import runtime
-                from .agent_profiles import installed_profile_matches
-                if not installed_profile_matches(runtime.CODEX_HOME, "codex", "reviewer", PROJECT_REVIEWER_TIER, None, None):
+                if not installed_project_reviewer():
                     raise AgentBoxError(f"Independent Codex review requires the current, unambiguous {PROJECT_REVIEWER_PROFILE} profile; "
                                         "resolve competing role definitions or install the owned profile with agent-box config apply (move any custom profile aside first), or configure a managed reviewer")
                 profile = PROJECT_REVIEWER_PROFILE
