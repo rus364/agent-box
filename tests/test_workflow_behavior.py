@@ -242,9 +242,10 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertEqual(sync.count(RULES), 1)
                 self.assertNotIn("tracker comments", opened["message"])
                 self.assertIn("tracker get REF --comments with the verified task reference or URL", prepared)
+                self.assertIn("If a write may have landed, including after a confirmation read error", prepared)
                 self.assertIn("Before further writes, confirm what landed", prepared)
                 self.assertIn("report the unknown outcome with Sync: ERROR and stop", prepared)
-                self.assertIn("For Unknown, require tracker evidence it is open; otherwise report uncertainty without editing", prepared)
+                self.assertIn("verify open status from tracker evidence beyond search membership", prepared)
                 self.assertIn(f"Workflow behavior: {version} (sync)", prepared)
                 self.assertNotIn(f"Workflow behavior: {version} (coordinator)", prepared)
                 report = self.root.parent / "sync-report.md"

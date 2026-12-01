@@ -174,6 +174,7 @@ class JiraContractTests(unittest.TestCase):
         fixture.statuses = [row for row in fixture.statuses if row["name"] != "Ready"]
         fixture.issues["TEST-2"] = issue("TEST-2", "Done")
         self.assertEqual([tracker.get(key).state for key in ("TEST-1", "TEST-2")], ["Unknown", "Unknown"])
+        self.assertIn("TEST-2", [task.id for task in tracker.search("TEST", open_only=True)])
         self.assertIn("Ready", tracker.lifecycle_report()[0]["problems"][0])
         with self.assertRaises(TrackerError):
             tracker.set_state(tracker.get("TEST-1"), "In progress")
