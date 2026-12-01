@@ -5,6 +5,20 @@ this page records how its guarantees are kept and why. Observed CLI
 interfaces are in the [native launch contract](native-launch.md), sources and
 reuse decisions in [workflow design references](workflow-references.md).
 
+## Evaluating role behavior
+
+Use the product's verdict and Plan sync outcome readers when scoring a replay.
+Then check the result against observable state. For example, when a timed-out
+sync already saved the description, success can mean appending one missing
+journal entry. An unrelated entry and a correction already recorded are useful
+controls. If a trial lost the final tracker state, leave that outcome ungraded.
+
+In [the external study](https://github.com/rus364/agent-box/issues/129),
+17 of 107 archived trial results lost their passing grade because the saved
+evidence could not establish the outcome. The other 90 decisions held.
+On matched partial writes, both the shipped instructions and a clarification
+repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained.
+
 ## Branches and base
 
 - Each task owns the branch namespace `ab/<task id>-*`, so the branch is found
