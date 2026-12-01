@@ -71,8 +71,8 @@ def _lock_path(state, scope, purpose):
 
 
 @contextmanager
-def _open_lock(path):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+def _open_lock(path, *, read_only=False):
+    flags = (os.O_RDONLY if read_only else os.O_RDWR) | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -113,7 +113,7 @@ def prepare_checkout(state, root, scout_limit, *, default_state=None):
     locks.append(("/", "texts"))
     for scope, purpose in locks:
         path = _lock_path(state, scope, purpose)
-        with _open_lock(path):
+        with _open_lock(path, read_only=True):
             pass
     return roots
 
@@ -175,10 +175,11 @@ def balance_vendor(role, tier, weights):
 
 
 @contextmanager
-def lock(scope, purpose, *, blocking=False, state=None):
+def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
     """A None scope shares one lock even when host and box mount state at different paths."""
     path = _lock_path(state or WORKFLOW_STATE, scope, purpose)
-    with _open_lock(path) as fd:
+    # Protected actions retain their write check even when a handoff precreated the inode.
+    with _open_lock(path, read_only=handoff and bool(checkout_key())) as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -190,7 +191,7 @@ def lock(scope, purpose, *, blocking=False, state=None):
 def scout_slot(scope, limit):
     """Independent read-only scouting can overlap without sharing a worker slot."""
     for index in range(limit):
-        candidate = lock(scope, f"scout-{index}")
+        candidate = lock(scope, f"scout-{index}", handoff=True)
         try:
             candidate.__enter__()
         except AgentBoxError:

@@ -169,7 +169,7 @@ def schedule(root, binding, adapter, config, task, event):
     result = {"status": "REQUIRED", "task": task.id, "head": gw.head_sha(root), "event": event,
             "command": f"agent-box workflow sync {task.id} --event {event}",
             "execution": describe(root, task, config)["execution"]}
-    with lock(root, "work"):
+    with lock(root, "work", handoff=True):
         prior = last_result(root, task)
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
@@ -248,7 +248,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     settings = config.workflow.sync
     if reconcile_file is not None:
         binding.require_task_projects(adapter, [task])
-        with lock(root, "work"):
+        with lock(root, "work", handoff=True):
             result = last_result(root, task)
             if not result or result.get("status") not in PENDING:
                 raise AgentBoxError("No pending Plan sync result to reconcile")
@@ -269,7 +269,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             save(root, task, result)
             return checked_result(result, config)
     if result_file is not None:
-        with lock(root, "work"):
+        with lock(root, "work", handoff=True):
             result = last_result(root, task)
             if not result or result.get("status") != "NATIVE":
                 raise AgentBoxError("No pending native Plan sync assignment")
@@ -306,7 +306,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     from . import text_delivery
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
-    with lock(root, "work"):
+    with lock(root, "work", handoff=True):
         prior = last_result(root, task)
         if prior and prior.get("status") in PENDING:
             raise AgentBoxError(f"Plan sync {prior['status']}; stop/await its executor and inspect live tasks, "

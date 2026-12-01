@@ -198,10 +198,16 @@ def _archive_lock(directory, *, saving):
 
 def prune_delegate_responses(state):
     """Retire abandoned replies without letting one checkout evict another's originals."""
-    for _, parent in storage_directories(state):
-        with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
-            with _archive_lock(directory, saving=False):
-                _prune_archive(directory, ".md", DIAGNOSTIC_MAX_FILES)
+    with contextlib.suppress(OSError):
+        if state.resolve(strict=True) != state.absolute():
+            return
+        info = state.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return
+        for _, parent in storage_directories(state):
+            with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
+                with _archive_lock(directory, saving=False):
+                    _prune_archive(directory, ".md", DIAGNOSTIC_MAX_FILES)
 
 
 def save_private(kind, suffix, write, *, scoped=True):

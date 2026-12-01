@@ -237,7 +237,12 @@ def codex_runtime_overrides() -> list[str]:
 
 def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remote=False, default_state=None):
     """Add local handoff storage only to sessions that start in this checkout."""
-    if remote or not config.workflow.enabled or not host_interactive_invocation("codex", rest, fresh=True):
+    if remote or not host_interactive_invocation("codex", rest, fresh=True):
+        return []
+    if source is not None:
+        from .provider_runner import prune_delegate_responses
+        prune_delegate_responses(source)
+    if not config.workflow.enabled:
         return []
     from .repo_binding import Binding, repository_root
     try:
@@ -250,8 +255,6 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remot
                                                 default_state=default_state)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(source)
-        from .provider_runner import prune_delegate_responses
-        prune_delegate_responses(source)
     except (AgentBoxError, OSError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []

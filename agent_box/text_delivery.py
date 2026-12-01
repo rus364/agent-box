@@ -205,7 +205,7 @@ def prepare(config):
     if text_store(key).exists() or not key and (WORKFLOW_TEXTS.parent / "workspaces").is_dir():
         require_store(config)
         # The shared store may have different host/container paths; its lock key must not.
-        with lock("/", "texts", blocking=True):
+        with lock("/", "texts", blocking=True, handoff=True):
             cleanup()
 
 
@@ -221,7 +221,7 @@ def publish(text, config, *, page_bytes=PAGE_BYTES, protected=False):
     key = None if protected else checkout_key()
     store = text_store(key)
     store.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with lock("/", "texts", blocking=True):
+    with lock("/", "texts", blocking=True, handoff=True):
         cleanup(protected=protected)
         for _ in range(32):
             ident = secrets.token_hex(8)

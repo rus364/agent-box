@@ -375,7 +375,7 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
     counting on failure would miss both. Two failures in a row stop review for the
     user's decision instead of retrying forever.
     """
-    with lock(root, "review-budget"):
+    with lock(root, "review-budget", handoff=True):
         state = read_review_state(root, binding, task)
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
@@ -2403,7 +2403,7 @@ def delegate(args, root, binding, adapter, config):
                 "launch": "native", "profile": next(iter(route["native"].values())),
                 "message": bootstrap(args.role, artifact), **({"summary": brief_summary} if brief_summary else {})}
     # A worker shares the working tree with validation; scouts only read, up to their limit.
-    slot = lock(root, "work") if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
+    slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     try:
         with slot:
             output = execute(config.workflow, selected, args.role, root, prompt)
@@ -2482,7 +2482,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     def open_native(route, expected):
         retry_options = ["--brief", args.brief] if args.brief else []
         managed_retry = route["managed"] + " " + shlex.join([*retry_options, "--managed"]) if expected else None
-        with lock(root, "review"):
+        with lock(root, "review", handoff=True):
             saved = round_evidence()
             require_review_budget(task, read_review_budget(root, binding, task, limit))
             prepare(config)
@@ -2580,7 +2580,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             store_review_result(root, binding, task, descriptor, output, "managed")
 
     try:
-        with lock(root, "review"):
+        with lock(root, "review", handoff=True):
             saved = round_evidence()
             prepare(config)
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,

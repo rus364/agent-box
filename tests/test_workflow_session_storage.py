@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import provider_runner, runtime, text_delivery, workflow_state
+from agent_box import provider_runner, runtime, text_delivery, workflow, workflow_state
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -174,14 +174,14 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertFalse(page.exists())
                 self.assertTrue(sentinel.exists())
 
-    def test_launch_retires_expired_answers_without_evicting_another_checkouts_history(self):
+    def test_unbound_launch_retires_expired_answers_without_evicting_another_checkouts_history(self):
         """Expired originals disappear even from retired checkouts; a live answer belongs to its own archive."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "workflow"
             settings = Config()
             settings.workflow.enabled = True
-            (root / ".agent-box.json").write_text(BINDING)
+            state.mkdir(mode=0o700)
             keys = ("", "1" * 24, "2" * 24)
             with patch.object(provider_runner, "WORKFLOW_STATE", state), \
                     patch.object(provider_runner, "DIAGNOSTIC_MAX_FILES", 2):
@@ -190,7 +190,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                         result = provider_runner.save_private("delegate-responses", ".md",
                                                               lambda path, _: path.write_text(text))
                     return state / result
+                expired_global = save(keys[0], "expired global")
                 global_answer = save(keys[0], "global")
+                os.utime(expired_global, (0, 0))
                 retired = save(keys[1], "old")
                 os.utime(retired, (0, 0))
                 first, second, third = (save(keys[2], text) for text in ("one", "two", "three"))
@@ -201,12 +203,37 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 sentinel.write_text("unrelated")
                 link = third.parent / ("f" * 32 + ".md")
                 link.symlink_to(sentinel)
-                self.assertTrue(runtime.codex_workflow_storage(settings, [], root, state))
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], root, state), [])
+                self.assertFalse((state / "plan-sync").exists())
+                self.assertFalse(expired_global.exists())
                 self.assertEqual(global_answer.read_text(), "global")
                 self.assertFalse(retired.exists())
                 self.assertEqual([second.read_text(), third.read_text()], ["two", "three"])
                 self.assertTrue(link.is_symlink())
                 self.assertEqual(sentinel.read_text(), "unrelated")
+
+    def test_readonly_checkout_handoff_locks_cannot_open_a_publication(self):
+        """A transfer can coordinate through the existing work inode while landing still needs write access."""
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "state"
+            workflow_state.prepare_checkout(state, root, 1)
+            original_open = os.open
+            def readonly_locks(path, flags, *args, **kwargs):
+                if Path(path).parent == state / "locks" and flags & os.O_ACCMODE != os.O_RDONLY:
+                    raise PermissionError("protected locks are read-only")
+                return original_open(path, flags, *args, **kwargs)
+            adapter = Mock()
+            with patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                    patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)), \
+                    patch.object(os, "open", side_effect=readonly_locks):
+                with workflow_state.lock(root, "work", handoff=True):
+                    pass
+                with self.assertRaisesRegex(PermissionError, "protected locks"):
+                    workflow.landing(SimpleNamespace(command="land", action="merge"), root, Config(), adapter)
+                adapter.get.assert_not_called()
 
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""
