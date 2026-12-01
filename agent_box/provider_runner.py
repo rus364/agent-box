@@ -185,11 +185,13 @@ def _prune_archive(directory, suffix, keep):
 
 @contextlib.contextmanager
 def _archive_lock(directory, *, saving):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    # NFS exclusive flock requires write access to the lock inode.
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(".lock", flags | (os.O_CREAT if saving else 0), 0o600, dir_fd=directory)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("Expected a regular archive lock")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise OSError("Expected an owned regular archive lock")
         fcntl.flock(fd, fcntl.LOCK_EX | (0 if saving else fcntl.LOCK_NB))
         yield
     finally:
@@ -351,12 +353,12 @@ def private_api_temp(env, root):
     for location in (env.get("TMPDIR"), env.get("TEMP"), env.get("TMP"), SESSION_TEMP_ROOT):
         if not location or not Path(location).is_absolute():
             continue
-        parent = Path(location).resolve()
-        if any(parent.is_relative_to(path) for path in excluded):
-            continue
         try:
+            parent = Path(location).resolve()
+            if any(parent.is_relative_to(path) for path in excluded):
+                continue
             return tempfile.TemporaryDirectory(prefix="agent-box-api-", dir=parent)
-        except OSError:
+        except (OSError, RuntimeError):
             continue
     raise ProviderFailure("External API setup needs writable private temporary storage outside the checkout",
                           "unavailable", stage="preflight")

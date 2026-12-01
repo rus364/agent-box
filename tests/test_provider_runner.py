@@ -287,6 +287,30 @@ class FailureDiagnosticsTests(unittest.TestCase):
             self.assertEqual(result["verdict"], "PASS")
             self.assertEqual(list(Path(private).iterdir()), [])
 
+    def test_looping_temp_candidate_can_fall_back_outside_the_checkout(self):
+        """An unusable TMPDIR must not strand a delegate before its provider starts."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            link = root / "loop"
+            link.symlink_to(link)
+            with self.r.private_api_temp({"TMPDIR": str(link), "TEMP": str(root)}, self.root) as selected:
+                self.assertEqual(Path(selected).parent, root)
+
+    def test_saving_and_pruning_open_archive_locks_for_exclusive_nfs_locking(self):
+        """An NFS client needs write access to request its exclusive archive lock."""
+        import fcntl
+        original = fcntl.flock
+        def nfs_lock(fd, operation):
+            if operation & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                raise OSError("exclusive archive locks need write access")
+            original(fd, operation)
+        with patch.object(fcntl, "flock", side_effect=nfs_lock):
+            reference = self.r.save_private("delegate-responses", ".md", lambda path, _: path.write_text("old"))
+            path = self.state / reference
+            os.utime(path, (0, 0))
+            self.r.prune_delegate_responses(self.state)
+            self.assertFalse(path.exists())
+
     def test_failure_diagnostics_keep_one_bound_across_checkouts(self):
         """Saving in a second checkout must retire excess private failures under the original global policy."""
         from agent_box import workflow_state

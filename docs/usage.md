@@ -234,7 +234,7 @@ and non-interactive commands such as `claude -p` also start directly.
 | Area | In host mode |
 | --- | --- |
 | CLI, tools and authentication | You install and authenticate them; normal host file and network access applies. |
-| CLI permissions | The CLI's own settings and your arguments; agent-box adds no permission or sandbox bypass. |
+| CLI permissions | The CLI uses its settings and your arguments. Fresh local Codex sessions in a bound checkout also get two writable [workflow handoff directories](integrations/workflow.md#delegation-approvals). |
 | Tracker, workflow, project settings | The same policy, through a per-session configuration snapshot. |
 | Environment, Git and `gh` | Inherited from your shell plus explicit `--env`; the container credential switches do not restrict host access. |
 | Skills and integrations | Applied by configuration commands and automatically on the first host launch after a package update. |

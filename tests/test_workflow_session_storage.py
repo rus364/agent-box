@@ -46,6 +46,33 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], root / "one", state, destination=container),
                                  [container / path.relative_to(state) for path in directories])
 
+    def test_new_box_uses_the_effective_workflow_bind_for_handoffs(self):
+        """Explicit mounts take precedence over the configured source, including read-only binds."""
+        from agent_box.mounts import MountSpec
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkout = root / "project"
+            checkout.mkdir()
+            (checkout / ".agent-box.json").write_text(BINDING)
+            workspace = Workspace(checkout, checkout)
+            settings = Config()
+            settings.workflow.enabled = True
+            destination = root / "inside"
+            destination.mkdir()
+            with patch.object(runtime, "CONTAINER_WORKFLOW_STATE", destination):
+                for mounts, expected in (([], runtime.WORKFLOW_STATE),
+                                         ([MountSpec(destination, False)], destination),
+                                         ([MountSpec(destination, True)], None),
+                                         ([MountSpec(destination / "locks", True)], None)):
+                    with self.subTest(mounts=mounts):
+                        spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
+                        self.assertEqual(spec.workflow_source, expected)
+                        dirs = runtime.codex_workflow_storage(settings, [], checkout, spec.workflow_source,
+                                                              destination=destination)
+                        self.assertEqual(bool(dirs), expected is not None)
+                        if expected is not None:
+                            self.assertTrue(all((expected / path.relative_to(destination)).is_dir() for path in dirs))
+
     def test_shared_umask_does_not_disable_owned_handoffs_or_chmod_a_custom_root(self):
         """Previously created package directories can be tightened without claiming a shared custom root."""
         with tempfile.TemporaryDirectory() as temp:
@@ -113,7 +140,10 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                                 ("tracker_mounts", [(root, root, False)]),
                                 ("ensure_workspace_image", "fixture"), ("tmux_enabled", True)):
                 stack.enter_context(patch.object(runtime, name, return_value=value))
-            for name in ("prepare_network", "prepare_k3s", "workspace_container_spec", "announce_existing_sessions"):
+            from types import SimpleNamespace
+            stack.enter_context(patch.object(runtime, "workspace_container_spec",
+                                             return_value=SimpleNamespace(name="fixture", workflow_source=root / "workflow")))
+            for name in ("prepare_network", "prepare_k3s", "announce_existing_sessions"):
                 stack.enter_context(patch.object(runtime, name))
             stack.enter_context(patch.object(runtime.host_podman, "require"))
             stack.enter_context(patch.object(runtime, "CONTAINER_WORKFLOW_STATE", Path("/mounted/workflow")))

@@ -1532,7 +1532,20 @@ def build_mounts(
     config: Config | None = None, mount_notifications: bool = True,
     runtime_state: WorkspaceRuntimeState | None = None,
 ) -> list[str]:
-    """Build ``--mount`` flags.
+    return mount_flags(workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state))
+
+
+def mount_flags(binds):
+    return [arg for dst, (src, ro) in binds.items()
+            for arg in ("--mount", f"type=bind,src={src},dst={dst}" + (",ro=true" if ro else ""))]
+
+
+def workspace_binds(
+    workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
+    config: Config | None = None, mount_notifications: bool = True,
+    runtime_state: WorkspaceRuntimeState | None = None,
+) -> dict[Path, tuple[Path, bool]]:
+    """Choose the effective source and access mode at each bind destination.
 
     Everything the agent should see is mounted at the *same absolute path*
     it has on the host (see workspace.py's module docstring) -- there is no
@@ -1649,19 +1662,22 @@ def build_mounts(
                 "Choose a different cache path or a more specific workspace/mount, "
                 "or enable Workspace box > Keep tool cache between boxes")
 
-    out = []
-    seen_paths: set[Path] = set()
-    for spec in project_mounts:
-        seen_paths.add(spec.path)
-        flag = f"type=bind,src={spec.path},dst={spec.path}" + (",ro=true" if spec.read_only else "")
-        out += ["--mount", flag]
+    binds = {spec.path: (spec.path, spec.read_only) for spec in project_mounts}
     for src, dst, ro in pairs:
-        if dst in seen_paths:
-            continue
-        seen_paths.add(dst)
-        flag = f"type=bind,src={src},dst={dst}" + (",ro=true" if ro else "")
-        out += ["--mount", flag]
-    return out
+        binds.setdefault(dst, (src, ro))
+    return binds
+
+
+def workflow_mount_source(binds):
+    state = CONTAINER_WORKFLOW_STATE
+    source, read_only = binds.get(state, (None, True))
+    if read_only or source is None or not source.is_absolute():
+        return None
+    # A child bind may hide the checkout directories or locks prepared on the host.
+    for dst, (src, ro) in binds.items():
+        if dst != state and dst.is_relative_to(state) and (ro or src != source / dst.relative_to(state)):
+            return None
+    return source
 
 
 def kvm_args(config: Config, enabled: bool = True) -> list[str]:
@@ -2073,7 +2089,7 @@ def tool_warnings(config: Config) -> list[str]:
 def container_lifetime_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None, mount_notifications: bool = False,
-    runtime_state: WorkspaceRuntimeState | None = None, kvm: bool = True,
+    runtime_state: WorkspaceRuntimeState | None = None, kvm: bool = True, *, binds=None,
 ) -> list[str]:
     """Container-level arguments shared by workspace creation and legacy argv tests.
 
@@ -2104,7 +2120,8 @@ def container_lifetime_args(
         # A workspace box is shared by shell/Claude/Codex, while notification
         # access is an agent-invocation capability.  The hooks receive their
         # two credentials through podman exec instead (see notification_env).
-        *build_mounts(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state),
+        *(mount_flags(binds) if binds is not None else
+          build_mounts(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state)),
         # The Vikunja server URL is not passed as an environment variable: it
         # is rendered into the credential directory mounted just above, so
         # the address and the token have one source instead of two that can
@@ -2215,8 +2232,9 @@ def workspace_container_spec(
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
     runtime_state = workspace_runtime_state(workspace)
+    binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state)
     lifetime = container_lifetime_args(
-        workspace, extra_mounts, script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm,
+        workspace, extra_mounts, script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm, binds=binds,
     )
     base_lifetime = container_lifetime_args(
         workspace, [], script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm,
@@ -2253,6 +2271,7 @@ def workspace_container_spec(
         extra_mounts_hash=extra_mounts_hash,
         mounts_explicit=bool(extra_mounts),
         browser_mounts=plan_mounts(extra_mounts),
+        workflow_source=workflow_mount_source(binds),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
             image, "bash", str(KEEPER_PATH), str(workspace_lock_path(workspace)),
@@ -2424,9 +2443,10 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
             policy_id, current["Id"], current["Image"],
             browser_mounts=verified_browser_mounts(policy, current),
-            workflow_source=next((Path(m["Source"]) for m in current.get("Mounts", [])
-                                  if m.get("Destination") == str(CONTAINER_WORKFLOW_STATE)
-                                  and m.get("Type") == "bind" and m.get("RW") and Path(m["Source"]).is_absolute()), None),
+            workflow_source=workflow_mount_source({
+                Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") == "bind" and m.get("Source") else None,
+                                         not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
+            }),
         )
         return spec
 
@@ -3527,20 +3547,9 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         else:
-            source = existing.workflow_source if existing is not None else WORKFLOW_STATE
-            roots = codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE,
-                                           remote=remote and config.agents.codex.remote_control)
             command = codex_command(rest, config, browser_dir)
-            if roots:
-                command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
             command[1:1] = [arg for override in browser_codex_overrides(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
-        if api_provider:
-            command = external_command(command, agent, api_provider, container=True)
-        elif remote:
-            command = remote_control_command(command, agent, config, container=True)
-        scoped = agent == "codex" and bool(roots)
-        workflow_env.append(f"{workflow_state.SCOPED_STORAGE_ENV}={int(scoped)}")
         if existing is None:
             prepare_network(config)
             prepare_k3s(config, workspace, runtime_state)
@@ -3548,6 +3557,17 @@ def _runtime_main(
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image)
         else:
             spec = existing
+        roots = []
+        if agent == "codex":
+            roots = codex_workflow_storage(config, rest, workspace.cwd, spec.workflow_source, destination=CONTAINER_WORKFLOW_STATE,
+                                           remote=remote and config.agents.codex.remote_control)
+            command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
+        if api_provider:
+            command = external_command(command, agent, api_provider, container=True)
+        elif remote:
+            command = remote_control_command(command, agent, config, container=True)
+        scoped = bool(roots)
+        workflow_env.append(f"{workflow_state.SCOPED_STORAGE_ENV}={int(scoped)}")
         invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
                                                  inherited_proxy=inherited_proxy)
         # Channel/workflow values are invocation policy, not box identity.
