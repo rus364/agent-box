@@ -1902,6 +1902,7 @@ def parser():
     p = WorkflowParser(prog="agent-box workflow")
     sub = p.add_subparsers(dest="command", required=True)
     from .workflow_behavior import ROLES
+    sub.add_parser("delegate-result", help="Archive an unchanged native worker or scout reply from stdin")
     behavior = sub.add_parser("behavior", help="Read effective engineering guidance without a task or tracker access")
     behavior.add_argument("--role", choices=ROLES, required=True,
                           help="Required: coordinator, worker, reviewer, scout, or sync; never inferred")
@@ -2353,6 +2354,12 @@ def scout_diagnostics(config):
                            "are not reconfigured."}
 
 
+def archive_delegate_reply(root, data):
+    reference = save_private("delegate-responses", ".md",
+                             lambda path, _: atomic_write_bytes(path, data, 0o600), checkout_key=repository_key(root))
+    return str(private_path(reference))
+
+
 def delegate(args, root, binding, adapter, config):
     """Return a native handoff or launch one managed worker or scout for its answer.
 
@@ -2415,7 +2422,8 @@ def delegate(args, root, binding, adapter, config):
         artifact = text_delivery.publish(prompt, config)
         return {"task": task.id, "role": args.role, "route": route, "input": artifact,
                 "launch": "native", "profile": next(iter(route["native"].values())),
-                "message": bootstrap(args.role, artifact), **({"summary": brief_summary} if brief_summary else {})}
+                "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result",
+                **({"summary": brief_summary} if brief_summary else {})}
     # A worker shares the working tree with validation; scouts only read, up to their limit.
     slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     try:
@@ -2424,8 +2432,7 @@ def delegate(args, root, binding, adapter, config):
     except ProviderFailures as exc:
         exc.failures = [diagnostic_path(item) for item in exc.failures]
         raise
-    reference = save_private("delegate-responses", ".md",
-                             lambda target, _: atomic_write_text(target, output["report"], 0o600), checkout_key=repository_key(root))
+    response_path = archive_delegate_reply(root, output["report"].encode("utf-8"))
     report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
     size = len(report.encode("utf-8"))
     text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
@@ -2433,7 +2440,7 @@ def delegate(args, root, binding, adapter, config):
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
-            "usage": output["diagnostics"]["usage"], "response_path": str(private_path(reference)),
+            "usage": output["diagnostics"]["usage"], "response_path": response_path,
             **({"summary": report_summary} if report_summary else {}),
             **({"assignment_summary": brief_summary} if brief_summary else {})}
 
@@ -2712,6 +2719,11 @@ def dispatch(args):
         raise AgentBoxError("; ".join(errors))
     root = repository_root()
     binding = Binding.session(root) or Binding.load(root)
+    if args.command == "delegate-result":
+        reply = sys.stdin.buffer.read()
+        if not reply.strip():
+            raise AgentBoxError("Pass the native worker or scout reply on stdin")
+        return {"response_path": archive_delegate_reply(root, reply)}
     adapter = make_adapter(binding)
     if args.command == "review-result":
         return review_result(root, binding, adapter, SimpleNamespace(id=args.task), config,

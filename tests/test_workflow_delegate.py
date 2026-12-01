@@ -324,6 +324,22 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["weighted", "first"])
                 self.assertEqual((fallback["route"]["model"], fallback["response"]), ("first", ANSWER))
 
+    def test_native_handoff_archives_its_unchanged_reply_without_rerunning_the_delegate(self):
+        """Both native roles must reach the same checkout archive as managed and fallback runs."""
+        for role, provider in (("worker", "claude"), ("scout", "codex")):
+            with self.subTest(role=role), routing_session(provider), patch.object(workflow, "run") as run:
+                opened = self.delegate(role)
+                data = f"  {role} report\r\nlast line  ".encode()
+                with patch.object(workflow.sys, "stdin", io.TextIOWrapper(io.BytesIO(data))), \
+                        patch.object(workflow, "make_adapter", side_effect=AssertionError("unneeded tracker access")):
+                    *_, command = shlex.split(opened["result_command"])
+                    saved = self.run_workflow(command)
+                path = Path(saved["response_path"])
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(path.parent, provider_runner.WORKFLOW_STATE / "workspaces"
+                                 / workflow.repository_key(self.root) / "delegate-responses")
+                run.assert_not_called()
+
     def test_managed_flag_keeps_unbalanced_delegates_managed(self):
         """The plain command hands an unbalanced opener of the session CLI to its profile; a managed retry still runs it."""
         for role, provider in (("worker", "claude"), ("scout", "codex")):

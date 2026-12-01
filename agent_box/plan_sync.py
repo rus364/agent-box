@@ -37,8 +37,10 @@ def record_path(root, task):
 def last_result(root, task):
     try:
         return migrations.read(record_path(root, task), migrations.PLAN_SYNC)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise AgentBoxError(f"Cannot read Plan sync record for task {task.id}: {exc}") from exc
 
 
 def save(root, task, result):

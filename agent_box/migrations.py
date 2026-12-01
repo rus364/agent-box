@@ -6,10 +6,12 @@ historical conversion steps; unsupported formats must never be overwritten.
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import stat
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,18 +83,34 @@ CONFIG_PROPOSAL = Schema("global configuration proposal", 2)
 APPLIED_PACKAGE = Schema("applied package")
 
 
+def _regular_bytes(path):
+    # The checkout can replace a Plan sync file between lookup and open.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AgentBoxError(f"Refusing nonregular migration target: {path}") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise AgentBoxError(f"Refusing nonregular migration target: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
+    finally:
+        os.close(fd)
+
+
 def read(path, schema):
     """Read a current payload; the file envelope is not part of the consumer's API."""
-    result = schema.prepare(json.loads(Path(path).read_bytes()))
+    raw = _regular_bytes(path) if schema == PLAN_SYNC else Path(path).read_bytes()
+    result = schema.prepare(json.loads(raw))
     result.pop(schema.key)
     return result
 
 
 def _original(path):
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise AgentBoxError(f"Refusing nonregular migration target: {path}")
     try:
-        return path.read_bytes()
+        return _regular_bytes(path)
     except FileNotFoundError:
         return None
 

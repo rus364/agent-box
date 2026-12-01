@@ -98,6 +98,20 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             with patch.dict(os.environ, {"GIT_DIR": str(checkout / ".git")}):
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], outside, root / "state"), [])
 
+    def test_box_cannot_grant_history_for_a_hidden_project_binding(self):
+        """A subdirectory workspace may expose Git metadata while hiding the repository binding."""
+        from agent_box.mounts import MountSpec
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            bind_checkout(checkout)
+            sub = checkout / "sub"
+            sub.mkdir()
+            settings = Config()
+            settings.workflow.enabled = True
+            spec = runtime.workspace_container_spec(Workspace(sub, sub), [MountSpec(checkout / ".git", True)],
+                                                    runtime.PACKAGE_ROOT, settings, kvm=False)
+            self.assertIsNone(spec.workflow_source)
+
     def test_linked_worktree_needs_box_access_to_its_git_metadata(self):
         """An explicit metadata mount enables the same checkout without automatically exposing its parent."""
         from agent_box.mounts import MountSpec

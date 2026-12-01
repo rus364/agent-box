@@ -3,6 +3,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -28,6 +30,31 @@ class PlanSyncTests(WorkflowCase):
         self.adapter.subtree.return_value = ["1"]
         self.binding = BINDING
         self.run_as("codex")
+
+    def test_nonregular_checkout_record_is_refused_without_waiting_for_a_writer(self):
+        """A reused checkout may contain a pipe or link where inspect expects a Plan sync record."""
+        path = plan_sync.record_path(self.root, self.task)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+        probe = (
+            "import sys; from pathlib import Path; from types import SimpleNamespace; "
+            "from agent_box import workflow, plan_sync; workflow.WORKFLOW_STATE=Path(sys.argv[1]); "
+            "plan_sync.last_result(Path(sys.argv[2]), SimpleNamespace(id=sys.argv[3]))"
+        )
+        env = {**os.environ, "PYTHONPATH": str(Path(workflow.__file__).resolve().parents[1])}
+        result = subprocess.run([sys.executable, "-c", probe, str(workflow.WORKFLOW_STATE), str(self.root), self.task.id],
+                                capture_output=True, text=True, timeout=5, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing nonregular migration target", result.stderr)
+        path.unlink()
+        original = path.with_name("original")
+        original.write_text('{"status":"NATIVE"}')
+        path.symlink_to(original)
+        with self.assertRaisesRegex(AgentBoxError, "nonregular"):
+            plan_sync.last_result(self.root, self.task)
+        with self.assertRaisesRegex(AgentBoxError, "nonregular"):
+            plan_sync.save(self.root, self.task, {"status": "NEW"})
+        self.assertEqual(original.read_text(), '{"status":"NATIVE"}')
 
     def test_balanced_sync_native_result_and_managed_run_share_one_rotation(self):
         """Completing a native sync preserves its event and advances the next turn to the other CLI."""

@@ -519,7 +519,8 @@ that a model complied with these instructions.
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
 When the original exceeded the total limit, these pages contain the labelled scout summary.
-Each checkout keeps up to 20 original worker and scout replies for seven days. A fresh local
+Each checkout keeps up to 20 original worker and scout replies for seven days. For a native reply, the coordinator
+runs the handoff’s `result_command` from the launching checkout with the unchanged answer on stdin. A fresh local
 agent-box Codex launch prunes each archive independently, including those of retired
 checkouts. Busy archives are retried on a later launch. Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
 Delegate CLI stdout remains the answer/instruction; metadata stays on stderr.

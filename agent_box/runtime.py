@@ -1677,13 +1677,16 @@ def workflow_mount_source(binds, cwd):
     source, read_only = binds.get(state, (None, True))
     if read_only or source is None or not source.is_absolute():
         return None
-    from .repo_binding import git_dir, repository_root
+    from .repo_binding import BINDING_FILE, git_dir, repository_root
     try:
         root = repository_root(cwd)
         metadata = root / ".git"
         if not metadata.exists():
             return None
+        binding = root / BINDING_FILE
         paths = [cwd, metadata, metadata.resolve()]
+        if binding.exists():
+            paths.extend((binding, binding.resolve()))
         if not metadata.is_dir() or (metadata / "commondir").exists():
             paths.extend(git_dir(root, common=common).resolve() for common in (False, True))
         for path in paths:
