@@ -153,40 +153,6 @@ class AgentProfileTests(unittest.TestCase):
             self.assertTrue(tomllib.loads((codex / "agents/ab-scout.toml").read_text())["description"].startswith(
                 "agent-box scout on codex scout-model, candidate 1 of 1."))
 
-    def test_home_role_alias_cannot_displace_the_owned_codex_reviewer(self):
-        """The TOML name can differ from both the declared key and the file name."""
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "codex"
-            config = Config()
-            config.workflow.enabled = True
-            sync(config, home, Path(directory) / "claude")
-            name = agent_profiles.PROJECT_REVIEWER_PROFILE
-            owned = home / "agents" / (name + ".toml")
-            other = home / "team-role.toml"
-            (home / "config.toml").write_text('[agents.reader]\nconfig_file = "team-role.toml"\n')
-            other.write_text('name = "reader"\ndescription = "Reader."\n')
-            self.assertTrue(agent_profiles.codex_reviewer_unambiguous(owned, Path(directory)))
-            other.write_text(f'name = " {name} "\n'
-                             'description = "Reader."\ndeveloper_instructions = "Read the assignment."\n')
-            self.assertFalse(agent_profiles.codex_reviewer_unambiguous(owned, Path(directory)))
-
-    def test_linked_roles_only_change_routing_when_the_target_defines_another_reviewer(self):
-        """Codex follows directory links, so an empty link or a cycle cannot prove a competing role."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            roles = root / "home/agents"
-            roles.mkdir(parents=True)
-            owned = roles / "ab-reviewer.toml"
-            owned.write_text('name = "ab-reviewer"\n')
-            collection = root / "team"
-            collection.mkdir()
-            (roles / "team").symlink_to(collection, target_is_directory=True)
-            (collection / "back").symlink_to(roles, target_is_directory=True)
-            (collection / "same.toml").symlink_to(owned)
-            self.assertTrue(agent_profiles.codex_reviewer_unambiguous(owned, root))
-            (collection / "review.toml").write_text('name = "ab-reviewer"\ndescription = "Team reviewer"\n')
-            self.assertFalse(agent_profiles.codex_reviewer_unambiguous(owned, root))
-
     def test_only_codex_reviewer_profiles_override_automatic_memory(self):
         """Every independent review starts without automatic memories; other roles inherit the choice."""
         spec = entry("codex", "agent-model", "high")

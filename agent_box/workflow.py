@@ -2576,8 +2576,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             profile = None
             if native_session_provider(args.provider) == "codex":
                 if not installed_project_reviewer():
-                    raise AgentBoxError(f"Independent Codex review requires the current, unambiguous {PROJECT_REVIEWER_PROFILE} profile; "
-                                        "resolve competing role definitions or install the owned profile with agent-box config apply (move any custom profile aside first), or configure a managed reviewer")
+                    raise AgentBoxError(f"Independent Codex review requires the current {PROJECT_REVIEWER_PROFILE} profile; "
+                                        "install it with agent-box config apply (move any custom profile aside first), or configure a managed reviewer")
                 profile = PROJECT_REVIEWER_PROFILE
             return open_native(route, None, profile)
 

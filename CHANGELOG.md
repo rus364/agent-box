@@ -9,7 +9,7 @@
   `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.
 - Apply standing transfer permissions consistently to workflow delegates.
   [Delegation approvals](docs/integrations/workflow.md#delegation-approvals)
-- Independent Codex reviewers disable automatic memories. With an empty reviewer
+- Agent-box Codex reviewer profiles and managed reviews disable automatic memories. With an empty reviewer
   list, native Codex requires the installed `ab-reviewer-project` profile. Outside
   a detected session, pass `--provider codex|claude`. After updating, start a
   new host session or stop and relaunch an existing workspace box. New local

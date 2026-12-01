@@ -1,9 +1,7 @@
 """Owned native-agent definitions; provider CLIs remain the portable fallback."""
 import hashlib
 import json
-import os
 import re
-import tomllib
 from pathlib import Path
 
 from .atomicio import atomic_write_text
@@ -124,56 +122,6 @@ def ownership_digests(marker):
     return values if 1 <= len(values) <= 2 and all(re.fullmatch(r"[0-9a-f]{64}", v) for v in values) else []
 
 
-def codex_reviewer_unambiguous(owned, cwd):
-    """Codex resolves a role by its declared name across user and checkout layers."""
-    name = owned.stem
-    home = owned.parent.parent
-    layers = {home}
-    for folder in (cwd, *cwd.parents):
-        layers.add(folder / ".codex")
-        if (folder / ".git").exists():
-            break
-
-    def competes(path, declared=None):
-        if not path.is_file() or path.samefile(owned):
-            return False
-        try:
-            with path.open("rb") as source:
-                explicit = tomllib.load(source).get("name")
-        except (UnicodeError, tomllib.TOMLDecodeError):
-            return False  # Codex ignores malformed role definitions.
-        effective = explicit.strip() if isinstance(explicit, str) else ""
-        return (effective or declared) == name
-
-    def scan_error(error):
-        raise error
-
-    for layer in layers:
-        config = layer / "config.toml"
-        if config.is_file():
-            with config.open("rb") as source:
-                agents = tomllib.load(source).get("agents", {})
-            if isinstance(agents, dict):
-                for declared, role in agents.items():
-                    path = role.get("config_file") if isinstance(role, dict) else None
-                    if isinstance(path, str) and competes(layer / path, declared):
-                        return False
-        agents = layer / "agents"
-        if not agents.is_dir():
-            continue
-        seen = set()
-        for directory, folders, files in os.walk(agents, onerror=scan_error, followlinks=True):
-            root = Path(directory)
-            resolved = root.resolve()
-            if resolved in seen:
-                folders.clear()
-                continue
-            seen.add(resolved)
-            if any(competes(root / file) for file in files if file.endswith(".toml")):
-                return False
-    return True
-
-
 def installed_profile_matches(home, provider, role, tier, spec, models):
     """A preserved or stale profile may pin a different model or role contract."""
     home = Path(home)
@@ -189,11 +137,9 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
             return False
         current = path.read_bytes()
         expected = content_for(provider, role, tier, spec, models).encode()
-        if current != expected or hashlib.sha256(current).hexdigest() not in digests:
-            return False
-        return provider != "codex" or role != "reviewer" or codex_reviewer_unambiguous(path, Path.cwd())
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeError):
         return False
+    return current == expected and hashlib.sha256(current).hexdigest() in digests
 
 
 def sync(config, codex_home, claude_home):
