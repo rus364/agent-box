@@ -121,7 +121,7 @@ def repository_root(cwd: Path | None = None, *, fallback=False):
     directory = Path.cwd() if cwd is None else Path(cwd)
     env = {**os.environ, "LC_ALL": "C"}
     try:
-        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd,
+        result = subprocess.run(["git", "rev-parse", "--is-inside-work-tree", "--show-toplevel"], cwd=cwd,
                                 capture_output=True, text=True, timeout=15,
                                 env=env)
     except FileNotFoundError:
@@ -148,21 +148,29 @@ def repository_root(cwd: Path | None = None, *, fallback=False):
                 return directory
             raise NoWorktree("Run this command inside a Git worktree")
         raise AgentBoxError(f"Git repository discovery failed in {directory} (exit {result.returncode})")
-    return Path(result.stdout.strip()).resolve()
+    inside, _, top = result.stdout.removesuffix("\n").partition("\n")
+    if inside == "true" and top:
+        root = Path(top).resolve()
+        if directory.resolve().is_relative_to(root):
+            return root
+    if fallback:
+        return directory
+    raise NoWorktree("Run this command inside a Git worktree")
 
 
-def git_dir(cwd: Path | None = None) -> Path:
-    """This checkout's own Git directory, for workspace state that must never be committed."""
+def git_dir(cwd: Path | None = None, *, common=False) -> Path:
+    """Resolve per-worktree or shared Git metadata, including linked worktrees."""
     directory = Path.cwd() if cwd is None else Path(cwd)
+    flag = "--git-common-dir" if common else "--git-dir"
     try:
-        result = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=cwd,
+        result = subprocess.run(["git", "rev-parse", "--path-format=absolute", flag], cwd=cwd,
                                 capture_output=True, text=True, timeout=15,
                                 env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         raise AgentBoxError(f"Cannot discover the Git directory in {directory}: Git could not run") from None
     if result.returncode:
         raise AgentBoxError("Run this command inside a Git repository")
-    return Path(result.stdout.strip())
+    return Path(result.stdout.removesuffix("\n"))
 
 
 def block_text(body, name):

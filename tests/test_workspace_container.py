@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -400,7 +401,10 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
 
     def test_join_uses_the_actual_writable_workflow_bind_for_handoff_preparation(self):
         """Changing the next launch's environment cannot change the live container's mounted source."""
+        subprocess.run(["git", "init", "-q", str(self.workspace.host_root)], check=True)
         container, _ = self._live_box()
+        container["Mounts"].append({"Type": "bind", "Source": str(self.workspace.host_root),
+                                    "Destination": str(self.workspace.host_root), "RW": True})
         source = self.workspace.host_root / "original-store"
         mount = {"Type": "bind", "Source": str(source), "Destination": str(runtime.CONTAINER_WORKFLOW_STATE), "RW": True}
         container["Mounts"].append(mount)

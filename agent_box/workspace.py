@@ -11,11 +11,12 @@ what the user sees on the host.
 """
 from __future__ import annotations
 
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .errors import AgentBoxError
 from .paths import expand_user
+from .repo_binding import repository_root
 
 
 @dataclass(frozen=True)
@@ -30,20 +31,6 @@ class Workspace:
     @property
     def container_cwd(self) -> Path:
         return self.cwd
-
-
-def git_toplevel(path: Path) -> Path | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    top = result.stdout.strip()
-    return Path(top).resolve() if top else None
 
 
 def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
@@ -73,5 +60,8 @@ def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
             )
         return Workspace(root, pwd)
 
-    root = git_toplevel(pwd) or pwd
+    try:
+        root = repository_root(pwd)
+    except AgentBoxError:
+        root = pwd
     return Workspace(root, pwd)

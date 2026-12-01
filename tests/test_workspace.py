@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import runtime, workspace
+from agent_box import runtime
 from agent_box.config import Config
 from agent_box.workspace import Workspace, resolve_workspace
 
@@ -103,7 +103,7 @@ class HostGitDependencyTests(unittest.TestCase):
             repo = Path(tmp) / "repo"
             (repo / "sub").mkdir(parents=True)
             subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            with mock.patch.object(workspace.subprocess, "run", side_effect=FileNotFoundError):
+            with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError):
                 resolved = resolve_workspace(cwd=repo / "sub")
             self.assertEqual(resolved.host_root, (repo / "sub").resolve())
 

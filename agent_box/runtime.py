@@ -250,10 +250,12 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         if not config.workflow.enabled:
             return []
         root = repository_root(cwd)
+        if not (root / ".git").exists():
+            return []
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
             return []
         if source is None:
-            raise AgentBoxError("running workspace lacks its writable workflow-state mount")
+            raise AgentBoxError("workspace mounts must expose the checkout, Git metadata and writable workflow storage")
         roots = workflow_state.prepare_checkout(state, root, default_state=default)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(state)
@@ -1675,14 +1677,24 @@ def workflow_mount_source(binds, cwd):
     source, read_only = binds.get(state, (None, True))
     if read_only or source is None or not source.is_absolute():
         return None
+    from .repo_binding import git_dir, repository_root
+    try:
+        root = repository_root(cwd)
+        metadata = root / ".git"
+        if not metadata.exists():
+            return None
+        paths = [cwd, metadata, metadata.resolve()]
+        if not metadata.is_dir() or (metadata / "commondir").exists():
+            paths.extend(git_dir(root, common=common).resolve() for common in (False, True))
+        for path in paths:
+            mount = next((parent for parent in (path, *path.parents) if parent in binds), None)
+            if mount is None or binds[mount][0] != mount:
+                return None
+    except (AgentBoxError, OSError, RuntimeError):
+        return None
     children = [(dst, src, ro) for dst, (src, ro) in binds.items() if dst != state and dst.is_relative_to(state)
                 and (ro or src != source / dst.relative_to(state))]
     if children:
-        from .repo_binding import repository_root
-        try:
-            root = repository_root(cwd)
-        except AgentBoxError:
-            return None
         handoffs = [state / rel for rel in workflow_state.checkout_directories(root)]
         locks = workflow_state.checkout_locks(state, root)
         for dst, src, ro in children:

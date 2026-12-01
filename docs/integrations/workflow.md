@@ -253,7 +253,9 @@ Spawning the executor gives it access to that assignment.
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs and Plan sync records under `workspaces/<checkout>` and
 `plan-sync/<checkout>`. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
-reuses its handoffs, saved reports and Plan sync history. Opening a review writes protected assignment pages, evidence and budget records
+reuses its handoffs, saved reports and Plan sync history. For a linked worktree in a box, include its Git metadata
+in the workspace or mount it explicitly (for example, `--mount /path/to/main/.git:ro` for read-only Git operations).
+Opening a review writes protected assignment pages, evidence and budget records
 and can require host approval. Global balancing, external transfers, and provider credentials keep their existing
 controls. A local fallback gets the same handoff storage. Connected Remote Control, resumed,
 relocated and independent sessions keep their own permissions.

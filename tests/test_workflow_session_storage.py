@@ -79,6 +79,47 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                         if expected is not None:
                             self.assertTrue(all((expected / path.relative_to(destination)).is_dir() for path in dirs))
 
+    def test_git_environment_cannot_grant_a_checkout_outside_the_launch_directory(self):
+        """A redirected Git command can report a valid bound checkout to an unrelated session."""
+        from agent_box.workspace import resolve_workspace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkout = root / "project"
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / ".agent-box.json").write_text(BINDING)
+            bind_checkout(checkout)
+            settings = Config()
+            settings.workflow.enabled = True
+            with patch.dict(os.environ, {"GIT_DIR": str(checkout / ".git"), "GIT_WORK_TREE": str(checkout)}):
+                self.assertEqual(resolve_workspace(outside), Workspace(outside, outside))
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], outside, root / "state"), [])
+                self.assertTrue(runtime.codex_workflow_storage(settings, [], checkout, root / "state"))
+            with patch.dict(os.environ, {"GIT_DIR": str(checkout / ".git")}):
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], outside, root / "state"), [])
+
+    def test_linked_worktree_needs_box_access_to_its_git_metadata(self):
+        """An explicit metadata mount enables the same checkout without automatically exposing its parent."""
+        from agent_box.mounts import MountSpec
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            primary = root / "primary"
+            linked = root / "linked"
+            bind_checkout(primary)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@invalid",
+                            "commit", "--allow-empty", "-qm", "Initial"], cwd=primary, check=True)
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(linked)], cwd=primary, check=True)
+            (linked / ".agent-box.json").write_text(BINDING)
+            workspace = Workspace(linked, linked)
+            settings = Config()
+            settings.workflow.enabled = True
+            for mounts, expected in (([], False), ([MountSpec(primary / ".git", True)], True)):
+                with self.subTest(mounts=mounts):
+                    spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
+                    self.assertEqual(spec.workflow_source is not None, expected)
+                    grants = runtime.codex_workflow_storage(settings, [], linked, spec.workflow_source)
+                    self.assertEqual(bool(grants), expected)
+
     def test_box_mount_planning_survives_git_discovery_refusal(self):
         """Optional Codex handoffs cannot break an ordinary shell with a projected mount."""
         from agent_box.mounts import MountSpec
