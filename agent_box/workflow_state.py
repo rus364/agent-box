@@ -28,7 +28,7 @@ def repository_key(root):
 @lru_cache(maxsize=8)
 def _cwd_key(cwd):
     from .repo_binding import repository_root
-    return repository_key(repository_root(cwd, fallback=True))
+    return repository_key(repository_root(cwd, fallback=True, require_inside=True))
 
 
 def checkout_key():

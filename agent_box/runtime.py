@@ -235,7 +235,7 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
-def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=...):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=..., writable=True):
     """Add local handoff storage only to sessions that start in this checkout."""
     if not host_interactive_invocation("codex", rest, fresh=True):
         return []
@@ -247,7 +247,7 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         default = default_state or workflow_state.STATE_ROOT / "workflow"
         default = default.parent.resolve() / default.name
         try:
-            root = repository_root(cwd, environ=environ) if checkout is ... else checkout
+            root = repository_root(cwd, environ=environ, require_inside=True) if checkout is ... else checkout
         except NoWorktree:
             root = None
         if root is not None and (state.is_relative_to(root) or destination is not None and destination.is_relative_to(root)):
@@ -259,7 +259,7 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
             return []
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
             return []
-        if source is None:
+        if source is None or not writable:
             raise AgentBoxError("workspace mounts must expose the checkout, Git metadata and writable workflow storage")
         roots = workflow_state.prepare_checkout(state, root, default_state=default)
         from .text_delivery import prune_checkout_texts
@@ -1687,7 +1687,7 @@ def box_workflow_seed(binds, workspace, config, *, scoped_handoffs=True):
     if scoped_handoffs:
         for env in (os.environ, box_git_environment(config)):
             try:
-                root = repository_root(workspace.cwd, environ=env)
+                root = repository_root(workspace.cwd, environ=env, require_inside=True)
             except NoWorktree:
                 continue
             except AgentBoxError:
@@ -1749,6 +1749,14 @@ def running_box_checkout(name, cwd, environment):
         return None
     paths = tuple(Path(line) for line in lines[1:])
     return paths if all(path.is_absolute() for path in paths) and cwd.is_relative_to(paths[0]) else None
+
+
+def box_workflow_storage(config, rest, spec, cwd, git_env):
+    checkout = running_box_checkout(spec.name, cwd, git_env)
+    source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
+    writable = workflow_mount_source(spec.binds, cwd, checkout) is not None
+    return codex_workflow_storage(config, rest, cwd, source, destination=CONTAINER_WORKFLOW_STATE,
+                                  checkout=checkout[0] if checkout else None, writable=writable)
 
 
 def kvm_args(config: Config, enabled: bool = True) -> list[str]:
@@ -3605,6 +3613,9 @@ def _runtime_main(
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
     remote = not api_provider and remote_control_invocation(agent, rest)
+    codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
+    scoped_git = fresh_codex and config.workflow.enabled
+    pane_git = session is not None and agent == "codex" and config.workflow.enabled
     shell_proxy = None
     if agent == "shell" and proxy:
         path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
@@ -3646,15 +3657,13 @@ def _runtime_main(
             prepare_k3s(config, workspace, runtime_state)
             bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
-                                            scoped_handoffs=fresh_codex and config.workflow.enabled)
+                                            scoped_handoffs=scoped_git and not codex_remote)
         else:
             spec = existing
-        scoped_git = fresh_codex and config.workflow.enabled
-        git_env = box_git_environment(config) if scoped_git else {}
+        git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         def invocation_for(roots, command=command):
             pane_env = None
-            codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
             if api_provider:
@@ -3681,25 +3690,25 @@ def _runtime_main(
                     # even if tmux inherited a pointer from an earlier client.
                     command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
                                *(f"{name}={value}" for name, value in proxy.items()), *command]
-                elif proxy or scoped_git:
+                elif proxy or pane_git:
                     overlay = dict(proxy)
-                    if scoped_git:
-                        overlay.update((k, v) for k, v in git_env.items() if k.startswith("GIT_"))
-                        invocation = [item for item in invocation if not item.startswith("GIT_")]
+                    if pane_git:
+                        selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
+                        overlay.update(selected_git)
+                        process_env = {**process_env, **selected_git}
+                        # A newly started tmux server also supplies the environment for other clients.
+                        invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
                     path = session_environment_path(session, runtime_state.root / "launch-env")
                     pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                    mode = "--overlay-git" if scoped_git else "--overlay"
+                    mode = "--overlay-git" if pane_git else "--overlay"
                     command = ["python3", str(runner), mode, str(path), *command]
                 # The tmux server may have started with another invocation's snapshot.
                 command = session.wrap(command, environment=pane_workflow)
             return command, invocation, process_env, pane_env
 
         def box_invocation():
-            checkout = running_box_checkout(spec.name, workspace.cwd, git_env)
-            source = workflow_mount_source(spec.binds, workspace.cwd, checkout=checkout)
-            roots = codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE,
-                                           checkout=checkout[0] if checkout else None)
+            roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env)
             return invocation_for(roots)
 
         bridge = not inside_box() and remote_control_invocation(agent, rest)
@@ -3710,7 +3719,8 @@ def _runtime_main(
             rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
         else:
             if fresh_codex:
-                codex_workflow_storage(config, rest, workspace.cwd, None, destination=CONTAINER_WORKFLOW_STATE)
+                source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
+                codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
             command, invocation, process_env, pane_env = invocation_for([])
             if pane_env is not None:
                 launch_args["pane_env"] = pane_env

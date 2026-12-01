@@ -61,7 +61,7 @@ def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
         return Workspace(root, pwd)
 
     try:
-        root = repository_root(pwd)
+        root = repository_root(pwd, require_inside=True)
     except AgentBoxError:
         root = pwd
     return Workspace(root, pwd)

@@ -98,6 +98,11 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings = Config()
             settings.workflow.enabled = True
             with patch.dict(os.environ, {"GIT_DIR": str(checkout / ".git"), "GIT_WORK_TREE": str(checkout)}):
+                from agent_box.repo_binding import repository_root, Binding
+                from agent_box import project_config
+                self.assertEqual(repository_root(outside), checkout)
+                self.assertEqual(project_config.project_path(outside), checkout / ".agent-box.json")
+                self.assertEqual(Binding.load(repository_root(outside)).project, "1")
                 self.assertEqual(resolve_workspace(outside), Workspace(outside, outside))
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], outside, root / "state"), [])
                 self.assertTrue(runtime.codex_workflow_storage(settings, [], checkout, root / "state"))
@@ -139,8 +144,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.codex_workflow_storage(config, [], child, state, environ=git_env)[0],
                              state / "workspaces" / key)
 
-    def test_resume_after_box_shutdown_preserves_configured_tracker_and_state_without_handoff_grants(self):
-        """Recreating the box for resume must provision the chosen store without adding handoff directories."""
+    def test_resumed_and_remote_box_sessions_preserve_configured_state_without_handoff_grants(self):
+        """Resuming or connecting a remote client must preserve an explicitly selected local store."""
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp) / "project"
             bind_checkout(root)
@@ -157,17 +162,26 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 stack.enter_context(patch.object(runtime, name, return_value="fixture"))
             stack.enter_context(patch.object(runtime, "tmux_enabled", return_value=False))
             launch = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
-            probe = stack.enter_context(patch.object(runtime, "running_box_checkout"))
+            probe = stack.enter_context(patch.object(runtime, "running_box_checkout", return_value=box_checkout(root)))
             flags = {"tracker": "https://api.github.com", "project": "one", "rounds": 17}
-            for old_store in (False, True):
+            for index, remote in enumerate((False, False, True)):
                 config.tracker.enabled = config.workflow.enabled = True
+                config.agents.codex.remote_control = remote
                 config._launch = dict(flags)
-                self.assertEqual(state.is_dir(), old_store)
-                with self.subTest(old_store=old_store), self.assertRaises(SystemExit) as exited:
-                    runtime.runtime_main(["codex", "resume", "--last"], runtime.PACKAGE_ROOT)
+                self.assertEqual(state.is_dir(), index > 0)
+                args = ["codex"] if remote else ["codex", "resume", "--last"]
+                with self.subTest(args=args, index=index), patch.object(runtime, "remote_control_invocation", return_value=remote), \
+                        self.assertRaises(SystemExit) as exited:
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT)
                 self.assertEqual(exited.exception.code, 0)
-                spec, _, command, environment, _ = launch.call_args.args
-                self.assertEqual(command[-2:], ["resume", "--last"])
+                spec = launch.call_args.args[0]
+                if remote:
+                    command, environment, _, _ = launch.call_args.kwargs["prepare_invocation"]()
+                    self.assertIn("_session", command)
+                    self.assertNotIn("--local-handoffs", command)
+                else:
+                    _, _, command, environment, _ = launch.call_args.args
+                    self.assertEqual(command[-2:], ["resume", "--last"])
                 self.assertNotIn("--add-dir", command)
                 self.assertIn(f"{workflow_state.HANDOFF_DIR_ENV}=", environment)
                 self.assertEqual(spec.binds[runtime.CONTAINER_WORKFLOW_STATE], (state, False))
@@ -177,7 +191,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertTrue(config.tracker.enabled and config.workflow.enabled)
                 self.assertEqual(config._launch, flags)
                 self.assertEqual(list(state.iterdir()), [])
-            probe.assert_not_called()
+            probe.assert_called_once()
 
     def test_box_mount_destination_cannot_put_global_history_inside_the_checkout(self):
         """Relocating the host store alone cannot protect a workflow volume mounted inside the Git tree."""
@@ -405,25 +419,29 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 calls.append((command, invocation, pane_env))
                 return 0
             stack.enter_context(patch.object(runtime, "launch_in_workspace_container", side_effect=launch))
-            config.box.env.set["GIT_LITERAL_PATHSPECS"] = "1"
-            for index, enabled in enumerate((False, True, False)):
+            config.box.env.set.update(GIT_LITERAL_PATHSPECS="1", GIT_DIR=str(root / ".git"), GIT_WORK_TREE=str(root))
+            for index, enabled in enumerate((False, True, False, True)):
+                resume = index == 3
                 config.workflow.enabled = enabled
                 config.tracker.enabled = False
                 snapshot = root / f"session-{index}.json"
                 with patch.object(runtime, "session_runtime", return_value=snapshot), self.assertRaises(SystemExit) as exited:
-                    runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT)
+                    runtime.runtime_main(["codex", "resume", "--last"] if resume else ["codex"], runtime.PACKAGE_ROOT)
                 self.assertEqual(exited.exception.code, 0)
                 command, invocation, pane_env = calls[-1]
                 self.assertIn("new-session", command)
                 if enabled:
                     self.assertIn("--overlay-git", command)
                     overlay = pane_env[2]
+                    self.assertEqual(overlay["GIT_DIR"], str(root / ".git"))
+                    self.assertEqual(overlay["GIT_WORK_TREE"], str(root))
                     self.assertEqual(overlay["GIT_LITERAL_PATHSPECS"], "1")
                     self.assertEqual(overlay["GIT_CONFIG_GLOBAL"], runtime.box_global_git_config())
-                    self.assertFalse(any(item.startswith("GIT_LITERAL_PATHSPECS") for item in invocation))
+                    self.assertIn("GIT_LITERAL_PATHSPECS", invocation)
+                    self.assertNotIn("GIT_LITERAL_PATHSPECS=1", invocation)
                 pane = {command[i + 1] for i, arg in enumerate(command) if arg == "-e"}
                 key = workflow_state.repository_key(root)
-                handoff = f"/mounted/workflow/workspaces/{key}" if enabled else ""
+                handoff = f"/mounted/workflow/workspaces/{key}" if enabled and not resume else ""
                 expected = {f"AGENT_BOX_RUNTIME_CONFIG={snapshot}",
                             f"{workflow_state.HANDOFF_DIR_ENV}={handoff}"}
                 if enabled:
@@ -433,7 +451,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
                 key = workflow_state.repository_key(root)
                 grants = {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "plan-sync")}
-                self.assertEqual(paths, grants if enabled else set())
+                self.assertEqual(paths, grants if enabled and not resume else set())
 
     def test_local_external_launch_and_option_values_are_not_session_selectors(self):
         """Only an actual remote connection, resume, or relocation must suppress handoffs."""
@@ -452,6 +470,33 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             for flags in (["-p", "mine", "resume"], ["a prompt", "resume"], ["a prompt", "--cd=elsewhere"], ["migrate-nfs-db"]):
                 with self.subTest(flags=flags):
                     self.assertFalse(runtime.codex_workflow_storage(settings, flags, root, Path(temp) / "state"))
+
+    def test_ineligible_box_prunes_its_mounted_archive_after_the_host_default_changes(self):
+        """A shadowed lock suppresses grants while expired replies still belong to the live box's store."""
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            area = Path(temp)
+            root, mounted, other = (area / name for name in ("repo", "mounted", "other"))
+            bind_checkout(root)
+            config = Config()
+            config.workflow.enabled = True
+            destination = runtime.CONTAINER_WORKFLOW_STATE
+            binds = {root: (root, False), destination: (mounted, False),
+                     destination / "locks": (area / "shadow", True)}
+            reports = []
+            for store in (mounted, other):
+                store.mkdir(mode=0o700)
+                with patch.object(provider_runner, "WORKFLOW_STATE", store):
+                    for key in ("", "a" * 24):
+                        name = provider_runner.save_private("delegate-responses", ".md",
+                                                            lambda path, _: path.write_text("expired"), checkout_key=key)
+                        path = store / name
+                        os.utime(path, (0, 0))
+                        reports.append(path)
+            with patch.object(runtime, "WORKFLOW_STATE", other), \
+                    patch.object(runtime, "running_box_checkout", return_value=box_checkout(root)):
+                self.assertEqual(runtime.box_workflow_storage(config, [], SimpleNamespace(name="box", binds=binds), root, {}), [])
+            self.assertEqual([path.exists() for path in reports], [False, False, True, True])
 
     def test_launcher_prunes_expired_text_from_retired_checkouts(self):
         """An active checkout cannot maintain its neighbor's store; the launcher retires expired records."""

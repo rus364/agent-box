@@ -117,7 +117,7 @@ class NoWorktree(AgentBoxError):
     """Git found no checkout for a worktree-only operation."""
 
 
-def repository_root(cwd: Path | None = None, *, fallback=False, environ=None):
+def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, require_inside=False):
     directory = Path.cwd() if cwd is None else Path(cwd)
     env = dict(os.environ if environ is None else environ, LC_ALL="C")
     try:
@@ -149,9 +149,9 @@ def repository_root(cwd: Path | None = None, *, fallback=False, environ=None):
             raise NoWorktree("Run this command inside a Git worktree")
         raise AgentBoxError(f"Git repository discovery failed in {directory} (exit {result.returncode})")
     inside, _, top = result.stdout.removesuffix("\n").partition("\n")
-    if inside == "true" and top:
+    if top:
         root = Path(top).resolve()
-        if directory.resolve().is_relative_to(root):
+        if not require_inside or (inside == "true" and directory.resolve().is_relative_to(root)):
             return root
     if fallback:
         return directory
