@@ -54,6 +54,26 @@ class ReviewWorkflowTests(WorkflowCase):
         super().setUp()
         self.config.workflow.review.policy = "always"
 
+    def test_receipt_write_refusal_preserves_the_round_and_never_calls_the_reviewer(self):
+        """A private stream fallback is useful only when the verdict can be saved."""
+        from agent_box import review_results
+        for launch in ("--managed", "--native"):
+            with self.subTest(launch=launch), patch.object(review_results.tempfile, "NamedTemporaryFile",
+                                                          side_effect=PermissionError("receipt unavailable")), \
+                    patch.object(workflow, "run") as reviewer, self.assertRaisesRegex(PermissionError, "receipt unavailable"):
+                self.run_workflow("review", "1", launch)
+            reviewer.assert_not_called()
+            self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
+
+    def test_inspect_reports_only_the_handoff_directory_for_its_own_checkout(self):
+        """A coordinator preparing a brief can use its grant from another working directory."""
+        handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)
+        handoff.mkdir(parents=True)
+        for selected in (handoff, handoff.with_name("sibling")):
+            with patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(selected)}):
+                result = self.run_workflow("inspect", "1")
+            self.assertEqual(result.get("handoff_directory"), str(handoff) if selected == handoff else None)
+
     def test_foreign_child_is_not_packaged_for_parent_review(self):
         """A tracker hierarchy can cross the repository binding; review would send its description."""
         other = Task("2", "unrelated", "Separate project")

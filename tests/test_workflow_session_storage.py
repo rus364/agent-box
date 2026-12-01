@@ -35,7 +35,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertFalse(set(directories) & set(second))
                 self.assertNotIn(state, directories)
                 self.assertTrue(all(path.is_dir() for path in directories))
-                with chdir(root / "one"), patch.dict(os.environ, {workflow_state.SCOPED_STORAGE_ENV: "1"}):
+                with chdir(root / "one"), patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(directories[0])}):
                     item = text_delivery.publish("scoped handoff", settings)
                     with chdir(root / "two"):
                         other = text_delivery.publish("another handoff", settings)
@@ -63,7 +63,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 for mounts, expected in (([], runtime.WORKFLOW_STATE),
                                          ([MountSpec(destination, False)], destination),
                                          ([MountSpec(destination, True)], None),
-                                         ([MountSpec(destination / "locks", True)], None)):
+                                         ([MountSpec(destination / "locks", True)], None),
+                                         ([MountSpec(destination / "review-inputs", True)], runtime.WORKFLOW_STATE),
+                                         ([MountSpec(destination / "workspaces" / ("f" * 24), True)], runtime.WORKFLOW_STATE)):
                     with self.subTest(mounts=mounts):
                         spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
                         self.assertEqual(spec.workflow_source, expected)
@@ -124,7 +126,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             paths = {Path(argv[i + 1]) for i, arg in enumerate(argv) if arg == "--add-dir"}
             key = workflow_state.repository_key(root)
             self.assertEqual(paths, {state / "workspaces" / key, state / "plan-sync" / key, root / "user"})
-            self.assertEqual(call.call_args.kwargs["env"][workflow_state.SCOPED_STORAGE_ENV], "1")
+            self.assertEqual(call.call_args.kwargs["env"][workflow_state.HANDOFF_DIR_ENV], str(state / "workspaces" / key))
             self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"], str(state))
             self.assertTrue(all(path.is_dir() for path in paths - {root / "user"}))
             self.assertFalse((root / "launcher-state").exists())
@@ -158,8 +160,10 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 command, invocation = invoke.call_args.args[2:4]
                 self.assertIn("new-session", command)
                 pane = {command[i + 1] for i, arg in enumerate(command) if arg == "-e"}
+                key = workflow_state.repository_key(root)
+                handoff = f"/mounted/workflow/workspaces/{key}" if enabled else ""
                 expected = {f"AGENT_BOX_RUNTIME_CONFIG={snapshot}",
-                            f"{workflow_state.SCOPED_STORAGE_ENV}={int(enabled)}"}
+                            f"{workflow_state.HANDOFF_DIR_ENV}={handoff}"}
                 if enabled:
                     expected.add("AGENT_BOX_WORKFLOW_STATE=/mounted/workflow")
                 self.assertEqual(pane, expected)
@@ -201,7 +205,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 runtime.codex_workflow_storage(settings, [], root / name, state)
             with patch.object(text_delivery, "WORKFLOW_TEXTS", state / "texts"), \
                     patch.object(workflow_state, "WORKFLOW_STATE", state), \
-                    patch.dict(os.environ, {workflow_state.SCOPED_STORAGE_ENV: "1"}), chdir(root / "retired"):
+                    patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(state / "workspaces" / workflow_state.repository_key(root / "retired"))}), chdir(root / "retired"):
                 expired = text_delivery.publish("expired fixture", settings)
                 page = Path(expired["path"])
                 sentinel = page.parent.parent / "user-file"

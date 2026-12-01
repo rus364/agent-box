@@ -47,7 +47,7 @@ from .routing import eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
-from .workflow_state import balance_vendor, lock, repository_key, scout_slot
+from .workflow_state import HANDOFF_DIR_ENV, balance_vendor, lock, repository_key, scout_slot
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -1165,6 +1165,10 @@ def inspect(root, binding, adapter, task, config, authors=None):
                                          if cloud_review(config, task, parent) else
                                          execution(config, "reviewer", config.workflow.effective_tier(task.tier),
                                                    task.id, authors))}}
+    handoff = os.environ.get(HANDOFF_DIR_ENV)
+    expected_handoff = WORKFLOW_STATE / "workspaces" / repository_key(root)
+    if handoff and Path(handoff) == expected_handoff and expected_handoff.is_dir():
+        result["handoff_directory"] = handoff
     from .plan_sync import describe
     result["plan_sync"] = describe(root, task, config)
     from .external_config import model_warnings
@@ -2477,6 +2481,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         current = {**evidence(root, task, fingerprint), "head": head, "base_head": fork}
         if final_review_status(settings, current) != final:
             raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
+        review_results.require_writable_receipts(WORKFLOW_STATE, root, repository_key(root))
         return current
 
     def open_native(route, expected):

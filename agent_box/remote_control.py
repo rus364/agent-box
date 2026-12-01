@@ -441,9 +441,9 @@ def run_codex(command: list[str], fallback_roots=()) -> int:
             raise
         notice(str(exc) if isinstance(exc, Unavailable) else "Codex Remote Control startup failed")
     if fallback_roots:
-        from .workflow_state import SCOPED_STORAGE_ENV
+        from .workflow_state import HANDOFF_DIR_ENV
         args = [arg for path in fallback_roots for arg in ("--add-dir", str(path))]
-        env = {**os.environ, SCOPED_STORAGE_ENV: "1", "AGENT_BOX_WORKFLOW_STATE": os.path.commonpath(fallback_roots)}
+        env = {**os.environ, HANDOFF_DIR_ENV: str(fallback_roots[0]), "AGENT_BOX_WORKFLOW_STATE": os.path.commonpath(fallback_roots)}
         return wait_for_client([command[0], *args, *command[1:]], env=env)
     return wait_for_client(command)
 

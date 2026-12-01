@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -71,11 +72,22 @@ def seal_file(path, seal):
         atomic_write_text(target, json.dumps(value, sort_keys=True) + "\n", 0o400)
 
 
-def save(state, root, repository, value):
-    """Persist before reconciliation; only verified owned receipts are pruned."""
+def receipt_directory(state, root, repository):
     target = directory(state, repository)
     if target.resolve().is_relative_to(Path(root).resolve()):
         raise AgentBoxError("Review results must be outside the repository")
+    return target
+
+
+def require_writable_receipts(state, root, repository):
+    """Protect a paid round from a known storage refusal before retiring prior acceptance."""
+    with tempfile.NamedTemporaryFile(dir=receipt_directory(state, root, repository)):
+        pass
+
+
+def save(state, root, repository, value):
+    """Persist before reconciliation; only verified owned receipts are pruned."""
+    target = receipt_directory(state, root, repository)
     ident = result_id(value["descriptor"]["binding"], value["descriptor"]["task"], value["descriptor"]["delegation"])
     path = target / (ident + ".json")
     if path.exists() or path.is_symlink():

@@ -1668,15 +1668,23 @@ def workspace_binds(
     return binds
 
 
-def workflow_mount_source(binds):
+def workflow_mount_source(binds, cwd):
     state = CONTAINER_WORKFLOW_STATE
     source, read_only = binds.get(state, (None, True))
     if read_only or source is None or not source.is_absolute():
         return None
-    # A child bind may hide the checkout directories or locks prepared on the host.
-    for dst, (src, ro) in binds.items():
-        if dst != state and dst.is_relative_to(state) and (ro or src != source / dst.relative_to(state)):
-            return None
+    children = [(dst, src, ro) for dst, (src, ro) in binds.items() if dst != state and dst.is_relative_to(state)
+                and (ro or src != source / dst.relative_to(state))]
+    if children:
+        from .repo_binding import repository_root
+        root = repository_root(cwd, fallback=True)
+        handoffs = [state / rel for rel in workflow_state.checkout_directories(root)]
+        locks = workflow_state.checkout_locks(state, root)
+        for dst, src, ro in children:
+            if any(dst.is_relative_to(path) or path.is_relative_to(dst) for path in handoffs):
+                return None
+            if src != source / dst.relative_to(state) and any(path.is_relative_to(dst) for path in locks):
+                return None
     return source
 
 
@@ -2271,7 +2279,7 @@ def workspace_container_spec(
         extra_mounts_hash=extra_mounts_hash,
         mounts_explicit=bool(extra_mounts),
         browser_mounts=plan_mounts(extra_mounts),
-        workflow_source=workflow_mount_source(binds),
+        workflow_source=workflow_mount_source(binds, workspace.cwd),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
             image, "bash", str(KEEPER_PATH), str(workspace_lock_path(workspace)),
@@ -2446,7 +2454,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             workflow_source=workflow_mount_source({
                 Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") == "bind" and m.get("Source") else None,
                                          not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
-            }),
+            }, workspace.cwd),
         )
         return spec
 
@@ -3568,8 +3576,8 @@ def _runtime_main(
             command = external_command(command, agent, api_provider, container=True)
         elif remote:
             command = remote_control_command(command, agent, config, container=True, fallback_roots=roots)
-        scoped = bool(roots) and not codex_remote
-        workflow_env.append(f"{workflow_state.SCOPED_STORAGE_ENV}={int(scoped)}")
+        handoff_dir = roots[0] if roots and not codex_remote else ""
+        workflow_env.append(f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}")
         invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
                                                  inherited_proxy=inherited_proxy)
         # Channel/workflow values are invocation policy, not box identity.
@@ -4083,7 +4091,7 @@ def _host_main(
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         remote = not api_provider and remote_control_invocation(agent, rest)
-        env.pop(workflow_state.SCOPED_STORAGE_ENV, None)
+        env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
         if agent == "codex":
             _, local, state = state_roots(env)
@@ -4092,7 +4100,7 @@ def _host_main(
                                            default_state=workspace.cwd / local / "workflow")
             if roots and not (remote and config.agents.codex.remote_control):
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
-                env[workflow_state.SCOPED_STORAGE_ENV] = "1"
+                env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)

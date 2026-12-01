@@ -170,13 +170,13 @@ class RemoteControlTests(unittest.TestCase):
             self.assertEqual(grants, [state / kind / key for kind in ("workspaces", "plan-sync")])
             self.assertTrue(all(path.is_dir() for path in grants))
             self.assertEqual(command[-2:], ["--profile", "work"])
-            self.assertEqual(launch.call_args.kwargs["env"]["AGENT_BOX_SCOPED_WORKFLOW_STORAGE"], "1")
+            self.assertEqual(launch.call_args.kwargs["env"][runtime.workflow_state.HANDOFF_DIR_ENV], str(grants[0]))
 
     def test_shadowed_workflow_mount_stays_ineligible_on_local_fallback(self):
         """The wrapper cannot rediscover a grant refused by the host mount plan."""
         state = runtime.CONTAINER_WORKFLOW_STATE
         source = runtime.workflow_mount_source({state: (Path("/host/workflow"), False),
-                                               state / "workspaces": (Path("/other"), False)})
+                                               state / "workspaces": (Path("/other"), False)}, Path.cwd())
         self.assertIsNone(source)
         config = Config()
         config.workflow.enabled = config.agents.codex.remote_control = True

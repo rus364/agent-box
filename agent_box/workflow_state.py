@@ -18,7 +18,7 @@ from .paths import STATE_ROOT, WORKFLOW_STATE
 BALANCE_FORMAT = Schema("workflow balance counters")
 
 
-SCOPED_STORAGE_ENV = "AGENT_BOX_SCOPED_WORKFLOW_STORAGE"
+HANDOFF_DIR_ENV = "AGENT_BOX_HANDOFF_DIR"
 
 
 def repository_key(root):
@@ -33,7 +33,7 @@ def _cwd_key(cwd):
 
 def checkout_key():
     # A coordinator may cd into another checkout. Its data must stay with that checkout.
-    return _cwd_key(Path.cwd()) if os.environ.get(SCOPED_STORAGE_ENV) == "1" else ""
+    return _cwd_key(Path.cwd()) if os.environ.get(HANDOFF_DIR_ENV) else ""
 
 
 def scratch(state, key=None):
@@ -109,19 +109,26 @@ def _open_lock(path, *, read_only=False):
         os.close(fd)
 
 
-def prepare_checkout(state, root, *, default_state=None):
-    """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
+def checkout_directories(root):
     key = repository_key(root)
-    roots = [Path(kind) / key for kind in ("workspaces", "plan-sync")]
-    for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
-        with owned_storage_directory(state / relative, state, default_state, create=True):
-            pass
+    return [Path(kind) / key for kind in ("workspaces", "plan-sync")]
+
+
+def checkout_locks(state, root):
     locks = [(root, name) for name in ("work", "review", "review-budget", "review-result")]
     # A project may raise its scout limit while the session can only read these locks.
     locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
     locks.append(("/", "texts"))
-    for scope, purpose in locks:
-        path = _lock_path(state, scope, purpose)
+    return [_lock_path(state, scope, purpose) for scope, purpose in locks]
+
+
+def prepare_checkout(state, root, *, default_state=None):
+    """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
+    roots = checkout_directories(root)
+    for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
+        with owned_storage_directory(state / relative, state, default_state, create=True):
+            pass
+    for path in checkout_locks(state, root):
         with _open_lock(path, read_only=True):
             pass
     return roots
