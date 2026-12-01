@@ -343,7 +343,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                             with workflow_state.lock(root, "work", state=state, handoff=inner):
                                 self.fail("concurrent owners acquired the same work slot")
 
-    def test_export_at_a_retired_checkout_path_cannot_receive_its_grants(self):
+    def test_only_a_bound_git_worktree_can_reuse_handoffs_at_the_same_path(self):
         """A copied binding alone must never reopen the checkout's handoffs or Plan sync records."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -362,6 +362,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             with patch.object(runtime, "warn") as warn:
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], checkout, state), [])
                 warn.assert_not_called()
+            bind_checkout(checkout)
+            self.assertEqual(runtime.codex_workflow_storage(settings, [], checkout, state), directories)
             self.assertTrue(all((path / "existing").read_text() == "retained" for path in directories))
 
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
