@@ -94,7 +94,7 @@ def review_report(text):
     return {"verdict": verdict[1], "findings": findings}
 
 
-def response_metadata(result):
+def response_metadata(result, *, model_usage=None):
     """Whitelist numeric counters; arbitrary provider keys may contain secrets."""
     def number(value):
         return value if type(value) in (int, float) and 0 <= value <= 1e15 and math.isfinite(value) else None
@@ -109,6 +109,12 @@ def response_metadata(result):
                             ("server_tool_use", ("web_search_requests", "web_fetch_requests"))):
             if isinstance(usage.get(key), dict):
                 safe[key] = {field: number(usage[key].get(field)) for field in fields}
+    if safe.get("reasoning_output_tokens") is None and isinstance(model_usage, dict) and model_usage:
+        # A missing model count makes the whole-run total unknown.
+        counts = [number(model.get("thinkingTokens")) if isinstance(model, dict) else None
+                  for model in model_usage.values()]
+        if None not in counts and (total := number(sum(counts))) is not None:
+            safe["reasoning_output_tokens"] = total
     # A CLI's own cost figure is priced by the CLI, not billed by an external API; only counters are facts.
     return {"usage": safe or None}
 
@@ -121,7 +127,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None):
     except (ValueError, TypeError, RecursionError):
         result = None
     if isinstance(result, dict):
-        metadata.update(response_metadata(result))
+        metadata.update(response_metadata(result, model_usage=result.get("modelUsage")))
     envelope = result if isinstance(result, dict) else {}
     subtype = envelope.get("subtype")
     failed_envelope = (envelope.get("is_error") or

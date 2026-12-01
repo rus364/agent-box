@@ -5,6 +5,8 @@
 - Native delegates receive their full role instructions once. Plan sync can read
   the tracker journal to recover an uncertain write.
 - Local landing hints show the command that checks whether a task can merge.
+- Managed Claude usage includes reasoning tokens when the CLI reports a complete
+  breakdown by model.
 
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
   Claude Code and Codex in workspace and host mode. Existing sessions keep

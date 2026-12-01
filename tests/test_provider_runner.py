@@ -408,6 +408,31 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(metadata))
         self.assertFalse((self.state / "provider-failures").exists())
 
+    def test_claude_result_recovers_only_complete_per_model_thinking_counts(self):
+        """Claude can report thinking only per model; a partial sum would understate the run."""
+        cases = [
+            ({"private-model": {"thinkingTokens": 136733}}, {}, 136733),
+            ({"a": {"thinkingTokens": 4}, "b": {"thinkingTokens": 3}}, {}, 7),
+            ({"a": {"thinkingTokens": 0}}, {}, 0),
+            ({"a": {"thinkingTokens": 4}}, {"reasoning_output_tokens": 0}, 0),
+            ({"a": {"thinkingTokens": 4}}, {"reasoning_output_tokens": 9}, 9),
+            ({"a": {"thinkingTokens": 4}, "b": {}}, {}, None),
+            ({"a": {"thinkingTokens": 4}, "b": "private"}, {}, None),
+            ({"a": {"thinkingTokens": True}}, {}, None),
+            ({"a": {"thinkingTokens": 10**15}, "b": {"thinkingTokens": 1}}, {}, None),
+            ({}, {}, None),
+            ([], {}, None),
+        ]
+        for models, counters, expected in cases:
+            with self.subTest(models=models, counters=counters):
+                metadata = {}
+                result = {"result": "ok", "usage": {"output_tokens": 152045, **counters},
+                          "modelUsage": models}
+                self.r.parse_result("claude", 0, json.dumps(result), "", metadata=metadata)
+                self.assertEqual(metadata["usage"]["output_tokens"], 152045)
+                self.assertEqual(metadata["usage"]["reasoning_output_tokens"], expected)
+                self.assertNotIn("private", json.dumps(metadata))
+
     def test_codex_cache_write_and_reasoning_counters_keep_numeric_bounds(self):
         """Invalid values stay unknown, zero survives, and summed counters remain bounded."""
         path = self.root / "usage.jsonl"
