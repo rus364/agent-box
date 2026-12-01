@@ -24,7 +24,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.config.agents.proxy = self.proxy
         self.root = Path(self._state_tmp.name)
         self.workspace = Workspace(self.root, self.root)
-        self.existing = mock.Mock(creation_config=mock.Mock(_box_policy=None))
+        self.existing = mock.Mock(binds={}, creation_config=mock.Mock(_box_policy=None))
 
     def test_global_settings_round_trip_without_publishing_credentials(self):
         """Config display, project overrides and runtime snapshots must stay safe."""

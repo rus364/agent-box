@@ -415,7 +415,7 @@ class ClaudeManagementArgvTests(unittest.TestCase):
              mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"), \
              mock.patch.object(runtime, "sync_managed_skills"), \
              mock.patch.object(runtime, "claude_skill_links"), \
-             mock.patch.object(runtime, "workspace_container_spec", return_value=mock.Mock()), \
+             mock.patch.object(runtime, "workspace_container_spec", return_value=mock.Mock(binds={})), \
              mock.patch.object(runtime, "existing_workspace_spec", return_value=None), \
              mock.patch.object(runtime, "launch_in_workspace_container", side_effect=fake_launch), \
              mock.patch.object(runtime, "CLAUDE_HOME", home), \
@@ -563,7 +563,7 @@ class RuntimeNotificationSelectionTests(unittest.TestCase):
              mock.patch.object(runtime, "sync_managed_skills"), \
              mock.patch.object(runtime, "claude_skill_links"), \
              mock.patch.object(runtime, "claude_channel_args", return_value=(channel, [])), \
-             mock.patch.object(runtime, "workspace_container_spec", return_value=mock.Mock()), \
+             mock.patch.object(runtime, "workspace_container_spec", return_value=mock.Mock(binds={})), \
              mock.patch.object(runtime, "existing_workspace_spec", return_value=None), \
              mock.patch.object(runtime, "launch_in_workspace_container", side_effect=fake_launch), \
              mock.patch.object(runtime, "CLAUDE_HOME", Path(tmp) / "claude"), \

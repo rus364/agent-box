@@ -9,7 +9,7 @@ import tempfile
 import socket
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from agent_box import browser, paths, personal_browser, project_config, runtime
@@ -285,10 +285,11 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                         ("tracker_mounts", [(root, root, False)]),
                         ("ensure_workspace_image", "sha256:test"), ("tmux_enabled", False),
                         ("launch_in_workspace_container", 0),
+                        ("workspace_container_spec", Mock(binds={})),
                     ):
                         stack.enter_context(patch.object(runtime, name, return_value=value))
                     for name in ("sync_managed_skills", "claude_skill_links", "prepare_network",
-                                 "prepare_k3s", "workspace_container_spec"):
+                                 "prepare_k3s"):
                         stack.enter_context(patch.object(runtime, name))
                     stack.enter_context(patch.object(runtime.host_podman, "require"))
                     stack.enter_context(patch.object(runtime.shutil, "which", return_value="/test/native-browser"))
