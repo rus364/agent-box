@@ -19,6 +19,10 @@ evidence could not establish the outcome. The other 90 decisions held.
 On matched partial writes, both the shipped instructions and a clarification
 repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained.
 
+| Role | What the replay established |
+|---|---|
+| Worker | Two of eight read-only trials claimed an edit. Comparing the file and running the public command caught both. Two alternative evidence prompts showed no repeatable advantage. [Trial results](https://github.com/rus364/agent-box/issues/123) |
+
 ## Branches and base
 
 - Each task owns the branch namespace `ab/<task id>-*`, so the branch is found
