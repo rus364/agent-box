@@ -188,6 +188,15 @@ class ResolutionTests(unittest.TestCase):
         with self.assertRaisesRegex(TrackerError, 'No exact'):
             self.get('999')
 
+    def test_uncertain_write_recovery_reads_the_journal_of_the_original_task(self):
+        """ID 21 collides with a visible number; the verified task URL still identifies its journal."""
+        original = self.get('Other task', '--no-comments')
+        with patch.object(cli, 'context', return_value=(self.adapter, self.binding, None)), \
+             patch.object(self.adapter, 'comments', return_value=['Correction saved']) as comments:
+            recovered = cli.dispatch(cli.parser().parse_args(['get', original['url'], '--comments']))
+        self.assertEqual((recovered['id'], recovered['comments']), ('21', ['Correction saved']))
+        comments.assert_called_once_with('21')
+
     def test_visible_number_wins_over_global_id_and_description(self):
         """A copied UI number identifies #21 even when global ID 21 exists."""
         for reference in ('21', '#21'):

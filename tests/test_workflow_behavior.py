@@ -227,7 +227,9 @@ class BehaviorDeliveryTests(WorkflowCase):
                 sync = delegation.profile_instructions("sync") + opened["message"] + prepared
                 self.assertEqual(sync.count(RULES), 1)
                 self.assertNotIn("tracker comments", opened["message"])
-                self.assertIn("run tracker get ID --comments before reporting or retrying", prepared)
+                self.assertIn("tracker get REF --comments with the verified task reference or URL", prepared)
+                self.assertIn("Confirm what landed before reporting or writing again", prepared)
+                self.assertIn("all in-scope open tasks, including Unknown", prepared)
                 self.assertIn(f"Workflow behavior: {version} (sync)", prepared)
                 self.assertNotIn(f"Workflow behavior: {version} (coordinator)", prepared)
                 report = self.root.parent / "sync-report.md"
