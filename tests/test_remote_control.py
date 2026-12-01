@@ -154,9 +154,9 @@ class RemoteControlTests(unittest.TestCase):
         config.workflow.enabled = True
         config.agents.codex.remote_control = True
         with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
-            root = Path(temp)
+            root = Path(temp) / "project"
             subprocess.run(["git", "init", "-q", str(root)], check=True)
-            state = root / "state"
+            state = Path(temp) / "state"
             (root / ".agent-box.json").write_text('{"version":2,"tracker":{"project":"1","provider":"github",'
                                                  '"connections":{"github":{"url":"https://api.github.com"}}}}')
             grants = runtime.codex_workflow_storage(config, [], root, state)

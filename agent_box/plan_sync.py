@@ -36,11 +36,15 @@ def record_path(root, task):
 
 def last_result(root, task):
     try:
-        return migrations.read(record_path(root, task), migrations.PLAN_SYNC)
+        result = migrations.read(record_path(root, task), migrations.PLAN_SYNC)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:
         raise AgentBoxError(f"Cannot read Plan sync record for task {task.id}: {exc}") from exc
+    if result.get("status") not in (*PENDING, "UPDATED", "UNCHANGED", "REQUIRED"):
+        # Preserve the file until the coordinator has checked any previous tracker writes.
+        return {**result, "status": "ERROR", "record_error": "Missing or invalid Plan sync status"}
+    return result
 
 
 def save(root, task, result):
@@ -258,6 +262,8 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             status = outcome(report, reconciliation=True)
             # Retain the original head, report and diagnostics; recovery is not a new run.
             result["reconciliation"] = {"previous_status": result["status"], "report": report}
+            if "record_error" in result:
+                result["reconciliation"]["record_error"] = result.pop("record_error")
             result["status"] = status
             save(root, task, result)
             try:

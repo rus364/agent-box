@@ -387,6 +387,26 @@ class PlanSyncTests(WorkflowCase):
         self.adapter.update.assert_not_called()
         self.adapter.set_state.assert_not_called()
 
+    def test_invalid_saved_status_requires_reconciliation_before_another_executor(self):
+        """Missing status cannot erase a pending run that may already have written tracker tasks."""
+        path = plan_sync.record_path(self.root, self.task)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for fields in ({}, {"status": "interrupted"}, {"status": []}):
+            with self.subTest(fields=fields), patch.object(workflow, "execute") as execute:
+                original = json.dumps({"event": "manual", "head": workflow.gw.head_sha(self.root), **fields})
+                path.write_text(original)
+                with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
+                    self.run_workflow("sync", "1", "--managed")
+                self.assertEqual(plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                                   self.task, "manual")["status"], "ERROR")
+                self.assertEqual(path.read_text(), original)
+                self.report.write_text("Stopped the old executor and checked affected tasks.\nSync: REQUIRED\n")
+                recovered = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                self.assertEqual(recovered["status"], "REQUIRED")
+                self.assertIn("record_error", recovered["reconciliation"])
+                self.assertNotIn("record_error", recovered)
+                execute.assert_not_called()
+
     def test_pending_sync_cannot_be_overwritten_without_verified_recovery(self):
         """A manual retry must not silently discard possible tracker writes from either backend."""
         for status in ("BLOCKED", "ERROR", "NATIVE", "RUNNING"):

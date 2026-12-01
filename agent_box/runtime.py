@@ -246,10 +246,15 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         state = (source or WORKFLOW_STATE).resolve()
         default = default_state or workflow_state.STATE_ROOT / "workflow"
         default = default.parent.resolve() / default.name
+        try:
+            root = repository_root(cwd)
+        except NoWorktree:
+            root = None
+        if root is not None and state.is_relative_to(root):
+            raise AgentBoxError("choose workflow storage outside the checkout")
         prune_delegate_responses(state, default_state=default)
-        if not config.workflow.enabled:
+        if not config.workflow.enabled or root is None:
             return []
-        root = repository_root(cwd)
         if not (root / ".git").exists():
             return []
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
@@ -259,8 +264,6 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         roots = workflow_state.prepare_checkout(state, root, default_state=default)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(state)
-    except NoWorktree:
-        return []
     except (AgentBoxError, OSError, RuntimeError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []

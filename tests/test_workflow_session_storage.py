@@ -168,22 +168,43 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                     workflow_state.prepare_checkout(custom, root)
                 alias = root / "linked-default"
                 alias.symlink_to(custom, target_is_directory=True)
-                bind_checkout(root)
+                checkout = root / "project"
+                bind_checkout(checkout)
                 settings = Config()
                 settings.workflow.enabled = True
-                self.assertFalse(runtime.codex_workflow_storage(settings, [], root, alias, default_state=alias))
+                self.assertFalse(runtime.codex_workflow_storage(settings, [], checkout, alias, default_state=alias))
                 self.assertEqual(custom.stat().st_mode & 0o777, 0o775)
+
+    def test_repo_local_state_is_never_created_or_pruned_by_handoff_setup(self):
+        """An explicit or symlinked state path must leave the worktree clean at launch."""
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp) / "project"
+            bind_checkout(checkout)
+            subprocess.run(["git", "add", ".agent-box.json"], cwd=checkout, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@invalid",
+                            "commit", "-qm", "Bind project"], cwd=checkout, check=True)
+            state = checkout / "local" / "workflow"
+            alias = Path(temp) / "alias"
+            alias.symlink_to(checkout, target_is_directory=True)
+            settings = Config()
+            settings.workflow.enabled = True
+            for source in (state, alias / "local" / "workflow", checkout):
+                with self.subTest(source=source), patch.object(provider_runner, "prune_delegate_responses") as prune:
+                    self.assertEqual(runtime.codex_workflow_storage(settings, [], checkout, source), [])
+                    prune.assert_not_called()
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout), b"")
+            self.assertFalse(state.parent.exists())
 
     def test_host_launch_appends_roots_and_preserves_explicit_user_options(self):
         """The ordinary launcher must set both the storage mode and additive CLI directories."""
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            state = root / "state"
+            root = Path(temp) / "project"
+            state = Path(temp) / "state"
             bind_checkout(root)
             settings = Config()
             settings.workflow.enabled = True
             state.mkdir(mode=0o700)
-            alias = root / "linked-state"
+            alias = Path(temp) / "linked-state"
             alias.symlink_to(state, target_is_directory=True)
             settings.box.env.set["AGENT_BOX_WORKFLOW_STATE"] = str(alias)
             with patch.object(runtime, "WORKFLOW_STATE", root / "launcher-state"), \
@@ -207,7 +228,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
     def test_reused_box_tmux_applies_each_sessions_snapshot_and_storage_mode(self):
         """A new pane must receive the current mount paths even when the tmux server predates this session."""
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
-            root = Path(temp)
+            root = Path(temp) / "project"
             bind_checkout(root)
             config = Config()
             config.workflow.enabled = True
@@ -217,7 +238,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 stack.enter_context(patch.object(runtime, name, return_value=value))
             from types import SimpleNamespace
             stack.enter_context(patch.object(runtime, "workspace_container_spec",
-                                             return_value=SimpleNamespace(name="fixture", workflow_source=root / "workflow")))
+                                             return_value=SimpleNamespace(name="fixture", workflow_source=Path(temp) / "workflow")))
             for name in ("prepare_network", "prepare_k3s", "announce_existing_sessions"):
                 stack.enter_context(patch.object(runtime, name))
             stack.enter_context(patch.object(runtime.host_podman, "require"))
@@ -249,20 +270,20 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
     def test_local_external_launch_and_option_values_are_not_session_selectors(self):
         """Only an actual remote connection, resume, or relocation must suppress handoffs."""
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp) / "project"
             bind_checkout(root)
             settings = Config()
             settings.workflow.enabled = True
             settings.agents.codex.remote_control = True
-            self.assertFalse(runtime.codex_workflow_storage(settings, ["--remote", "unix://peer"], root, root / "state"))
-            self.assertTrue(runtime.codex_workflow_storage(settings, [], root, root / "state"))
+            self.assertFalse(runtime.codex_workflow_storage(settings, ["--remote", "unix://peer"], root, Path(temp) / "state"))
+            self.assertTrue(runtime.codex_workflow_storage(settings, [], root, Path(temp) / "state"))
             settings.agents.codex.remote_control = False
             for flags in (["-p", "resume"], ["--model", "fork"], ["--", "resume"], ["--profile=resume"]):
                 with self.subTest(flags=flags):
-                    self.assertTrue(runtime.codex_workflow_storage(settings, flags, root, root / "state"))
+                    self.assertTrue(runtime.codex_workflow_storage(settings, flags, root, Path(temp) / "state"))
             for flags in (["-p", "mine", "resume"], ["a prompt", "resume"], ["a prompt", "--cd=elsewhere"], ["migrate-nfs-db"]):
                 with self.subTest(flags=flags):
-                    self.assertFalse(runtime.codex_workflow_storage(settings, flags, root, root / "state"))
+                    self.assertFalse(runtime.codex_workflow_storage(settings, flags, root, Path(temp) / "state"))
 
     def test_launcher_prunes_expired_text_from_retired_checkouts(self):
         """An active checkout cannot maintain its neighbor's store; the launcher retires expired records."""
@@ -424,8 +445,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            state = root / "state"
+            root = Path(temp) / "project"
+            root.mkdir()
+            state = Path(temp) / "state"
             settings = Config()
             settings.workflow.enabled = True
             with patch.object(runtime, "WORKFLOW_STATE", state):
