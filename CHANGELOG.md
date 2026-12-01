@@ -9,9 +9,11 @@
   `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.
 - Apply standing transfer permissions consistently to workflow delegates.
   [Delegation approvals](docs/integrations/workflow.md#delegation-approvals)
-- Independent Codex review disables automatic memories. Other roles inherit your settings.
-- New local Codex sessions in a bound checkout get writable workflow handoff storage.
-  After updating, start a new host session or stop and relaunch an existing workspace box.
+- Independent Codex reviewers disable automatic memories. With an empty reviewer
+  list, native Codex requires the installed `ab-reviewer-project` profile. Outside
+  a detected session, pass `--provider codex|claude`. After updating, start a
+  new host session or stop and relaunch an existing workspace box. New local
+  Codex sessions in a bound checkout also get writable workflow handoff storage.
 
 ## 0.4.1
 

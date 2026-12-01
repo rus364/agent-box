@@ -162,7 +162,7 @@ empty.
   review failure-budget and sync reconciliation rules.
   Inspection and launch check the installed profile against its ownership
   digest and the current rendering from the saved list at the effective role or
-  tier path. Missing, symlinked, edited or stale profiles leave the route managed.
+  tier path. Configured candidates run managed if no verified native profile matches.
   A project-specific Codex reviewer can also use the installed
   `ab-reviewer-project` profile when the shared profile pins a different
   choice or no shared profile exists for that list. Inspect lists possible
@@ -201,10 +201,12 @@ empty.
   inspect reports `self` with that reason and `workflow delegate` refuses. A
   launch pin or one-launch `--model` still delegates, and oversized-text
   summaries still use the scout models. An empty reviewer list means a
-  fresh native reviewer in a separate agent. Codex uses the unpinned `ab-reviewer-project` profile
-  for this route. Outside a detected session, pass `--provider codex|claude`.
-  Native and managed Codex reviewers disable automatic memories and can still
-  read assigned repository and tracker evidence.
+  fresh native reviewer in a separate agent. Codex requires the current owned
+  `ab-reviewer-project` profile and leaves the model and effort unpinned. If
+  that profile is missing, edited or stale, restore the owned profile or set
+  reviewer candidates. Outside a detected session, pass `--provider codex|claude`.
+  Native and managed Codex reviewers disable automatic memories. They can read
+  the assigned repository files and supplied tracker evidence.
   Plan sync needs a configured list.
 - **Any CLI may serve any role.** A model of the other CLI than the
   coordinator's runs as a managed `codex exec` or `claude -p` process; a
