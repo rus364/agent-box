@@ -54,15 +54,36 @@ def open_directory(path, parent=None):
         os.close(fd)
 
 
-def storage_directories(state):
-    """Anchor host maintenance to the global store and each real checkout directory."""
-    with suppress(FileNotFoundError), open_directory(state) as root:
-        yield "", root
-        with suppress(OSError), open_directory("workspaces", root) as workspaces:
-            for name in os.listdir(workspaces):
-                if re.fullmatch(r"[0-9a-f]{24}", name):
-                    with suppress(OSError), open_directory(name, workspaces) as checkout:
-                        yield name, checkout
+@contextmanager
+def owned_storage_directory(path, state, default_state, *, create=False):
+    """Tighten agent-box directories left writable by a shared umask, preserving custom roots."""
+    try:
+        resolved = path.resolve()
+    except (RuntimeError, OSError) as exc:
+        raise AgentBoxError(f"Cannot resolve workflow storage directory {path}: {exc}") from exc
+    if resolved != path.absolute():
+        raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open_directory(path) as fd:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise AgentBoxError(f"Workflow storage belongs to another user: {path}")
+        if info.st_mode & 0o022:
+            if path == state and state != (default_state or STATE_ROOT / "workflow"):
+                raise AgentBoxError(f"Custom workflow storage is writable by other users: {path}")
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
+        yield fd
+
+
+def storage_directories(root):
+    """Anchor host maintenance to the opened global store and each real checkout directory."""
+    yield root
+    with suppress(OSError), open_directory("workspaces", root) as workspaces:
+        for name in os.listdir(workspaces):
+            if re.fullmatch(r"[0-9a-f]{24}", name):
+                with suppress(OSError), open_directory(name, workspaces) as checkout:
+                    yield checkout
 
 
 def _lock_path(state, scope, purpose):
@@ -92,22 +113,8 @@ def prepare_checkout(state, root, scout_limit, *, default_state=None):
     key = repository_key(root)
     roots = [Path(kind) / key for kind in ("workspaces", "plan-sync")]
     for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
-        path = state / relative
-        if path.resolve() != path.absolute():
-            raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid():
-                raise AgentBoxError(f"Workflow storage belongs to another user: {path}")
-            if info.st_mode & 0o022:
-                # Older creation paths inherited umask. Only tighten agent-box directories.
-                if path == state and state != (default_state or STATE_ROOT / "workflow"):
-                    raise AgentBoxError(f"Custom workflow storage is writable by other users: {path}")
-                os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o022)
-        finally:
-            os.close(fd)
+        with owned_storage_directory(state / relative, state, default_state, create=True):
+            pass
     locks = [(root, name) for name in ("work", "review", "review-budget", "review-result")]
     locks.extend((root, f"scout-{index}") for index in range(scout_limit))
     locks.append(("/", "texts"))

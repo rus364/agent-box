@@ -239,9 +239,8 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remot
     """Add local handoff storage only to sessions that start in this checkout."""
     if remote or not host_interactive_invocation("codex", rest, fresh=True):
         return []
-    if source is not None:
-        from .provider_runner import prune_delegate_responses
-        prune_delegate_responses(source)
+    from .provider_runner import prune_delegate_responses
+    prune_delegate_responses(source or WORKFLOW_STATE, default_state=default_state)
     if not config.workflow.enabled:
         return []
     from .repo_binding import Binding, repository_root

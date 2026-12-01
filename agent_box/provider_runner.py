@@ -23,7 +23,7 @@ from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
-from .workflow_state import open_directory, storage_directories
+from .workflow_state import open_directory, owned_storage_directory, storage_directories
 
 
 # Failures retain bounded raw bytes privately, never provider text in public evidence.
@@ -196,15 +196,10 @@ def _archive_lock(directory, *, saving):
         os.close(fd)
 
 
-def prune_delegate_responses(state):
+def prune_delegate_responses(state, *, default_state=None):
     """Retire abandoned replies without letting one checkout evict another's originals."""
-    with contextlib.suppress(OSError):
-        if state.resolve(strict=True) != state.absolute():
-            return
-        info = state.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
-            return
-        for _, parent in storage_directories(state):
+    with contextlib.suppress(AgentBoxError, OSError), owned_storage_directory(state, state, default_state) as root:
+        for parent in storage_directories(root):
             with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
                 with _archive_lock(directory, saving=False):
                     _prune_archive(directory, ".md", DIAGNOSTIC_MAX_FILES)

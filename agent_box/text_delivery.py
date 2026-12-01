@@ -180,8 +180,9 @@ def _prune_all(state, now):
         # Standalone text delivery accepts an operator-selected state path.
         _prune_texts(state / "texts", now)
         return
-    for _, directory in storage_directories(state):
-        _prune_texts("texts", now, directory)
+    with suppress(FileNotFoundError), open_directory(state) as root:
+        for directory in storage_directories(root):
+            _prune_texts("texts", now, directory)
 
 
 def prune_checkout_texts(state):
