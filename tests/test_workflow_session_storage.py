@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import runtime, text_delivery, workflow_state
+from agent_box import provider_runner, runtime, text_delivery, workflow_state
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -163,6 +163,41 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                     runtime.codex_workflow_storage(settings, [], root / "active", state)
                 self.assertFalse(page.exists())
                 self.assertTrue(sentinel.exists())
+
+    def test_launch_retains_the_newest_delegate_answers_across_retired_and_active_checkouts(self):
+        """Ordinary saves touch only their own originals; a new launch also retires old global answers."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "workflow"
+            settings = Config()
+            settings.workflow.enabled = True
+            (root / ".agent-box.json").write_text(BINDING)
+            keys = ("", "1" * 24, "2" * 24)
+            with patch.object(provider_runner, "WORKFLOW_STATE", state), \
+                    patch.object(provider_runner, "DIAGNOSTIC_MAX_FILES", 2):
+                def save(key, text):
+                    with patch.object(workflow_state, "checkout_key", return_value=key):
+                        result = provider_runner.save_private("delegate-responses", ".md",
+                                                              lambda path, _: path.write_text(text))
+                    return state / result
+                global_answer = save(keys[0], "global")
+                retired = save(keys[1], "old")
+                os.utime(retired, (0, 0))
+                first, second, third = (save(keys[2], text) for text in ("one", "two", "three"))
+                self.assertFalse(first.exists())
+                self.assertTrue(global_answer.exists())
+                self.assertTrue(retired.exists())
+                os.utime(global_answer, ns=(second.stat().st_mtime_ns - 1, second.stat().st_mtime_ns - 1))
+                sentinel = retired.parent / "notes.md"
+                sentinel.write_text("unrelated")
+                link = third.parent / ("f" * 32 + ".md")
+                link.symlink_to(sentinel)
+                self.assertTrue(runtime.codex_workflow_storage(settings, [], root, state))
+                self.assertFalse(global_answer.exists())
+                self.assertFalse(retired.exists())
+                self.assertEqual([second.read_text(), third.read_text()], ["two", "three"])
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(sentinel.read_text(), "unrelated")
 
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""

@@ -2,8 +2,9 @@
 import fcntl
 import hashlib
 import os
+import re
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 
@@ -42,6 +43,26 @@ def scratch(state, key=None):
     if path.resolve() != path.absolute():
         raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
     return path
+
+
+@contextmanager
+def open_directory(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def storage_directories(state):
+    """Anchor host maintenance to the global store and each real checkout directory."""
+    with suppress(FileNotFoundError), open_directory(state) as root:
+        yield "", root
+        with suppress(OSError), open_directory("workspaces", root) as workspaces:
+            for name in os.listdir(workspaces):
+                if re.fullmatch(r"[0-9a-f]{24}", name):
+                    with suppress(OSError), open_directory(name, workspaces) as checkout:
+                        yield name, checkout
 
 
 def _lock_path(state, scope, purpose):

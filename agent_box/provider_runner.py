@@ -10,6 +10,7 @@ import math
 import os
 import re
 import signal
+import stat
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
+from .workflow_state import open_directory, storage_directories
 
 
 # Failures retain bounded raw bytes privately, never provider text in public evidence.
@@ -162,6 +164,54 @@ def failure_metadata(route, role):
             "result_bytes": None, "usage": None}
 
 
+def _private_files(directory, suffix):
+    for name in os.listdir(directory):
+        if not name.endswith(suffix) or not re.fullmatch(r"[0-9a-f]{32}", name.removesuffix(suffix)):
+            continue
+        with contextlib.suppress(FileNotFoundError):
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
+                yield info.st_mtime_ns, name, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _retired_files(records, keep):
+    cutoff = time.time_ns() - DIAGNOSTIC_MAX_AGE * 10**9
+    return {item for index, item in enumerate(sorted(records, reverse=True))
+            if index >= keep or item[0] < cutoff}
+
+
+@contextlib.contextmanager
+def _archive_lock(directory, *, saving):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(".lock", flags | (os.O_CREAT if saving else 0), 0o600, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Expected a regular archive lock")
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if saving else fcntl.LOCK_NB))
+        yield
+    finally:
+        os.close(fd)
+
+
+def prune_delegate_responses(state):
+    """Only the launcher can retire the oldest original answers across checkout boundaries."""
+    def reports(*, pruning=False):
+        for checkout, parent in storage_directories(state):
+            with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
+                with _archive_lock(directory, saving=False) if pruning else contextlib.nullcontext():
+                    for item in _private_files(directory, ".md"):
+                        yield (*item, checkout), directory
+
+    retired = _retired_files((item for item, _ in reports()), DIAGNOSTIC_MAX_FILES)
+    if retired:
+        # A save may have replaced or removed a file during the scan. Match the
+        # observed inode and timestamps, and unlink only in the opened archive.
+        for item, directory in reports(pruning=True):
+            if item in retired:
+                with contextlib.suppress(OSError):
+                    os.unlink(item[1], dir_fd=directory)
+
+
 def save_private(kind, suffix, write, *, scoped=True):
     """Keep at most 20 private artifacts of a kind for seven days; prune on each save.
 
@@ -173,22 +223,17 @@ def save_private(kind, suffix, write, *, scoped=True):
     if target.is_symlink():
         raise AgentBoxError(f"Refusing a linked workflow artifact directory: {target}")
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
-    target.chmod(0o700)
-    # A blocking local lock keeps retention bounded even for overlapping scouts.
-    fd = os.open(target / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        now = time.time()
-        files = sorted(target.glob("*" + suffix), key=lambda path: path.lstat().st_mtime, reverse=True)
-        for index, path in enumerate(files):
-            if index >= DIAGNOSTIC_MAX_FILES - 1 or now - path.lstat().st_mtime > DIAGNOSTIC_MAX_AGE:
-                path.unlink()
-        ident = uuid.uuid4().hex + suffix
-        reference = str((target / ident).relative_to(WORKFLOW_STATE))
-        write(target / ident, reference)
-        return reference
-    finally:
-        os.close(fd)
+    with open_directory(target) as directory:
+        os.fchmod(directory, 0o700)
+        # Overlapping saves share the archive lock; launch cleanup can remove an older answer.
+        with _archive_lock(directory, saving=True):
+            for _, name, *_ in _retired_files(_private_files(directory, suffix), DIAGNOSTIC_MAX_FILES - 1):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=directory)
+            ident = uuid.uuid4().hex + suffix
+            reference = str((target / ident).relative_to(WORKFLOW_STATE))
+            write(Path("/proc/self/fd") / str(directory) / ident, reference)
+            return reference
 
 
 def save_failure(metadata, directory=None):

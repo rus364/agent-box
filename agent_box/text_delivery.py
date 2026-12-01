@@ -1,6 +1,6 @@
 """Bounded, repeatable file delivery; stored texts never own agent lifecycle."""
 import argparse
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -17,7 +17,7 @@ from .atomicio import atomic_write_bytes, atomic_write_json
 from .config import effective_config
 from .errors import AgentBoxError
 from .paths import WORKFLOW_TEXTS
-from .workflow_state import checkout_key, lock, scratch
+from .workflow_state import checkout_key, lock, open_directory, scratch, storage_directories
 
 
 PAGE_BYTES = 4096
@@ -140,15 +140,6 @@ def checked_metadata(raw, ident):
     return metadata
 
 
-@contextmanager
-def _directory(path, parent=None):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def _prune_store(store, now):
     # A scoped client can rename its text directories during host maintenance.
     # Keep deletion anchored to the opened record and never follow a replacement.
@@ -156,7 +147,7 @@ def _prune_store(store, now):
         if not IDENTIFIER.fullmatch(ident):
             continue
         try:
-            with _directory(ident, store) as record:
+            with open_directory(ident, store) as record:
                 fd = os.open("record.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=record)
                 with os.fdopen(fd, "rb") as stream:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -180,17 +171,13 @@ def _prune_store(store, now):
 
 
 def _prune_texts(root, now, parent=None):
-    with suppress(FileNotFoundError, NotADirectoryError, PermissionError), _directory(root, parent) as store:
+    with suppress(FileNotFoundError, NotADirectoryError, PermissionError), open_directory(root, parent) as store:
         _prune_store(store, now)
 
 
 def _prune_all(state, now):
-    _prune_texts(state / "texts", now)
-    with suppress(OSError), _directory(state / "workspaces") as workspaces:
-        for key in os.listdir(workspaces):
-            if re.fullmatch(r"[0-9a-f]{24}", key):
-                with suppress(OSError), _directory(key, workspaces) as checkout:
-                    _prune_texts("texts", now, checkout)
+    for _, directory in storage_directories(state):
+        _prune_texts("texts", now, directory)
 
 
 def prune_checkout_texts(state):

@@ -516,7 +516,9 @@ that a model complied with these instructions.
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
 When the original exceeded the total limit, these pages contain the labelled scout summary.
-Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
+Each checkout keeps up to 20 original worker and scout replies for seven days. A fresh local
+Codex launch in a bound checkout prunes all checkout archives and the global archive to the newest
+20 replies within that period. Busy archives are retried on a later launch. Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
 Delegate CLI stdout remains the answer/instruction; metadata stays on stderr.
 Managed stdout/final-file capture and the saved original are unchanged. Managed
 review results also add `report_text` pages above 4,096 bytes; `result_path` keeps

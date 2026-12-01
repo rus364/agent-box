@@ -250,6 +250,8 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remot
                                                 default_state=default_state)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(source)
+        from .provider_runner import prune_delegate_responses
+        prune_delegate_responses(source)
     except (AgentBoxError, OSError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []
