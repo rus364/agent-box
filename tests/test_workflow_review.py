@@ -1,5 +1,6 @@
 """Review rounds: one neutral input, attempts spent only by verdicts, and results bound to their round."""
 import codecs
+import contextlib
 import copy
 import errno
 import hashlib
@@ -646,6 +647,37 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
         self.run_as("claude")
         self.assertNotIn("profile", self.native_round())
+
+    def test_checkout_role_alias_cannot_replace_a_verified_codex_reviewer(self):
+        """A trusted project's same-named role must not silently replace the owned reviewer instructions."""
+        self.run_as("codex")
+        self.config.workflow.review.models = [candidate("codex", "sol", "high")]
+        install_profiles(self.config)
+        nested = self.root / "pkg"
+        nested.mkdir()
+        roles = self.root / ".codex/agents/team"
+        roles.mkdir(parents=True)
+        alias = roles / "helper.toml"
+        neutral = 'description = "Local code reader"\ndeveloper_instructions = "Read the assignment."\n'
+        with contextlib.chdir(nested):
+            alias.write_text('name = "unrelated-helper"\n' + neutral)
+            self.assertEqual(self.run_workflow("inspect", "1")["execution"]["reviewer"]["native"]["codex"],
+                             "ab-reviewer")
+            alias.write_text('name = "ab-reviewer"\n' + neutral)
+            self.assertNotIn("codex", self.run_workflow("inspect", "1")["execution"]["reviewer"]["native"])
+            self.config.workflow.review.models = []
+            peer = nested / ".codex"
+            peer.mkdir()
+            declared = peer / "config.toml"
+            profile = peer / "local.toml"
+            profile.write_text(neutral)
+            declared.write_text('[agents.ab-reviewer-project]\nconfig_file = "local.toml"\n')
+            gw.git(self.root, "add", ".codex", "pkg")
+            gw.git(self.root, "commit", "-m", "Local role definitions")
+            with self.assertRaisesRegex(AgentBoxError, "unambiguous"):
+                self.native_round()
+            self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+            self.assertEqual(profile.read_text(), neutral)
 
     def test_a_native_answer_without_exactly_one_verdict_line_is_a_failure_like_a_managed_one(self):
         """A native round is counted from its start, so neither a bad answer nor an abandoned reviewer retries forever."""

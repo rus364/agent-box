@@ -153,6 +153,23 @@ class AgentProfileTests(unittest.TestCase):
             self.assertTrue(tomllib.loads((codex / "agents/ab-scout.toml").read_text())["description"].startswith(
                 "agent-box scout on codex scout-model, candidate 1 of 1."))
 
+    def test_home_role_alias_cannot_displace_the_owned_codex_reviewer(self):
+        """The TOML name can differ from both the declared key and the file name."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "codex"
+            config = Config()
+            config.workflow.enabled = True
+            sync(config, home, Path(directory) / "claude")
+            name = agent_profiles.PROJECT_REVIEWER_PROFILE
+            owned = home / "agents" / (name + ".toml")
+            other = home / "team-role.toml"
+            (home / "config.toml").write_text('[agents.reader]\nconfig_file = "team-role.toml"\n')
+            other.write_text('name = "reader"\ndescription = "Reader."\n')
+            self.assertTrue(agent_profiles.codex_reviewer_unambiguous(owned, Path(directory)))
+            other.write_text(f'name = " {name} "\n'
+                             'description = "Reader."\ndeveloper_instructions = "Read the assignment."\n')
+            self.assertFalse(agent_profiles.codex_reviewer_unambiguous(owned, Path(directory)))
+
     def test_only_codex_reviewer_profiles_override_automatic_memory(self):
         """Every independent review starts without automatic memories; other roles inherit the choice."""
         spec = entry("codex", "agent-model", "high")

@@ -162,7 +162,9 @@ empty.
   review failure-budget and sync reconciliation rules.
   Inspection and launch check the installed profile against its ownership
   digest and the current rendering from the saved list at the effective role or
-  tier path. Configured candidates run managed if no verified native profile matches.
+  tier path. Codex review also checks for competing role definitions in the user
+  and checkout configuration. Configured candidates run managed if no verified
+  native profile matches.
   A project-specific Codex reviewer can also use the installed
   `ab-reviewer-project` profile when the shared profile pins a different
   choice or no shared profile exists for that list. Inspect lists possible
@@ -203,9 +205,10 @@ empty.
   summaries still use the scout models. An empty reviewer list means a
   fresh native reviewer in a separate agent. On Codex, the empty-list route
   requires the current owned `ab-reviewer-project` profile and leaves model
-  and effort unpinned. To restore a missing or stale profile, move any custom
-  profile aside, run `agent-box config apply` and start a new session. You can
-  also configure reviewer candidates. Outside a detected session, pass
+  and effort unpinned. Resolve competing definitions of that role name or set
+  reviewer candidates. To restore a missing or stale profile, move any custom
+  profile aside, run `agent-box config apply` and start a new session.
+  Outside a detected session, pass
   `--provider codex|claude`. Plan sync needs a configured list.
 
   Independent Codex reviewers disable automatic memory injection on both
