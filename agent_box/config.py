@@ -901,6 +901,7 @@ class WorkerConfig:
 
 @dataclass
 class ScoutConfig:
+    MAX_LIMIT = 16
     limit: int = 3
     #: As WorkerConfig.delegate; the oversized-text summary still uses the models.
     delegate: bool = True
@@ -1135,8 +1136,8 @@ class WorkflowConfig:
         value = self.timeout_seconds
         if not isinstance(value, int) or not math.isfinite(value) or not 30 <= value <= 86400:
             errors.append("workflow.timeout_seconds must be between 30 and 86400")
-        if not isinstance(self.scout.limit, int) or not 1 <= self.scout.limit <= 16:
-            errors.append("workflow.scout.limit must be between 1 and 16")
+        if not isinstance(self.scout.limit, int) or not 1 <= self.scout.limit <= ScoutConfig.MAX_LIMIT:
+            errors.append(f"workflow.scout.limit must be between 1 and {ScoutConfig.MAX_LIMIT}")
         if self.sync.policy not in ("off", "auto", "always"):
             errors.append("workflow.sync.policy must be off, auto, or always")
         if self.sync.scope not in ("parent", "project"):

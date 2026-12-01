@@ -611,6 +611,8 @@ class DelegateCommandTests(WorkflowCase):
             result = self.delegate("worker", "--managed")
         self.assertEqual(result["response"], ANSWER)
         saved = Path(result["response_path"])
+        self.assertEqual(saved.parent, provider_runner.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)
+                         / "delegate-responses")
         self.assertEqual(saved.read_text(), ANSWER)
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
         self.assertEqual(workflow.read_evidence(self.root, self.task), before)

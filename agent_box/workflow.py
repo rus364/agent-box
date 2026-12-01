@@ -2411,7 +2411,7 @@ def delegate(args, root, binding, adapter, config):
         exc.failures = [diagnostic_path(item) for item in exc.failures]
         raise
     reference = save_private("delegate-responses", ".md",
-                             lambda target, _: atomic_write_text(target, output["report"], 0o600))
+                             lambda target, _: atomic_write_text(target, output["report"], 0o600), checkout_key=repository_key(root))
     report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
     size = len(report.encode("utf-8"))
     text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")

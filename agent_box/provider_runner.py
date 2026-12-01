@@ -205,14 +205,14 @@ def prune_delegate_responses(state, *, default_state=None):
                     _prune_archive(directory, ".md", DIAGNOSTIC_MAX_FILES)
 
 
-def save_private(kind, suffix, write, *, scoped=True):
+def save_private(kind, suffix, write, *, checkout_key=""):
     """Keep at most 20 private artifacts of a kind for seven days; prune on each save.
 
     ``write(path, reference)`` creates the artifact; the returned reference is
     relative to workflow state, the form diagnostics name it by.
     """
     from .workflow_state import scratch
-    target = (scratch(WORKFLOW_STATE) if scoped else WORKFLOW_STATE) / kind
+    target = scratch(WORKFLOW_STATE, checkout_key) / kind
     if target.is_symlink():
         raise AgentBoxError(f"Refusing a linked workflow artifact directory: {target}")
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -241,7 +241,7 @@ def save_failure(metadata, directory=None):
                                      "truncated": source.stat().st_size > len(data)}
         atomic_write_json(path, {"metadata": {**metadata, "artifact": reference},
                                  "created_at": time.time(), "streams": streams}, 0o600)
-    return save_private("provider-failures", ".json", write, scoped=False)
+    return save_private("provider-failures", ".json", write)
 
 
 def check_settings(route):

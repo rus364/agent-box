@@ -254,7 +254,7 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remot
             return []
         if source is None:
             raise AgentBoxError("running workspace lacks its writable workflow-state mount")
-        roots = workflow_state.prepare_checkout(state, root, config.workflow.scout.limit, default_state=default)
+        roots = workflow_state.prepare_checkout(state, root, default_state=default)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(state)
     except (AgentBoxError, OSError, RuntimeError) as exc:

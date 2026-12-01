@@ -56,14 +56,14 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             for path in (state, inputs):
                 path.chmod(0o775)
             with patch.object(workflow_state, "STATE_ROOT", root):
-                directories = workflow_state.prepare_checkout(state, root, 1)
+                directories = workflow_state.prepare_checkout(state, root)
                 self.assertTrue(all((state / path).is_dir() for path in directories))
                 self.assertTrue(all(path.stat().st_mode & 0o777 == 0o755 for path in (state, inputs)))
                 custom = root / "shared"
                 custom.mkdir()
                 custom.chmod(0o775)
                 with self.assertRaisesRegex(AgentBoxError, "Custom workflow storage"):
-                    workflow_state.prepare_checkout(custom, root, 1)
+                    workflow_state.prepare_checkout(custom, root)
                 alias = root / "linked-default"
                 alias.symlink_to(custom, target_is_directory=True)
                 (root / ".agent-box.json").write_text(BINDING)
@@ -195,9 +195,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             with patch.object(provider_runner, "WORKFLOW_STATE", state), \
                     patch.object(provider_runner, "DIAGNOSTIC_MAX_FILES", 2):
                 def save(key, text):
-                    with patch.object(workflow_state, "checkout_key", return_value=key):
-                        result = provider_runner.save_private("delegate-responses", ".md",
-                                                              lambda path, _: path.write_text(text))
+                    result = provider_runner.save_private("delegate-responses", ".md",
+                                                          lambda path, _: path.write_text(text), checkout_key=key)
                     return state / result
                 expired_global = save(keys[0], "expired global")
                 global_answer = save(keys[0], "global")
@@ -229,6 +228,22 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertTrue(link.is_symlink())
                 self.assertEqual(sentinel.read_text(), "unrelated")
 
+    def test_raising_the_scout_limit_can_use_existing_readonly_locks(self):
+        """Changing the project limit takes effect without a new launch or write grant."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "workflow"
+            workflow_state.prepare_checkout(state, root)
+            with patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                    patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)), \
+                    patch.object(Path, "mkdir", side_effect=PermissionError("protected locks")), \
+                    workflow_state.scout_slot(root, 1):
+                with self.assertRaisesRegex(AgentBoxError, "busy"):
+                    with workflow_state.scout_slot(root, 1):
+                        self.fail("concurrent scout exceeded the limit")
+                with workflow_state.scout_slot(root, 2):
+                    pass
+
     def test_readonly_checkout_handoff_locks_cannot_open_a_publication(self):
         """A transfer can coordinate through the existing work inode while landing still needs write access."""
         from types import SimpleNamespace
@@ -236,7 +251,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "state"
-            workflow_state.prepare_checkout(state, root, 1)
+            workflow_state.prepare_checkout(state, root)
             original_open = os.open
             def readonly_locks(path, flags, *args, **kwargs):
                 if Path(path).parent == state / "locks" and flags & os.O_ACCMODE != os.O_RDONLY:

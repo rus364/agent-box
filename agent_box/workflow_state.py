@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .atomicio import atomic_write_json, read_json
+from .config import ScoutConfig
 from .errors import AgentBoxError
 from .migrations import Schema
 from .paths import STATE_ROOT, WORKFLOW_STATE
@@ -108,7 +109,7 @@ def _open_lock(path, *, read_only=False):
         os.close(fd)
 
 
-def prepare_checkout(state, root, scout_limit, *, default_state=None):
+def prepare_checkout(state, root, *, default_state=None):
     """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
     key = repository_key(root)
     roots = [Path(kind) / key for kind in ("workspaces", "plan-sync")]
@@ -116,7 +117,8 @@ def prepare_checkout(state, root, scout_limit, *, default_state=None):
         with owned_storage_directory(state / relative, state, default_state, create=True):
             pass
     locks = [(root, name) for name in ("work", "review", "review-budget", "review-result")]
-    locks.extend((root, f"scout-{index}") for index in range(scout_limit))
+    # A project may raise its scout limit while the session can only read these locks.
+    locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
     locks.append(("/", "texts"))
     for scope, purpose in locks:
         path = _lock_path(state, scope, purpose)
