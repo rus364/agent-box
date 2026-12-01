@@ -1747,18 +1747,22 @@ def workflow_mount_source(binds, cwd, checkout):
 def running_box_checkout(name, cwd, environment):
     """Read the worktree and its metadata using Git and the actual mounts in the admitted box."""
     git_settings = [f"--env={key}" for key in environment if key.startswith("GIT_")]
+    # rev-parse has no NUL output mode. Keep each pathname intact, including a trailing newline.
+    probe = r"""for field in --is-inside-work-tree --show-toplevel --git-dir --git-common-dir; do
+    git rev-parse --path-format=absolute "$field" || exit 1
+    printf '\000'
+done"""
     try:
         result = subprocess.run(
-            ["podman", "exec", f"--workdir={cwd}", *git_settings, name, "git", "rev-parse",
-             "--is-inside-work-tree", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
-            env=environment, capture_output=True, text=True, timeout=15,
+            ["podman", "exec", f"--workdir={cwd}", *git_settings, name, "sh", "-c", probe],
+            env=environment, capture_output=True, timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    lines = result.stdout.splitlines()
-    if result.returncode or len(lines) != 4 or lines[0] != "true":
+    fields = result.stdout.split(b"\n\0")
+    if result.returncode or len(fields) != 5 or fields[0] != b"true" or fields[-1]:
         return None
-    paths = tuple(Path(line) for line in lines[1:])
+    paths = tuple(Path(os.fsdecode(field)) for field in fields[1:-1])
     return paths if all(path.is_absolute() for path in paths) and cwd.is_relative_to(paths[0]) else None
 
 

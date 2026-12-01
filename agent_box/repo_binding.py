@@ -122,7 +122,7 @@ def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, re
     env = dict(os.environ if environ is None else environ, LC_ALL="C")
     try:
         result = subprocess.run(["git", "rev-parse", "--is-inside-work-tree", "--show-toplevel"], cwd=cwd,
-                                capture_output=True, text=True, timeout=15,
+                                capture_output=True, timeout=15,
                                 env=env)
     except FileNotFoundError:
         if fallback and directory.is_dir():
@@ -133,22 +133,22 @@ def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, re
     except OSError:
         raise AgentBoxError(f"Cannot discover Git repository in {directory}: Git could not run") from None
     if result.returncode:
-        if result.stderr.startswith("fatal: not a git repository (or any"):
+        if os.fsdecode(result.stderr).startswith("fatal: not a git repository (or any"):
             if fallback:
                 return directory
             raise NoWorktree("Run this command inside a Git repository")
         # Git can discover a bare parent yet have no worktree top-level to show.
         try:
             probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=cwd,
-                                   capture_output=True, text=True, timeout=15, env=env)
+                                   capture_output=True, timeout=15, env=env)
         except (OSError, subprocess.TimeoutExpired):
             raise AgentBoxError(f"Git repository discovery failed in {directory} (exit {result.returncode})") from None
-        if probe.returncode == 0 and probe.stdout.strip() == "false":
+        if probe.returncode == 0 and os.fsdecode(probe.stdout).strip() == "false":
             if fallback:
                 return directory
             raise NoWorktree("Run this command inside a Git worktree")
         raise AgentBoxError(f"Git repository discovery failed in {directory} (exit {result.returncode})")
-    inside, _, top = result.stdout.removesuffix("\n").partition("\n")
+    inside, _, top = os.fsdecode(result.stdout).removesuffix("\n").partition("\n")
     if top:
         root = Path(top).resolve()
         if not require_inside or (inside == "true" and directory.resolve().is_relative_to(root)):
@@ -164,13 +164,13 @@ def git_dir(cwd: Path | None = None, *, common=False, environ=None) -> Path:
     flag = "--git-common-dir" if common else "--git-dir"
     try:
         result = subprocess.run(["git", "rev-parse", "--path-format=absolute", flag], cwd=cwd,
-                                capture_output=True, text=True, timeout=15,
+                                capture_output=True, timeout=15,
                                 env=dict(os.environ if environ is None else environ, LC_ALL="C"))
     except (OSError, subprocess.TimeoutExpired):
         raise AgentBoxError(f"Cannot discover the Git directory in {directory}: Git could not run") from None
     if result.returncode:
         raise AgentBoxError("Run this command inside a Git repository")
-    return Path(result.stdout.removesuffix("\n"))
+    return Path(os.fsdecode(result.stdout).removesuffix("\n"))
 
 
 def block_text(body, name):

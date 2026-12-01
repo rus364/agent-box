@@ -22,7 +22,7 @@ HANDOFF_DIR_ENV = "AGENT_BOX_HANDOFF_DIR"
 
 
 def repository_key(root):
-    return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:24]
+    return hashlib.sha256(str(Path(root).resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:24]
 
 
 @lru_cache(maxsize=8)

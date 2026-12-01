@@ -215,8 +215,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         """Only the admitted box can say whether its private Git configuration trusts this worktree."""
         root = Path("/shared/project")
         env = {"GIT_CONFIG_GLOBAL": "/private/git/config", "GIT_CONFIG_VALUE_0": "private fixture"}
-        success = subprocess.CompletedProcess([], 0, f"true\n{root}\n{root}/.git\n{root}/.git\n", "")
-        refusal = subprocess.CompletedProcess([], 128, "", "dubious ownership")
+        success = subprocess.CompletedProcess([], 0, b"\n\0".join([b"true", os.fsencode(root), os.fsencode(root / ".git"),
+                                                                   os.fsencode(root / ".git"), b""]), b"")
+        refusal = subprocess.CompletedProcess([], 128, b"", b"dubious ownership")
         with patch.object(runtime.subprocess, "run", side_effect=[success, refusal]) as run:
             self.assertEqual(runtime.running_box_checkout("admitted", root, env), (root, root / ".git", root / ".git"))
             self.assertIsNone(runtime.running_box_checkout("admitted", root, env))
@@ -226,6 +227,27 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         self.assertIn("--env=GIT_CONFIG_VALUE_0", command)
         self.assertNotIn("private fixture", str(command))
         self.assertEqual(run.call_args.kwargs["env"], env)
+
+    def test_host_and_box_grant_the_same_checkout_when_a_path_contains_line_separators(self):
+        """Git path bytes, including literal line endings, belong to a single worktree identity."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / os.fsdecode(b"repo-\xff-") / "line\u2028break\r\n"
+            bind_checkout(root)
+            config = Config()
+            config.workflow.enabled = True
+            state = Path(temp) / "store"
+            real_run = subprocess.run
+            def in_box(argv, **kwargs):
+                return real_run(argv[argv.index("fixture-box") + 1:], cwd=root, **kwargs)
+            with patch.object(runtime.subprocess, "run", side_effect=in_box):
+                checkout = runtime.running_box_checkout("fixture-box", root, os.environ)
+            self.assertEqual(checkout, box_checkout(root))
+            mounted = runtime.CONTAINER_WORKFLOW_STATE
+            source = runtime.workflow_mount_source({root: (root, False), mounted: (state, False)}, root, checkout)
+            host = runtime.codex_workflow_storage(config, [], root, state)
+            box = runtime.codex_workflow_storage(config, [], root, source, destination=mounted, checkout=checkout[0])
+            self.assertEqual(len(host), 2)
+            self.assertEqual([state / path.relative_to(mounted) for path in box], host)
 
     def test_empty_forwarded_git_selector_is_absent_but_explicit_empty_is_preserved(self):
         """The grant probe must distinguish omitted and explicit empty values exactly as Podman does."""
