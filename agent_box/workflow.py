@@ -2196,7 +2196,7 @@ def delegation_off(settings, role, path):
     return role in ("worker", "scout") and not path.startswith("--") and not settings.role(role).delegate
 
 
-def execution(config, role, tier, task_id, authors=None):
+def execution(config, role, tier, task_id, authors=None, *, provider=None):
     """How the coordinator launches a configured role.
 
     An empty reviewer list requires an independent native reviewer; other
@@ -2221,7 +2221,18 @@ def execution(config, role, tier, task_id, authors=None):
     if delegation_off(config.workflow, role, path):
         return {"mode": "self", "models": path, "reason": f"workflow.{role}.delegate is off"}
     if not models:
-        return {"mode": "unconfigured" if role == "sync" else "native" if role == "reviewer" else "self", "models": path}
+        if role != "reviewer":
+            return {"mode": "unconfigured" if role == "sync" else "self", "models": path}
+        route = {"mode": "native", "models": path}
+        if (provider or session_provider()) == "codex":
+            if installed_project_reviewer():
+                route["native"] = {"codex": PROJECT_REVIEWER_PROFILE}
+            else:
+                route["native_limitation"] = (
+                    f"Independent Codex review requires the current {PROJECT_REVIEWER_PROFILE} profile. "
+                    "Move any custom profile aside, run agent-box config apply and restart Codex, "
+                    "or configure a managed reviewer.")
+        return route
     named = ""
     if role == "reviewer" and config.workflow.review.other_vendor_first and not path.startswith("--"):
         if authors is None:
@@ -2237,7 +2248,7 @@ def execution(config, role, tier, task_id, authors=None):
     project_reviewer = cache(installed_project_reviewer)
     if not balanced and (profile := native_profile(config, role, tier, first, project_reviewer)):
         native[first["provider"]] = profile
-    provider = session_provider()
+    provider = provider or session_provider()
     project_options = []
     if role == "reviewer" and path in getattr(config, "_project_review_lists", ()):
         project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
@@ -2571,15 +2582,12 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     if args.native:
         authors = author_vendors(config, getattr(args, "author", None))
         route = (final_execution(config, task, final_reviewer, args.provider) if final_reviewer else
-                 execution(config, "reviewer", tier, task.id, authors))
+                 execution(config, "reviewer", tier, task.id, authors, provider=args.provider))
         if route["mode"] == "native":
-            profile = None
-            if native_session_provider(args.provider) == "codex":
-                if not installed_project_reviewer():
-                    raise AgentBoxError(f"Independent Codex review requires the current {PROJECT_REVIEWER_PROFILE} profile; "
-                                        "install it with agent-box config apply (move any custom profile aside first), or configure a managed reviewer")
-                profile = PROJECT_REVIEWER_PROFILE
-            return open_native(route, None, profile)
+            provider = native_session_provider(args.provider)
+            if limitation := route.get("native_limitation"):
+                raise AgentBoxError(limitation)
+            return open_native(route, None, route.get("native", {}).get(provider))
 
         provider = native_provider(route, args.provider)
         profile = route["native"][provider]

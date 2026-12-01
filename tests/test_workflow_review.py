@@ -634,6 +634,10 @@ class ReviewWorkflowTests(WorkflowCase):
         self.config.workflow.review.models = []
         self.config.workflow.enabled = True
         install_profiles(self.config)
+        self.run_as("codex")
+        route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
+        self.assertEqual(route["native"], {"codex": workflow.PROJECT_REVIEWER_PROFILE})
+        self.assertNotIn("native_limitation", route)
         self.run_as(None)
         with self.assertRaisesRegex(AgentBoxError, "Cannot tell this session"):
             self.native_round()
@@ -652,10 +656,15 @@ class ReviewWorkflowTests(WorkflowCase):
         path = runtime.CODEX_HOME / "agents/ab-reviewer-project.toml"
         path.write_text(path.read_text().replace("features.memories = false", "features.memories = true"))
         self.run_as("codex")
-        with self.assertRaisesRegex(AgentBoxError, "Independent Codex review requires"):
+        route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
+        self.assertEqual(route["mode"], "native")
+        self.assertIn("agent-box config apply", route["native_limitation"])
+        with self.assertRaises(AgentBoxError) as refused:
             self.native_round()
+        self.assertEqual(str(refused.exception), route["native_limitation"])
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
         self.run_as("claude")
+        self.assertNotIn("native_limitation", self.run_workflow("inspect", "1")["execution"]["reviewer"])
         self.assertNotIn("profile", self.native_round())
 
     def test_project_role_overrides_remain_the_responsibility_of_the_native_session(self):
