@@ -135,7 +135,7 @@ def codex_reviewer_unambiguous(owned, cwd):
             break
 
     def competes(path, declared=None):
-        if path == owned or not path.is_file():
+        if not path.is_file() or path.samefile(owned):
             return False
         try:
             with path.open("rb") as source:
@@ -161,10 +161,14 @@ def codex_reviewer_unambiguous(owned, cwd):
         agents = layer / "agents"
         if not agents.is_dir():
             continue
-        for directory, folders, files in os.walk(agents, onerror=scan_error):
+        seen = set()
+        for directory, folders, files in os.walk(agents, onerror=scan_error, followlinks=True):
             root = Path(directory)
-            if any((root / folder).is_symlink() for folder in folders):
-                return False
+            resolved = root.resolve()
+            if resolved in seen:
+                folders.clear()
+                continue
+            seen.add(resolved)
             if any(competes(root / file) for file in files if file.endswith(".toml")):
                 return False
     return True

@@ -170,6 +170,23 @@ class AgentProfileTests(unittest.TestCase):
                              'description = "Reader."\ndeveloper_instructions = "Read the assignment."\n')
             self.assertFalse(agent_profiles.codex_reviewer_unambiguous(owned, Path(directory)))
 
+    def test_linked_roles_only_change_routing_when_the_target_defines_another_reviewer(self):
+        """Codex follows directory links, so an empty link or a cycle cannot prove a competing role."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            roles = root / "home/agents"
+            roles.mkdir(parents=True)
+            owned = roles / "ab-reviewer.toml"
+            owned.write_text('name = "ab-reviewer"\n')
+            collection = root / "team"
+            collection.mkdir()
+            (roles / "team").symlink_to(collection, target_is_directory=True)
+            (collection / "back").symlink_to(roles, target_is_directory=True)
+            (collection / "same.toml").symlink_to(owned)
+            self.assertTrue(agent_profiles.codex_reviewer_unambiguous(owned, root))
+            (collection / "review.toml").write_text('name = "ab-reviewer"\ndescription = "Team reviewer"\n')
+            self.assertFalse(agent_profiles.codex_reviewer_unambiguous(owned, root))
+
     def test_only_codex_reviewer_profiles_override_automatic_memory(self):
         """Every independent review starts without automatic memories; other roles inherit the choice."""
         spec = entry("codex", "agent-model", "high")
