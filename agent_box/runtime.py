@@ -2708,7 +2708,7 @@ class TmuxSession:
     status_path: Path
 
     def wrap(self, command: list[str], *, host_root: Path | None = None,
-             cwd: Path | None = None, shell: str = "bash") -> list[str]:
+             cwd: Path | None = None, shell: str = "bash", environment=()) -> list[str]:
         # tmux reports its own exit status, not the wrapped program's, and
         # returns 0 for a detach as well as for a finished session. The inner
         # shell records the real status in the workspace's runtime state --
@@ -2717,7 +2717,8 @@ class TmuxSession:
         # `finish` tells a detached session from a finished one.
         recorder = 'status=$1; shift; "$@"; printf %s "$?" >"$status"'
         return tmux_argv(
-            "new-session", "-s", self.name, *(["-c", str(cwd)] if cwd is not None else []), "--",
+            "new-session", "-s", self.name, *(arg for value in environment for arg in ("-e", value)),
+            *(["-c", str(cwd)] if cwd is not None else []), "--",
             shell, "-c", recorder, "agent-box-session", str(self.status_path), *command,
             host_root=host_root,
         )
@@ -3482,9 +3483,9 @@ def _runtime_main(
     snapshot = session_runtime(config, runtime_state=runtime_state)
     snapshot_root, snapshot_destination, _ = tracker_mounts(config, runtime_state)[0]
     snapshot_target = snapshot_destination / snapshot.relative_to(snapshot_root)
+    workflow_env = [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
     if config.tracker.enabled or config.workflow.enabled:
-        extra_env += [f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}"]
-    extra_env += [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
+        workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
     remote = not api_provider and remote_control_invocation(agent, rest)
     pane_env = None
@@ -3533,9 +3534,8 @@ def _runtime_main(
             command = external_command(command, agent, api_provider, container=True)
         elif remote:
             command = remote_control_command(command, agent, config, container=True)
-        if agent == "codex" and roots:
-            # A reused tmux server retains the environment of its first client.
-            command = ["env", f"{workflow_state.SCOPED_STORAGE_ENV}=1", *command]
+        scoped = agent == "codex" and bool(roots)
+        workflow_env.append(f"{workflow_state.SCOPED_STORAGE_ENV}={int(scoped)}")
         if existing is None:
             prepare_network(config)
             prepare_k3s(config, workspace, runtime_state)
@@ -3546,7 +3546,7 @@ def _runtime_main(
         invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
                                                  inherited_proxy=inherited_proxy)
         # Channel/workflow values are invocation policy, not box identity.
-        invocation += extra_env
+        invocation += [*extra_env, *workflow_env]
         if claude_safe_mode_invocation(agent, rest):
             marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
             if session is None:
@@ -3568,7 +3568,8 @@ def _runtime_main(
                 pane_env = (proxy_file, session, proxy)
                 runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                 command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
-            command = session.wrap(command)
+            # The tmux server may have started with another invocation's snapshot.
+            command = session.wrap(command, environment=workflow_env)
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
                                            **({"clipboard_input": True} if bridge else {}),

@@ -176,6 +176,10 @@ def _prune_texts(root, now, parent=None):
 
 
 def _prune_all(state, now):
+    if state.is_symlink():
+        # Standalone text delivery accepts an operator-selected state path.
+        _prune_texts(state / "texts", now)
+        return
     for _, directory in storage_directories(state):
         _prune_texts("texts", now, directory)
 

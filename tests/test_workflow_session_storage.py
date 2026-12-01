@@ -93,7 +93,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             self.assertTrue(all(path.is_dir() for path in paths - {root / "user"}))
             self.assertFalse((root / "launcher-state").exists())
 
-    def test_box_tmux_receives_its_own_paths_and_storage_mode(self):
+    def test_reused_box_tmux_applies_each_sessions_snapshot_and_storage_mode(self):
         """A new pane must receive the current mount paths even when the tmux server predates this session."""
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
@@ -101,7 +101,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             config = Config()
             config.workflow.enabled = True
             for name, value in (("launch_config", config), ("resolved_workspace", Workspace(root, root)),
-                                ("session_runtime", root / "snapshot.json"), ("tracker_mounts", [(root, root, False)]),
+                                ("tracker_mounts", [(root, root, False)]),
                                 ("ensure_workspace_image", "fixture"), ("tmux_enabled", True)):
                 stack.enter_context(patch.object(runtime, name, return_value=value))
             for name in ("prepare_network", "prepare_k3s", "workspace_container_spec", "announce_existing_sessions"):
@@ -109,16 +109,26 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             stack.enter_context(patch.object(runtime.host_podman, "require"))
             stack.enter_context(patch.object(runtime, "CONTAINER_WORKFLOW_STATE", Path("/mounted/workflow")))
             invoke = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
-            with self.assertRaises(SystemExit) as exited:
-                runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT)
-            self.assertEqual(exited.exception.code, 0)
-            command = invoke.call_args.args[2]
-            self.assertIn("new-session", command)
-            index = command.index("codex")
-            self.assertEqual(command[index - 2:index], ["env", f"{workflow_state.SCOPED_STORAGE_ENV}=1"])
-            paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
-            key = workflow_state.repository_key(root)
-            self.assertEqual(paths, {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "plan-sync")})
+            for index, enabled in enumerate((False, True, False)):
+                config.workflow.enabled = enabled
+                config.tracker.enabled = False
+                snapshot = root / f"session-{index}.json"
+                with patch.object(runtime, "session_runtime", return_value=snapshot), self.assertRaises(SystemExit) as exited:
+                    runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT)
+                self.assertEqual(exited.exception.code, 0)
+                command, invocation = invoke.call_args.args[2:4]
+                self.assertIn("new-session", command)
+                pane = {command[i + 1] for i, arg in enumerate(command) if arg == "-e"}
+                expected = {f"AGENT_BOX_RUNTIME_CONFIG={snapshot}",
+                            f"{workflow_state.SCOPED_STORAGE_ENV}={int(enabled)}"}
+                if enabled:
+                    expected.add("AGENT_BOX_WORKFLOW_STATE=/mounted/workflow")
+                self.assertEqual(pane, expected)
+                self.assertTrue(expected.issubset(invocation))
+                paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
+                key = workflow_state.repository_key(root)
+                grants = {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "plan-sync")}
+                self.assertEqual(paths, grants if enabled else set())
 
     def test_local_external_launch_and_option_values_are_not_session_selectors(self):
         """Only an actual remote connection, resume, or relocation must suppress handoffs."""

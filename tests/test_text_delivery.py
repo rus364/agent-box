@@ -221,6 +221,18 @@ class TextStoreTests(unittest.TestCase):
             text_delivery.publish("source", self.config)
         self.assertFalse(self.store.exists())
 
+    def test_standalone_publication_can_prune_texts_through_its_configured_state_link(self):
+        """An operator-selected state alias must preserve both ordinary publication and expired-text cleanup."""
+        alias = self.root / "linked-state"
+        self.store.parent.mkdir(exist_ok=True, parents=True)
+        alias.symlink_to(self.store.parent, target_is_directory=True)
+        with patch.object(text_delivery, "WORKFLOW_TEXTS", alias / self.store.name):
+            with patch.object(text_delivery.time, "time", return_value=0):
+                expired = text_delivery.publish("old", self.config)
+            fresh = text_delivery.publish("new", self.config)
+            self.assertEqual(delivered_bytes(text_delivery.locate(fresh["id"], self.config)), b"new")
+            self.assertFalse(Path(expired["path"]).exists())
+
     def test_shared_records_remain_readable_under_a_different_mount_destination(self):
         """Absolute next-page paths would bind shared contents to the publisher's namespace."""
         artifact = text_delivery.publish("跨环境" * 3000, self.config)
