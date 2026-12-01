@@ -11,11 +11,11 @@ from .tracker.core import root_task
 from .workflow_state import lock
 
 
-RULES = """Act as sync executor. Use tracker CLI; never invoke workflow commands or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: agent-box tracker get ID --no-comments; inspect decisions, commits and references. Use tracker search with separate path/anchor/term substrings; follow relations, including unreferenced tasks. Search defaults to open; --include-done finds history. Respect recursive scope; use get --no-comments for plausible candidates, not every task; comments ID only for missing evidence. Never fetch task URLs directly.
-Edit open tasks in scope yourself, including Backlog, Ready, In progress and In review. Only Done is read-only history; superseded text never blocks. Change only tracker descriptions/comments through agent-box tracker. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
+RULES = """Act as sync executor. Use tracker CLI; never invoke workflow commands or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: agent-box tracker get ID --no-comments; inspect decisions, commits and references. Use tracker search with separate path/anchor/term substrings; follow relations, including unreferenced tasks. Search defaults to open; --include-done finds history. Respect recursive scope. Read plausible candidates with get --no-comments. For missing evidence, read the journal with agent-box tracker comments ID. Never fetch task URLs directly.
+Edit in-scope Backlog, Ready, In progress and In review tasks. Only Done is read-only history; superseded text never blocks. Change only tracker descriptions/comments through agent-box tracker. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
 Edit only a concrete stale assertion or a decision changing the task's scope/acceptance. No informational additions, Git/sync bookkeeping (commit hashes, sync-task IDs), or restated workflow instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
-With references enabled, repair missing/stale references needed to implement affected tasks; do not backfill unrelated tasks. Preserve the section's heading and location; if absent, add one under Context. Use path#heading plus purpose; verify sections and meaning, never line numbers or invented decisions.
-Before each edit, reread the task; use agent-box tracker update ID --revision REV --description-file - with its full preserved description in a direct heredoc, without pipes or temporary files. Verify saved text; journal corrections. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. On unknown-outcome, reread task/comments before any further write; never blindly retry.
+With references enabled, repair missing/stale implementation references in affected tasks only. Preserve the section's heading and location; if absent, add one under Context. Use path#heading plus purpose; verify sections and meaning, never line numbers or invented decisions.
+Before each edit, reread the task; use agent-box tracker update ID --revision REV --description-file - with its full preserved description in a direct heredoc, without pipes or temporary files. Verify each saved update and journal the correction with agent-box tracker comment ID --file -. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. On unknown-outcome, run tracker get ID --comments before reporting or retrying.
 Report in English: task IDs, saved/partial corrections, evidence, unresolved issues. Include exactly one standalone line anywhere: Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading/writing/verification failed.
 """
 
@@ -309,7 +309,6 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker
     if language:
-        # The rules are also the native profile shared by every repository; only the value is this one's.
         prompt += f"Working language: {language}\n"
     from . import text_delivery
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")

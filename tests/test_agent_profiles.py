@@ -93,26 +93,20 @@ class AgentProfileTests(unittest.TestCase):
             self.assertTrue(sync(config, codex, claude))
             self.assertEqual(profile.read_text(), "# user's replacement\n")
 
-    def test_both_providers_keep_report_language_and_role_evidence_semantics(self):
-        """An installed scout must not inherit the reviewer's findings contract, nor a worker its read-only rule."""
+    def test_native_profiles_bound_each_role_before_reading_the_assignment(self):
+        """An incomplete handoff must not leave a native agent free to choose another role or act."""
+        scopes = {"worker": "Change only assigned project files", "scout": "Read only",
+                  "reviewer": "Read only", "sync": "Change only tracker descriptions and journal comments"}
         for provider in ("codex", "claude"):
-            for role in ("worker", "scout", "reviewer"):
+            for role, scope in scopes.items():
                 with self.subTest(provider=provider, role=role):
                     content = body(provider, role, 1, {"model": "chosen-model", "effort": "high"})
                     instructions = (tomllib.loads(content)["developer_instructions"]
                                     if provider == "codex" else content.split("---\n", 2)[2])
-                    self.assertIn("English", instructions)
-                    self.assertIn("never write to any of them", instructions)
-                    if role == "reviewer":
-                        self.assertIn("exactly one line `Verdict: PASS`", instructions)
-                        self.assertIn("`- [SEVERITY] path:line", instructions)
-                        self.assertIn("do not load parent conversation", instructions.lower())
-                    else:
-                        self.assertIn("## Done, ## Evidence, ## Limitations", instructions)
-                        self.assertNotIn("Verdict:", instructions)
-                        self.assertEqual("Read-only: change nothing" in instructions, role == "scout")
-                        self.assertEqual("Change project files only within the assigned scope" in instructions,
-                                         role == "worker")
+                    self.assertIn(scope, instructions)
+                    self.assertIn("Do not delegate", instructions)
+                    self.assertIn("Report in English", instructions)
+                    self.assertIn("Stop and report missing or truncated delivery", instructions)
 
     def test_empty_reviewer_models_never_install_worker_models_as_reviewers(self):
         with tempfile.TemporaryDirectory() as directory:

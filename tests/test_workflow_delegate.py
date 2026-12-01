@@ -1012,14 +1012,15 @@ class DelegateContractTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 self.assertIn("not allowed with argument --managed", stderr.getvalue())
 
-    def test_the_native_profile_states_the_same_rules_as_the_managed_prompt(self):
+    def test_worker_and_scout_receive_one_contract_with_the_supplied_tracker_evidence(self):
+        """Both backends need the role's rules; native agents read them in the handoff once."""
         for role in ("worker", "scout"):
             with self.subTest(role=role):
                 profile = body("claude", role, 1, {"speed": "inherit", "model": "m", "effort": "high"})
                 prompt = delegation.delegate_prompt(role, Task("1", "1", "Task"), "Brief.", "", behavior_version="v2")
-                self.assertIn(delegation.delegate_rules(role), profile)
-                self.assertIn(delegation.delegate_rules(role), prompt)
-                self.assertIn("never write to any of them", profile)
+                self.assertEqual((profile + prompt).count(delegation.delegate_rules(role)), 1)
+                self.assertIn("never write to any of them", prompt)
+                self.assertIn("or read tracker comments", prompt)
 
     def test_native_wait_policy_belongs_only_to_the_coordinator_skill(self):
         """Delegates do not need the coordinator's event-driven waiting policy."""

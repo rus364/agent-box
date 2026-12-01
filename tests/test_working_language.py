@@ -190,10 +190,7 @@ class GeneratedPromptTests(WorkflowCase):
         return execute.call_args.args[4]
 
     def test_plan_sync_names_the_working_language_and_an_empty_value_names_none(self):
-        """The sync rules are also the native profile, shared by every repository; the run says which language.
-
-        Without the line the rules fall back to the task's own language, so an empty value keeps today's behaviour.
-        """
+        """Sync falls back to the task's language unless the run names an explicit working language."""
         before = self.sync_prompt()
         self.assertNotIn("Working language:", before)
         self.config.workflow.language = "English"
@@ -221,11 +218,11 @@ class GeneratedPromptTests(WorkflowCase):
                 prompt = delivered_bytes(self.run_workflow(*command)["input"]).decode()
                 self.assertIn(f"Working language: {expected}\n", prompt)
 
-    def test_native_profiles_carry_the_rule_so_their_message_only_names_the_value(self):
-        """A profile is a higher-priority instruction than its message; a fixed language rule there would win."""
-        sync = delegation.profile_instructions("sync")
+    def test_the_assignment_carries_the_rule_for_the_projects_working_language(self):
+        """Shared profiles must not pin a language that conflicts with another project's assignment."""
+        sync = self.sync_prompt()
         self.assertIn("Write in task language, or wholly in an assignment's Working language.", sync)
-        worker = delegation.profile_instructions("worker")
+        worker = self.worker_prompt()
         self.assertIn("documentation in the assignment's Working language when it names one", worker)
 
     def test_a_worker_writes_repository_text_in_the_working_language_and_answers_in_english(self):
@@ -319,7 +316,8 @@ class ShippedRuleTests(unittest.TestCase):
         self.assertIn("Report conflicts with repository language requirements before editing", AGENT_RULES)
         self.assertIn("preserve user-owned instructions", AGENT_RULES)
         self.assertIn("Report conflicting repository language requirements", delegation.review_language("English"))
-        self.assertIn("Report conflicting repository language requirements before editing", delegation.profile_instructions("sync"))
+        from agent_box.plan_sync import RULES
+        self.assertIn("Report conflicting repository language requirements before editing", RULES)
 
 
 if __name__ == "__main__":

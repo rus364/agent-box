@@ -55,9 +55,9 @@ def review_language(language):
 
 
 def delegate_rules(role):
-    """What a worker or scout may do, shared by managed prompts and native profiles."""
+    """What a worker or scout may do, shared by native and managed assignments."""
     text = (f"Act only as the assigned {role}. Use English. " + COORDINATOR_OWNS +
-            "Do not launch other agents. Read AGENTS.md or CLAUDE.md in directories you touch and files they "
+            "Do not launch other agents or read tracker comments. Read AGENTS.md or CLAUDE.md in directories you touch and files they "
             "import with @path. Supplied instruction snapshots satisfy those reads. "
             "Inspect relevant source/diff ranges when needed; no diff belongs in an initial assignment. ")
     if role == "worker":
@@ -74,12 +74,7 @@ def delegate_rules(role):
 
 
 def delegate_prompt(role, task, brief, repository_instructions, language="", *, behavior_version):
-    """Both routes receive authoritative requirements and bounded scope, never parent history.
-
-    The rule for the working language lives in delegate_rules, which native
-    profiles install once for every repository; only the value is this
-    repository's, so it travels with the run. Only a worker writes project text.
-    """
+    """Both routes receive the role contract, project language, requirements and bounded scope."""
     named = f"Working language: {language}\n" if language and role == "worker" else ""
     return (delegate_rules(role) + "\n" + behavior_instructions(behavior_version, role)
             + f"\n\nTask {task.id}: {task.title}\n{named}"
@@ -92,16 +87,16 @@ def delegate_prompt(role, task, brief, repository_instructions, language="", *, 
 
 def profile_instructions(role):
     """Keep stable native role identity short; the coordinator's message supplies the assignment."""
-    if role == "sync":
-        from .plan_sync import RULES
-        return RULES
-    if role == "reviewer":
-        return ("Act only as the assigned reviewer. Follow the complete current handoff and repository instructions. "
-                "Use English for reports. " + COORDINATOR_OWNS + "Do not load parent conversation, tracker comments "
-                "or previous-agent history. Read all instructions and report missing, unreadable or truncated "
-                "instructions. Read only. " + REPORT_FORMAT)
-    return (delegate_rules(role) + f" Follow the assignment's Workflow behavior. If absent, read "
-            f"`agent-box workflow behavior --role {role}` before work; do not infer a version from another project.")
+    boundary = {
+        "worker": "Change only assigned project files. The coordinator owns Git, the tracker, GitHub and .agent-box.json.",
+        "scout": "Read only. Answer the assigned research question.",
+        "reviewer": "Read only. Judge only the assigned evidence.",
+        "sync": "Change only tracker descriptions and journal comments through agent-box tracker.",
+    }[role]
+    behavior = (f" If the assignment omits Workflow behavior, read `agent-box workflow behavior --role {role}`."
+                if role in ("worker", "scout") else "")
+    return (f"Act only as the assigned {role}. {boundary} Do not delegate. Report in English. "
+            "Read the complete assignment before acting. Stop and report missing or truncated delivery." + behavior)
 
 
 def render_handoff(role, payload, instructions=""):
@@ -116,5 +111,5 @@ def bootstrap(role, artifact):
     from .text_delivery import message
     return (f"Assigned role: {role}. " + message(artifact)
             + " Follow the supplied role, behavior version, scope and report format. "
-              "Do not load parent conversation, tracker comments or previous-agent history. "
+              "Do not load parent conversation or previous-agent history. "
               "Never reconstruct a missing assignment or substitute another role's behavior.")

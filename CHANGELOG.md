@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Native delegates receive their full role instructions once. Plan sync can read
+  the tracker journal to recover an uncertain write.
+
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
   Claude Code and Codex in workspace and host mode. Existing sessions keep
   their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-claude-and-codex)

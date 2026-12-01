@@ -501,7 +501,9 @@ and `--no-push` override them for one session; see
 same full task requirements, separate assignment scope, repository guidance and
 effective role behavior as managed execution. Pass its returned `message` unchanged
 to the configured fresh native profile. Native review and Plan sync use the same
-file bootstrap. Restricted Claude readers keep Read/Grep/Glob; no shell permission
+file bootstrap. Native profiles set the role boundary. Each assignment supplies
+the full contract once. Plan sync can read a task journal for missing evidence
+or an uncertain write. Restricted Claude readers keep Read/Grep/Glob; no shell permission
 is added. Managed processes still receive the canonical text directly on stdin;
 native final answers still return through the provider's native transport.
 

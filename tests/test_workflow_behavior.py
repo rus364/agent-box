@@ -209,6 +209,9 @@ class BehaviorDeliveryTests(WorkflowCase):
                 native = json.loads(self.command("review", "1", "--native"))
                 text = delivered_bytes(native["input"]).decode()
                 self.assertEqual(text, self.delegation_input(native).read_text())
+                reviewer = delegation.profile_instructions("reviewer") + native["message"] + text
+                self.assertEqual(reviewer.count(delegation.REPORT_FORMAT), 1)
+                self.assertIn("tracker comments or previous-agent history", text)
                 self.assertIn(f"Workflow behavior: {version} (reviewer)", text)
                 self.assertNotIn(f"Workflow behavior: {version} (coordinator)", text)
                 self.native_result()
@@ -220,6 +223,11 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertIn(f"Workflow behavior: {version} (reviewer)", run.call_args.args[3])
                 opened = json.loads(self.command("sync", "1", "--native", "--provider", "codex"))
                 prepared = delivered_bytes(opened["input"]).decode()
+                from agent_box.plan_sync import RULES
+                sync = delegation.profile_instructions("sync") + opened["message"] + prepared
+                self.assertEqual(sync.count(RULES), 1)
+                self.assertNotIn("tracker comments", opened["message"])
+                self.assertIn("run tracker get ID --comments before reporting or retrying", prepared)
                 self.assertIn(f"Workflow behavior: {version} (sync)", prepared)
                 self.assertNotIn(f"Workflow behavior: {version} (coordinator)", prepared)
                 report = self.root.parent / "sync-report.md"
