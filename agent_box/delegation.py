@@ -109,7 +109,10 @@ def render_handoff(role, payload, instructions=""):
 def bootstrap(role, artifact):
     """The helper verified the input; restricted readers need no shell/hash command."""
     from .text_delivery import message
+    failure = {"reviewer": " On incomplete delivery, include `Verdict: INCONCLUSIVE` on its own line.",
+               "sync": " On incomplete delivery, include `Sync: ERROR` on its own line."}
     return (f"Assigned role: {role}. " + message(artifact)
+            + failure.get(role, "")
             + " Follow the supplied role, behavior version, scope and report format. "
               "Do not load parent conversation or previous-agent history. "
               "Never reconstruct a missing assignment or substitute another role's behavior.")

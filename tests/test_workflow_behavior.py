@@ -19,6 +19,20 @@ from test_text_delivery import delivered_bytes
 
 
 class BehaviorConfigTests(unittest.TestCase):
+    def test_first_page_failure_exposes_a_parseable_outcome_before_any_role_contract(self):
+        """A native reviewer or sync executor must be able to report an unreadable assignment."""
+        from agent_box import plan_sync, provider_runner
+        artifact = {"id": "missing", "bytes": 10, "pages": 1, "path": "/missing/0001.txt"}
+        for role, marker in (("reviewer", "Verdict: INCONCLUSIVE"), ("sync", "Sync: ERROR")):
+            with self.subTest(role=role):
+                message = delegation.bootstrap(role, artifact)
+                self.assertIn(f"`{marker}` on its own line", message)
+                report = f"Assignment page is unreadable.\n{marker}\n"
+                if role == "reviewer":
+                    self.assertEqual(provider_runner.review_report(report)["verdict"], "INCONCLUSIVE")
+                else:
+                    self.assertEqual(plan_sync.outcome(report), "ERROR")
+
     def test_default_and_explicit_versions_survive_saved_and_rendered_settings(self):
         """The default is v4; an explicit supported behavior selection must survive saving."""
         self.assertEqual(config.Config.from_dict({}).workflow.behavior_version, "v4")
@@ -228,7 +242,8 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertEqual(sync.count(RULES), 1)
                 self.assertNotIn("tracker comments", opened["message"])
                 self.assertIn("tracker get REF --comments with the verified task reference or URL", prepared)
-                self.assertIn("Confirm what landed before reporting or writing again", prepared)
+                self.assertIn("Before further writes, confirm what landed", prepared)
+                self.assertIn("report the unknown outcome with Sync: ERROR and stop", prepared)
                 self.assertIn("all in-scope open tasks, including Unknown", prepared)
                 self.assertIn(f"Workflow behavior: {version} (sync)", prepared)
                 self.assertNotIn(f"Workflow behavior: {version} (coordinator)", prepared)
