@@ -23,6 +23,7 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
 |---|---|
 | Coordinator | An agent closed a task whose required input was unavailable. A checklist clarification and the original skill each met the full outcome in 6/8 matched trials. [Trial results](https://github.com/rus364/agent-box/issues/122) |
 | Worker | Two of eight read-only trials claimed an edit. Comparing the file and running the public command caught both. Two alternative evidence prompts showed no repeatable advantage. [Trial results](https://github.com/rus364/agent-box/issues/123) |
+| Reviewer | Both handoffs found all four seeded defects per arm. A navigation note lowered median output tokens but did not consistently reduce returned tool bytes. [Trial results](https://github.com/rus364/agent-box/issues/126) |
 
 ## Branches and base
 
