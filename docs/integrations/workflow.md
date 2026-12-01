@@ -210,8 +210,10 @@ empty.
 
   Agent-box Codex reviewer profiles and managed review commands disable automatic
   memories. Native review trusts the role loaded by the active Codex session.
-  After changing a profile or resolving a same-named user or project override,
-  restart Codex. A configured managed reviewer also uses the agent-box setting.
+  If a user or project role overrides that name, rename the custom role in its
+  TOML definition. Restart Codex after changing a profile. With reviewer
+  candidates configured, use `agent-box workflow review TASK --managed` to run
+  independently of native role definitions.
   An intentional file read still follows the session's filesystem
   permissions. Reviewers use the assigned repository files and supplied
   tracker evidence. Other native roles inherit the session setting. Other
