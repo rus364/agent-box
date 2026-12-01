@@ -408,8 +408,8 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(metadata))
         self.assertFalse((self.state / "provider-failures").exists())
 
-    def test_claude_result_recovers_only_complete_per_model_thinking_counts(self):
-        """Claude can report thinking only per model; a partial sum would understate the run."""
+    def test_claude_reasoning_prefers_explicit_counts_then_a_complete_bounded_sum(self):
+        """Keep explicit counts, even zero, to avoid double-counting. Partial or invalid model totals stay unknown."""
         cases = [
             ({"private-model": {"thinkingTokens": 136733}}, {}, 136733),
             ({"a": {"thinkingTokens": 4}, "b": {"thinkingTokens": 3}}, {}, 7),
