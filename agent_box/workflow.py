@@ -678,7 +678,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
             report = record["report_delivery"]["text"]
             result["summary"] = record["report_delivery"]["summary"]
         if len(report.encode("utf-8")) > text_delivery.PAGE_BYTES:
-            result["report_text"] = text_delivery.publish(report, config)
+            result["report_text"] = text_delivery.publish(report, config, protected=True)
         elif "summary" in result:
             result["report"] = report
     if record["status"] in ("saved", "error", "blocked"):

@@ -139,8 +139,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.codex_workflow_storage(config, [], child, state, environ=git_env)[0],
                              state / "workspaces" / key)
 
-    def test_resume_after_box_shutdown_preserves_existing_state_and_creates_no_checkout_files(self):
-        """Resume can mount previous state, or start without the integration if its directory is missing."""
+    def test_resume_after_box_shutdown_preserves_configured_tracker_and_state_without_handoff_grants(self):
+        """Recreating the box for resume must provision the chosen store without adding handoff directories."""
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp) / "project"
             bind_checkout(root)
@@ -158,11 +158,11 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             stack.enter_context(patch.object(runtime, "tmux_enabled", return_value=False))
             launch = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
             probe = stack.enter_context(patch.object(runtime, "running_box_checkout"))
+            flags = {"tracker": "https://api.github.com", "project": "one", "rounds": 17}
             for old_store in (False, True):
-                config.workflow.enabled = True
-                config._launch = {"rounds": 17, "notify": False}
-                if old_store:
-                    state.mkdir()
+                config.tracker.enabled = config.workflow.enabled = True
+                config._launch = dict(flags)
+                self.assertEqual(state.is_dir(), old_store)
                 with self.subTest(old_store=old_store), self.assertRaises(SystemExit) as exited:
                     runtime.runtime_main(["codex", "resume", "--last"], runtime.PACKAGE_ROOT)
                 self.assertEqual(exited.exception.code, 0)
@@ -170,12 +170,13 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertEqual(command[-2:], ["resume", "--last"])
                 self.assertNotIn("--add-dir", command)
                 self.assertIn(f"{workflow_state.HANDOFF_DIR_ENV}=", environment)
-                self.assertEqual(runtime.CONTAINER_WORKFLOW_STATE in spec.binds, old_store)
-                self.assertIsNone(spec.workflow_seed)
-                self.assertEqual(state.exists(), old_store)
-                self.assertEqual(config._launch, {"rounds": 17, "notify": False} if old_store
-                                 else {"workflow": False, "notify": False})
-                self.assertFalse((state / "workspaces").exists())
+                self.assertEqual(spec.binds[runtime.CONTAINER_WORKFLOW_STATE], (state, False))
+                self.assertEqual(spec.workflow_seed, state)
+                runtime.prepare_container_lifetime_state(config, mount_notifications=False, runtime_state=spec.runtime_state,
+                                                         workflow_seed=spec.workflow_seed)
+                self.assertTrue(config.tracker.enabled and config.workflow.enabled)
+                self.assertEqual(config._launch, flags)
+                self.assertEqual(list(state.iterdir()), [])
             probe.assert_not_called()
 
     def test_box_mount_destination_cannot_put_global_history_inside_the_checkout(self):

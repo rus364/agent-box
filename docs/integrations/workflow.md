@@ -253,7 +253,7 @@ Spawning the executor gives it access to that assignment.
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs and Plan sync records under `workspaces/<checkout>` and
 `plan-sync/<checkout>` in the workflow state directory. Handoffs require both the host store and its box mount to be outside the checkout.
-A resumed session can reuse an existing configured store. If creating its box would write into the checkout or expose global state there, the session starts without workflow. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
+Box recreation for a resumed session preserves its configured tracker and storage, including an explicitly chosen checkout-local store. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
 reuses its handoffs, saved reports and Plan sync history. For a linked worktree in a box, include its Git metadata
 in the workspace or mount it explicitly (for example, `--mount /path/to/main/.git:ro` for read-only Git operations).
 Opening a review writes protected assignment pages, evidence and budget records
@@ -526,7 +526,7 @@ agent-box Codex launch prunes each archive independently, including those of ret
 checkouts. Busy archives are retried on a later launch. Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
 Delegate CLI stdout remains the answer/instruction; metadata stays on stderr.
 Managed stdout/final-file capture and the saved original are unchanged. Managed
-review results also add `report_text` pages above 4,096 bytes; `result_path` keeps
+review results add protected `report_text` pages above 4,096 bytes; `result_path` keeps
 its original receipt meaning. Read the pages for the report instead of the raw receipt.
 
 **Input size and summaries.** Workflow → Delegation has positive global-only

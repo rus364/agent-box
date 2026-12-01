@@ -3,11 +3,12 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 from unittest.mock import patch
 
-from agent_box import plan_sync, provider_runner, text_delivery, text_summary, workflow
+from agent_box import plan_sync, provider_runner, text_delivery, text_summary, workflow, workflow_state
 from agent_box.errors import AgentBoxError
 from agent_box.tracker.core import Task
 from test_text_delivery import delivered_bytes
@@ -152,6 +153,22 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual(json.loads(Path(result["result_path"]).read_text())["output"]["report"]["text"], report)
         self.assertEqual(delivered_bytes(result["report_text"]), report.encode())
         self.assertEqual(result["reconciliation"]["status"], "applied")
+
+    def test_long_managed_review_report_and_lookup_use_protected_pages(self):
+        """A coordinator can write handoffs but cannot replace the review findings it is told to read."""
+        store = workflow.WORKFLOW_STATE
+        handoff = store / "workspaces" / workflow_state.repository_key(self.root)
+        handoff.mkdir(parents=True)
+        report = "Verdict: PASS\n" + "checked\n" * 700
+        with patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(handoff)}), contextlib.chdir(self.root), \
+                patch.object(workflow, "run", return_value=answer(report)):
+            self.assertIsNotNone(workflow_state.checkout_key())
+            launched = self.run_workflow("review", "1", "--managed")
+            looked_up = self.run_workflow("review-result", "1")
+        for result in (launched, looked_up):
+            pages = result["report_text"]
+            self.assertTrue(Path(pages["path"]).is_relative_to(text_delivery.WORKFLOW_TEXTS))
+            self.assertEqual(delivered_bytes(pages), report.encode())
 
     def test_sync_reference_and_overflow_keep_the_saved_report_and_partial_write_status(self):
         """Plan sync may have written tasks before output refusal; never disguise it as safe retry."""

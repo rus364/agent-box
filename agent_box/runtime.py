@@ -1677,29 +1677,24 @@ def workspace_binds(
     return binds
 
 
-class CheckoutWorkflowMount(AgentBoxError):
-    """A new box would create state or expose global records inside a checkout."""
-
-
-def box_workflow_seed(binds, workspace, config):
-    """An explicit bind already exists; create only the effective agent-box source."""
+def box_workflow_seed(binds, workspace, config, *, scoped_handoffs=True):
+    """Only fresh scoped launches impose an outside-checkout layout on existing box integrations."""
     from .repo_binding import NoWorktree, repository_root
     source, read_only = binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
     if source is None:
         return None
     resolved = source.resolve()
-    for env in (os.environ, box_git_environment(config)):
-        try:
-            root = repository_root(workspace.cwd, environ=env)
-        except NoWorktree:
-            continue
-        except AgentBoxError:
-            root = workspace.host_root
-        if CONTAINER_WORKFLOW_STATE.is_relative_to(root):
-            raise CheckoutWorkflowMount("The box workflow mount must be outside the checkout; use a host session or another checkout path")
-        if resolved.is_relative_to(root) and not resolved.is_dir():
-            raise CheckoutWorkflowMount("Choose workflow storage outside the checkout before creating a workspace box")
-    return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only and not resolved.is_dir() else None
+    if scoped_handoffs:
+        for env in (os.environ, box_git_environment(config)):
+            try:
+                root = repository_root(workspace.cwd, environ=env)
+            except NoWorktree:
+                continue
+            except AgentBoxError:
+                root = workspace.host_root
+            if CONTAINER_WORKFLOW_STATE.is_relative_to(root) or resolved.is_relative_to(root):
+                raise AgentBoxError("The box workflow mount must be outside the checkout; use a host session or another checkout path")
+    return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only else None
 
 
 def workflow_mount_source(binds, cwd, checkout):
@@ -2320,7 +2315,7 @@ def explicit_mounts_hash(mounts):
 
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
-    kvm: bool = True, *, image: str = "",
+    kvm: bool = True, *, image: str = "", scoped_handoffs=True,
 ) -> WorkspaceContainerSpec:
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
@@ -2365,7 +2360,7 @@ def workspace_container_spec(
         mounts_explicit=bool(extra_mounts),
         browser_mounts=plan_mounts(extra_mounts),
         binds=binds,
-        workflow_seed=box_workflow_seed(binds, workspace, config),
+        workflow_seed=box_workflow_seed(binds, workspace, config, scoped_handoffs=scoped_handoffs),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
             image, "bash", str(KEEPER_PATH), str(workspace_lock_path(workspace)),
@@ -3547,22 +3542,6 @@ def _runtime_main(
     errors = config.box.validate()
     if errors:
         raise AgentBoxError(errors[0])
-    if existing is None and not fresh_codex and (config.tracker.enabled or config.workflow.enabled):
-        binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, workspace_runtime_state(workspace))
-        try:
-            box_workflow_seed(binds, workspace, config)
-        except CheckoutWorkflowMount as exc:
-            warn(f"{exc}; starting without workflow")
-            from .launch_options import WORKFLOW_KEYS
-            for layer in (config, getattr(config, "_project_base", None)):
-                if layer is None:
-                    continue
-                layer.workflow.enabled = layer.tracker.enabled = False
-                launch = getattr(layer, "_launch", {})
-                layer._launch = {k: v for k, v in launch.items() if k not in WORKFLOW_KEYS | {"project", "tracker"}}
-                layer._launch["workflow"] = False
-                if policy := getattr(layer, "_box_policy", None):
-                    layer._box_policy = {**policy, "workflow_mount": False}
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
@@ -3666,7 +3645,8 @@ def _runtime_main(
             prepare_network(config)
             prepare_k3s(config, workspace, runtime_state)
             bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
-            spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image)
+            spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
+                                            scoped_handoffs=fresh_codex and config.workflow.enabled)
         else:
             spec = existing
         scoped_git = fresh_codex and config.workflow.enabled
