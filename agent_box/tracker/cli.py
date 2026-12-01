@@ -107,7 +107,7 @@ def parser():
         elif name == "update":
             cmd.add_argument("--revision", help="Revision read with tracker get; refuse a stale description")
             cmd.add_argument("--title")
-            cmd.add_argument("--description-file")
+            cmd.add_argument("--description-file", help="UTF-8 description file, or - for stdin")
             cmd.add_argument("--priority", type=int, choices=range(6))
     description = ("Move tasks with all their subtasks into another bound project, keeping each lifecycle state; "
                    "under --adoption, between staging projects only")
