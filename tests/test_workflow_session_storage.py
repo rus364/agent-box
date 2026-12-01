@@ -21,6 +21,11 @@ def bind_checkout(root):
     (root / ".agent-box.json").write_text(BINDING)
 
 
+def box_checkout(cwd, environ=None):
+    from agent_box.repo_binding import git_dir, repository_root
+    return (repository_root(cwd, environ=environ), git_dir(cwd, environ=environ), git_dir(cwd, common=True, environ=environ))
+
+
 class WorkflowSessionStorageTests(IsolatedRuntimeTest):
     def test_two_checkouts_share_no_writable_records_and_locators_survive_session_exit(self):
         """Both mount paths name the same checkout without opening a sibling or the global store."""
@@ -72,7 +77,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                                          ([MountSpec(destination / "workspaces" / ("f" * 24), True)], runtime.WORKFLOW_STATE)):
                     with self.subTest(mounts=mounts):
                         spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
-                        source = runtime.workflow_mount_source(spec.binds, checkout)
+                        source = runtime.workflow_mount_source(spec.binds, checkout, box_checkout(checkout))
                         self.assertEqual(source, expected)
                         dirs = runtime.codex_workflow_storage(settings, [], checkout, source,
                                                               destination=destination)
@@ -128,11 +133,50 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             git_env = runtime.box_git_environment(config)
             mounted = runtime.CONTAINER_WORKFLOW_STATE
             binds = {child: (child, False), mounted: (state, False)}
-            self.assertIsNone(runtime.workflow_mount_source(binds, child, environ=git_env))
+            self.assertIsNone(runtime.workflow_mount_source(binds, child, box_checkout(child, git_env)))
             binds[parent] = (parent, False)
-            self.assertEqual(runtime.workflow_mount_source(binds, child, environ=git_env), state)
+            self.assertEqual(runtime.workflow_mount_source(binds, child, box_checkout(child, git_env)), state)
             self.assertEqual(runtime.codex_workflow_storage(config, [], child, state, environ=git_env)[0],
                              state / "workspaces" / key)
+
+    def test_resume_after_box_shutdown_preserves_existing_state_and_creates_no_checkout_files(self):
+        """Resume can mount previous state, or start without the integration if its directory is missing."""
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp) / "project"
+            bind_checkout(root)
+            workspace = Workspace(root, root)
+            state = root / "explicit-store"
+            config = Config()
+            config.workflow.enabled = True
+            stack.enter_context(patch.object(runtime, "WORKFLOW_STATE", state))
+            stack.enter_context(patch.object(runtime, "existing_workspace_spec", return_value=None))
+            stack.enter_context(patch.object(runtime, "resolved_workspace", return_value=workspace))
+            stack.enter_context(patch.object(runtime, "launch_config", return_value=config))
+            stack.enter_context(patch.object(runtime.host_podman, "require"))
+            for name in ("prepare_network", "prepare_k3s", "prepare_repository_guidance", "ensure_workspace_image"):
+                stack.enter_context(patch.object(runtime, name, return_value="fixture"))
+            stack.enter_context(patch.object(runtime, "tmux_enabled", return_value=False))
+            launch = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
+            probe = stack.enter_context(patch.object(runtime, "running_box_checkout"))
+            for old_store in (False, True):
+                config.workflow.enabled = True
+                config._launch = {"rounds": 17, "notify": False}
+                if old_store:
+                    state.mkdir()
+                with self.subTest(old_store=old_store), self.assertRaises(SystemExit) as exited:
+                    runtime.runtime_main(["codex", "resume", "--last"], runtime.PACKAGE_ROOT)
+                self.assertEqual(exited.exception.code, 0)
+                spec, _, command, environment, _ = launch.call_args.args
+                self.assertEqual(command[-2:], ["resume", "--last"])
+                self.assertNotIn("--add-dir", command)
+                self.assertIn(f"{workflow_state.HANDOFF_DIR_ENV}=", environment)
+                self.assertEqual(runtime.CONTAINER_WORKFLOW_STATE in spec.binds, old_store)
+                self.assertIsNone(spec.workflow_seed)
+                self.assertEqual(state.exists(), old_store)
+                self.assertEqual(config._launch, {"rounds": 17, "notify": False} if old_store
+                                 else {"workflow": False, "notify": False})
+                self.assertFalse((state / "workspaces").exists())
+            probe.assert_not_called()
 
     def test_box_mount_destination_cannot_put_global_history_inside_the_checkout(self):
         """Relocating the host store alone cannot protect a workflow volume mounted inside the Git tree."""
@@ -148,9 +192,25 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 for build in (runtime.workspace_container_spec, runtime.base_podman_args):
                     with self.subTest(build=build), self.assertRaisesRegex(AgentBoxError, "mount must be outside"):
                         build(workspace, [], runtime.PACKAGE_ROOT, settings)
-                self.assertIsNone(runtime.workflow_mount_source({destination: (state, False), checkout: (checkout, False)}, checkout))
+                self.assertIsNone(runtime.workflow_mount_source({destination: (state, False), checkout: (checkout, False)}, checkout, box_checkout(checkout)))
             self.assertFalse(destination.exists())
             self.assertFalse(state.exists())
+
+    def test_box_checkout_uses_the_running_git_and_forwards_settings_by_name(self):
+        """Only the admitted box can say whether its private Git configuration trusts this worktree."""
+        root = Path("/shared/project")
+        env = {"GIT_CONFIG_GLOBAL": "/private/git/config", "GIT_CONFIG_VALUE_0": "private fixture"}
+        success = subprocess.CompletedProcess([], 0, f"true\n{root}\n{root}/.git\n{root}/.git\n", "")
+        refusal = subprocess.CompletedProcess([], 128, "", "dubious ownership")
+        with patch.object(runtime.subprocess, "run", side_effect=[success, refusal]) as run:
+            self.assertEqual(runtime.running_box_checkout("admitted", root, env), (root, root / ".git", root / ".git"))
+            self.assertIsNone(runtime.running_box_checkout("admitted", root, env))
+        command = run.call_args.args[0]
+        self.assertEqual(command[:2], ["podman", "exec"])
+        self.assertIn("admitted", command)
+        self.assertIn("--env=GIT_CONFIG_VALUE_0", command)
+        self.assertNotIn("private fixture", str(command))
+        self.assertEqual(run.call_args.kwargs["env"], env)
 
     def test_empty_forwarded_git_selector_is_absent_but_explicit_empty_is_preserved(self):
         """The grant probe must distinguish omitted and explicit empty values exactly as Podman does."""
@@ -175,7 +235,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings.workflow.enabled = True
             spec = runtime.workspace_container_spec(Workspace(sub, sub), [MountSpec(checkout / ".git", True)],
                                                     runtime.PACKAGE_ROOT, settings, kvm=False)
-            self.assertIsNone(runtime.workflow_mount_source(spec.binds, sub))
+            self.assertIsNone(runtime.workflow_mount_source(spec.binds, sub, box_checkout(sub)))
 
     def test_linked_worktree_needs_box_access_to_its_git_metadata(self):
         """An explicit metadata mount enables the same checkout without automatically exposing its parent."""
@@ -195,7 +255,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             for mounts, expected in (([], False), ([MountSpec(primary / ".git", True)], True)):
                 with self.subTest(mounts=mounts):
                     spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
-                    source = runtime.workflow_mount_source(spec.binds, linked)
+                    source = runtime.workflow_mount_source(spec.binds, linked, box_checkout(linked))
                     self.assertEqual(source is not None, expected)
                     grants = runtime.codex_workflow_storage(settings, [], linked, source)
                     self.assertEqual(bool(grants), expected)
@@ -209,10 +269,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             mounts = [MountSpec(runtime.CONTAINER_WORKFLOW_STATE / "review-inputs", True)]
             settings = Config()
             settings.workflow.enabled = True
-            with patch("agent_box.repo_binding.repository_root", side_effect=AgentBoxError("Git refused discovery")) as git:
+            with patch("agent_box.repo_binding.repository_root", side_effect=AgentBoxError("Git refused discovery")):
                 spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
-                self.assertIsNone(runtime.workflow_mount_source(spec.binds, checkout))
-            git.assert_called_with(checkout, environ=None)
+                self.assertIsNone(runtime.workflow_mount_source(spec.binds, checkout, None))
 
     def test_shared_umask_does_not_disable_owned_handoffs_or_chmod_a_custom_root(self):
         """Previously created package directories can be tightened without claiming a shared custom root."""
@@ -264,7 +323,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                     seed.assert_not_called()
                 override = runtime.workspace_container_spec(workspace, [MountSpec(destination, False)],
                                                            runtime.PACKAGE_ROOT, settings)
-                self.assertEqual(runtime.workflow_mount_source(override.binds, checkout), destination)
+                self.assertEqual(runtime.workflow_mount_source(override.binds, checkout, box_checkout(checkout)), destination)
                 self.assertIsNone(override.workflow_seed)
                 self.assertFalse(target.exists())
 
@@ -337,7 +396,14 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 stack.enter_context(patch.object(runtime, name))
             stack.enter_context(patch.object(runtime.host_podman, "require"))
             stack.enter_context(patch.object(runtime, "CONTAINER_WORKFLOW_STATE", Path("/mounted/workflow")))
-            invoke = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
+            stack.enter_context(patch.object(runtime, "running_box_checkout", return_value=(root, root / ".git", root / ".git")))
+            calls = []
+            def launch(spec, workspace, command=None, invocation=None, process_env=None, *, pane_env=None, prepare_invocation=None):
+                if prepare_invocation:
+                    command, invocation, _, pane_env = prepare_invocation()
+                calls.append((command, invocation, pane_env))
+                return 0
+            stack.enter_context(patch.object(runtime, "launch_in_workspace_container", side_effect=launch))
             config.box.env.set["GIT_LITERAL_PATHSPECS"] = "1"
             for index, enabled in enumerate((False, True, False)):
                 config.workflow.enabled = enabled
@@ -346,11 +412,11 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 with patch.object(runtime, "session_runtime", return_value=snapshot), self.assertRaises(SystemExit) as exited:
                     runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT)
                 self.assertEqual(exited.exception.code, 0)
-                command, invocation = invoke.call_args.args[2:4]
+                command, invocation, pane_env = calls[-1]
                 self.assertIn("new-session", command)
                 if enabled:
                     self.assertIn("--overlay-git", command)
-                    overlay = invoke.call_args.kwargs["pane_env"][2]
+                    overlay = pane_env[2]
                     self.assertEqual(overlay["GIT_LITERAL_PATHSPECS"], "1")
                     self.assertEqual(overlay["GIT_CONFIG_GLOBAL"], runtime.box_global_git_config())
                     self.assertFalse(any(item.startswith("GIT_LITERAL_PATHSPECS") for item in invocation))

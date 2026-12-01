@@ -252,7 +252,8 @@ Spawning the executor gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs and Plan sync records under `workspaces/<checkout>` and
-`plan-sync/<checkout>` in the workflow state directory. A new box requires the host storage directory and its mount path inside the box to be outside the checkout. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
+`plan-sync/<checkout>` in the workflow state directory. Handoffs require both the host store and its box mount to be outside the checkout.
+A resumed session can reuse an existing configured store. If creating its box would write into the checkout or expose global state there, the session starts without workflow. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
 reuses its handoffs, saved reports and Plan sync history. For a linked worktree in a box, include its Git metadata
 in the workspace or mount it explicitly (for example, `--mount /path/to/main/.git:ro` for read-only Git operations).
 Opening a review writes protected assignment pages, evidence and budget records

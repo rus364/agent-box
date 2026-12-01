@@ -235,7 +235,7 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
-def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=...):
     """Add local handoff storage only to sessions that start in this checkout."""
     if not host_interactive_invocation("codex", rest, fresh=True):
         return []
@@ -247,7 +247,7 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         default = default_state or workflow_state.STATE_ROOT / "workflow"
         default = default.parent.resolve() / default.name
         try:
-            root = repository_root(cwd, environ=environ)
+            root = repository_root(cwd, environ=environ) if checkout is ... else checkout
         except NoWorktree:
             root = None
         if root is not None and (state.is_relative_to(root) or destination is not None and destination.is_relative_to(root)):
@@ -1677,6 +1677,10 @@ def workspace_binds(
     return binds
 
 
+class CheckoutWorkflowMount(AgentBoxError):
+    """A new box would create state or expose global records inside a checkout."""
+
+
 def box_workflow_seed(binds, workspace, config):
     """An explicit bind already exists; create only the effective agent-box source."""
     from .repo_binding import NoWorktree, repository_root
@@ -1692,37 +1696,34 @@ def box_workflow_seed(binds, workspace, config):
         except AgentBoxError:
             root = workspace.host_root
         if CONTAINER_WORKFLOW_STATE.is_relative_to(root):
-            raise AgentBoxError("The box workflow mount must be outside the checkout; use a host session or another checkout path")
-        if resolved.is_relative_to(root):
-            raise AgentBoxError("Choose workflow storage outside the checkout before creating a workspace box")
-    return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only else None
+            raise CheckoutWorkflowMount("The box workflow mount must be outside the checkout; use a host session or another checkout path")
+        if resolved.is_relative_to(root) and not resolved.is_dir():
+            raise CheckoutWorkflowMount("Choose workflow storage outside the checkout before creating a workspace box")
+    return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only and not resolved.is_dir() else None
 
 
-def workflow_mount_source(binds, cwd, *, environ=None):
+def workflow_mount_source(binds, cwd, checkout):
+    from .repo_binding import BINDING_FILE
     state = CONTAINER_WORKFLOW_STATE
     source, read_only = binds.get(state, (None, True))
-    if read_only or source is None or not source.is_absolute():
+    if read_only or source is None or not source.is_absolute() or checkout is None:
         return None
-    from .repo_binding import BINDING_FILE, git_dir, repository_root
+    root, *git_paths = checkout
     try:
-        root = repository_root(cwd, environ=environ)
-        if state.is_relative_to(root):
+        if state.is_relative_to(root) or not cwd.is_relative_to(root):
             return None
         metadata = root / ".git"
         if not metadata.exists():
             return None
         binding = root / BINDING_FILE
-        paths = [cwd, metadata, metadata.resolve()]
+        paths = [cwd, metadata, metadata.resolve(), *(path.resolve() for path in git_paths)]
         if binding.exists():
             paths.extend((binding, binding.resolve()))
-        selected_env = os.environ if environ is None else environ
-        if not metadata.is_dir() or (metadata / "commondir").exists() or "GIT_DIR" in selected_env or "GIT_COMMON_DIR" in selected_env:
-            paths.extend(git_dir(cwd, common=common, environ=environ).resolve() for common in (False, True))
         for path in paths:
             mount = next((parent for parent in (path, *path.parents) if parent in binds), None)
             if mount is None or binds[mount][0] != mount:
                 return None
-    except (AgentBoxError, OSError, RuntimeError):
+    except (OSError, RuntimeError):
         return None
     children = [(dst, src, ro) for dst, (src, ro) in binds.items() if dst != state and dst.is_relative_to(state)
                 and (ro or src != source / dst.relative_to(state))]
@@ -1735,6 +1736,24 @@ def workflow_mount_source(binds, cwd, *, environ=None):
             if src != source / dst.relative_to(state) and any(path.is_relative_to(dst) for path in locks):
                 return None
     return source
+
+
+def running_box_checkout(name, cwd, environment):
+    """Read the worktree and its metadata using Git and the actual mounts in the admitted box."""
+    git_settings = [f"--env={key}" for key in environment if key.startswith("GIT_")]
+    try:
+        result = subprocess.run(
+            ["podman", "exec", f"--workdir={cwd}", *git_settings, name, "git", "rev-parse",
+             "--is-inside-work-tree", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+            env=environment, capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = result.stdout.splitlines()
+    if result.returncode or len(lines) != 4 or lines[0] != "true":
+        return None
+    paths = tuple(Path(line) for line in lines[1:])
+    return paths if all(path.is_absolute() for path in paths) and cwd.is_relative_to(paths[0]) else None
 
 
 def kvm_args(config: Config, enabled: bool = True) -> list[str]:
@@ -1855,7 +1874,7 @@ def box_global_git_config():
 
 
 def box_git_environment(config):
-    # Run host Git with the same forwarded and explicitly set Git inputs as the child.
+    # The private tmux overlay and Git probe use the same per-invocation selection.
     selected = forwarded_user_values(config, os.environ) | config.box.env.set
     return ({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             | {"GIT_CONFIG_GLOBAL": box_global_git_config()}
@@ -3057,10 +3076,10 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
 
 
 def launch_in_workspace_container(
-    spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str], extra_env: list[str],
+    spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str] | None = None, extra_env: list[str] | None = None,
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
-    shell_proxy: tuple[Path, dict[str, str]] | None = None,
+    shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     # Per-invocation terminal eligibility, never a saved configuration choice.
@@ -3090,6 +3109,8 @@ def launch_in_workspace_container(
                                               if spec.creation_config.box.k3s.enabled else None),
                             *cloud.sync(spec.creation_config, spec.runtime_state.root.name)]:
                 warn(problem)
+            if prepare_invocation is not None:
+                command, extra_env, process_env, pane_env = prepare_invocation()
             argv = exec_argv(spec.name, workspace, command, extra_env)
             written = []
             try:
@@ -3514,17 +3535,34 @@ def _runtime_main(
     options, requested = nested_launch_options(options)
     existing = existing_workspace_spec(workspace, options, script_dir)
     config = launch_config(options, box_policy=existing.creation_config._box_policy if existing else None)
+    agent, rest = config.agents.default, args
+    if args and args[0] in {"claude", "codex", "shell", "doctor"}:
+        agent, rest = args[0], args[1:]
+    if agent not in {"claude", "codex", "shell", "doctor"}:
+        raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
+    fresh_codex = agent == "codex" and host_interactive_invocation("codex", rest, fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, workspace_runtime_state(workspace).root)
     nested = list(dict.fromkeys(requested + withhold_from_nested_box(config)))
     errors = config.box.validate()
     if errors:
         raise AgentBoxError(errors[0])
-    agent, rest = config.agents.default, args
-    if args and args[0] in {"claude", "codex", "shell", "doctor"}:
-        agent, rest = args[0], args[1:]
-    if agent not in {"claude", "codex", "shell", "doctor"}:
-        raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
+    if existing is None and not fresh_codex and (config.tracker.enabled or config.workflow.enabled):
+        binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, workspace_runtime_state(workspace))
+        try:
+            box_workflow_seed(binds, workspace, config)
+        except CheckoutWorkflowMount as exc:
+            warn(f"{exc}; starting without workflow")
+            from .launch_options import WORKFLOW_KEYS
+            for layer in (config, getattr(config, "_project_base", None)):
+                if layer is None:
+                    continue
+                layer.workflow.enabled = layer.tracker.enabled = False
+                launch = getattr(layer, "_launch", {})
+                layer._launch = {k: v for k, v in launch.items() if k not in WORKFLOW_KEYS | {"project", "tracker"}}
+                layer._launch["workflow"] = False
+                if policy := getattr(layer, "_box_policy", None):
+                    layer._box_policy = {**policy, "workflow_mount": False}
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
     prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
@@ -3588,7 +3626,6 @@ def _runtime_main(
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
     remote = not api_provider and remote_control_invocation(agent, rest)
-    pane_env = None
     shell_proxy = None
     if agent == "shell" and proxy:
         path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
@@ -3632,42 +3669,39 @@ def _runtime_main(
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image)
         else:
             spec = existing
-        roots = []
-        codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
-        if agent == "codex":
-            git_env = box_git_environment(config)
-            source = workflow_mount_source(spec.binds, workspace.cwd, environ=git_env)
-            roots = codex_workflow_storage(config, rest, workspace.cwd, source,
-                                           destination=CONTAINER_WORKFLOW_STATE, environ=git_env)
-            if not codex_remote:
-                command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
-        if api_provider:
-            command = external_command(command, agent, api_provider, container=True)
-        elif remote:
-            command = remote_control_command(command, agent, config, container=True, fallback_roots=roots)
-        handoff_dir = roots[0] if roots and not codex_remote else ""
-        workflow_env.append(f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}")
-        invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
-                                                 inherited_proxy=inherited_proxy)
-        # Channel/workflow values are invocation policy, not box identity.
-        invocation += [*extra_env, *workflow_env]
-        if claude_safe_mode_invocation(agent, rest):
-            marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
-            if session is None:
-                invocation.append(marker)
-            else:
-                # The shared tmux server keeps its first client's environment.
-                command = ["env", marker, *command]
-        if session is not None:
-            announce_existing_sessions(spec.name)
-            if agent == "shell":
-                # The path is safe in argv and must come from this launch,
-                # even if tmux inherited a pointer from an earlier client.
-                command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
-                           *(f"{name}={value}" for name, value in proxy.items()), *command]
-            else:
-                scoped_git = agent == "codex" and config.workflow.enabled and host_interactive_invocation("codex", rest, fresh=True)
-                if proxy or scoped_git:
+        scoped_git = fresh_codex and config.workflow.enabled
+        git_env = box_git_environment(config) if scoped_git else {}
+
+        def invocation_for(roots, command=command):
+            pane_env = None
+            codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
+            if roots and not codex_remote:
+                command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
+            if api_provider:
+                command = external_command(command, agent, api_provider, container=True)
+            elif remote:
+                command = remote_control_command(command, agent, config, container=True, fallback_roots=roots)
+            handoff_dir = roots[0] if roots and not codex_remote else ""
+            pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
+            invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
+                                                     inherited_proxy=inherited_proxy)
+            # Channel/workflow values are invocation policy, not box identity.
+            invocation += [*extra_env, *pane_workflow]
+            if claude_safe_mode_invocation(agent, rest):
+                marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
+                if session is None:
+                    invocation.append(marker)
+                else:
+                    # The shared tmux server keeps its first client's environment.
+                    command = ["env", marker, *command]
+            if session is not None:
+                announce_existing_sessions(spec.name)
+                if agent == "shell":
+                    # The path is safe in argv and must come from this launch,
+                    # even if tmux inherited a pointer from an earlier client.
+                    command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
+                               *(f"{name}={value}" for name, value in proxy.items()), *command]
+                elif proxy or scoped_git:
                     overlay = dict(proxy)
                     if scoped_git:
                         overlay.update((k, v) for k, v in git_env.items() if k.startswith("GIT_"))
@@ -3677,13 +3711,30 @@ def _runtime_main(
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                     mode = "--overlay-git" if scoped_git else "--overlay"
                     command = ["python3", str(runner), mode, str(path), *command]
-            # The tmux server may have started with another invocation's snapshot.
-            command = session.wrap(command, environment=workflow_env)
+                # The tmux server may have started with another invocation's snapshot.
+                command = session.wrap(command, environment=pane_workflow)
+            return command, invocation, process_env, pane_env
+
+        def box_invocation():
+            checkout = running_box_checkout(spec.name, workspace.cwd, git_env)
+            source = workflow_mount_source(spec.binds, workspace.cwd, checkout=checkout)
+            roots = codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE,
+                                           checkout=checkout[0] if checkout else None)
+            return invocation_for(roots)
+
         bridge = not inside_box() and remote_control_invocation(agent, rest)
-        rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env,
-                                           **({"clipboard_input": True} if bridge else {}),
-                                           **({"pane_env": pane_env} if pane_env is not None else {}),
-                                           **({"shell_proxy": shell_proxy} if shell_proxy is not None else {}))
+        launch_args = {"clipboard_input": True} if bridge else {}
+        if shell_proxy is not None:
+            launch_args["shell_proxy"] = shell_proxy
+        if scoped_git:
+            rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
+        else:
+            if fresh_codex:
+                codex_workflow_storage(config, rest, workspace.cwd, None, destination=CONTAINER_WORKFLOW_STATE)
+            command, invocation, process_env, pane_env = invocation_for([])
+            if pane_env is not None:
+                launch_args["pane_env"] = pane_env
+            rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)
         if session is not None:
             rc = session.finish(spec.name, rc)
     except BaseException as exc:

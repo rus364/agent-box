@@ -250,7 +250,13 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 runtime.runtime_main(args, self.script_dir, api_provider=api)
             self.assertEqual(exited.exception.code, 0)
             prepare.assert_not_called()
-            spec, _, command, env, _ = launch.call_args.args
+            spec = launch.call_args.args[0]
+            if prepare_invocation := launch.call_args.kwargs.get("prepare_invocation"):
+                with mock.patch.object(runtime, "running_box_checkout", return_value=None), \
+                        mock.patch.object(runtime, "invocation_env", return_value=([], {})):
+                    command, env, _, _ = prepare_invocation()
+            else:
+                _, _, command, env, _ = launch.call_args.args
             self.assertEqual(spec.admitted_id, "live-container-id")
             self.assertEqual(command[0], "bash" if args and args[0] in {"shell", "doctor"} else "claude" if args and args[0] == "claude" else "codex")
             path = Path(next(item.split("=", 1)[1] for item in env if item.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
@@ -405,13 +411,15 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         container, _ = self._live_box()
         container["Mounts"].append({"Type": "bind", "Source": str(self.workspace.host_root),
                                     "Destination": str(self.workspace.host_root), "RW": True})
-        source = self.workspace.host_root / "original-store"
+        root = self.workspace.host_root
+        checkout = (root, root / ".git", root / ".git")
+        source = root / "original-store"
         mount = {"Type": "bind", "Source": str(source), "Destination": str(runtime.CONTAINER_WORKFLOW_STATE), "RW": True}
         container["Mounts"].append(mount)
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
-            self.assertEqual(runtime.workflow_mount_source(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).binds, self.workspace.cwd), source)
+            self.assertEqual(runtime.workflow_mount_source(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).binds, self.workspace.cwd, checkout), source)
             mount["RW"] = False
-            self.assertIsNone(runtime.workflow_mount_source(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).binds, self.workspace.cwd))
+            self.assertIsNone(runtime.workflow_mount_source(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).binds, self.workspace.cwd, checkout))
 
     def test_join_without_workflow_mount_keeps_entry_available_and_refuses_explicit_workflow(self):
         container, policy = self._live_box()

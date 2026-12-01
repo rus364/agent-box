@@ -177,7 +177,8 @@ class RemoteControlTests(unittest.TestCase):
         """The wrapper cannot rediscover a grant refused by the host mount plan."""
         state = runtime.CONTAINER_WORKFLOW_STATE
         source = runtime.workflow_mount_source({state: (Path("/host/workflow"), False),
-                                               state / "workspaces": (Path("/other"), False)}, Path.cwd())
+                                               state / "workspaces": (Path("/other"), False)}, Path.cwd(),
+                                               (Path.cwd(), Path.cwd() / ".git", Path.cwd() / ".git"))
         self.assertIsNone(source)
         config = Config()
         config.workflow.enabled = config.agents.codex.remote_control = True
