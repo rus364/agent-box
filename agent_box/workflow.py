@@ -2267,6 +2267,16 @@ def session_external_api():
     return bool(os.environ.get(BASELINE_ENV))
 
 
+def native_session_provider(provider):
+    detected = session_provider()
+    if provider and detected and provider != detected:
+        raise AgentBoxError(f"--provider {provider} differs from this {detected} session")
+    provider = provider or detected
+    if not provider:
+        raise AgentBoxError("Cannot tell this session's CLI; name it with --provider codex|claude")
+    return provider
+
+
 def native_provider(route, provider):
     """The session provider a native launch serves, refusing one its route does not name.
 
@@ -2280,12 +2290,7 @@ def native_provider(route, provider):
                             f"pass {AUTHOR_FORM}")
     if route.get("balanced"):
         raise AgentBoxError(f"Weighted vendor choice selects native or managed at launch; run {route['managed']}")
-    detected = session_provider()
-    if provider and detected and provider != detected:
-        raise AgentBoxError(f"--provider {provider} differs from this {detected} session")
-    provider = provider or detected
-    if not provider:
-        raise AgentBoxError("Cannot tell this session's CLI; name it with --provider codex|claude")
+    provider = native_session_provider(provider)
     if provider not in route.get("native", {}):
         reason = route.get("native_limitation") or f"no installed {provider} profile matches the opener in {route['models']}"
         raise AgentBoxError(f"The route is managed for this {provider} session ({reason}); run {route['managed']}")
@@ -2509,7 +2514,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             review_results.require_writable_receipts(WORKFLOW_STATE, root, repository_key(root))
         return current
 
-    def open_native(route, expected):
+    def open_native(route, expected, unpinned_profile=None):
         retry_options = ["--brief", args.brief] if args.brief else []
         managed_retry = route["managed"] + " " + shlex.join([*retry_options, "--managed"]) if expected else None
         with lock(root, "review"):
@@ -2532,16 +2537,18 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             except BaseException:
                 cleanup_review_evidence(review_evidence_path(root, task.id, round_id))
                 raise
+        profile = expected["profile"] if expected else unpinned_profile
         spawn_options = ({"model": expected["model"], "reasoning_effort": expected["effort"]}
                          if expected and expected["profile"] == PROJECT_REVIEWER_PROFILE else None)
         return {"task": task.id, "round": round_id, "scope": fingerprint, "review_budget": budget,
                 "launch": "native", "route": route,
                 **({"final_review": final} if final else {}),
                 "message": bootstrap("reviewer", artifact), "input": artifact,
-                **({"profile": expected["profile"], "managed_retry": managed_retry} if expected else {}),
+                **({"profile": profile} if profile else {}),
+                **({"managed_retry": managed_retry} if expected else {}),
                 **({"spawn_options": spawn_options} if spawn_options else {}),
                 "instructions": "Start a new read-only reviewer in fresh context without the parent's history"
-                                + (f" on profile {expected['profile']}" if expected else "")
+                                + (f" on profile {profile}" if profile else "")
                                 + " and pass message as its whole initial prompt. "
                                 + ("Pass both spawn_options explicitly. Run managed_retry if spawning fails before work starts. "
                                    if spawn_options else "")
@@ -2556,18 +2563,26 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         authors = author_vendors(config, getattr(args, "author", None))
         route = (final_execution(config, task, final_reviewer, args.provider) if final_reviewer else
                  execution(config, "reviewer", tier, task.id, authors))
-        expected = None
-        if route["mode"] != "native":
-            # An empty list takes any fresh native reviewer; a configured one only its opening candidate.
-            provider = native_provider(route, args.provider)
-            profile = route["native"][provider]
-            first = final_reviewer or config.workflow.models_for("reviewer", tier, authors or ())[1][0]
-            if profile == PROJECT_REVIEWER_PROFILE and (first["model"], first["effort"]) not in supported_spawns:
-                raise AgentBoxError("Pass --project-native MODEL EFFORT for the opening candidate only if "
-                                    f"the Codex tool supports the pair; otherwise run {route['managed']} --managed")
-            require_native_reserve(config.workflow, route, first)
-            expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
-                        "profile": profile}
+        if route["mode"] == "native":
+            profile = None
+            if native_session_provider(args.provider) == "codex":
+                from . import runtime
+                from .agent_profiles import installed_profile_matches
+                if not installed_profile_matches(runtime.CODEX_HOME, "codex", "reviewer", PROJECT_REVIEWER_TIER, None, None):
+                    raise AgentBoxError(f"Independent Codex review requires the current {PROJECT_REVIEWER_PROFILE} profile; "
+                                        "restore it with agent-box config apply or configure a managed reviewer")
+                profile = PROJECT_REVIEWER_PROFILE
+            return open_native(route, None, profile)
+
+        provider = native_provider(route, args.provider)
+        profile = route["native"][provider]
+        first = final_reviewer or config.workflow.models_for("reviewer", tier, authors or ())[1][0]
+        if profile == PROJECT_REVIEWER_PROFILE and (first["model"], first["effort"]) not in supported_spawns:
+            raise AgentBoxError("Pass --project-native MODEL EFFORT for the opening candidate only if "
+                                f"the Codex tool supports the pair; otherwise run {route['managed']} --managed")
+        require_native_reserve(config.workflow, route, first)
+        expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
+                    "profile": profile}
         return open_native(route, expected)
     if not args.managed and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
         prepare(config)

@@ -289,6 +289,8 @@ def build_command(route, role, root, result_path, read_paths=()):
     if route["provider"] == "codex":
         command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--json", "-C", str(root),
                    "--model", route["model"]]
+        if role == "reviewer":
+            command += ["--disable", "memories"]
         if sync:
             # Bash spills a heredoc of 8 KiB or more into $TMPDIR; run() points it
             # at a private per-run directory, the only path this grant opens.

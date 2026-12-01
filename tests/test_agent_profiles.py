@@ -146,6 +146,10 @@ class AgentProfileTests(unittest.TestCase):
             self.assertEqual(tomllib.loads((codex / "agents/ab-reviewer-3.toml").read_text())["model"], "reviewer-tier3")
             project = tomllib.loads((codex / "agents/ab-reviewer-project.toml").read_text())
             shared = tomllib.loads((codex / "agents/ab-reviewer.toml").read_text())
+            for path in (codex / "agents").glob("*.toml"):
+                with self.subTest(profile=path.name):
+                    fields = tomllib.loads(path.read_text()).get("features", {})
+                    self.assertIs(fields.get("memories"), False if "reviewer" in path.name else None)
             self.assertNotIn("model", project)
             self.assertNotIn("model_reasoning_effort", project)
             self.assertEqual(project["sandbox_mode"], "read-only")

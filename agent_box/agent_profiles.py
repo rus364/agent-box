@@ -47,12 +47,14 @@ def describe(provider, role, tier, spec, position=None):
 
 def body(provider, role, tier, spec, position=None):
     name = profile_name(role, tier)
-    description = ("agent-box reviewer with model and effort supplied by the review launch. Spawn only when "
-                   "agent-box workflow review returns this profile and spawn_options"
+    description = ("Independent Codex reviewer. Spawn only when agent-box workflow review names this profile; "
+                   "apply spawn_options when supplied."
                    if spec is None else describe(provider, role, tier, spec, position))
     instructions = profile_instructions(role)
     if provider == "codex":
         fields = {"name": name, "description": description}
+        if role == "reviewer":
+            fields["features.memories"] = False
         if spec is not None:
             fields["model"] = spec["model"]
             if spec["effort"] != "default":

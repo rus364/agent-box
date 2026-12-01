@@ -106,11 +106,13 @@ class ProviderRunnerTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         result = root / "result.json"
-        for role in ("worker", "scout", "reviewer"):
+        for role in ("worker", "scout", "reviewer", "sync"):
             for provider, flag in (("codex", "--ephemeral"), ("claude", "--no-session-persistence")):
                 with self.subTest(role=role, provider=provider):
                     command = r.build_command({"provider": provider, "model": "m", "effort": "high"},
                                               role, root, result)
+                    self.assertEqual(("--disable", "memories") in list(zip(command, command[1:])),
+                                     provider == "codex" and role == "reviewer")
                     self.assertIn(flag, command)
                     self.assertFalse({"--output-schema", "--json-schema"} & set(command))
                     self.assertFalse({"resume", "--resume", "--continue", "--fork-session", "--session-id"} & set(command))

@@ -618,13 +618,19 @@ class ReviewWorkflowTests(WorkflowCase):
                                                       "--author", "codex", "--brief", str(brief), "--managed"])
                 self.assertEqual(self.native_result()["verdict"], "PASS")
 
-    def test_an_empty_reviewer_list_takes_any_fresh_native_reviewer(self):
-        """Without candidates there is no route to contradict, so the session need not be known."""
+    def test_empty_list_codex_review_uses_the_unpinned_memory_free_profile(self):
+        """Model selection stays free while the reviewer's role disables inherited memories."""
         self.config.workflow.review.models = []
+        self.config.workflow.enabled = True
+        install_profiles(self.config)
         self.run_as(None)
+        with self.assertRaisesRegex(AgentBoxError, "Cannot tell this session"):
+            self.native_round()
         with patch.object(workflow, "usage_snapshot", side_effect=AssertionError("empty list read usage")):
-            opened = self.native_round()
-        self.assertNotIn("profile", opened)
+            opened = self.native_round("--provider", "codex")
+        self.assertEqual(opened["profile"], workflow.PROJECT_REVIEWER_PROFILE)
+        self.assertNotIn("spawn_options", opened)
+        self.assertNotIn("managed_retry", opened)
         self.report.write_text("Verdict: PASS\n")
         result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex", "--model", "any")
         self.assertEqual(result["route"]["model"], "any")
