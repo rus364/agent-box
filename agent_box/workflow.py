@@ -260,7 +260,7 @@ def read_evidence(root, task):
         return {}
 
 
-def evidence(root, task, fingerprint, base=None):
+def evidence(root, task, fingerprint, base=None, *, previous=None):
     """The one place acceptance is retired: evidence of another head or base is dropped here.
 
     With the base branch it also records the two commits the fingerprint stands
@@ -269,7 +269,7 @@ def evidence(root, task, fingerprint, base=None):
     landing would otherwise need a snapshot of its own. Retiring evidence needs
     no base: a re-keyed scope drops the pair with everything else it described.
     """
-    saved = read_evidence(root, task)
+    saved = read_evidence(root, task) if previous is None else dict(previous)
     if saved.get("scope") != fingerprint:
         saved = {key: saved[key] for key in DURABLE_EVIDENCE if key in saved}
         saved["scope"] = fingerprint
@@ -379,7 +379,9 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         state = read_review_state(root, binding, task)
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
-        saved = evidence(root, task, fingerprint)
+        previous_evidence = read_evidence(root, task)
+        had_evidence = bool(previous_evidence) or evidence_path(root, task).exists()
+        saved = evidence(root, task, fingerprint, previous=previous_evidence)
         if final_review:
             stage = final_review["stage"]
             # A native answer can reconcile while a cloud launch holds the execution lock.
@@ -397,7 +399,16 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
         try:
             save_evidence(root, task, saved)
-            save_review_state(root, binding, task, state)
+            try:
+                save_review_state(root, binding, task, state)
+            except (OSError, AgentBoxError, ValueError):
+                # A refused reservation never launched a reviewer. The budget lock still
+                # excludes other acceptance writers while the original evidence is restored.
+                if had_evidence:
+                    save_evidence(root, task, previous_evidence)
+                else:
+                    evidence_path(root, task).unlink()
+                raise
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
                 raise

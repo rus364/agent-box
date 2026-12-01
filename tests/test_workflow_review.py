@@ -82,6 +82,23 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(workflow.read_evidence(self.root, self.task), before)
         self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
 
+    def test_budget_denial_keeps_the_previous_pass_without_starting_a_reviewer(self):
+        """A host may allow evidence and receipt writes while protecting the review budget."""
+        with patch.object(workflow, "run", return_value=answer()):
+            self.run_workflow("review", "1", "--managed")
+        prior = workflow.read_evidence(self.root, self.task)
+        budget = workflow.read_review_state(self.root, BINDING, self.task)
+        self.assertEqual(prior["review"]["verdict"], "PASS")
+        for mode in ("--native", "--managed"):
+            with self.subTest(mode=mode), routing_session("claude"), \
+                    patch.object(workflow, "save_review_state", side_effect=OSError(errno.EROFS, "budget is read-only")), \
+                    patch.object(workflow, "run") as run, \
+                    self.assertRaisesRegex(AgentBoxError, "protected acceptance evidence and budget"):
+                self.run_workflow("review", "1", mode)
+            self.assertEqual(workflow.read_evidence(self.root, self.task), prior)
+            self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), budget)
+            run.assert_not_called()
+
     def test_inspect_reports_only_the_handoff_directory_for_its_own_checkout(self):
         """A coordinator preparing a brief can use its grant from another working directory."""
         handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)
