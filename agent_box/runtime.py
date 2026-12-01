@@ -1679,7 +1679,10 @@ def workflow_mount_source(binds, cwd):
                 and (ro or src != source / dst.relative_to(state))]
     if children:
         from .repo_binding import repository_root
-        root = repository_root(cwd, fallback=True)
+        try:
+            root = repository_root(cwd)
+        except AgentBoxError:
+            return None
         handoffs = [state / rel for rel in workflow_state.checkout_directories(root)]
         locks = workflow_state.checkout_locks(state, root)
         for dst, src, ro in children:

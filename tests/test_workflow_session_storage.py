@@ -79,6 +79,20 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                         if expected is not None:
                             self.assertTrue(all((expected / path.relative_to(destination)).is_dir() for path in dirs))
 
+    def test_box_mount_planning_survives_git_discovery_refusal(self):
+        """Optional Codex handoffs cannot break an ordinary shell with a projected mount."""
+        from agent_box.mounts import MountSpec
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp)
+            workspace = Workspace(checkout, checkout)
+            mounts = [MountSpec(runtime.CONTAINER_WORKFLOW_STATE / "review-inputs", True)]
+            settings = Config()
+            settings.workflow.enabled = True
+            with patch("agent_box.repo_binding.repository_root", side_effect=AgentBoxError("Git refused discovery")) as git:
+                spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
+            git.assert_called_once_with(checkout)
+            self.assertIsNone(spec.workflow_source)
+
     def test_shared_umask_does_not_disable_owned_handoffs_or_chmod_a_custom_root(self):
         """Previously created package directories can be tightened without claiming a shared custom root."""
         with tempfile.TemporaryDirectory() as temp:
