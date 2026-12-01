@@ -177,8 +177,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings = Config()
             settings.workflow.enabled = True
             settings.agents.codex.remote_control = True
-            self.assertFalse(runtime.codex_workflow_storage(settings, [], root, root / "state", remote=True))
-            self.assertTrue(runtime.codex_workflow_storage(settings, [], root, root / "state", remote=False))
+            self.assertFalse(runtime.codex_workflow_storage(settings, ["--remote", "unix://peer"], root, root / "state"))
+            self.assertTrue(runtime.codex_workflow_storage(settings, [], root, root / "state"))
             settings.agents.codex.remote_control = False
             for flags in (["-p", "resume"], ["--model", "fork"], ["--", "resume"], ["--profile=resume"]):
                 with self.subTest(flags=flags):

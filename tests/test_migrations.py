@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -58,6 +59,21 @@ class MigrationTests(unittest.TestCase):
         for schema in (migrations.WORKFLOW_EVIDENCE, migrations.REVIEW_BUDGET):
             with self.subTest(schema=schema.name), migrations._lock(self.path, schema) as directory:
                 self.assertEqual(directory, original.parent)
+
+    def test_plan_sync_can_wait_on_a_readonly_existing_nfs_format_lock(self):
+        """The old exclusive writer must be excluded without requesting write access to launcher state."""
+        original = self.state / hashlib.sha256(str(self.path.absolute()).encode()).hexdigest() / "write.lock"
+        original.parent.mkdir(parents=True)
+        original.touch()
+        flock = fcntl.flock
+        def nfs_lock(fd, operation):
+            if (os.path.samestat(original.stat(), os.fstat(fd)) and operation == fcntl.LOCK_EX
+                    and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY):
+                raise OSError("exclusive NFS lock on read-only descriptor")
+            flock(fd, operation)
+        with patch.object(fcntl, "flock", side_effect=nfs_lock):
+            migrations.write(self.path, {"status": "UPDATED"}, migrations.PLAN_SYNC)
+        self.assertEqual(migrations.read(self.path, migrations.PLAN_SYNC)["status"], "UPDATED")
 
     def test_registered_steps_convert_a_copy_and_keep_false_and_empty_values(self):
         """Future converters must preserve values without mutating their input."""

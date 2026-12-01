@@ -464,6 +464,7 @@ would also need to earn back its own usage while preserving review coverage.
   scoped runner uses anonymous captures and reports `raw_streams: temporary`.
   When agent-box supplies an authenticated proxy, it skips raw
   review stream retention and captures stdout and stderr in unnamed files.
+  For anonymous Codex capture, the completed turn supplies the final agent message and usage through JSONL.
 - Any failed managed run, workers and scouts included, writes
   `provider-failures/<id>.json` under global workflow storage (0700/0600) with safe metadata and
   base64 prefixes: up to 1 MiB each of stdout and the final result file and

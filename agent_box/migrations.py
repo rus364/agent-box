@@ -111,7 +111,8 @@ def _lock(path, schema):
                 pass
             else:
                 locks.callback(os.close, existing)
-                fcntl.flock(existing, fcntl.LOCK_EX)
+                # Earlier writers take this inode exclusively. Current writers serialize below.
+                fcntl.flock(existing, fcntl.LOCK_SH)
             directory = path.parent
             lock_name = f".{path.name}.write.lock"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)

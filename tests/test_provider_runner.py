@@ -206,13 +206,15 @@ class FailureDiagnosticsTests(unittest.TestCase):
         private = self.state / "workspaces" / key
         private.mkdir(parents=True)
         proxy = "http://user:example@proxy.test"
-        cli = ("import os,sys; assert sys.stdin.buffer.read() == 'тест'.encode(); "
-               "assert os.fstat(0).st_nlink == 0; os.write(0, os.environ['HTTP_PROXY'].encode())")
+        cli = ("import json,os,sys; assert sys.stdin.buffer.read() == 'тест'.encode(); "
+               "print(json.dumps({'type':'turn.started'})); "
+               "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':os.environ['HTTP_PROXY']}})); "
+               "print(json.dumps({'type':'turn.completed'}))")
         command = [sys.executable, "-c", cli]
         def fake_cli(route, role, root, output, read_paths):
-            self.assertEqual(output, Path("/dev/fd/0"))
+            self.assertIsNone(output)
             wrapper = "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], close_fds=True).returncode)"
-            return [sys.executable, "-c", wrapper, *command, str(output)]
+            return [sys.executable, "-c", wrapper, *command]
         with patch.object(workflow_state, "checkout_key", return_value=key), \
                 patch("agent_box.runtime.agent_proxy_environment", return_value={"HTTP_PROXY": proxy}), \
                 patch.object(self.r, "build_command", side_effect=fake_cli), \
@@ -220,6 +222,22 @@ class FailureDiagnosticsTests(unittest.TestCase):
             reply = self.r.run({**self.route, "provider": "codex"}, "scout", self.root, "тест")
         self.assertEqual(reply, "<redacted proxy URL>")
         self.assertEqual(list(private.iterdir()), [])
+
+    def test_json_reply_requires_a_completed_turn_and_preserves_the_last_message(self):
+        """A tool result, an earlier turn or a partial response cannot supply the verdict."""
+        import io
+        reply = "Exact UTF-8\n" + "Ж" * 200 + "\n"
+        events = [{"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "command_execution", "text": "Verdict: PASS"}},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": "Working"}},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": reply}}]
+        def capture(values):
+            return io.BytesIO(b"\n".join(json.dumps(event).encode() for event in values))
+        complete = [*events, {"type": "turn.completed"}]
+        self.assertEqual(self.r.codex_final_message(capture(complete)), reply.encode())
+        for incomplete in (events, [*events, {"type": "turn.failed"}], [*complete, {"type": "turn.started"}]):
+            with self.assertRaisesRegex(self.r.ProviderFailure, "no final message"):
+                self.r.codex_final_message(capture(incomplete))
 
     def test_anonymous_prompt_is_never_a_missing_codex_verdict(self):
         """A successful wrapper exit without a final message cannot echo the assignment as review."""
@@ -257,9 +275,8 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 for stream in (kwargs["stdout"], kwargs["stderr"]):
                     self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
                 if provider == "codex":
-                    output = Path(command[command.index("-o") + 1])
-                    self.assertEqual(output, Path("/dev/fd/0"))
-                    self.assertEqual(os.fstat(kwargs["stdin"].fileno()).st_nlink, 0)
+                    self.assertNotIn("-o", command)
+                    self.assertIn("--json", command)
                 return unittest.mock.Mock(returncode=1)
             with self.subTest(provider=provider), patch.object(workflow_state, "checkout_key", return_value=key), \
                     patch("agent_box.runtime.agent_proxy_environment", return_value={}), \

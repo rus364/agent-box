@@ -146,7 +146,7 @@ class RemoteControlTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as output:
             self.assertEqual(rc.run_codex(command), 23)
         launch.assert_called_once_with(command)
-        self.assertIn("workflow handoff storage unavailable", output.getvalue())
+        self.assertIn("ordinary launch", output.getvalue())
 
     def test_local_fallback_alone_receives_checkout_handoff_grants(self):
         """Failure to start Remote Control must preserve the privileges of the actual local session."""
@@ -156,12 +156,14 @@ class RemoteControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
             root = Path(temp)
             state = root / "state"
-            with mock.patch("agent_box.workflow_state.WORKFLOW_STATE", state), \
-                    mock.patch("agent_box.config.effective_config", return_value=config), \
-                    mock.patch("agent_box.repo_binding.Binding.session", return_value=True), \
-                    mock.patch.object(rc, "wait_for_client", return_value=0) as launch, \
+            (root / ".agent-box.json").write_text('{"version":2,"tracker":{"project":"1","provider":"github",'
+                                                 '"connections":{"github":{"url":"https://api.github.com"}}}}')
+            grants = runtime.codex_workflow_storage(config, [], root, state)
+            cmd = runtime.remote_control_command(["codex", "--profile", "work"], "codex", config,
+                                                 container=True, fallback_roots=grants)
+            with mock.patch.object(rc, "wait_for_client", return_value=0) as launch, \
                     contextlib.redirect_stderr(io.StringIO()):
-                rc.run_codex(["codex", "--profile", "work"])
+                rc.main(cmd[cmd.index("_session") + 1:])
             command = launch.call_args.args[0]
             key = runtime.workflow_state.repository_key(root)
             grants = [Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"]
@@ -169,6 +171,22 @@ class RemoteControlTests(unittest.TestCase):
             self.assertTrue(all(path.is_dir() for path in grants))
             self.assertEqual(command[-2:], ["--profile", "work"])
             self.assertEqual(launch.call_args.kwargs["env"]["AGENT_BOX_SCOPED_WORKFLOW_STORAGE"], "1")
+
+    def test_shadowed_workflow_mount_stays_ineligible_on_local_fallback(self):
+        """The wrapper cannot rediscover a grant refused by the host mount plan."""
+        state = runtime.CONTAINER_WORKFLOW_STATE
+        source = runtime.workflow_mount_source({state: (Path("/host/workflow"), False),
+                                               state / "workspaces": (Path("/other"), False)})
+        self.assertIsNone(source)
+        config = Config()
+        config.workflow.enabled = config.agents.codex.remote_control = True
+        command = ["codex", "--profile", "work"]
+        wrapper = runtime.remote_control_command(command, "codex", config, container=True, fallback_roots=[])
+        with mock.patch.object(rc, "wait_for_client", return_value=0) as launch, \
+                mock.patch("agent_box.runtime.codex_workflow_storage", side_effect=AssertionError("recomputed grants")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc.main(wrapper[wrapper.index("_session") + 1:])
+        launch.assert_called_once_with(command)
 
     def test_new_remote_threads_keep_explicit_permissions_on_both_clients(self):
         """TUI thread/start overrides server defaults, so it must retain requested rights."""

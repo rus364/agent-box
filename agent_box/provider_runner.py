@@ -304,7 +304,7 @@ def build_command(route, role, root, result_path, read_paths=()):
             command += ["-c", 'service_tier=' + toml_string("fast" if speed == "fast" else "default"),
                         "-c", "features.fast_mode=" + str(speed == "fast").lower()]
         command += [*([] if readonly else ["-c", "sandbox_workspace_write.network_access=true"]),
-                    "-o", str(result_path), "-"]
+                    *(["-o", str(result_path)] if result_path is not None else []), "-"]
         return command
     # Excluding Bash prevents a read-only reviewer from gaining shell write access.
     command = ["claude", "-p", "--model", route["model"]]
@@ -324,20 +324,49 @@ def build_command(route, role, root, result_path, read_paths=()):
     return command
 
 
-def codex_usage(stream):
-    """Read turn counters from JSONL; the final report file contains no usage."""
-    totals = {}
+def codex_events(stream, limit):
     stream.seek(0)
-    while line := stream.readline(RESPONSE_LIMIT + 1):
-        if len(line) > RESPONSE_LIMIT:
+    while line := stream.readline(limit + 1):
+        if len(line) > limit:
             while line and not line.endswith(b"\n"):
-                line = stream.readline(RESPONSE_LIMIT + 1)
+                line = stream.readline(limit + 1)
+            yield {}
             continue
         try:
             event = json.loads(line)
         except (ValueError, UnicodeError, RecursionError):
-            continue
-        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            event = None
+        yield event if isinstance(event, dict) else {}
+
+
+def codex_final_message(stream):
+    """Codex exec JSONL carries the last completed agent message and the turn outcome."""
+    message = completed = None
+    # A UTF-8 byte in the answer can occupy up to six bytes in the JSON string.
+    for event in codex_events(stream, 6 * RESPONSE_LIMIT + 4096):
+        kind = event.get("type")
+        if not kind or kind in ("thread.started", "turn.started", "turn.failed", "error"):
+            message = completed = None
+        elif kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                message = item.get("text")
+                completed = None
+        elif kind == "turn.completed":
+            completed, message = message, None
+    if not isinstance(completed, str):
+        invalid("response", "Codex wrote no final message")
+    try:
+        return completed.encode("utf-8")
+    except UnicodeEncodeError:
+        invalid("response", "response is not valid UTF-8")
+
+
+def codex_usage(stream):
+    """Read turn counters from JSONL; the final report file contains no usage."""
+    totals = {}
+    for event in codex_events(stream, RESPONSE_LIMIT):
+        if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
         for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
@@ -422,26 +451,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         result = output_directory / "result.json"
         # Only the protected archive may name a verdict-bearing capture.
         anonymous = bool(authenticated_urls) or (key and reviewer and streams is None)
-        exchange = None
-        prompt_bytes = 0
-        if key and anonymous and route["provider"] == "codex":
-            # Codex reads stdin before writing its final message. One unlinked file carries
-            # both across CLI wrappers that inherit only stdin, stdout and stderr.
-            exchange = temporary.enter_context(tempfile.TemporaryFile(mode="a+b", dir=directory))
-            exchange.write(prompt.encode("utf-8"))
-            prompt_bytes = exchange.tell()
-            exchange.seek(0)
-        def result_bytes():
-            if exchange is not None:
-                return max(0, os.fstat(exchange.fileno()).st_size - prompt_bytes)
-            return result.stat().st_size if result.exists() else None
+        # Leave raw replies unlinked and keep stdin independent of the CLI's output.
+        json_reply = key and anonymous and route["provider"] == "codex"
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
             for name, stream in (("stdout", stdout), ("stderr", stderr)):
                 metadata[name + "_bytes"] = os.fstat(stream.fileno()).st_size if stream is not None else None
-            metadata["result_bytes"] = result_bytes()
+            metadata["result_bytes"] = result.stat().st_size if not json_reply and result.exists() else None
             try:
                 metadata["artifact"] = save_failure(metadata, None if anonymous else output_directory)
             except (OSError, AgentBoxError):
@@ -450,7 +468,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         private = directory
         try:
-            command = build_command(route, role, Path(root), Path("/dev/fd/0") if exchange else result, read_paths)
+            command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
@@ -493,10 +511,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     if threading.current_thread() is threading.main_thread():
                         handlers = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
                     try:
-                        process = subprocess.Popen(command, cwd=root, env=env, stdin=exchange or subprocess.PIPE, stdout=stdout,
+                        process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stdout,
                                                    stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
                         try:
-                            process.communicate(None if exchange else prompt, timeout=timeout)
+                            process.communicate(prompt, timeout=timeout)
                         except subprocess.TimeoutExpired:
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
@@ -516,17 +534,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         signal.signal(signum, handler)
                 stdout.flush()
                 stderr.flush()
-                has_result = bool(result_bytes()) if exchange else result.exists()
-                if route["provider"] == "codex" and not has_result and not process.returncode:
-                    invalid("response", "Codex wrote no final message")
-                if route["provider"] == "codex" and has_result:
+                if json_reply and not process.returncode:
+                    metadata["response_source"] = "stdout.agent_message"
+                    output = codex_final_message(stdout.buffer)
+                elif route["provider"] == "codex" and not json_reply and result.exists():
                     metadata["response_source"] = "result-file"
-                    if exchange:
-                        exchange.seek(prompt_bytes)
-                        output = exchange.read(RESPONSE_LIMIT + 1)
-                    else:
-                        with result.open("rb") as stream:
-                            output = stream.read(RESPONSE_LIMIT + 1)
+                    with result.open("rb") as stream:
+                        output = stream.read(RESPONSE_LIMIT + 1)
+                elif route["provider"] == "codex" and not process.returncode:
+                    invalid("response", "Codex wrote no final message")
                 else:
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)

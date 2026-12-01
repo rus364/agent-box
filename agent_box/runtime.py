@@ -235,9 +235,9 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
-def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remote=False, default_state=None):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None):
     """Add local handoff storage only to sessions that start in this checkout."""
-    if remote or not host_interactive_invocation("codex", rest, fresh=True):
+    if not host_interactive_invocation("codex", rest, fresh=True):
         return []
     from .provider_runner import prune_delegate_responses
     from .repo_binding import Binding, repository_root
@@ -3558,15 +3558,17 @@ def _runtime_main(
         else:
             spec = existing
         roots = []
+        codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
         if agent == "codex":
-            roots = codex_workflow_storage(config, rest, workspace.cwd, spec.workflow_source, destination=CONTAINER_WORKFLOW_STATE,
-                                           remote=remote and config.agents.codex.remote_control)
-            command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
+            roots = codex_workflow_storage(config, rest, workspace.cwd, spec.workflow_source,
+                                           destination=CONTAINER_WORKFLOW_STATE)
+            if not codex_remote:
+                command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
             command = external_command(command, agent, api_provider, container=True)
         elif remote:
-            command = remote_control_command(command, agent, config, container=True)
-        scoped = bool(roots)
+            command = remote_control_command(command, agent, config, container=True, fallback_roots=roots)
+        scoped = bool(roots) and not codex_remote
         workflow_env.append(f"{workflow_state.SCOPED_STORAGE_ENV}={int(scoped)}")
         invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
                                                  inherited_proxy=inherited_proxy)
@@ -4082,20 +4084,20 @@ def _host_main(
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         remote = not api_provider and remote_control_invocation(agent, rest)
         env.pop(workflow_state.SCOPED_STORAGE_ENV, None)
+        roots = []
         if agent == "codex":
             _, local, state = state_roots(env)
             state = workspace.cwd / state
             roots = codex_workflow_storage(config, rest, workspace.cwd, state,
-                                           default_state=workspace.cwd / local / "workflow",
-                                           remote=remote and config.agents.codex.remote_control)
-            if roots:
+                                           default_state=workspace.cwd / local / "workflow")
+            if roots and not (remote and config.agents.codex.remote_control):
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.SCOPED_STORAGE_ENV] = "1"
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
         elif remote:
-            command = remote_control_command(command, agent, config, container=False)
+            command = remote_control_command(command, agent, config, container=False, fallback_roots=roots)
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
             tmux = shutil.which("tmux")
             if tmux is not None:
@@ -4115,11 +4117,13 @@ def external_command(command: list[str], agent: str, name: str, *, container: bo
     return [*launcher, "_external", name, agent, *command]
 
 
-def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool) -> list[str]:
+def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool, fallback_roots=()) -> list[str]:
     if not getattr(config.agents, agent).remote_control:
         return command
     launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
-    return [*launcher, "_session", agent, *command]
+    # Only the ordinary local fallback receives the host-verified directories.
+    local = ["--local-handoffs", *map(str, fallback_roots)] if fallback_roots else []
+    return [*launcher, "_session", agent, *local, *command]
 
 
 def remote_control_invocation(agent: str, rest: list[str]) -> bool:
