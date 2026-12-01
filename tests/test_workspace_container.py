@@ -409,9 +409,9 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         mount = {"Type": "bind", "Source": str(source), "Destination": str(runtime.CONTAINER_WORKFLOW_STATE), "RW": True}
         container["Mounts"].append(mount)
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
-            self.assertEqual(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).workflow_source, source)
+            self.assertEqual(runtime.workflow_mount_source(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).binds, self.workspace.cwd), source)
             mount["RW"] = False
-            self.assertIsNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).workflow_source)
+            self.assertIsNone(runtime.workflow_mount_source(runtime.existing_workspace_spec(self.workspace, LaunchOptions()).binds, self.workspace.cwd))
 
     def test_join_without_workflow_mount_keeps_entry_available_and_refuses_explicit_workflow(self):
         container, policy = self._live_box()

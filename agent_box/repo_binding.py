@@ -117,9 +117,9 @@ class NoWorktree(AgentBoxError):
     """Git found no checkout for a worktree-only operation."""
 
 
-def repository_root(cwd: Path | None = None, *, fallback=False):
+def repository_root(cwd: Path | None = None, *, fallback=False, environ=None):
     directory = Path.cwd() if cwd is None else Path(cwd)
-    env = {**os.environ, "LC_ALL": "C"}
+    env = dict(os.environ if environ is None else environ, LC_ALL="C")
     try:
         result = subprocess.run(["git", "rev-parse", "--is-inside-work-tree", "--show-toplevel"], cwd=cwd,
                                 capture_output=True, text=True, timeout=15,
@@ -158,14 +158,14 @@ def repository_root(cwd: Path | None = None, *, fallback=False):
     raise NoWorktree("Run this command inside a Git worktree")
 
 
-def git_dir(cwd: Path | None = None, *, common=False) -> Path:
+def git_dir(cwd: Path | None = None, *, common=False, environ=None) -> Path:
     """Resolve per-worktree or shared Git metadata, including linked worktrees."""
     directory = Path.cwd() if cwd is None else Path(cwd)
     flag = "--git-common-dir" if common else "--git-dir"
     try:
         result = subprocess.run(["git", "rev-parse", "--path-format=absolute", flag], cwd=cwd,
                                 capture_output=True, text=True, timeout=15,
-                                env={**os.environ, "LC_ALL": "C"})
+                                env=dict(os.environ if environ is None else environ, LC_ALL="C"))
     except (OSError, subprocess.TimeoutExpired):
         raise AgentBoxError(f"Cannot discover the Git directory in {directory}: Git could not run") from None
     if result.returncode:

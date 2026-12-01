@@ -235,7 +235,7 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
-def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None):
     """Add local handoff storage only to sessions that start in this checkout."""
     if not host_interactive_invocation("codex", rest, fresh=True):
         return []
@@ -247,10 +247,10 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         default = default_state or workflow_state.STATE_ROOT / "workflow"
         default = default.parent.resolve() / default.name
         try:
-            root = repository_root(cwd)
+            root = repository_root(cwd, environ=environ)
         except NoWorktree:
             root = None
-        if root is not None and state.is_relative_to(root):
+        if root is not None and (state.is_relative_to(root) or destination is not None and destination.is_relative_to(root)):
             raise AgentBoxError("choose workflow storage outside the checkout")
         prune_delegate_responses(state, default_state=default)
         if not config.workflow.enabled or root is None:
@@ -1677,32 +1677,37 @@ def workspace_binds(
     return binds
 
 
-def box_workflow_seed(binds, workspace):
+def box_workflow_seed(binds, workspace, config):
     """An explicit bind already exists; create only the effective agent-box source."""
     from .repo_binding import NoWorktree, repository_root
     source, read_only = binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
     if source is None:
         return None
     resolved = source.resolve()
-    try:
-        root = repository_root(workspace.cwd)
-    except NoWorktree:
-        root = None
-    except AgentBoxError:
-        root = workspace.host_root
-    if root is not None and resolved.is_relative_to(root):
-        raise AgentBoxError("Choose workflow storage outside the checkout before creating a workspace box")
+    for env in (os.environ, box_git_environment(config)):
+        try:
+            root = repository_root(workspace.cwd, environ=env)
+        except NoWorktree:
+            continue
+        except AgentBoxError:
+            root = workspace.host_root
+        if CONTAINER_WORKFLOW_STATE.is_relative_to(root):
+            raise AgentBoxError("The box workflow mount must be outside the checkout; use a host session or another checkout path")
+        if resolved.is_relative_to(root):
+            raise AgentBoxError("Choose workflow storage outside the checkout before creating a workspace box")
     return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only else None
 
 
-def workflow_mount_source(binds, cwd):
+def workflow_mount_source(binds, cwd, *, environ=None):
     state = CONTAINER_WORKFLOW_STATE
     source, read_only = binds.get(state, (None, True))
     if read_only or source is None or not source.is_absolute():
         return None
     from .repo_binding import BINDING_FILE, git_dir, repository_root
     try:
-        root = repository_root(cwd)
+        root = repository_root(cwd, environ=environ)
+        if state.is_relative_to(root):
+            return None
         metadata = root / ".git"
         if not metadata.exists():
             return None
@@ -1710,8 +1715,9 @@ def workflow_mount_source(binds, cwd):
         paths = [cwd, metadata, metadata.resolve()]
         if binding.exists():
             paths.extend((binding, binding.resolve()))
-        if not metadata.is_dir() or (metadata / "commondir").exists():
-            paths.extend(git_dir(root, common=common).resolve() for common in (False, True))
+        selected_env = os.environ if environ is None else environ
+        if not metadata.is_dir() or (metadata / "commondir").exists() or "GIT_DIR" in selected_env or "GIT_COMMON_DIR" in selected_env:
+            paths.extend(git_dir(cwd, common=common, environ=environ).resolve() for common in (False, True))
         for path in paths:
             mount = next((parent for parent in (path, *path.parents) if parent in binds), None)
             if mount is None or binds[mount][0] != mount:
@@ -1837,6 +1843,13 @@ PROVIDER_TRANSPORT_ENV = (
     "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
     "HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
 )
+
+
+def box_git_environment(config):
+    # Host Git checks the mounts. Only the box's selected Git settings affect discovery.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in config.box.env.forward}
+    env.update((k, v) for k, v in config.box.env.set.items() if k.startswith("GIT_"))
+    return env
 
 
 def user_env(config: Config, *, environment=None) -> list[str]:
@@ -2216,7 +2229,7 @@ def base_podman_args(
     binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications)
     prepare_container_lifetime_state(
         config, mount_notifications=mount_notifications, runtime_state=runtime_state,
-        workflow_seed=box_workflow_seed(binds, workspace),
+        workflow_seed=box_workflow_seed(binds, workspace, config),
     )
     args = ["run", "--rm", "--interactive", f"--workdir={workspace.container_cwd}"]
     args += container_lifetime_args(
@@ -2269,7 +2282,7 @@ class WorkspaceContainerSpec:
     image: str = ""
     workspace_path: str = ""
     browser_mounts: list[MountSpec] = field(default_factory=list)
-    workflow_source: Path | None = None
+    binds: dict = field(default_factory=dict, repr=False)
     workflow_seed: Path | None = None
 
 
@@ -2325,8 +2338,8 @@ def workspace_container_spec(
         extra_mounts_hash=extra_mounts_hash,
         mounts_explicit=bool(extra_mounts),
         browser_mounts=plan_mounts(extra_mounts),
-        workflow_source=workflow_mount_source(binds, workspace.cwd),
-        workflow_seed=box_workflow_seed(binds, workspace),
+        binds=binds,
+        workflow_seed=box_workflow_seed(binds, workspace, config),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
             image, "bash", str(KEEPER_PATH), str(workspace_lock_path(workspace)),
@@ -2498,10 +2511,10 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
             policy_id, current["Id"], current["Image"],
             browser_mounts=verified_browser_mounts(policy, current),
-            workflow_source=workflow_mount_source({
+            binds={
                 Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") == "bind" and m.get("Source") else None,
                                          not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
-            }, workspace.cwd),
+            },
         )
         return spec
 
@@ -3615,8 +3628,10 @@ def _runtime_main(
         roots = []
         codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
         if agent == "codex":
-            roots = codex_workflow_storage(config, rest, workspace.cwd, spec.workflow_source,
-                                           destination=CONTAINER_WORKFLOW_STATE)
+            git_env = box_git_environment(config)
+            source = workflow_mount_source(spec.binds, workspace.cwd, environ=git_env)
+            roots = codex_workflow_storage(config, rest, workspace.cwd, source,
+                                           destination=CONTAINER_WORKFLOW_STATE, environ=git_env)
             if not codex_remote:
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:
@@ -4144,7 +4159,7 @@ def _host_main(
             _, local, state = state_roots(env)
             state = workspace.cwd / state
             roots = codex_workflow_storage(config, rest, workspace.cwd, state,
-                                           default_state=workspace.cwd / local / "workflow")
+                                           default_state=workspace.cwd / local / "workflow", environ=env)
             if roots and not (remote and config.agents.codex.remote_control):
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
