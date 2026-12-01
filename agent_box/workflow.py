@@ -1063,7 +1063,7 @@ def branch_context(root, task, parent, info, current, saved):
 def landing_step(config, task, cloud):
     """The route an accepted parent follows, worded once for finish and for inspect."""
     if config.workflow.merge_mode == "local":
-        return "Run ab-land for a local fast-forward into the base"
+        return f"Use the ab-land skill, starting with agent-box workflow land {task.id} inspect"
     return ("Open the pull request with ab-pr"
             + (f", then review its head with workflow review {task.id}" if cloud else "")
             + "; Done follows the actual GitHub merge")

@@ -282,6 +282,18 @@ class LocalLandTests(LandingCase):
         workflow.save_evidence(self.root, self.parent, self.saved)
         return self.dispatch(["approve", "7", "--reason", reason])
 
+    def test_local_finish_and_inspect_name_the_runnable_landing_command(self):
+        """A coordinator mistook the skill name for a CLI command and stopped before landing."""
+        self.parent.state = "In progress"
+        self.approve()
+        hint = self.dispatch(["finish", "7"])["next"]
+        self.parent.state = "In review"
+        self.assertEqual(self.dispatch(["inspect", "7"])["next_step"], hint)
+        self.assertIn("ab-land skill", hint)
+        command = hint.split("agent-box workflow ", 1)[1].split()
+        self.assertEqual(command, ["land", "7", "inspect"])
+        self.assertEqual(self.dispatch(command)["blockers"], [])
+
     def test_explicit_human_acceptance_lands_and_cleans_up_without_fabricating_review(self):
         """Human approval is separate evidence and retains the normal completion path."""
         self.parent.state = "In progress"
