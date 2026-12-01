@@ -331,14 +331,13 @@ would also need to earn back its own usage while preserving review coverage.
   `ab-worker-N`, `ab-sync-N`, `ab-reviewer-N` for nonempty tiers), each from
   that CLI's first built-in-API candidate. Inspection and launch verify the
   installed file against the rendering from the saved list at the effective
-  path. An empty project tier selects the saved role profile. A project Codex
-  reviewer can use `ab-reviewer-project` when the shared profile does not match.
-  An empty reviewer list also uses this profile on Codex, without spawn options.
-  It disables automatic memories and leaves model and effort unset. The coordinator
-  confirms the supported pairs with `--project-native MODEL EFFORT` before a
-  project-profile round can open. The round
-  checks both settings when the answer is submitted. Other roles and CLIs
-  require a matching saved profile. Agent-box removes intact profiles it no
+  path. An empty project tier selects the saved role profile. Codex's
+  `ab-reviewer-project` disables automatic memories and leaves model and effort
+  unset. With a configured reviewer whose shared profile does not match, the
+  coordinator confirms supported pairs with `--project-native MODEL EFFORT`;
+  the handoff selects a pair and the round checks it on submission. With an
+  empty reviewer list, Codex uses this profile without selecting or checking a
+  pair. Other configured roles and CLIs require a matching saved profile. Agent-box removes intact profiles it no
   longer defines. The CLI confirms live support when it spawns
   the agent. Sessions launched through `ext` use managed runs to restore the
   built-in environment because native children inherit the external API.
