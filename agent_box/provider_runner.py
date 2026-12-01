@@ -171,13 +171,16 @@ def _private_files(directory, suffix):
         with contextlib.suppress(FileNotFoundError):
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
-                yield info.st_mtime_ns, name, info.st_dev, info.st_ino, info.st_ctime_ns
+                yield info.st_mtime_ns, name
 
 
-def _retired_files(records, keep):
+def _prune_archive(directory, suffix, keep):
     cutoff = time.time_ns() - DIAGNOSTIC_MAX_AGE * 10**9
-    return {item for index, item in enumerate(sorted(records, reverse=True))
-            if index >= keep or item[0] < cutoff}
+    files = sorted(_private_files(directory, suffix), reverse=True)
+    for index, (mtime, name) in enumerate(files):
+        if index >= keep or mtime < cutoff:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=directory)
 
 
 @contextlib.contextmanager
@@ -194,22 +197,11 @@ def _archive_lock(directory, *, saving):
 
 
 def prune_delegate_responses(state):
-    """Only the launcher can retire the oldest original answers across checkout boundaries."""
-    def reports(*, pruning=False):
-        for checkout, parent in storage_directories(state):
-            with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
-                with _archive_lock(directory, saving=False) if pruning else contextlib.nullcontext():
-                    for item in _private_files(directory, ".md"):
-                        yield (*item, checkout), directory
-
-    retired = _retired_files((item for item, _ in reports()), DIAGNOSTIC_MAX_FILES)
-    if retired:
-        # A save may have replaced or removed a file during the scan. Match the
-        # observed inode and timestamps, and unlink only in the opened archive.
-        for item, directory in reports(pruning=True):
-            if item in retired:
-                with contextlib.suppress(OSError):
-                    os.unlink(item[1], dir_fd=directory)
+    """Retire abandoned replies without letting one checkout evict another's originals."""
+    for _, parent in storage_directories(state):
+        with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
+            with _archive_lock(directory, saving=False):
+                _prune_archive(directory, ".md", DIAGNOSTIC_MAX_FILES)
 
 
 def save_private(kind, suffix, write, *, scoped=True):
@@ -227,9 +219,7 @@ def save_private(kind, suffix, write, *, scoped=True):
         os.fchmod(directory, 0o700)
         # Overlapping saves share the archive lock; launch cleanup can remove an older answer.
         with _archive_lock(directory, saving=True):
-            for _, name, *_ in _retired_files(_private_files(directory, suffix), DIAGNOSTIC_MAX_FILES - 1):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=directory)
+            _prune_archive(directory, suffix, DIAGNOSTIC_MAX_FILES - 1)
             ident = uuid.uuid4().hex + suffix
             reference = str((target / ident).relative_to(WORKFLOW_STATE))
             write(Path("/proc/self/fd") / str(directory) / ident, reference)

@@ -174,8 +174,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertFalse(page.exists())
                 self.assertTrue(sentinel.exists())
 
-    def test_launch_retains_the_newest_delegate_answers_across_retired_and_active_checkouts(self):
-        """Ordinary saves touch only their own originals; a new launch also retires old global answers."""
+    def test_launch_retires_expired_answers_without_evicting_another_checkouts_history(self):
+        """Expired originals disappear even from retired checkouts; a live answer belongs to its own archive."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "workflow"
@@ -197,13 +197,12 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertFalse(first.exists())
                 self.assertTrue(global_answer.exists())
                 self.assertTrue(retired.exists())
-                os.utime(global_answer, ns=(second.stat().st_mtime_ns - 1, second.stat().st_mtime_ns - 1))
                 sentinel = retired.parent / "notes.md"
                 sentinel.write_text("unrelated")
                 link = third.parent / ("f" * 32 + ".md")
                 link.symlink_to(sentinel)
                 self.assertTrue(runtime.codex_workflow_storage(settings, [], root, state))
-                self.assertFalse(global_answer.exists())
+                self.assertEqual(global_answer.read_text(), "global")
                 self.assertFalse(retired.exists())
                 self.assertEqual([second.read_text(), third.read_text()], ["two", "three"])
                 self.assertTrue(link.is_symlink())
