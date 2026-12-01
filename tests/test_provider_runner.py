@@ -192,7 +192,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
         """A built-in managed provider can exchange its result entirely inside the granted checkout."""
         from agent_box import workflow_state
         private = self.state / "workspaces" / ("a" * 24)
-        private.mkdir(parents=True)
+        self.assertFalse(private.exists())
         with patch.object(workflow_state, "checkout_key", return_value=private.name), \
                 patch.object(tempfile, "tempdir", str(self.root / "unavailable")):
             result = self.run_response(self.envelope)

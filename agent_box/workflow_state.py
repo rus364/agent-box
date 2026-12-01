@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import stat
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 
@@ -115,7 +115,7 @@ def checkout_directories(root):
 
 
 def checkout_locks(state, root):
-    locks = [(root, name) for name in ("work", "review", "review-budget", "review-result")]
+    locks = [(root, "work")]
     # A project may raise its scout limit while the session can only read these locks.
     locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
     locks.append(("/", "texts"))
@@ -193,11 +193,20 @@ def balance_vendor(role, tier, weights):
 @contextmanager
 def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
     """A None scope shares one lock even when host and box mount state at different paths."""
-    path = _lock_path(state or WORKFLOW_STATE, scope, purpose)
-    # Protected actions retain their write check even when a handoff precreated the inode.
-    with _open_lock(path, read_only=handoff and bool(checkout_key())) as fd:
+    state = state or WORKFLOW_STATE
+    path = _lock_path(state, scope, purpose)
+    key = checkout_key() if handoff else ""
+    wait = 0 if blocking else fcntl.LOCK_NB
+    with ExitStack() as locks:
+        fd = locks.enter_context(_open_lock(path, read_only=bool(key)))
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            if key:
+                # Earlier runtimes and protected actions take this inode exclusively. A shared
+                # lock fences them on NFS too. Scoped peers serialize on their own writable inode.
+                fcntl.flock(fd, fcntl.LOCK_SH | wait)
+                directory = scratch(state, key if scope == "/" else repository_key(scope))
+                fd = locks.enter_context(_open_lock(directory / f".{path.name}"))
+            fcntl.flock(fd, fcntl.LOCK_EX | wait)
         except BlockingIOError:
             raise AgentBoxError(f"Another local {purpose} operation owns {scope}") from None
         yield

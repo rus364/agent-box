@@ -375,7 +375,7 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
     counting on failure would miss both. Two failures in a row stop review for the
     user's decision instead of retrying forever.
     """
-    with lock(root, "review-budget", handoff=True):
+    with lock(root, "review-budget"):
         state = read_review_state(root, binding, task)
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
@@ -2481,13 +2481,14 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         current = {**evidence(root, task, fingerprint), "head": head, "base_head": fork}
         if final_review_status(settings, current) != final:
             raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
-        review_results.require_writable_receipts(WORKFLOW_STATE, root, repository_key(root))
+        with lock(root, "review-result", blocking=True):
+            review_results.require_writable_receipts(WORKFLOW_STATE, root, repository_key(root))
         return current
 
     def open_native(route, expected):
         retry_options = ["--brief", args.brief] if args.brief else []
         managed_retry = route["managed"] + " " + shlex.join([*retry_options, "--managed"]) if expected else None
-        with lock(root, "review", handoff=True):
+        with lock(root, "review"):
             saved = round_evidence()
             require_review_budget(task, read_review_budget(root, binding, task, limit))
             prepare(config)
@@ -2585,7 +2586,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             store_review_result(root, binding, task, descriptor, output, "managed")
 
     try:
-        with lock(root, "review", handoff=True):
+        with lock(root, "review"):
             saved = round_evidence()
             prepare(config)
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,

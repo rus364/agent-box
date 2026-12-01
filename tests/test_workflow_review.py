@@ -65,6 +65,23 @@ class ReviewWorkflowTests(WorkflowCase):
             reviewer.assert_not_called()
             self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
 
+    def test_result_lock_refusal_precedes_provider_and_retirement_of_acceptance(self):
+        """Writable receipt files alone cannot guarantee result ingestion when its lock is protected."""
+        saved = {"head": gw.head_sha(self.root), "review": {"verdict": "PASS"}}
+        workflow.save_evidence(self.root, self.task, saved)
+        before = workflow.read_evidence(self.root, self.task)
+        original = os.open
+        def open_lock(path, flags, *args, **kwargs):
+            if str(path).endswith("-review-result.lock") and flags & os.O_ACCMODE != os.O_RDONLY:
+                raise PermissionError("result lock is read-only")
+            return original(path, flags, *args, **kwargs)
+        with patch.object(os, "open", side_effect=open_lock), patch.object(workflow, "run") as run, \
+                self.assertRaisesRegex(PermissionError, "result lock is read-only"):
+            self.run_workflow("review", "1", "--managed")
+        run.assert_not_called()
+        self.assertEqual(workflow.read_evidence(self.root, self.task), before)
+        self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
+
     def test_inspect_reports_only_the_handoff_directory_for_its_own_checkout(self):
         """A coordinator preparing a brief can use its grant from another working directory."""
         handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)

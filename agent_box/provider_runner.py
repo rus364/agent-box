@@ -431,6 +431,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     workdir = scratch(WORKFLOW_STATE, key) if key else None
     with contextlib.ExitStack() as temporary:
         try:
+            if workdir is not None:
+                workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
             directory = Path(temporary.enter_context(tempfile.TemporaryDirectory(prefix="agent-box-run-", dir=workdir)))
         except OSError:
             raise ProviderFailure("Cannot create private managed-provider temporary storage", "unavailable",

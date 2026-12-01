@@ -268,9 +268,14 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             root = Path(temp)
             state = root / "workflow"
             workflow_state.prepare_checkout(state, root)
+            mkdir = Path.mkdir
+            def scoped_mkdir(path, *args, **kwargs):
+                if path == state / "locks":
+                    raise PermissionError("protected locks")
+                return mkdir(path, *args, **kwargs)
             with patch.object(workflow_state, "WORKFLOW_STATE", state), \
                     patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)), \
-                    patch.object(Path, "mkdir", side_effect=PermissionError("protected locks")), \
+                    patch.object(Path, "mkdir", scoped_mkdir), \
                     workflow_state.scout_slot(root, 1):
                 with self.assertRaisesRegex(AgentBoxError, "busy"):
                     with workflow_state.scout_slot(root, 1):
@@ -300,6 +305,26 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 with self.assertRaisesRegex(PermissionError, "protected locks"):
                     workflow.landing(SimpleNamespace(command="land", action="merge"), root, Config(), adapter)
                 adapter.get.assert_not_called()
+
+    def test_scoped_nfs_handoffs_exclude_scoped_and_existing_exclusive_writers(self):
+        """Read-only NFS locks must fence older writers without losing mutual exclusion between handoffs."""
+        import fcntl
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            state = root / "workflow"
+            workflow_state.prepare_checkout(state, root)
+            flock = fcntl.flock
+            def nfs_lock(fd, operation):
+                if operation & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                    raise OSError("exclusive NFS lock on read-only descriptor")
+                return flock(fd, operation)
+            with patch.object(fcntl, "flock", side_effect=nfs_lock), \
+                    patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)):
+                for outer, inner in ((True, True), (True, False), (False, True)):
+                    with self.subTest(outer=outer, inner=inner), workflow_state.lock(root, "work", state=state, handoff=outer):
+                        with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                            with workflow_state.lock(root, "work", state=state, handoff=inner):
+                                self.fail("concurrent owners acquired the same work slot")
 
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""
