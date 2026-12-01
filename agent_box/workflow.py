@@ -1404,7 +1404,7 @@ def file_identity(value):
 def review_evidence_path(root, task_id, delegation):
     task_key = hashlib.sha256(task_id.encode()).hexdigest()[:24]
     round_key = hashlib.sha256(delegation.encode()).hexdigest()[:24]
-    return WORKFLOW_STATE / "review-inputs" / repository_key(root) / task_key / round_key
+    return WORKFLOW_STATE.absolute() / "review-inputs" / repository_key(root) / task_key / round_key
 
 
 def cleanup_review_evidence(path, written=()):
@@ -1414,11 +1414,11 @@ def cleanup_review_evidence(path, written=()):
 
 def check_input_directory(path, identity=None, written=()):
     """Unknown contents and path indirections are never workflow cleanup targets."""
-    path = Path(path)
+    path = Path(path).absolute()
     for parent in (path, *path.parents):
         if parent.is_symlink():
             raise AgentBoxError(f"Delegation input directory is a symlink: {parent}")
-        if parent == WORKFLOW_STATE:
+        if parent == WORKFLOW_STATE.absolute():
             break
     if path.exists():
         names = review_input_names(path, written)
@@ -1483,8 +1483,8 @@ def read_delegation_input(root, descriptor):
     path = delegation_input_path(root, descriptor)
     artifact = descriptor.get("input")
     recorded = Path(artifact["path"]) if isinstance(artifact, dict) and isinstance(artifact.get("path"), str) else None
-    suffix = path.relative_to(WORKFLOW_STATE) / "handoff.txt"
-    if (recorded is None or not recorded.is_absolute() or recorded.parts[-len(suffix.parts):] != suffix.parts
+    suffix = path.relative_to(WORKFLOW_STATE.absolute()) / "handoff.txt"
+    if (recorded is None or recorded.parts[-len(suffix.parts):] != suffix.parts
             or recorded.parents[len(suffix.parts) - 1].resolve() != WORKFLOW_STATE.resolve()):
         raise AgentBoxError("Delegation input path differs from the prepared package")
     check_input_directory(path, artifact["directory"])

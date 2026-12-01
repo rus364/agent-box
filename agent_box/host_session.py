@@ -15,7 +15,7 @@ def main():
         if admitted:
             os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
         return
-    overlay = sys.argv[1] == "--overlay"
+    overlay = sys.argv[1] in ("--overlay", "--overlay-git")
     source, *command = sys.argv[2:] if overlay else sys.argv[1:]
     if source == "--direct":
         environment = dict(os.environ)
@@ -26,7 +26,10 @@ def main():
         finally:
             path.unlink(missing_ok=True)
         if overlay:
-            environment = dict(os.environ) | environment
+            inherited = dict(os.environ)
+            if sys.argv[1] == "--overlay-git":
+                inherited = {key: value for key, value in inherited.items() if not key.startswith("GIT_")}
+            environment = inherited | environment
     # These identify the new pane, not the caller's possibly nested tmux.
     for name in ("TERM", "TMUX", "TMUX_PANE"):
         if name in os.environ:

@@ -1845,11 +1845,21 @@ PROVIDER_TRANSPORT_ENV = (
 )
 
 
+def forwarded_user_values(config, environment):
+    return {key: environment[key] for key in config.box.env.forward
+            if key not in config.box.env.set and environment.get(key)}
+
+
+def box_global_git_config():
+    return str(HOST_HOME / ".config/git/config")
+
+
 def box_git_environment(config):
-    # Host Git checks the mounts. Only the box's selected Git settings affect discovery.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in config.box.env.forward}
-    env.update((k, v) for k, v in config.box.env.set.items() if k.startswith("GIT_"))
-    return env
+    # Run host Git with the same forwarded and explicitly set Git inputs as the child.
+    selected = forwarded_user_values(config, os.environ) | config.box.env.set
+    return ({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            | {"GIT_CONFIG_GLOBAL": box_global_git_config()}
+            | {k: v for k, v in selected.items() if k.startswith("GIT_")})
 
 
 def user_env(config: Config, *, environment=None) -> list[str]:
@@ -1871,10 +1881,7 @@ def user_env(config: Config, *, environment=None) -> list[str]:
     """
     assignments = config.box.env.set
     environment = os.environ if environment is None else environment
-    names = [
-        name for name in config.box.env.forward
-        if name not in assignments and environment.get(name)
-    ]
+    names = forwarded_user_values(config, environment)
     return [
         *(f"--env={name}" for name in names),
         *(f"--env={name}={value}" for name, value in sorted(assignments.items())),
@@ -2175,7 +2182,7 @@ def container_lifetime_args(
         f"--env=CODEX_HOME={CODEX_HOME}",
         # A whole-home mount may expose host ~/.gitconfig. Pin the private
         # standard XDG snapshot for both Git reads and atomic global writes.
-        f"--env=GIT_CONFIG_GLOBAL={home}/.config/git/config",
+        f"--env=GIT_CONFIG_GLOBAL={box_global_git_config()}",
         f"--env=XDG_CACHE_HOME={XDG_CACHE_HOME}",
         f"--env=UV_CACHE_DIR={XDG_CACHE_HOME}/uv",
         f"--env=MISE_DATA_DIR={home}/.local/share/mise",
@@ -3658,13 +3665,18 @@ def _runtime_main(
                 # even if tmux inherited a pointer from an earlier client.
                 command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
                            *(f"{name}={value}" for name, value in proxy.items()), *command]
-            elif proxy:
-                # A pane inherits the server's environment. The one-shot file
-                # overlays it without disturbing the existing env of later panes.
-                proxy_file = session_environment_path(session, runtime_state.root / "launch-env")
-                pane_env = (proxy_file, session, proxy)
-                runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                command = ["python3", str(runner), "--overlay", str(proxy_file), *command]
+            else:
+                scoped_git = agent == "codex" and config.workflow.enabled and host_interactive_invocation("codex", rest, fresh=True)
+                if proxy or scoped_git:
+                    overlay = dict(proxy)
+                    if scoped_git:
+                        overlay.update((k, v) for k, v in git_env.items() if k.startswith("GIT_"))
+                        invocation = [item for item in invocation if not item.startswith("GIT_")]
+                    path = session_environment_path(session, runtime_state.root / "launch-env")
+                    pane_env = (path, session, overlay)
+                    runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
+                    mode = "--overlay-git" if scoped_git else "--overlay"
+                    command = ["python3", str(runner), mode, str(path), *command]
             # The tmux server may have started with another invocation's snapshot.
             command = session.wrap(command, environment=workflow_env)
         bridge = not inside_box() and remote_control_invocation(agent, rest)

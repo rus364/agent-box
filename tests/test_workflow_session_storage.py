@@ -152,6 +152,17 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             self.assertFalse(destination.exists())
             self.assertFalse(state.exists())
 
+    def test_empty_forwarded_git_selector_is_absent_but_explicit_empty_is_preserved(self):
+        """The grant probe must distinguish omitted and explicit empty values exactly as Podman does."""
+        config = Config()
+        config.box.env.forward.append("GIT_DIR")
+        with patch.dict(os.environ, {"GIT_DIR": ""}):
+            self.assertNotIn("GIT_DIR", runtime.box_git_environment(config))
+            self.assertNotIn("--env=GIT_DIR", runtime.user_env(config))
+            config.box.env.set["GIT_DIR"] = ""
+            self.assertEqual(runtime.box_git_environment(config)["GIT_DIR"], "")
+            self.assertIn("--env=GIT_DIR=", runtime.user_env(config))
+
     def test_box_cannot_grant_history_for_a_hidden_project_binding(self):
         """A subdirectory workspace may expose Git metadata while hiding the repository binding."""
         from agent_box.mounts import MountSpec
@@ -327,6 +338,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             stack.enter_context(patch.object(runtime.host_podman, "require"))
             stack.enter_context(patch.object(runtime, "CONTAINER_WORKFLOW_STATE", Path("/mounted/workflow")))
             invoke = stack.enter_context(patch.object(runtime, "launch_in_workspace_container", return_value=0))
+            config.box.env.set["GIT_LITERAL_PATHSPECS"] = "1"
             for index, enabled in enumerate((False, True, False)):
                 config.workflow.enabled = enabled
                 config.tracker.enabled = False
@@ -336,6 +348,12 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertEqual(exited.exception.code, 0)
                 command, invocation = invoke.call_args.args[2:4]
                 self.assertIn("new-session", command)
+                if enabled:
+                    self.assertIn("--overlay-git", command)
+                    overlay = invoke.call_args.kwargs["pane_env"][2]
+                    self.assertEqual(overlay["GIT_LITERAL_PATHSPECS"], "1")
+                    self.assertEqual(overlay["GIT_CONFIG_GLOBAL"], runtime.box_global_git_config())
+                    self.assertFalse(any(item.startswith("GIT_LITERAL_PATHSPECS") for item in invocation))
                 pane = {command[i + 1] for i, arg in enumerate(command) if arg == "-e"}
                 key = workflow_state.repository_key(root)
                 handoff = f"/mounted/workflow/workspaces/{key}" if enabled else ""

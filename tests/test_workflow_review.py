@@ -127,6 +127,15 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.assertEqual(actual, prior)
                 self.assertEqual(state, budget)
 
+    def test_relative_workflow_state_opens_and_submits_a_native_review(self):
+        """A relative override resolves at open time and keeps its package verifiable from a normal shell."""
+        state = workflow.WORKFLOW_STATE
+        relative = Path(os.path.relpath(state))
+        with patch.object(workflow, "WORKFLOW_STATE", relative):
+            launched = self.native_round()
+            self.assertTrue(self.delegation_input(launched).is_absolute())
+        self.assertEqual(self.native_result(round_id=launched["round"])["verdict"], "PASS")
+
     def test_native_receipt_accepts_an_alias_of_the_same_protected_store(self):
         """Submissions across a symlinked data home must verify the original package and all pages."""
         canonical = workflow.WORKFLOW_STATE
