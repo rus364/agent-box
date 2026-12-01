@@ -172,7 +172,8 @@ class JiraContractTests(unittest.TestCase):
         """A default Jira workflow lacks Ready and must never be silently treated as the full lifecycle."""
         tracker, fixture = adapter()
         fixture.statuses = [row for row in fixture.statuses if row["name"] != "Ready"]
-        self.assertEqual(tracker.get("TEST-1").state, "Unknown")
+        fixture.issues["TEST-2"] = issue("TEST-2", "Done")
+        self.assertEqual([tracker.get(key).state for key in ("TEST-1", "TEST-2")], ["Unknown", "Unknown"])
         self.assertIn("Ready", tracker.lifecycle_report()[0]["problems"][0])
         with self.assertRaises(TrackerError):
             tracker.set_state(tracker.get("TEST-1"), "In progress")

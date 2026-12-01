@@ -121,8 +121,8 @@ with existing-only branch switching. It never recreates lost work from base.
   correction means no write. It preserves requirements, progress marks and an
   existing reference section's heading and location, uses the resolved tracker
   language for edited descriptions, and verifies
-  saved text. Open tasks in any state are editable; only Done tasks are
-  historical evidence. Lifecycle, assignees, dependencies and progress marks
+  saved text. Edit open tasks. For Unknown, require tracker evidence that the
+  task is open. Done tasks supply historical evidence. Lifecycle, assignees, dependencies and progress marks
   never change.
 - Auto after-events ignore changes confined to an intact, checksum-verified
   managed `workflow` block in the root `AGENTS.md`, comparing both committed

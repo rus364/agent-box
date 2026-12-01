@@ -244,7 +244,7 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertIn("tracker get REF --comments with the verified task reference or URL", prepared)
                 self.assertIn("Before further writes, confirm what landed", prepared)
                 self.assertIn("report the unknown outcome with Sync: ERROR and stop", prepared)
-                self.assertIn("all in-scope open tasks, including Unknown", prepared)
+                self.assertIn("For Unknown, require tracker evidence it is open; otherwise report uncertainty without editing", prepared)
                 self.assertIn(f"Workflow behavior: {version} (sync)", prepared)
                 self.assertNotIn(f"Workflow behavior: {version} (coordinator)", prepared)
                 report = self.root.parent / "sync-report.md"
