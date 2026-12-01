@@ -956,6 +956,7 @@ def legacy_runtime_state(workspace: Workspace | None = None) -> WorkspaceRuntime
 
 def prepare_container_lifetime_state(
     config: Config, *, mount_notifications: bool, runtime_state: WorkspaceRuntimeState | None = None,
+    workflow_seed: Path | None = None,
 ) -> None:
     """Seed bind-mount sources immediately before creating a new box.
 
@@ -1003,7 +1004,8 @@ def prepare_container_lifetime_state(
         # The name can be reused before the old broker's liveness check.
         links.stop(runtime_state.root.name)
     if config.tracker.enabled or config.workflow.enabled:
-        WORKFLOW_STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if workflow_seed is not None:
+            workflow_seed.mkdir(mode=0o700, parents=True, exist_ok=True)
         for problem in tracker_warnings(config):
             warn(problem)
 
@@ -1671,8 +1673,26 @@ def workspace_binds(
 
     binds = {spec.path: (spec.path, spec.read_only) for spec in project_mounts}
     for src, dst, ro in pairs:
-        binds.setdefault(dst, (src, ro))
+        binds.setdefault(dst, (src.resolve() if dst == CONTAINER_WORKFLOW_STATE else src, ro))
     return binds
+
+
+def box_workflow_seed(binds, workspace):
+    """An explicit bind already exists; create only the effective agent-box source."""
+    from .repo_binding import NoWorktree, repository_root
+    source, read_only = binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
+    if source is None:
+        return None
+    resolved = source.resolve()
+    try:
+        root = repository_root(workspace.cwd)
+    except NoWorktree:
+        root = None
+    except AgentBoxError:
+        root = workspace.host_root
+    if root is not None and resolved.is_relative_to(root):
+        raise AgentBoxError("Choose workflow storage outside the checkout before creating a workspace box")
+    return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only else None
 
 
 def workflow_mount_source(binds, cwd):
@@ -2193,12 +2213,14 @@ def base_podman_args(
     """
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = legacy_runtime_state(workspace)
+    binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications)
     prepare_container_lifetime_state(
         config, mount_notifications=mount_notifications, runtime_state=runtime_state,
+        workflow_seed=box_workflow_seed(binds, workspace),
     )
     args = ["run", "--rm", "--interactive", f"--workdir={workspace.container_cwd}"]
     args += container_lifetime_args(
-        workspace, extra_mounts, script_dir, config, mount_notifications,
+        workspace, extra_mounts, script_dir, config, mount_notifications, binds=binds,
     )
     args += github_env(config)
     args += provider_env(config)
@@ -2248,6 +2270,7 @@ class WorkspaceContainerSpec:
     workspace_path: str = ""
     browser_mounts: list[MountSpec] = field(default_factory=list)
     workflow_source: Path | None = None
+    workflow_seed: Path | None = None
 
 
 def explicit_mounts_hash(mounts):
@@ -2303,6 +2326,7 @@ def workspace_container_spec(
         mounts_explicit=bool(extra_mounts),
         browser_mounts=plan_mounts(extra_mounts),
         workflow_source=workflow_mount_source(binds, workspace.cwd),
+        workflow_seed=box_workflow_seed(binds, workspace),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
             image, "bash", str(KEEPER_PATH), str(workspace_lock_path(workspace)),
@@ -2687,7 +2711,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             remove_nested_podman_volume(spec.workspace_id)
         retire_workspace_launch_files(spec.runtime_state)
         prepare_container_lifetime_state(
-            spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state,
+            spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state, workflow_seed=spec.workflow_seed,
         )
         spec.runtime_state.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         spec.runtime_state.root.chmod(0o700)

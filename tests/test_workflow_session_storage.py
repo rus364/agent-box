@@ -145,7 +145,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings.workflow.enabled = True
             with patch("agent_box.repo_binding.repository_root", side_effect=AgentBoxError("Git refused discovery")) as git:
                 spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
-            git.assert_called_once_with(checkout)
+            git.assert_called_with(checkout)
             self.assertIsNone(spec.workflow_source)
 
     def test_shared_umask_does_not_disable_owned_handoffs_or_chmod_a_custom_root(self):
@@ -174,6 +174,33 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 settings.workflow.enabled = True
                 self.assertFalse(runtime.codex_workflow_storage(settings, [], checkout, alias, default_state=alias))
                 self.assertEqual(custom.stat().st_mode & 0o777, 0o775)
+
+    def test_new_box_refuses_checkout_local_storage_before_seed_or_create(self):
+        """Persistent and disposable boxes must resolve the effective source before creating bind paths."""
+        from agent_box.mounts import MountSpec
+        with tempfile.TemporaryDirectory() as temp:
+            checkout = Path(temp) / "project"
+            bind_checkout(checkout)
+            workspace = Workspace(checkout, checkout)
+            target = checkout / "workflow"
+            alias = Path(temp) / "linked-checkout"
+            alias.symlink_to(checkout, target_is_directory=True)
+            settings = Config()
+            settings.workflow.enabled = True
+            destination = Path(temp) / "explicit"
+            destination.mkdir()
+            with patch.object(runtime, "WORKFLOW_STATE", alias / "workflow"), \
+                    patch.object(runtime, "CONTAINER_WORKFLOW_STATE", destination), \
+                    patch.object(runtime, "prepare_container_lifetime_state") as seed:
+                for build in (runtime.workspace_container_spec, runtime.base_podman_args):
+                    with self.subTest(build=build), self.assertRaisesRegex(AgentBoxError, "outside the checkout"):
+                        build(workspace, [], runtime.PACKAGE_ROOT, settings)
+                    seed.assert_not_called()
+                override = runtime.workspace_container_spec(workspace, [MountSpec(destination, False)],
+                                                           runtime.PACKAGE_ROOT, settings)
+                self.assertEqual(override.workflow_source, destination)
+                self.assertIsNone(override.workflow_seed)
+                self.assertFalse(target.exists())
 
     def test_repo_local_state_is_never_created_or_pruned_by_handoff_setup(self):
         """An explicit or symlinked state path must leave the worktree clean at launch."""

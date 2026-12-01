@@ -127,6 +127,18 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.assertEqual(actual, prior)
                 self.assertEqual(state, budget)
 
+    def test_native_receipt_accepts_an_alias_of_the_same_protected_store(self):
+        """Submissions across a symlinked data home must verify the original package and all pages."""
+        canonical = workflow.WORKFLOW_STATE
+        alias = self.root.parent / "aliased-data"
+        alias.symlink_to(canonical.parent, target_is_directory=True)
+        other = alias / canonical.name
+        for opening, receiving in ((other, canonical), (canonical, other)):
+            with self.subTest(opening=opening), patch.object(workflow, "WORKFLOW_STATE", opening):
+                launched = self.native_round()
+            with patch.object(workflow, "WORKFLOW_STATE", receiving):
+                self.assertEqual(self.native_result(round_id=launched["round"])["verdict"], "PASS")
+
     def test_inspect_reports_only_the_handoff_directory_for_its_own_checkout(self):
         """A coordinator preparing a brief can use its grant from another working directory."""
         handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)

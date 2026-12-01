@@ -1482,7 +1482,10 @@ def read_delegation_input(root, descriptor):
     """Read canonical bytes; mode is operational read-only, hashes detect alteration."""
     path = delegation_input_path(root, descriptor)
     artifact = descriptor.get("input")
-    if not isinstance(artifact, dict) or artifact.get("path") != str(path / "handoff.txt"):
+    recorded = Path(artifact["path"]) if isinstance(artifact, dict) and isinstance(artifact.get("path"), str) else None
+    suffix = path.relative_to(WORKFLOW_STATE) / "handoff.txt"
+    if (recorded is None or not recorded.is_absolute() or recorded.parts[-len(suffix.parts):] != suffix.parts
+            or recorded.parents[len(suffix.parts) - 1].resolve() != WORKFLOW_STATE.resolve()):
         raise AgentBoxError("Delegation input path differs from the prepared package")
     check_input_directory(path, artifact["directory"])
     try:
@@ -1522,16 +1525,14 @@ def read_delegation_input(root, descriptor):
             sources = [(item["path"], item["sha256"]) for item in value["artifacts"].values()]
             sources += [(item["artifact_path"], item["sha256"]) for item in value["repository_instructions"]]
             for filename, expected in sources:
-                source = Path(filename)
-                if source.parent != path or source.is_symlink() or not source.is_file():
-                    raise AgentBoxError("Review evidence is outside its package or missing")
+                source = review_package_file(path, recorded.parent, filename)
                 digest = hashlib.sha256()
                 with source.open("rb") as stream:
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                         digest.update(chunk)
                 if digest.hexdigest() != expected:
                     raise AgentBoxError(f"Review evidence changed: {source.name}")
-            check_required_reading(path, value)
+            check_required_reading(path, value, recorded.parent)
         return raw.decode("utf-8")
     except (OSError, UnicodeError, AgentBoxError) as exc:
         raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
@@ -1632,7 +1633,15 @@ def write_review_evidence(root, task_id, delegation, boundaries,
         raise
 
 
-def required_reading(directory, sources):
+def review_package_file(directory, recorded_directory, filename):
+    recorded = Path(filename)
+    source = directory / recorded.name
+    if recorded.parent != recorded_directory or source.is_symlink() or not source.is_file():
+        raise AgentBoxError("Review evidence is outside its package or missing")
+    return source
+
+
+def required_reading(directory, sources, recorded_directory=None):
     """Rebuild the paged record from the round's own hashed files, so pages cannot drift from them.
 
     Pages in the existing text format keep every read bounded; one large inline
@@ -1642,9 +1651,7 @@ def required_reading(directory, sources):
     from .text_delivery import PAGE_BYTES, page_files
     parts = []
     for item in sources:
-        source = Path(item["path"])
-        if source.parent != directory or source.is_symlink() or not source.is_file():
-            raise AgentBoxError("Review evidence is outside its package or missing")
+        source = review_package_file(directory, recorded_directory or directory, item["path"])
         content = source.read_bytes()
         parts.append(f"----- Required reading: {item['name']} ({len(content)} UTF-8 bytes) -----\n".encode()
                      + content + b"\n")
@@ -1652,11 +1659,11 @@ def required_reading(directory, sources):
     return raw, list(page_files(directory, raw, PAGE_BYTES))
 
 
-def check_required_reading(directory, manifest):
+def check_required_reading(directory, manifest, recorded_directory):
     reading = manifest.get("required_reading")
     if not isinstance(reading, dict):
         raise AgentBoxError("Review evidence manifest has no required reading")
-    raw, pages = required_reading(directory, reading["sources"])
+    raw, pages = required_reading(directory, reading["sources"], recorded_directory)
     if (len(raw) != reading["bytes"] or hashlib.sha256(raw).hexdigest() != reading["sha256"]
             or len(pages) != reading["pages"]):
         raise AgentBoxError("Review required reading changed")

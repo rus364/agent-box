@@ -482,7 +482,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             runtime.ensure_workspace_container(self.spec)
 
         prepare.assert_called_once_with(
-            self.spec.creation_config, mount_notifications=False, runtime_state=self.spec.runtime_state,
+            self.spec.creation_config, mount_notifications=False, runtime_state=self.spec.runtime_state, workflow_seed=self.spec.workflow_seed,
         )
         self.assertEqual(
             [call.args[0] for call in run.call_args_list],
