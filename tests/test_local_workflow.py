@@ -292,7 +292,10 @@ class LocalLandTests(LandingCase):
         self.assertIn("ab-land skill", hint)
         command = hint.split("agent-box workflow ", 1)[1].split()
         self.assertEqual(command, ["land", "7", "inspect"])
+        self.adapter.set_state.reset_mock()
         self.assertEqual(self.dispatch(command)["blockers"], [])
+        self.adapter.set_state.assert_not_called()
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
 
     def test_explicit_human_acceptance_lands_and_cleans_up_without_fabricating_review(self):
         """Human approval is separate evidence and retains the normal completion path."""
