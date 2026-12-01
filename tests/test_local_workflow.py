@@ -129,12 +129,12 @@ class LocalLandTests(LandingCase):
             reserved = []
 
             @contextmanager
-            def interleave(root, purpose):
+            def interleave(root, purpose, **options):
                 if not reserved:
                     reserved.append(True)
                     workflow.start_review(root, BINDING, self.parent, 3,
                                             "new-round", self.saved["scope"], "managed")
-                with original_lock(root, purpose):
+                with original_lock(root, purpose, **options):
                     yield
 
             with self.subTest(command=command), patch.object(workflow, "lock", interleave), \

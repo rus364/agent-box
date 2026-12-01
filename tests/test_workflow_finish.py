@@ -298,11 +298,11 @@ class ChildFinishTests(LandingCase):
         revoked = []
 
         @contextmanager
-        def interleave(root, purpose):
+        def interleave(root, purpose, **options):
             if not revoked:
                 revoked.append(True)
                 workflow.start_review(root, BINDING, self.child, 3, "new-round", saved["scope"], "managed")
-            with original_lock(root, purpose):
+            with original_lock(root, purpose, **options):
                 yield
 
         with patch.object(workflow, "lock", interleave), \
