@@ -199,24 +199,37 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(list(private.iterdir()), [])
 
-    def test_scoped_codex_reply_with_authenticated_proxy_has_no_named_file(self):
+    def test_wrapped_codex_with_authenticated_proxy_can_write_its_anonymous_reply(self):
         """A credential echoed in a final message must never land in checkout-visible captures."""
         from agent_box import workflow_state
         key = "b" * 24
         private = self.state / "workspaces" / key
         private.mkdir(parents=True)
         proxy = "http://user:example@proxy.test"
-        command = [sys.executable, "-c", "import os,sys; open(sys.argv[1], 'w').write(os.environ['HTTP_PROXY'])"]
+        cli = ("import os,sys; assert sys.stdin.buffer.read() == 'тест'.encode(); "
+               "assert os.fstat(0).st_nlink == 0; os.write(0, os.environ['HTTP_PROXY'].encode())")
+        command = [sys.executable, "-c", cli]
         def fake_cli(route, role, root, output, read_paths):
-            self.assertEqual(output.parent, Path("/dev/fd"))
-            return [*command, str(output)]
+            self.assertEqual(output, Path("/dev/fd/0"))
+            wrapper = "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], close_fds=True).returncode)"
+            return [sys.executable, "-c", wrapper, *command, str(output)]
         with patch.object(workflow_state, "checkout_key", return_value=key), \
                 patch("agent_box.runtime.agent_proxy_environment", return_value={"HTTP_PROXY": proxy}), \
                 patch.object(self.r, "build_command", side_effect=fake_cli), \
                 patch.object(tempfile, "tempdir", str(self.root / "unavailable")):
-            reply = self.r.run({**self.route, "provider": "codex"}, "scout", self.root, "fixture")
+            reply = self.r.run({**self.route, "provider": "codex"}, "scout", self.root, "тест")
         self.assertEqual(reply, "<redacted proxy URL>")
         self.assertEqual(list(private.iterdir()), [])
+
+    def test_anonymous_prompt_is_never_a_missing_codex_verdict(self):
+        """A successful wrapper exit without a final message cannot echo the assignment as review."""
+        from agent_box import workflow_state
+        key = "c" * 24
+        (self.state / "workspaces" / key).mkdir(parents=True)
+        with patch.object(workflow_state, "checkout_key", return_value=key), \
+                patch.object(self.r, "build_command", return_value=[sys.executable, "-c", "pass"]), \
+                self.assertRaisesRegex(self.r.ProviderFailure, "no final message"):
+            self.r.run({**self.route, "provider": "codex"}, "reviewer", self.root, "Verdict: PASS")
 
     def test_reserved_scoped_review_survives_a_readonly_raw_archive(self):
         """Lack of durable raw streams must not spend a reservation without running its reviewer."""
@@ -245,8 +258,8 @@ class FailureDiagnosticsTests(unittest.TestCase):
                     self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
                 if provider == "codex":
                     output = Path(command[command.index("-o") + 1])
-                    self.assertEqual(output.parent, Path("/dev/fd"))
-                    self.assertEqual(output.stat().st_nlink, 0)
+                    self.assertEqual(output, Path("/dev/fd/0"))
+                    self.assertEqual(os.fstat(kwargs["stdin"].fileno()).st_nlink, 0)
                 return unittest.mock.Mock(returncode=1)
             with self.subTest(provider=provider), patch.object(workflow_state, "checkout_key", return_value=key), \
                     patch("agent_box.runtime.agent_proxy_environment", return_value={}), \

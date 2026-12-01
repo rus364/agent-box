@@ -418,20 +418,28 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if diagnostics is not None:
                     diagnostics["raw_streams"] = "temporary"
         result = output_directory / "result.json"
-        result_fds = ()
         # Only the protected archive may name a verdict-bearing capture.
         anonymous = bool(authenticated_urls) or (key and reviewer and streams is None)
+        exchange = None
+        prompt_bytes = 0
         if key and anonymous and route["provider"] == "codex":
-            handle = temporary.enter_context(tempfile.TemporaryFile(dir=directory))
-            result_fds = (handle.fileno(),)
-            result = Path("/dev/fd") / str(handle.fileno())
+            # Codex reads stdin before writing its final message. One unlinked file carries
+            # both across CLI wrappers that inherit only stdin, stdout and stderr.
+            exchange = temporary.enter_context(tempfile.TemporaryFile(mode="a+b", dir=directory))
+            exchange.write(prompt.encode("utf-8"))
+            prompt_bytes = exchange.tell()
+            exchange.seek(0)
+        def result_bytes():
+            if exchange is not None:
+                return max(0, os.fstat(exchange.fileno()).st_size - prompt_bytes)
+            return result.stat().st_size if result.exists() else None
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
             for name, stream in (("stdout", stdout), ("stderr", stderr)):
                 metadata[name + "_bytes"] = os.fstat(stream.fileno()).st_size if stream is not None else None
-            metadata["result_bytes"] = result.stat().st_size if result.exists() else None
+            metadata["result_bytes"] = result_bytes()
             try:
                 metadata["artifact"] = save_failure(metadata, None if anonymous else output_directory)
             except (OSError, AgentBoxError):
@@ -440,7 +448,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         private = directory
         try:
-            command = build_command(route, role, Path(root), result, read_paths)
+            command = build_command(route, role, Path(root), Path("/dev/fd/0") if exchange else result, read_paths)
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
@@ -483,11 +491,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     if threading.current_thread() is threading.main_thread():
                         handlers = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
                     try:
-                        process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stdout,
-                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True,
-                                                   pass_fds=result_fds)
+                        process = subprocess.Popen(command, cwd=root, env=env, stdin=exchange or subprocess.PIPE, stdout=stdout,
+                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
                         try:
-                            process.communicate(prompt, timeout=timeout)
+                            process.communicate(None if exchange else prompt, timeout=timeout)
                         except subprocess.TimeoutExpired:
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait()
@@ -507,13 +514,17 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         signal.signal(signum, handler)
                 stdout.flush()
                 stderr.flush()
-                has_result = result.exists() and (not result_fds or result.stat().st_size > 0)
+                has_result = bool(result_bytes()) if exchange else result.exists()
                 if route["provider"] == "codex" and not has_result and not process.returncode:
                     invalid("response", "Codex wrote no final message")
                 if route["provider"] == "codex" and has_result:
                     metadata["response_source"] = "result-file"
-                    with result.open("rb") as stream:
-                        output = stream.read(RESPONSE_LIMIT + 1)
+                    if exchange:
+                        exchange.seek(prompt_bytes)
+                        output = exchange.read(RESPONSE_LIMIT + 1)
+                    else:
+                        with result.open("rb") as stream:
+                            output = stream.read(RESPONSE_LIMIT + 1)
                 else:
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)

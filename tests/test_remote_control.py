@@ -138,6 +138,16 @@ class RemoteControlTests(unittest.TestCase):
                 run.assert_called_once_with(command)
                 self.assertIn('ordinary launch', output.getvalue())
 
+    def test_unreadable_snapshot_preserves_the_ordinary_local_fallback(self):
+        """A failed optional handoff must not cost the caller its local Codex session."""
+        command = ["codex", "--profile", "work"]
+        with mock.patch("agent_box.config.effective_config", side_effect=rc.AgentBoxError("unreadable snapshot")), \
+                mock.patch.object(rc, "wait_for_client", return_value=23) as launch, \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(rc.run_codex(command), 23)
+        launch.assert_called_once_with(command)
+        self.assertIn("workflow handoff storage unavailable", output.getvalue())
+
     def test_local_fallback_alone_receives_checkout_handoff_grants(self):
         """Failure to start Remote Control must preserve the privileges of the actual local session."""
         config = Config()

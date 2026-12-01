@@ -442,9 +442,13 @@ def run_codex(command: list[str]) -> int:
         notice(str(exc) if isinstance(exc, Unavailable) else "Codex Remote Control startup failed")
     # Only the local fallback uses local handoffs. The connected server retains its own permissions.
     from .config import effective_config
-    from .runtime import codex_workflow_storage
+    from .runtime import codex_workflow_storage, warn
     from .workflow_state import SCOPED_STORAGE_ENV, WORKFLOW_STATE
-    roots = codex_workflow_storage(effective_config(), command[1:], Path.cwd(), WORKFLOW_STATE)
+    try:
+        roots = codex_workflow_storage(effective_config(), command[1:], Path.cwd(), WORKFLOW_STATE)
+    except (AgentBoxError, OSError, ValueError):
+        warn("workflow handoff storage unavailable; keeping existing Codex permissions")
+        roots = []
     if roots:
         args = [arg for path in roots for arg in ("--add-dir", str(path))]
         env = {**os.environ, SCOPED_STORAGE_ENV: "1", "AGENT_BOX_WORKFLOW_STATE": os.path.commonpath(roots)}
