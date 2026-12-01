@@ -1,6 +1,7 @@
 """Writable handoffs belong to one local coordinator checkout."""
 from contextlib import ExitStack, chdir
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,11 @@ from test_runtime import IsolatedRuntimeTest
 BINDING = '{"version":2,"tracker":{"project":"1","provider":"github","connections":{"github":{"url":"https://api.github.com"}}}}'
 
 
+def bind_checkout(root):
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / ".agent-box.json").write_text(BINDING)
+
+
 class WorkflowSessionStorageTests(IsolatedRuntimeTest):
     def test_two_checkouts_share_no_writable_records_and_locators_survive_session_exit(self):
         """Both mount paths name the same checkout without opening a sibling or the global store."""
@@ -27,8 +33,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             with patch.object(runtime, "WORKFLOW_STATE", state), patch.object(workflow_state, "WORKFLOW_STATE", state), \
                     patch.object(text_delivery, "WORKFLOW_TEXTS", state / "texts"):
                 for checkout in ("one", "two"):
-                    (root / checkout).mkdir()
-                    (root / checkout / ".agent-box.json").write_text(BINDING)
+                    bind_checkout(root / checkout)
                 directories = runtime.codex_workflow_storage(settings, [], root / "one", state)
                 second = runtime.codex_workflow_storage(settings, [], root / "two", state)
                 self.assertTrue(directories)
@@ -52,8 +57,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             checkout = root / "project"
-            checkout.mkdir()
-            (checkout / ".agent-box.json").write_text(BINDING)
+            bind_checkout(checkout)
             workspace = Workspace(checkout, checkout)
             settings = Config()
             settings.workflow.enabled = True
@@ -95,7 +99,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                     workflow_state.prepare_checkout(custom, root)
                 alias = root / "linked-default"
                 alias.symlink_to(custom, target_is_directory=True)
-                (root / ".agent-box.json").write_text(BINDING)
+                bind_checkout(root)
                 settings = Config()
                 settings.workflow.enabled = True
                 self.assertFalse(runtime.codex_workflow_storage(settings, [], root, alias, default_state=alias))
@@ -106,7 +110,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "state"
-            (root / ".agent-box.json").write_text(BINDING)
+            bind_checkout(root)
             settings = Config()
             settings.workflow.enabled = True
             state.mkdir(mode=0o700)
@@ -135,7 +139,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         """A new pane must receive the current mount paths even when the tmux server predates this session."""
         with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             root = Path(temp)
-            (root / ".agent-box.json").write_text(BINDING)
+            bind_checkout(root)
             config = Config()
             config.workflow.enabled = True
             for name, value in (("launch_config", config), ("resolved_workspace", Workspace(root, root)),
@@ -177,7 +181,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         """Only an actual remote connection, resume, or relocation must suppress handoffs."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / ".agent-box.json").write_text(BINDING)
+            bind_checkout(root)
             settings = Config()
             settings.workflow.enabled = True
             settings.agents.codex.remote_control = True
@@ -200,8 +204,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings.workflow.enabled = True
             settings._session_container = False
             for name in ("retired", "active"):
-                (root / name).mkdir()
-                (root / name / ".agent-box.json").write_text(BINDING)
+                bind_checkout(root / name)
                 runtime.codex_workflow_storage(settings, [], root / name, state)
             with patch.object(text_delivery, "WORKFLOW_TEXTS", state / "texts"), \
                     patch.object(workflow_state, "WORKFLOW_STATE", state), \
@@ -326,6 +329,27 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                             with workflow_state.lock(root, "work", state=state, handoff=inner):
                                 self.fail("concurrent owners acquired the same work slot")
 
+    def test_export_at_a_retired_checkout_path_cannot_receive_its_grants(self):
+        """A copied binding alone must never reopen the checkout's handoffs or Plan sync records."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkout = root / "project"
+            state = root / "state"
+            settings = Config()
+            settings.workflow.enabled = True
+            bind_checkout(checkout)
+            directories = runtime.codex_workflow_storage(settings, [], checkout, state)
+            self.assertEqual(len(directories), 2)
+            for directory in directories:
+                (directory / "existing").write_text("retained")
+            checkout.rename(root / "retired")
+            checkout.mkdir()
+            (checkout / ".agent-box.json").write_text(BINDING)
+            with patch.object(runtime, "warn") as warn:
+                self.assertEqual(runtime.codex_workflow_storage(settings, [], checkout, state), [])
+                warn.assert_not_called()
+            self.assertTrue(all((path / "existing").read_text() == "retained" for path in directories))
+
     def test_unbound_sessions_and_linked_storage_cannot_expand_access(self):
         """An unbound session gets ordinary rights and an existing symlink cannot become a grant."""
         with tempfile.TemporaryDirectory() as temp:
@@ -335,7 +359,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             settings.workflow.enabled = True
             with patch.object(runtime, "WORKFLOW_STATE", state):
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], root, state), [])
-                (root / ".agent-box.json").write_text(BINDING)
+                bind_checkout(root)
                 for flags in (["exec", "hello"], ["resume"], ["fork"], ["--cd", str(root)],
                               ["--remote=ws://peer"], ["--worktree"]):
                     with self.subTest(flags=flags):

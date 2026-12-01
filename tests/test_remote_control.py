@@ -155,6 +155,7 @@ class RemoteControlTests(unittest.TestCase):
         config.agents.codex.remote_control = True
         with tempfile.TemporaryDirectory() as temp, contextlib.chdir(temp):
             root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
             state = root / "state"
             (root / ".agent-box.json").write_text('{"version":2,"tracker":{"project":"1","provider":"github",'
                                                  '"connections":{"github":{"url":"https://api.github.com"}}}}')

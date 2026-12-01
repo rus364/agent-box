@@ -113,6 +113,10 @@ def binding_document(root, binding):
     return {"version": PROJECT_CONFIG.version, **data}
 
 
+class NoWorktree(AgentBoxError):
+    """Git found no checkout for a worktree-only operation."""
+
+
 def repository_root(cwd: Path | None = None, *, fallback=False):
     directory = Path.cwd() if cwd is None else Path(cwd)
     env = {**os.environ, "LC_ALL": "C"}
@@ -132,7 +136,7 @@ def repository_root(cwd: Path | None = None, *, fallback=False):
         if result.stderr.startswith("fatal: not a git repository (or any"):
             if fallback:
                 return directory
-            raise AgentBoxError("Run this command inside a Git repository")
+            raise NoWorktree("Run this command inside a Git repository")
         # Git can discover a bare parent yet have no worktree top-level to show.
         try:
             probe = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=cwd,
@@ -142,7 +146,7 @@ def repository_root(cwd: Path | None = None, *, fallback=False):
         if probe.returncode == 0 and probe.stdout.strip() == "false":
             if fallback:
                 return directory
-            raise AgentBoxError("Run this command inside a Git worktree")
+            raise NoWorktree("Run this command inside a Git worktree")
         raise AgentBoxError(f"Git repository discovery failed in {directory} (exit {result.returncode})")
     return Path(result.stdout.strip()).resolve()
 

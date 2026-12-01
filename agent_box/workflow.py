@@ -399,21 +399,20 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
         try:
             save_evidence(root, task, saved)
-            try:
-                save_review_state(root, binding, task, state)
-            except (OSError, AgentBoxError, ValueError):
-                # A refused reservation never launched a reviewer. The budget lock still
-                # excludes other acceptance writers while the original evidence is restored.
+            save_review_state(root, binding, task, state)
+        except BaseException as exc:
+            # An interrupt can arrive on either side of an atomic replacement.
+            # The durable reservation decides whether the previous verdict still applies.
+            if (saved != previous_evidence and read_evidence(root, task) == saved
+                    and read_review_state(root, binding, task).get("pending") != round_id):
                 if had_evidence:
                     save_evidence(root, task, previous_evidence)
                 else:
-                    evidence_path(root, task).unlink()
-                raise
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-                raise
-            raise AgentBoxError("Opening a review round requires write access to its protected "
-                                "acceptance evidence and budget; request permission for the review command") from exc
+                    evidence_path(root, task).unlink(missing_ok=True)
+            if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise AgentBoxError("Opening a review round requires write access to its protected "
+                                    "acceptance evidence and budget; request permission for the review command") from exc
+            raise
     unanswered = previous.get("pending")
     if (unanswered and previous.get("pending_backend") != "cloud"
             and not any(item["round"] == unanswered for item in previous.get("results", []))):

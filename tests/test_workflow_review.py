@@ -99,6 +99,34 @@ class ReviewWorkflowTests(WorkflowCase):
             self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), budget)
             run.assert_not_called()
 
+    def test_interrupted_review_open_preserves_the_verdict_until_the_budget_commits(self):
+        """A cancellation after an atomic replace must follow the state actually published."""
+        with patch.object(workflow, "run", return_value=answer()):
+            self.run_workflow("review", "1", "--managed")
+        prior = workflow.read_evidence(self.root, self.task)
+        budget = workflow.read_review_state(self.root, BINDING, self.task)
+        self.assertEqual(prior["review"]["verdict"], "PASS")
+        for target, committed in (("save_evidence", True), ("save_review_state", False), ("save_review_state", True)):
+            original = getattr(workflow, target)
+            def interrupt_once(*args, **kwargs):
+                save.side_effect = original  # Allow rollback after the single interruption.
+                if committed:
+                    original(*args, **kwargs)
+                raise KeyboardInterrupt
+            with self.subTest(target=target, committed=committed), \
+                    patch.object(workflow, target, side_effect=interrupt_once) as save, \
+                    patch.object(workflow, "run") as reviewer, self.assertRaises(KeyboardInterrupt):
+                self.run_workflow("review", "1", "--managed")
+            reviewer.assert_not_called()
+            actual = workflow.read_evidence(self.root, self.task)
+            state = workflow.read_review_state(self.root, BINDING, self.task)
+            if target == "save_review_state" and committed:
+                self.assertTrue(state["pending"])
+                self.assertNotIn("review", actual)
+            else:
+                self.assertEqual(actual, prior)
+                self.assertEqual(state, budget)
+
     def test_inspect_reports_only_the_handoff_directory_for_its_own_checkout(self):
         """A coordinator preparing a brief can use its grant from another working directory."""
         handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)

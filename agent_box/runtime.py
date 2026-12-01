@@ -240,7 +240,7 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
     if not host_interactive_invocation("codex", rest, fresh=True):
         return []
     from .provider_runner import prune_delegate_responses
-    from .repo_binding import Binding, repository_root
+    from .repo_binding import Binding, NoWorktree, repository_root
     try:
         # Pin the configured mount once. Only links below this root can redirect a grant.
         state = (source or WORKFLOW_STATE).resolve()
@@ -249,7 +249,7 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         prune_delegate_responses(state, default_state=default)
         if not config.workflow.enabled:
             return []
-        root = repository_root(cwd, fallback=True)
+        root = repository_root(cwd)
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
             return []
         if source is None:
@@ -257,6 +257,8 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         roots = workflow_state.prepare_checkout(state, root, default_state=default)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(state)
+    except NoWorktree:
+        return []
     except (AgentBoxError, OSError, RuntimeError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []
