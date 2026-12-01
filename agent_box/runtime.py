@@ -235,12 +235,19 @@ def codex_runtime_overrides() -> list[str]:
     return sorted(set(overrides))
 
 
+def bound_workflow_checkout(config, root):
+    """Both the repository binding and an explicit session binding can enable handoffs."""
+    from .repo_binding import Binding
+    return (config.workflow.enabled and root is not None and (root / ".git").exists()
+            and Binding.session(root, launch=getattr(config, "_launch", {}), config=config) is not None)
+
+
 def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=..., writable=True):
     """Add local handoff storage only to sessions that start in this checkout."""
     if not host_interactive_invocation("codex", rest, fresh=True):
         return []
     from .provider_runner import prune_delegate_responses
-    from .repo_binding import Binding, NoWorktree, repository_root
+    from .repo_binding import NoWorktree, repository_root
     try:
         # Pin the configured mount once. Only links below this root can redirect a grant.
         state = (source or WORKFLOW_STATE).resolve()
@@ -251,13 +258,11 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
         except NoWorktree:
             root = None
         if root is not None and (state.is_relative_to(root) or destination is not None and destination.is_relative_to(root)):
-            raise AgentBoxError("choose workflow storage outside the checkout")
+            if bound_workflow_checkout(config, root):
+                raise AgentBoxError("choose workflow storage outside the checkout")
+            return []
         prune_delegate_responses(state, default_state=default)
-        if not config.workflow.enabled or root is None:
-            return []
-        if not (root / ".git").exists():
-            return []
-        if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
+        if not bound_workflow_checkout(config, root):
             return []
         if source is None or not writable:
             raise AgentBoxError("workspace mounts must expose the checkout, Git metadata and writable workflow storage")
@@ -1685,14 +1690,20 @@ def box_workflow_seed(binds, workspace, config, *, scoped_handoffs=True):
         return None
     resolved = source.resolve()
     if scoped_handoffs:
-        for env in (os.environ, box_git_environment(config)):
+        def worktree(environment):
             try:
-                root = repository_root(workspace.cwd, environ=env, require_inside=True)
+                return repository_root(workspace.cwd, environ=environment, require_inside=True)
             except NoWorktree:
-                continue
+                return None
             except AgentBoxError:
-                root = workspace.host_root
-            if CONTAINER_WORKFLOW_STATE.is_relative_to(root) or resolved.is_relative_to(root):
+                return workspace.host_root
+
+        target = worktree(box_git_environment(config))
+        if target is not None:
+            roots = (target, worktree(os.environ))
+            overlaps = any(root and (CONTAINER_WORKFLOW_STATE.is_relative_to(root) or resolved.is_relative_to(root))
+                           for root in roots)
+            if overlaps and bound_workflow_checkout(config, target):
                 raise AgentBoxError("The box workflow mount must be outside the checkout; use a host session or another checkout path")
     return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only else None
 

@@ -315,6 +315,28 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertFalse(runtime.codex_workflow_storage(settings, [], checkout, alias, default_state=alias))
                 self.assertEqual(custom.stat().st_mode & 0o777, 0o775)
 
+    def test_unbound_box_keeps_the_configured_store_until_a_session_binding_requests_handoffs(self):
+        """A globally enabled workflow must not block normal Git checkouts that never receive its grants."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "project"
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            state = root / "explicit-store"
+            config = Config()
+            config.workflow.enabled = True
+            config.tracker.provider = "github"
+            workspace = Workspace(root, root)
+            with patch.object(runtime, "WORKFLOW_STATE", state):
+                spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
+                self.assertEqual(spec.workflow_seed, state)
+                runtime.prepare_container_lifetime_state(config, mount_notifications=False, runtime_state=spec.runtime_state,
+                                                         workflow_seed=spec.workflow_seed)
+                with patch.object(runtime, "running_box_checkout", return_value=box_checkout(root)):
+                    self.assertEqual(runtime.box_workflow_storage(config, [], spec, root, {}), [])
+                self.assertEqual(list(state.iterdir()), [])
+                config._launch = {"tracker": "https://api.github.com", "project": "one"}
+                with self.assertRaisesRegex(AgentBoxError, "outside the checkout"):
+                    runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
+
     def test_new_box_refuses_checkout_local_storage_before_seed_or_create(self):
         """Persistent and disposable boxes must resolve the effective source before creating bind paths."""
         from agent_box.mounts import MountSpec
