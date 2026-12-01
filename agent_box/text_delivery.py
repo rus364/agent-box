@@ -105,15 +105,21 @@ def descriptor(directory, metadata):
             "expires_at": metadata["expires_at"]}
 
 
-def metadata_at(directory):
-    if directory.is_symlink() or not directory.is_dir():
-        raise AgentBoxError("Text record is missing or is not an owned directory")
-    path = directory / "record.json"
-    if path.is_symlink():
-        raise AgentBoxError("Text metadata is a symlink; leaving it untouched")
-    with path.open("rb") as stream:
-        raw = stream.read(4097)
-    return checked_metadata(raw, directory.name)
+def read_record_file(directory, name, limit, error):
+    def opener(path, flags):
+        return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        with open(name, "rb", opener=opener) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise AgentBoxError(error)
+            return stream.read(limit)
+    except OSError as exc:
+        raise AgentBoxError(f"{error}: {exc}") from exc
+
+
+def metadata_at(directory, ident):
+    raw = read_record_file(directory, "record.json", 4097, "Text metadata is missing or is not a regular file")
+    return checked_metadata(raw, ident)
 
 
 def checked_metadata(raw, ident):
@@ -148,11 +154,7 @@ def _prune_store(store, now):
             continue
         try:
             with open_directory(ident, store) as record:
-                fd = os.open("record.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=record)
-                with os.fdopen(fd, "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
-                        continue
-                    metadata = checked_metadata(stream.read(4097), ident)
+                metadata = metadata_at(record, ident)
                 if metadata["expires_at"] > now:
                     continue
                 def owned(name):
@@ -176,11 +178,7 @@ def _prune_texts(root, now, parent=None):
 
 
 def _prune_all(state, now):
-    if state.is_symlink():
-        # Standalone text delivery accepts an operator-selected state path.
-        _prune_texts(state / "texts", now)
-        return
-    with suppress(FileNotFoundError), open_directory(state) as root:
+    with suppress(FileNotFoundError), open_directory(state.resolve()) as root:
         for directory in storage_directories(root):
             _prune_texts("texts", now, directory)
 
@@ -260,30 +258,25 @@ def locate(ident, config):
     require_store(config)
     directory = text_store(match["checkout"]) / ident
     try:
-        metadata = metadata_at(directory)
-        if metadata["expires_at"] <= time.time():
-            raise AgentBoxError(f"Text {ident} has expired; request a new handoff")
-        check_size(metadata["bytes"], config.workflow, f"text {ident}")
-        source = directory / "source.txt"
-        if source.is_symlink() or not source.is_file():
-            raise AgentBoxError(f"Text {ident} is missing or is not a regular file")
-        with source.open("rb") as stream:
-            raw = stream.read(config.workflow.text_max_bytes + 1)
-        check_size(len(raw), config.workflow, f"text {ident}", lower_bound=True)
-        raw.decode("utf-8")
-        if len(raw) != metadata["bytes"] or hashlib.sha256(raw).hexdigest() != metadata["sha256"]:
-            raise AgentBoxError(f"Text {ident} changed; request a new handoff")
-        pages = list(page_files(directory, raw, metadata["page_bytes"]))
-        if len(pages) != metadata["pages"]:
-            raise AgentBoxError(f"Text {ident} has inconsistent pages")
-        for name, expected in pages:
-            path = directory / name
-            if path.is_symlink() or not path.is_file():
-                raise AgentBoxError(f"Text {ident} has missing or invalid pages")
-            with path.open("rb") as stream:
-                if stream.read(len(expected) + 1) != expected:
+        with open_directory(directory) as record:
+            metadata = metadata_at(record, ident)
+            if metadata["expires_at"] <= time.time():
+                raise AgentBoxError(f"Text {ident} has expired; request a new handoff")
+            check_size(metadata["bytes"], config.workflow, f"text {ident}")
+            raw = read_record_file(record, "source.txt", config.workflow.text_max_bytes + 1,
+                                   f"Text {ident} is missing or is not a regular file")
+            check_size(len(raw), config.workflow, f"text {ident}", lower_bound=True)
+            raw.decode("utf-8")
+            if len(raw) != metadata["bytes"] or hashlib.sha256(raw).hexdigest() != metadata["sha256"]:
+                raise AgentBoxError(f"Text {ident} changed; request a new handoff")
+            pages = list(page_files(directory, raw, metadata["page_bytes"]))
+            if len(pages) != metadata["pages"]:
+                raise AgentBoxError(f"Text {ident} has inconsistent pages")
+            for name, expected in pages:
+                page = read_record_file(record, name, len(expected) + 1, f"Text {ident} has missing or invalid pages")
+                if page != expected:
                     raise AgentBoxError(f"Text {ident} has changed or incomplete pages")
-        return descriptor(directory, metadata)
+            return descriptor(directory, metadata)
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read text {ident}: {exc}") from exc
 

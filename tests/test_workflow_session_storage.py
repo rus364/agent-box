@@ -64,6 +64,12 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 custom.chmod(0o775)
                 with self.assertRaisesRegex(AgentBoxError, "Custom workflow storage"):
                     workflow_state.prepare_checkout(custom, root, 1)
+                alias = root / "linked-default"
+                alias.symlink_to(custom, target_is_directory=True)
+                (root / ".agent-box.json").write_text(BINDING)
+                settings = Config()
+                settings.workflow.enabled = True
+                self.assertFalse(runtime.codex_workflow_storage(settings, [], root, alias, default_state=alias))
                 self.assertEqual(custom.stat().st_mode & 0o777, 0o775)
 
     def test_host_launch_appends_roots_and_preserves_explicit_user_options(self):
@@ -74,7 +80,10 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             (root / ".agent-box.json").write_text(BINDING)
             settings = Config()
             settings.workflow.enabled = True
-            settings.box.env.set["AGENT_BOX_WORKFLOW_STATE"] = str(state)
+            state.mkdir(mode=0o700)
+            alias = root / "linked-state"
+            alias.symlink_to(state, target_is_directory=True)
+            settings.box.env.set["AGENT_BOX_WORKFLOW_STATE"] = str(alias)
             with patch.object(runtime, "WORKFLOW_STATE", root / "launcher-state"), \
                     patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)), \
                     patch.object(runtime, "launch_config", return_value=settings), \
@@ -204,7 +213,9 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 link = third.parent / ("f" * 32 + ".md")
                 link.symlink_to(sentinel)
                 state.chmod(0o775)
-                with patch.object(runtime, "WORKFLOW_STATE", state):
+                alias = root / "storage-volume"
+                alias.symlink_to(root, target_is_directory=True)
+                with patch.object(runtime, "WORKFLOW_STATE", alias / "workflow"):
                     self.assertEqual(runtime.codex_workflow_storage(settings, [], root, None), [])
                     self.assertEqual(state.stat().st_mode & 0o777, 0o775)
                     self.assertTrue(expired_global.exists())

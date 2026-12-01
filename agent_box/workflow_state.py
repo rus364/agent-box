@@ -40,7 +40,7 @@ def scratch(state, key=None):
     if not key:
         return state
     path = state / "workspaces" / key
-    if path.resolve() != path.absolute():
+    if path.resolve() != state.resolve() / "workspaces" / key:
         raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
     return path
 

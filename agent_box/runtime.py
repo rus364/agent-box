@@ -240,24 +240,27 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, remot
     if remote or not host_interactive_invocation("codex", rest, fresh=True):
         return []
     from .provider_runner import prune_delegate_responses
-    prune_delegate_responses(source or WORKFLOW_STATE, default_state=default_state)
-    if not config.workflow.enabled:
-        return []
     from .repo_binding import Binding, repository_root
     try:
+        # Pin the configured mount once. Only links below this root can redirect a grant.
+        state = (source or WORKFLOW_STATE).resolve()
+        default = default_state or workflow_state.STATE_ROOT / "workflow"
+        default = default.parent.resolve() / default.name
+        prune_delegate_responses(state, default_state=default)
+        if not config.workflow.enabled:
+            return []
         root = repository_root(cwd, fallback=True)
         if not Binding.session(root, launch=getattr(config, "_launch", {}), config=config):
             return []
         if source is None:
             raise AgentBoxError("running workspace lacks its writable workflow-state mount")
-        roots = workflow_state.prepare_checkout(source, root, config.workflow.scout.limit,
-                                                default_state=default_state)
+        roots = workflow_state.prepare_checkout(state, root, config.workflow.scout.limit, default_state=default)
         from .text_delivery import prune_checkout_texts
-        prune_checkout_texts(source)
-    except (AgentBoxError, OSError) as exc:
+        prune_checkout_texts(state)
+    except (AgentBoxError, OSError, RuntimeError) as exc:
         warn(f"workflow handoff storage unavailable: {exc}; keeping existing Codex permissions")
         return []
-    return [(destination or source) / relative for relative in roots]
+    return [(destination or state) / relative for relative in roots]
 
 
 def codex_workflow_overrides(rest: list[str], config: Config) -> list[str]:
@@ -4066,7 +4069,7 @@ def _host_main(
                                            default_state=workspace.cwd / local / "workflow",
                                            remote=remote and config.agents.codex.remote_control)
             if roots:
-                env["AGENT_BOX_WORKFLOW_STATE"] = str(state)
+                env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.SCOPED_STORAGE_ENV] = "1"
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         if api_provider:

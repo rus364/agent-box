@@ -175,6 +175,18 @@ class TextStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(AgentBoxError, "missing or invalid pages"):
             text_delivery.locate(artifact["id"], self.config)
 
+    def test_locator_refuses_special_files_without_waiting_for_a_writer(self):
+        """Every read of a published record must finish even if a damaged entry is a pipe."""
+        for name in ("record.json", "source.txt", "page-000001.txt"):
+            with self.subTest(name=name):
+                artifact = text_delivery.publish("fixture", self.config)
+                path = Path(artifact["path"]).with_name(name)
+                path.unlink()
+                os.mkfifo(path)
+                result = self.cli("locate", artifact["id"])
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("error", json.loads(result.stdout))
+
     def test_concurrent_publishers_and_id_collision_preserve_every_original(self):
         """Independent writers must never reuse a readable ID or lose an earlier unexpired text."""
         first = text_delivery.publish("first", self.config)

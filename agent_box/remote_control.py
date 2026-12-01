@@ -447,7 +447,8 @@ def run_codex(command: list[str]) -> int:
     roots = codex_workflow_storage(effective_config(), command[1:], Path.cwd(), WORKFLOW_STATE)
     if roots:
         args = [arg for path in roots for arg in ("--add-dir", str(path))]
-        return wait_for_client([command[0], *args, *command[1:]], env={**os.environ, SCOPED_STORAGE_ENV: "1"})
+        env = {**os.environ, SCOPED_STORAGE_ENV: "1", "AGENT_BOX_WORKFLOW_STATE": os.path.commonpath(roots)}
+        return wait_for_client([command[0], *args, *command[1:]], env=env)
     return wait_for_client(command)
 
 
