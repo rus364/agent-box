@@ -267,7 +267,7 @@ requires approval, cite the task authorization or standing grant covering the
 role, repository, files and recipients, including fallbacks and
 [automatic scout summaries](#text-delivery). Ask for consent for uncovered
 transfers. `workflow sync TASK --native` reads the bound tracker and saves the assignment.
-Spawning the executor gives it access to that assignment.
+Spawning the sync agent gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
 get writable handoffs and plan sync records under `workspaces/<checkout>` and
@@ -420,11 +420,11 @@ unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
 A rejected native or managed report is retained with its format diagnostic.
-The run remains pending recovery: inspect the report, await/stop the executor
+The run remains pending recovery: inspect the report, stop or await the sync agent
 and reread affected tasks before `workflow sync TASK --reconcile FILE`.
 Recovery requires checked-write evidence plus one standalone outcome line;
 `REQUIRED` additionally allows a new run after partial writes have been checked.
-Do not rerun an executor merely to repair its report format.
+Do not restart the sync agent merely to repair its report format.
 
 ```bash
 agent-box workflow sync TASK                  # manual, even with the policy off

@@ -111,7 +111,7 @@ def checked_result(result, config):
                 result["reconciliation"].update(report=delivery["text"], summary=delivery["summary"])
         size = len(result["report"].encode("utf-8"))
         size += len(result.get("reconciliation", {}).get("report", "").encode("utf-8"))
-        check_size(size, config.workflow, "sync report (original saved)")
+        check_size(size, config.workflow, "plan sync report (original saved)")
     return result
 
 
@@ -135,7 +135,7 @@ def prepare_report(root, config, result, *, reconciliation=False):
     if summary:
         summary_outcomes = outcome_lines(text)
         if summary_outcomes != protected:
-            raise AgentBoxError("TEXT_SUMMARY_FAILED: Plan sync summary changed outcome lines; original retained")
+            raise AgentBoxError("TEXT_SUMMARY_FAILED: plan sync summary changed outcome lines; original retained")
         try:
             original_outcome = outcome(report, reconciliation=reconciliation)
         except AgentBoxError:
@@ -146,7 +146,7 @@ def prepare_report(root, config, result, *, reconciliation=False):
                 if outcome(text, reconciliation=reconciliation) != original_outcome:
                     raise AgentBoxError("outcome differs")
             except AgentBoxError as exc:
-                raise AgentBoxError(f"TEXT_SUMMARY_FAILED: Plan sync summary changed its outcome; original retained: {exc}") from None
+                raise AgentBoxError(f"TEXT_SUMMARY_FAILED: plan sync summary changed its outcome; original retained: {exc}") from None
         target["report_delivery"] = {"text": text, "summary": summary}
 
 
@@ -161,7 +161,7 @@ def describe(root, task, config):
         result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
                                f"--event {prior.get('event', 'manual')}; do this before starting affected work")
     elif prior.get("status") in PENDING:
-        result["next_step"] = (f"Reconcile plan sync through ab-sync: stop/await its executor, reread live tasks, "
+        result["next_step"] = (f"Reconcile plan sync through ab-sync: stop or await the sync agent, reread live tasks, "
                                f"then agent-box workflow sync {task.id} --reconcile FILE; "
                                "use --result FILE for a completed native answer")
     return result
@@ -213,7 +213,7 @@ def complete(root, task, result, report):
         result["status"] = outcome(report)
     except AgentBoxError as exc:
         reason = (f"{exc}; original report retained. Inspect the report and reread affected tasks, "
-                  f"then workflow sync {task.id} --reconcile FILE; do not rerun the executor")
+                  f"then workflow sync {task.id} --reconcile FILE; do not restart the sync agent")
         result.update(status="ERROR", reason=reason)
         save(root, task, result)
         raise AgentBoxError(reason) from None
@@ -222,9 +222,9 @@ def complete(root, task, result, report):
 
 
 def integration(root, adapter, task):
-    """State where the source's work belongs instead of letting the executor guess.
+    """State where the source's work belongs instead of letting the sync agent guess.
 
-    Executors asked to verify integration themselves searched origin's default
+    Sync agents asked to verify integration themselves searched origin's default
     branch for a subtask whose commits only live in its parent branch, and
     reported a false outcome. Done already proves integration (finish or
     landing), and a squash or rebase merge leaves no ancestry to check, so the
@@ -316,7 +316,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     with lock(root, "work", handoff=True):
         prior = last_result(root, task)
         if prior and prior.get("status") in PENDING:
-            raise AgentBoxError(f"Plan sync {prior['status']}; stop/await its executor and inspect live tasks, "
+            raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
                                 f"then workflow sync {task.id} --reconcile FILE before retrying")
         if native:
             route = workflow.execution(config, "sync", tier, task.id)

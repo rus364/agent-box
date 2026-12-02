@@ -163,7 +163,7 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
                 self.run_workflow(*command, "--managed")
             run.assert_not_called()
-            self.report.write_text("Spawn failed before work; no executor or tracker writes.\nSync: REQUIRED\n")
+            self.report.write_text("Spawn failed before work; no sync agent started or tracker writes occurred.\nSync: REQUIRED\n")
             recovered = self.run_workflow("sync", "1", "--reconcile", str(self.report))
             self.assertEqual((recovered["status"], recovered["event"]), ("REQUIRED", "plan"))
             result = self.run_workflow(*command, "--managed")
@@ -234,7 +234,7 @@ class PlanSyncTests(WorkflowCase):
         self.assertIsNone(plan_sync.last_result(self.root, self.task))
 
     def test_executor_marker_does_not_block_direct_tracker_edits(self):
-        """The recursion diagnostic must leave the executor's actual description/comment work usable."""
+        """The recursion diagnostic must leave the sync agent's actual description/comment work usable."""
         from agent_box.tracker import cli
         self.task.revision = '"current"'
         self.report.write_text("Verified description")
@@ -267,7 +267,7 @@ class PlanSyncTests(WorkflowCase):
         self.adapter.get.assert_not_called()
 
     def test_native_and_managed_technical_reports_preserve_partial_writes_for_recovery(self):
-        """An executor can report a failed readback without disguising it as a decision conflict or retrying."""
+        """A sync agent can report a failed readback without disguising it as a decision conflict or retrying."""
         report = "Task 2 saved; task 3 write outcome unknown after timeout.\nSync: ERROR\n"
         for native in (True, False):
             with self.subTest(native=native), patch.object(workflow, "candidates", return_value={}), \
@@ -317,7 +317,7 @@ class PlanSyncTests(WorkflowCase):
     def test_subtask_assignment_names_its_parent_branch_instead_of_the_default_branch(self):
         """A finished subtask's commits live in the parent branch until the parent lands.
 
-        An executor left to verify integration itself searched the default branch,
+        A sync agent left to verify integration itself searched the default branch,
         found nothing and reported a false outcome the coordinator had to reconcile.
         """
         child = Task("2", "1", "Child", state="Done", parent="1")
@@ -400,7 +400,7 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
                                                    self.task, "manual")["status"], "ERROR")
                 self.assertEqual(path.read_text(), original)
-                self.report.write_text("Stopped the old executor and checked affected tasks.\nSync: REQUIRED\n")
+                self.report.write_text("Stopped the previous sync agent and checked affected tasks.\nSync: REQUIRED\n")
                 recovered = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 self.assertEqual(recovered["status"], "REQUIRED")
                 self.assertIn("record_error", recovered["reconciliation"])
@@ -424,7 +424,7 @@ class PlanSyncTests(WorkflowCase):
         prior = {"status": "ERROR", "head": workflow.gw.head_sha(self.root), "event": "plan",
                  "reason": "response lost"}
         plan_sync.save(self.root, self.task, prior)
-        self.report.write_text("Executor stopped; reread saved edits, remaining scope needs sync.\nSync: REQUIRED\n")
+        self.report.write_text("Sync agent stopped; reread saved edits, remaining tasks need plan sync.\nSync: REQUIRED\n")
         result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
         self.assertEqual(result["status"], "REQUIRED")
         self.assertEqual(result["reason"], prior["reason"])

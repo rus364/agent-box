@@ -1942,11 +1942,11 @@ def parser():
             cmd.add_argument("--reason", required=True, help="The user's explicit decision; also clears the failure streak")
         if name == "sync":
             mode = cmd.add_mutually_exclusive_group()
-            mode.add_argument("--native", action="store_true", help="Read the tracker and save the native assignment locally; the coordinator starts the executor")
+            mode.add_argument("--native", action="store_true", help="Read the tracker and save the native assignment locally; the coordinator starts the sync agent")
             mode.add_argument("--managed", action="store_true", help="Run the selected candidate and fallbacks managed, without a native handoff")
             mode.add_argument("--result", metavar="FILE", help="Record the native agent's unchanged Markdown answer")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
-            mode.add_argument("--reconcile", metavar="FILE", help="After the executor stops and tasks are checked, "
+            mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
                               "record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED "
                               "line. Managed recovery may use a scout for the saved report or FILE to fit the delivery budget.")
             cmd.add_argument("--event", choices=("manual", "before", "after", "plan"), default="manual",
@@ -2209,7 +2209,7 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     choice unless it opens the list, so only the list's opening provider
     counts. Profiles are written by config apply from saved lists, so a
     session pin has none. The session's provider is the coordinator's to
-    know, so the route is named per provider. Sync always requires its own list.
+    know, so the route is named per provider. The sync agent always requires its own list.
     A reviewer order that needs the code's authors is not guessed: without
     them inspect names the rerun instead of a route. Weights that can change
     the opener defer native versus managed to launch; inspection never reads

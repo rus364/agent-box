@@ -210,7 +210,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(self.run_workflow("inspect", "1")["plan_sync"]["last_result"]["report"], report)
 
     def test_sync_reference_pages_reconciliation_without_changing_saved_evidence(self):
-        """Recovery evidence needs the same bounded transport as an executor's original report."""
+        """Recovery evidence needs the same bounded transport as the sync agent's original report."""
         original = "Provider stopped after partial task writes.\nSync: ERROR\n"
         recovery = "Reread affected tasks. " * 2700 + "\nSync: UPDATED\n"
         self.report.write_text(recovery)

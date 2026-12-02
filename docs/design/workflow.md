@@ -134,7 +134,7 @@ with existing-only branch switching. It never recreates lost work from base.
 
 ## Plan sync
 
-- The executor reads Git, documents and the live tracker itself, starting from
+- The sync agent reads Git, documents and the live tracker itself, starting from
   the source decisions and finding candidates by changed paths, anchors, domain
   terms and relations. Scope bounds discovery; it does not read every task.
 - It writes only for a concrete stale assertion, a decision changing scope or
@@ -154,7 +154,7 @@ with existing-only branch switching. It never recreates lost work from base.
   Claude gets Read/Grep/Glob and Bash for the tracker CLI and read-only Git,
   without Edit/Write; native Claude inherits session permissions, so its
   no-edit rule is a contract. Writes use `update --revision REV` and reread.
-- Managed executors receive `AGENT_BOX_SYNC_EXECUTOR=1` in their own
+- Managed sync agents receive `AGENT_BOX_SYNC_EXECUTOR=1` in their own
   environment; `workflow sync` refuses such callers before configuration,
   tracker access or locks. This diagnoses accidental recursion, not isolation.
   The coordinator passes a task reference and scope, never assembled texts.
