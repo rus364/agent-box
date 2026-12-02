@@ -48,7 +48,7 @@ HELP = {
                  "pull requests and review replies. Also the tracker fallback unless Tracker language overrides it. "
                  "Empty keeps English for engineering and each task's language for the tracker. "
                  "Conversation with you stays in your language; agent handoffs and agent-box output stay English. A project may override it."),
-    "workflow.tracker_language": ("Language of tracker tasks, plans, comments, normalization, adoption and Plan sync. "
+    "workflow.tracker_language": ("Language of tracker tasks, plans, comments, normalization, adoption and plan sync. "
                  "Empty inherits Engineering language; when both are empty, new tasks use your interaction language "
                  "and existing tasks keep their language. A project may override it; no bulk translation."),
     "agents.default": "Agent started by `agent-box` without claude/codex; an explicit claude or codex always wins. Global only; not a project setting.",
@@ -148,7 +148,7 @@ HELP = {
     "box.links.coder_workspace": "Coder workspace name used in workstation port-forward instructions. Empty uses CODER_WORKSPACE_NAME when available.",
     "workflow": "Opt-in tracked-work orchestration, role models, review, publication, and cleanup policy.",
     "workflow.enabled": "Enable agent-box's tracked-task workflow. Enabling it does not itself expose provider or tracker credentials.",
-    "workflow.use_tiers": "Let a task's tier 1-3 select worker, reviewer and Plan sync Models by tier. Off runs each role's own Models; tier lists and task tiers are kept. A project or --[no-]tiers may override it.",
+    "workflow.use_tiers": "Let a task's tier 1-3 select worker, reviewer and sync models by tier. Off runs each role's own Models; tier lists and task tiers are kept. A project or --[no-]tiers may override it.",
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
     "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. The launch command returns a native handoff when the pick matches the session CLI's own profile and built-in API; otherwise it runs managed.",
@@ -165,14 +165,14 @@ HELP = {
     "workflow.worker.delegate": "Send implementation to the worker Models. Off: the coordinator implements in its own session and the Models and tiers stay saved. A --worker launch pin or one-launch --model still delegates. A project may override it.",
     "workflow.worker.models": "Delegated worker candidates in preference order; Balance may choose another vendor's opener. The rest stay fallbacks. Empty, or Delegate off: the coordinator implements in its own session. Used unless Use tiers is on and the task's tier has its own list. A candidate of the other CLI than the coordinator's runs as a managed CLI process.",
     "workflow.worker.tiers": "Optional worker candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
-    "workflow.sync": "Plan sync reads the repository and updates live tracker tasks; it never edits project files.",
+    "workflow.sync": "The sync agent reads project files and updates only tracker task descriptions and comments. Choose its models and when plan sync runs.",
     "workflow.sync.policy": "Off disables automatic runs. Always runs at every selected event; auto runs before work/after planning and after changes matching Paths. Manual sync works in every mode, independently of review.",
-    "workflow.sync.events": "Events that start automatic Plan sync: before (before implementation), after (after integration), plan (after planning or an accepted decision).",
+    "workflow.sync.events": "Events that start automatic plan sync: before (before implementation), after (after integration), plan (after planning or an accepted decision).",
     "workflow.sync.scope": "Discovery boundary: source parent tree or bound project, respecting recursion. Read affected candidates, not every task.",
     "workflow.sync.references": "Repair references needed by affected tasks: repository path#heading and purpose. Never edit documents or backfill unrelated tasks.",
     "workflow.sync.paths": "Repository-relative globs for auto after-events; intact managed AGENTS.md workflow-block-only changes are skipped. Always ignores this filter.",
-    "workflow.sync.models": "Independent ordered candidates with model, effort and speed. Empty: configure a model before sync; the coordinator never performs it instead.",
-    "workflow.sync.tiers": "Optional candidates per source task tier, following Use tiers. Empty tier lists inherit Models.",
+    "workflow.sync.models": "Sync models in preference order, with effort and speed. Plan sync requires a configured model.",
+    "workflow.sync.tiers": "Optional sync models per source task tier, following Use tiers. Empty tier lists inherit Models.",
     "workflow.review": "Review thresholds, attempts, reviewer candidates and GitHub review.",
     "workflow.review.models": "Reviewer candidates in preference order, skipping a missing CLI or subscription usage at or below Reserve percent. Balance may choose another vendor's opener; the rest stay fallbacks. Used unless Use tiers is on and the task's tier has its own list; with no candidates a review inherits the active session.",
     "workflow.review.final_review": "Require a PASS from the final reviewer for every review triggered by the policy. Choose the final reviewer in Models. The second candidate is suggested when enabling this without a selection.",
@@ -217,7 +217,7 @@ LABELS = {
     "url": "URL", "token": "Access token", "effort": "Reasoning effort",
     "github_model": "GitHub review model", "github_effort": "GitHub review effort",
     "telegram_chat_id": "Telegram chat ID",
-    "worker": "Workers", "scout": "Scouts", "sync": "Plan sync", "use_tiers": "Use tiers",
+    "worker": "Workers", "scout": "Scouts", "use_tiers": "Use tiers",
     "github_provider": "GitHub review provider", "other_vendor_first": "Other vendor first",
     "external_apis": "External APIs", "api_provider": "API provider", "api_key": "API key",
     "model_defaults": "Model defaults",
@@ -277,7 +277,7 @@ OPTION_HELP = {
         "weighted": "Spread managed launches by positive vendor weights with smooth round-robin, separately per role and tier.",
     },
     "workflow.sync.policy": {
-        "off": "No automatic Plan sync; `workflow sync` still runs on demand.",
+        "off": "No automatic plan sync; `workflow sync` still runs on demand.",
         "auto": "Runs before work and after planning, and after changes matching Paths.",
         "always": "Runs at every selected event, whatever changed.",
     },
@@ -392,7 +392,7 @@ MENU_GROUPS = {
         ("Models", ("models",)),
     ),
     ("workflow", "sync"): (
-        ("Run policy", ("policy", "events", "paths")),
+        ("Plan sync policy", ("policy", "events", "paths")),
         ("Task scope", ("scope", "references")),
         ("Models", ("models", "tiers")),
     ),

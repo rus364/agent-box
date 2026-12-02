@@ -7,9 +7,9 @@ reuse decisions in [workflow design references](workflow-references.md).
 
 ## Evaluating role behavior
 
-Use the product's verdict and Plan sync outcome readers when scoring a replay.
+Use the product's verdict and plan sync outcome readers when scoring a replay.
 Then check the result against observable state. For example, when a timed-out
-sync already saved the description, success can mean appending one missing
+sync agent already saved the description, success can mean appending one missing
 journal entry. An unrelated entry and a correction already recorded are useful
 controls. If a trial lost the final tracker state, leave that outcome ungraded.
 
@@ -24,8 +24,8 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
 | Coordinator | An agent closed a task whose required input was unavailable. A checklist clarification and the original skill each met the full outcome in 6/8 matched trials. [Trial results](https://github.com/rus364/agent-box/issues/122) |
 | Worker | Two of eight read-only trials claimed an edit. Comparing the file and running the public command caught both. Two alternative evidence prompts showed no repeatable advantage. [Trial results](https://github.com/rus364/agent-box/issues/123) |
 | Reviewer | Both handoffs found all four seeded defects per arm. A navigation note lowered median output tokens but did not consistently reduce returned tool bytes. [Trial results](https://github.com/rus364/agent-box/issues/126) |
-| Plan sync recovery | All 15 configured-route trials produced the expected state and outcome, including a refused write and an uncertain save. Additional diagnostic reads affected efficiency. [Trial results](https://github.com/rus364/agent-box/issues/127) |
-| Plan sync discovery | A distinctive-term hint reduced calls from 169 to 148 over six pairs. Uncached input rose in five pairs, including both history controls. [Trial results](https://github.com/rus364/agent-box/issues/128) |
+| Sync | All 15 configured-route recovery trials produced the expected state and outcome, including a refused write and an uncertain save. Additional diagnostic reads affected efficiency. [Trial results](https://github.com/rus364/agent-box/issues/127) |
+| Sync | A distinctive-term discovery hint reduced calls from 169 to 148 over six pairs. Uncached input rose in five pairs, including both history controls. [Trial results](https://github.com/rus364/agent-box/issues/128) |
 
 ## Branches and base
 
@@ -172,7 +172,7 @@ with existing-only branch switching. It never recreates lost work from base.
   native profile when it is available with the configured model, effort and
   speed, otherwise the managed command. Every provider's profile shares one
   name and runs that provider's first candidate, so the route names only the
-  provider opening the list. `--native` reviews, Plan sync and delegation
+  provider opening the list. `--native` reviews, plan sync and delegation
   refuse a session whose provider the route does not name; the session's CLI
   is read from `CLAUDECODE` or `CODEX_THREAD_ID` (`CODEX_HOME` is set in every
   box), else from `--provider`, and `inspect` reports it as

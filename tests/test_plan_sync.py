@@ -32,7 +32,7 @@ class PlanSyncTests(WorkflowCase):
         self.run_as("codex")
 
     def test_nonregular_checkout_record_is_refused_without_waiting_for_a_writer(self):
-        """A reused checkout may contain a pipe or link where inspect expects a Plan sync record."""
+        """A reused checkout may contain a pipe or link where inspect expects a plan sync record."""
         path = plan_sync.record_path(self.root, self.task)
         path.parent.mkdir(parents=True, exist_ok=True)
         os.mkfifo(path)
@@ -228,7 +228,7 @@ class PlanSyncTests(WorkflowCase):
         for flags in ([], ["--native"], ["--result", "missing"], ["--reconcile", "missing"]):
             with self.subTest(flags=flags), patch.dict(os.environ, {"AGENT_BOX_SYNC_EXECUTOR": "1"}), \
                     patch.object(workflow, "effective_config", side_effect=AssertionError("context accessed")):
-                with self.assertRaisesRegex(AgentBoxError, "sync executor.*tracker"):
+                with self.assertRaisesRegex(AgentBoxError, "sync agent.*tracker"):
                     self.run_workflow("sync", "1", *flags)
         self.adapter.get.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task))
@@ -262,7 +262,7 @@ class PlanSyncTests(WorkflowCase):
                         contextlib.redirect_stderr(stderr):
                     with self.assertRaises(SystemExit):
                         cli.main()
-                    self.assertRegex(stderr.getvalue(), "sync executor.*tracker")
+                    self.assertRegex(stderr.getvalue(), "sync agent.*tracker")
                     load.assert_not_called()
         self.adapter.get.assert_not_called()
 
@@ -629,6 +629,7 @@ class PlanSyncTests(WorkflowCase):
         opened = plan_sync.run(self.root, self.binding, self.adapter, self.config, self.task, native=True)
         from test_text_delivery import delivered_bytes
         prepared = delivered_bytes(opened["input"]).decode()
+        self.assertIn("Assigned role: sync", prepared.splitlines())
         self.assertIn("Scope: parent tree 1", prepared)
         self.assertIn("References: false", prepared)
         self.config.workflow.pins["sync"] = [candidate("claude", "pinned", "high")]
@@ -676,7 +677,7 @@ class PlanSyncTests(WorkflowCase):
                 if native:
                     self.run_workflow("sync", "1", "--native")
                     self.report.write_text(report)
-                with self.assertRaisesRegex(AgentBoxError, "Invalid Plan sync report.*original report retained"):
+                with self.assertRaisesRegex(AgentBoxError, "Invalid plan sync report.*original report retained"):
                     self.run_workflow("sync", "1", *(["--result", str(self.report)] if native else ["--managed"]))
                 saved = plan_sync.last_result(self.root, self.task)
                 self.assertEqual((saved["status"], saved["report"]), ("ERROR", report))

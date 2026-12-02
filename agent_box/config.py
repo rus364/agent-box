@@ -1064,7 +1064,7 @@ class WorkflowConfig:
     #: Engineering language and tracker fallback, preserving existing configurations.
     #: Empty keeps English engineering and each task's own tracker language.
     language: str = ""
-    #: Empty inherits language; an override affects only tracker text, including Plan sync.
+    #: Empty inherits language; an override affects only tracker text, including plan sync.
     tracker_language: str = ""
     #: Launch-only candidate lists pinned by --worker/--reviewer/--scout/--sync, keyed by role.
     #: Never serialized: a session re-derives them from its snapshot's launch

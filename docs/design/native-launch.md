@@ -59,7 +59,7 @@ profile-precedence collisions and effort-default smoke were not run.
 Validation: 995 isolated unittests, 45 selftests and Ruff E4/E9/F passed.
 The two targeted regressions failed before the fix and passed afterwards.
 
-## Tracker access for Plan sync
+## Tracker access for plan sync
 
 Task 622, 2026-10-02: Codex 0.160.0 and Claude Code 2.1.287.
 Native Codex children read the bound live task and updated/read back a dummy

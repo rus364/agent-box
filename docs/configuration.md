@@ -50,7 +50,7 @@ rendering credential files and reconciling Claude's `settings.json`.
 want after editing `config.json` by hand. Package upgrades through uv/pipx apply
 on the next host launch; PATH and package updates belong to that installer.
 
-**Model lists.** Worker, scout, Plan sync and reviewer models are ordered
+**Model lists.** Worker, scout, sync and reviewer models are ordered
 candidate lists: add, reorder, change effort or speed, or remove a candidate.
 The picker offers Codex, Claude and enabled
 [external API](integrations/external-providers.md) models together with manual
@@ -84,7 +84,7 @@ session-context boundaries.
   documentation, commits, PRs and review replies. Empty defaults to English.
   Tracker language inherits this value when its current setting is empty.
 - **Tracker language**, `workflow.tracker_language`: task titles, descriptions,
-  plans, checklists, journal comments, normalization, adoption and Plan sync.
+  plans, checklists, journal comments, normalization, adoption and plan sync.
   Empty inherits `workflow.language`. With both empty, new tasks use your
   interaction language and existing tasks keep their own language.
 
@@ -209,8 +209,8 @@ keep those changes. Opening or cancelling the project menu saves nothing.
 A project may set:
 
 - `workflow`, except global-only `enabled`, `reserve_percent`, `balance`, `text_max_bytes` and `text_retention_days` — including each role's
-  candidate lists (`models`, and `tiers.N` for workers, Plan sync and
-  reviewers), `use_tiers`, `language` and `tracker_language`;
+  candidate lists (`models`, and `tiers.N` for worker, sync and
+  reviewer models), `use_tiers`, `language` and `tracker_language`;
 - `box.tools`, `box.k3s`, `box.podman` and `box.persistent_cache`;
 - `tracker.provider` and `tracker.connections.<provider>.url`;
 - `tracker.project` and `tracker.recursive`, which identify the project and

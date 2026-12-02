@@ -1,6 +1,6 @@
 """Small deterministic boundaries for skills; the tracker retains authoritative state.
 
-The coordinator owns Git, lifecycle and GitHub; Plan sync may update task text. A worker
+The coordinator owns Git, lifecycle and GitHub. The sync agent may update task text. A worker
 changes project files in the working tree and answers; a reviewer or scout reads
 and answers without changing anything. The coordinator decides from that answer
 what to record. That division is the whole contract, and it is identical whether
@@ -1363,7 +1363,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     failures) from None
             if role == "sync":
                 if exc.stage not in ("preflight", "launch"):
-                    raise ProviderFailures("Plan sync may have written tasks; inspect before retrying", failures) from None
+                    raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
                 if exc.category not in ("unavailable", "model-unavailable", "authentication", "quota"):
                     raise ProviderFailures("Plan sync configuration failed; no provider fallback", failures) from None
             if role == "reviewer" and exc.category not in (
@@ -1950,7 +1950,7 @@ def parser():
                               "record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED "
                               "line. Managed recovery may use a scout for the saved report or FILE to fit the delivery budget.")
             cmd.add_argument("--event", choices=("manual", "before", "after", "plan"), default="manual",
-                             help="Manual always runs; other events follow Workflow Plan sync settings")
+                             help="Manual always runs; other events follow plan sync settings")
             cmd.add_argument("--output", choices=("inline", "reference"), default="inline",
                              help="Report output: inline (default), or generated pages when longer than 4 KiB")
         if name == "begin":

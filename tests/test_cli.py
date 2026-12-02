@@ -150,6 +150,7 @@ class LaunchOptionDispatchTests(unittest.TestCase):
             cli.usage_text()
         for option in OPTIONS:
             self.assertIn(spelling(option), output.getvalue())
+        self.assertIn("worker, reviewer and sync models", output.getvalue())
         for command in cli.NON_RUNTIME - {"-h", "--help"}:
             self.assertRegex(output.getvalue(), rf"\b{command}\b")
 

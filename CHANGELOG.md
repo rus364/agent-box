@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Native delegates receive their full role instructions once. Plan sync can read
+- Native delegates receive their full role instructions once. The sync agent can read
   the tracker journal to recover an uncertain write.
 - Local landing hints show the command that checks whether a task can merge.
 - Managed Claude usage includes reasoning tokens when the CLI reports a complete

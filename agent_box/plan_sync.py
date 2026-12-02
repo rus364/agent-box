@@ -40,10 +40,10 @@ def last_result(root, task):
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:
-        raise AgentBoxError(f"Cannot read Plan sync record for task {task.id}: {exc}") from exc
+        raise AgentBoxError(f"Cannot read plan sync record for task {task.id}: {exc}") from exc
     if result.get("status") not in (*PENDING, "UPDATED", "UNCHANGED", "REQUIRED"):
         # Preserve the file until the coordinator has checked any previous tracker writes.
-        return {**result, "status": "ERROR", "record_error": "Missing or invalid Plan sync status"}
+        return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}
     return result
 
 
@@ -158,10 +158,10 @@ def describe(root, task, config):
               "command": f"agent-box workflow sync {task.id}", "last_result": checked_result(last_result(root, task), config)}
     prior = result["last_result"] or {}
     if prior.get("status") == "REQUIRED":
-        result["next_step"] = (f"Run Plan sync through ab-sync: agent-box workflow sync {task.id} "
+        result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
                                f"--event {prior.get('event', 'manual')}; do this before starting affected work")
     elif prior.get("status") in PENDING:
-        result["next_step"] = (f"Reconcile Plan sync through ab-sync: stop/await its executor, reread live tasks, "
+        result["next_step"] = (f"Reconcile plan sync through ab-sync: stop/await its executor, reread live tasks, "
                                f"then agent-box workflow sync {task.id} --reconcile FILE; "
                                "use --result FILE for a completed native answer")
     return result
@@ -191,7 +191,7 @@ def outcome(report, *, reconciliation=False):
     lines = outcome_lines(report)
     if len(lines) != 1:
         reason = "missing standalone Sync line" if not lines else "multiple Sync lines"
-        raise AgentBoxError(f"Invalid Plan sync report: {reason}; expected exactly one")
+        raise AgentBoxError(f"Invalid plan sync report: {reason}; expected exactly one")
     text = lines[0].strip(" \t")
     for marker in ("**", "`"):
         if text.startswith(marker) and text.endswith(marker):
@@ -200,7 +200,7 @@ def outcome(report, *, reconciliation=False):
     match = re.fullmatch(r"Sync:[ \t]+(\w+)", text)
     allowed = ("UPDATED", "UNCHANGED", "BLOCKED", "ERROR") + (("REQUIRED",) if reconciliation else ())
     if not match or match[1] not in allowed:
-        raise AgentBoxError("Invalid Plan sync report: malformed or unknown Sync outcome; "
+        raise AgentBoxError("Invalid plan sync report: malformed or unknown Sync outcome; "
                             f"expected Sync: {'|'.join(allowed)} on a standalone line")
     if reconciliation and not any(line.strip() for line in report.splitlines() if line != lines[0]):
         raise AgentBoxError("Plan sync reconciliation requires evidence of checked writes and resolved/remaining blockers")
@@ -257,7 +257,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         with lock(root, "work", handoff=True):
             result = last_result(root, task)
             if not result or result.get("status") not in PENDING:
-                raise AgentBoxError("No pending Plan sync result to reconcile")
+                raise AgentBoxError("No pending plan sync result to reconcile")
             report = Path(reconcile_file).read_text()
             status = outcome(report, reconciliation=True)
             # Retain the original head, report and diagnostics; recovery is not a new run.
@@ -280,9 +280,9 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         with lock(root, "work", handoff=True):
             result = last_result(root, task)
             if not result or result.get("status") != "NATIVE":
-                raise AgentBoxError("No pending native Plan sync assignment")
+                raise AgentBoxError("No pending native sync assignment")
             if result["head"] != workflow.gw.head_sha(root):
-                raise AgentBoxError("Repository head changed during Plan sync; inspect tasks before retrying")
+                raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
             result["backend"] = "native"
             return complete(root, task, result, Path(result_file).read_text())
     required, reason = decision(root, task, settings, event)
@@ -291,12 +291,12 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     tier = config.workflow.effective_tier(task.tier)
     path, models = config.workflow.models_for("sync", tier)
     if not models:
-        raise AgentBoxError(f"Configure {path} before Plan sync; it requires a separate agent")
+        raise AgentBoxError(f"Configure {path} before plan sync; it requires a separate agent")
     parent = root_task(task, adapter.get)
     binding.require_task_projects(adapter, [task, parent] if settings.scope == "parent" else [task])
     target = (f"parent tree {parent.id}" if settings.scope == "parent" else
               f"project {binding.project}; recursive={str(binding.recursive).lower()}")
-    prompt = (RULES + f"\nAssigned role: sync executor\nSource: {task.id}\nRead: agent-box tracker get {task.url or task.id} --no-comments\nEvent: {event}\nScope: {target}\n"
+    prompt = (RULES + f"\nAssigned role: sync\nSource: {task.id}\nRead: agent-box tracker get {task.url or task.id} --no-comments\nEvent: {event}\nScope: {target}\n"
               f"References: {str(settings.references).lower()}\n")
     saved = workflow.read_evidence(root, task)
     if saved.get("base_head") and saved.get("head"):

@@ -1,10 +1,10 @@
-<!-- BEGIN AGENT-BOX workflow sha256=be4bd53f1f3acfb75b3ae14228ff0e65139c25751f165b33ef185350f68980e0 -->
+<!-- BEGIN AGENT-BOX workflow sha256=bcd7ce134851301ff672d5712babaf8d3565ff91f6d54ef2c63d441ae276660d -->
 Read the tracked task before work; .agent-box.json binds this repository to its tracker project.
 Coordinators: before engineering recommendations, planning or implementation, read `agent-box workflow behavior --role coordinator` and follow its effective instructions and startup guidance notice. Delegates follow their own role's behavior supplied in the assignment; never load coordinator behavior.
 Use agent-box tracker for task state, progress and dependencies; read related history when context is missing.
 Use ab-interview, ab-plan, ab-work, ab-sync, ab-review, ab-pr, and ab-land as needed. ab-setup maintains this binding and ab-adopt brings an existing project in line with the workflow; ab-normalize processes unmarked tasks in a bound project.
 The coordinator owns branches, commits, lifecycle, dependencies, and GitHub actions. Follow `workflow inspect` for worker and scout routes. Delegate implementation sequentially and allow scouts to run in parallel. On `self` (empty list or delegation off), the coordinator does the work in its own session.
-A worker changes project files and answers; scouts and a fresh reviewer only read. Plan sync reads the repository and updates tracker descriptions and comments through agent-box tracker; it never changes project files, Git or lifecycle. The coordinator verifies answers and findings and commits what it accepts.
+A worker changes project files and answers; scouts and a fresh reviewer only read. The sync agent reads the repository and updates tracker descriptions and comments through agent-box tracker. It never changes project files, Git or lifecycle. The coordinator verifies answers and findings and commits what it accepts.
 Tracker comments are a human journal. Branch, base branch, and pull request come from Git and GitHub; lifecycle comes from the tracker's own fields, never from comment text.
 Use the user's language for all coordinator messages to them: progress updates, questions, option explanations and final answers. Literal project labels may stay quoted in the project language. Write tracker text in the `language` that `agent-box tracker status` reports; when null, create new tasks in the user's interaction language and preserve existing tasks' language. Write code comments, docstrings, documentation, commits, PRs and review replies in `configuration.engineering_language` from `agent-box workflow inspect`. Report conflicts with repository language requirements before editing; preserve user-owned instructions. Agent-to-agent handoffs and reports stay English; agent-box CLI output, errors and help stay English.
 Complete subtasks only after validation and integration into the parent branch; complete parents only after merge into the base branch.
@@ -94,7 +94,7 @@ project and holds the allowed project configuration overrides. Nothing machine-r
 comment: a comment is a human journal, and lifecycle is read from the tracker's
 own fields.
 
-**Role ownership.** Plan sync may update tracker descriptions and comments through
+**Role ownership.** The sync agent may update tracker descriptions and comments through
 `agent-box tracker`, reading project files without changing them. The coordinator
 owns Git, lifecycle, dependencies and GitHub. Other roles keep their existing limits.
 

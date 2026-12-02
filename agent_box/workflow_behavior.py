@@ -22,10 +22,10 @@ COORDINATOR_DISCOVERY = """During engineering discussion as well as planning and
 
 DELEGATION_APPROVAL = (
     "Use current session permissions for authorized native and managed launches. "
-    "For a reviewer, worker, scout or Plan sync, check authorization for the repository, materials and "
+    "For the reviewer, worker, scout and sync roles, check authorization for the repository, materials and "
     "recipients, including session pins and fallbacks, tracker writes and scout summaries during recovery or launch. "
     "Include GitHub and the pull request audience for new cloud reviews. "
-    "Plan sync --native reads the tracker and saves a local handoff; spawning its executor is a separate action. "
+    "`workflow sync TASK --native` reads the tracker and saves a local handoff; spawning its executor is a separate action. "
     "If host approval is required, cite matching task or standing grants with that scope. "
     "Obtain consent for uncovered transfers. Report host refusals; retry only with the missing authorization, "
     "never through a fallback. Stop if the authorized retry is refused.\n"

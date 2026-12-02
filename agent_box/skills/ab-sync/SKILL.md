@@ -1,13 +1,13 @@
 ---
 name: ab-sync
-description: Coordinate Plan sync launches and recovery; for the coordinator, not the assigned sync executor.
+description: Coordinator instructions for plan sync launches and recovery.
 ---
 
 # ab-sync
 
 Before coordinating work, read `agent-box workflow behavior --role coordinator`; follow its effective instructions and startup guidance notice. Assigned delegates use the behavior in their assignment.
 
-Coordinator only. The assigned sync executor follows its role instructions and uses `agent-box tracker` directly; it never runs this skill or workflow commands.
+Coordinator only. The sync agent follows its role instructions and uses `agent-box tracker` directly; it never runs this skill or workflow commands.
 
 1. Read `workflow inspect ID` `plan_sync` for settings, execution and the last result. Keep `--result` and `--reconcile` files in its `handoff_directory` when present, otherwise outside the tree. SKIPPED/UPDATED/UNCHANGED need no run; REQUIRED launches its recorded event. Pending/failed runs require step 4. Manual runs use `workflow sync ID --output reference`; automatic requests preserve `--event before|after|plan`. Review policy does not control sync. Never assemble task texts/diffs or apply the agent's edits yourself.
 2. Recheck execution for each run. `native` maps provider to profile and names only the provider whose candidate opens the list; every provider's profile shares the same name, and another provider's runs a later fallback. `for_this_session` (when your CLI is detected) gives your route: `native` spawns `native.<your provider>`, `managed` runs the `managed` command even when your session lists an agent with that name; a missing key for your provider (`claude` in Claude Code, `codex` in Codex) means managed. `for_this_session: balanced` means run the `managed` command without `--native`. On any route, that plain command selects after reserve and balancing and may return `launch: native` instead of a result when the pick is exactly what your CLI's installed profile runs, such as a reserve fallback: follow step 3 with the returned `profile`, `message` and `result_command`, including its `--managed` rerun when spawning fails before work starts. Native also requires the configured API, model, effort and speed; otherwise use managed `workflow sync ID`. Preserve the event in either route. Empty models require configuration, never coordinator substitution.

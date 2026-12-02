@@ -32,7 +32,7 @@ How the guarantees below are implemented is recorded in the
 | `ab-plan` | Turn a deliverable into a checklist or a parent with subtasks |
 | `ab-work` | Implement tasks: branch, delegate, validate, review, finish |
 | `ab-review` | Get an independent review of a task or the whole parent |
-| `ab-sync` | Run Plan sync, which keeps task descriptions current |
+| `ab-sync` | Run [plan sync](#plan-sync) to keep task descriptions current |
 | `ab-pr`, `ab-land` | Open the parent's pull request and land it |
 | `ab-tracker` | Read and maintain tasks (installed with the tracker alone) |
 
@@ -113,8 +113,11 @@ reviewer reads — never comments or conversation.
 | Coordinator | Your session: owns requirements, lifecycle, branches, commits, pushes and GitHub | Reviews its own work |
 | Worker | Changes project files from a brief and answers in Markdown | Commits, switches branches, writes the tracker or GitHub |
 | Scout | Answers one research question with facts, sources and uncertainty | Changes anything |
-| Plan sync | Updates task descriptions and journal comments after decisions and merges | Changes project files, Git, lifecycle or dependencies |
+| [Sync](#plan-sync) | Updates task descriptions and journal comments after decisions and merges | Changes project files, Git, lifecycle or dependencies |
 | Reviewer | Reads the task and diff in fresh context and returns a verdict with findings | Changes anything |
+
+The delegated roles use matching native profile names: `ab-worker`, `ab-scout`,
+`ab-sync` and `ab-reviewer`.
 
 A brief is a compact English file outside the working tree: the goal, scope
 and relevant paths, decisions and limitations. Every assignment gets a fresh
@@ -206,7 +209,7 @@ empty.
   and effort unpinned. To restore a missing or stale profile, move any custom
   profile aside, run `agent-box config apply` and start a new session. You can
   also configure reviewer candidates. Outside a detected session, pass
-  `--provider codex|claude`. Plan sync needs a configured list.
+  `--provider codex|claude`. The sync agent needs a configured model list.
 
   Agent-box Codex reviewer profiles and managed review commands disable automatic
   memories. Native review trusts the role loaded by the active Codex session.
@@ -240,9 +243,9 @@ empty.
   managed, and `--native` refuses with a managed command retaining the
   override. External API and
   model-effort checks still apply. Oversized-text summaries retain their
-  separate configured scout route. Reviewer and Plan sync selection is unchanged.
+  separate configured scout route. Reviewer and sync model selection is unchanged.
 - **Task tiers.** With `workflow.use_tiers` on, a task labelled
-  `ab:tier:1`–`3` uses that tier's `tiers.N` list for its worker, Plan sync and
+  `ab:tier:1`–`3` uses that tier's `tiers.N` list for its worker, sync and
   reviewer, when the list is not empty. Scouts have no tiers.
 - **Another vendor reviews first.** `workflow.review.other_vendor_first` puts
   reviewers from a vendor other than the code's authors ahead of the authors'
@@ -263,14 +266,14 @@ Native and managed delegates use the session's existing permissions. If the host
 requires approval, cite the task authorization or standing grant covering the
 role, repository, files and recipients, including fallbacks and
 [automatic scout summaries](#text-delivery). Ask for consent for uncovered
-transfers. Plan sync `--native` reads the bound tracker and saves the assignment.
+transfers. `workflow sync TASK --native` reads the bound tracker and saves the assignment.
 Spawning the executor gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
-get writable handoffs and Plan sync records under `workspaces/<checkout>` and
+get writable handoffs and plan sync records under `workspaces/<checkout>` and
 `plan-sync/<checkout>` in the workflow state directory. Handoffs require both the host store and its box mount to be outside the checkout.
 Box recreation for a resumed session preserves its configured tracker and storage, including an explicitly chosen checkout-local store. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
-reuses its handoffs, saved reports and Plan sync history. For a linked worktree in a box, include its Git metadata
+reuses its handoffs, saved reports and plan sync history. For a linked worktree in a box, include its Git metadata
 in the workspace or mount it explicitly (for example, `--mount /path/to/main/.git:ro` for read-only Git operations).
 Opening a review writes protected assignment pages, evidence and budget records
 and can require host approval. Global balancing, external transfers, and provider credentials keep their existing
@@ -283,10 +286,10 @@ providers or materials as needed.
 
 > I authorize agent-box to share relevant task requirements, repository
 > instructions, code, diffs, assignment notes and validation evidence with
-> current or future providers my effective workflow selects for review,
-> worker, scout and Plan sync, including their configured fallbacks.
+> current or future providers my effective workflow selects for the reviewer,
+> worker, scout and sync roles, including their configured fallbacks.
 > Scouts may read relevant notes and managed reports for automatic summaries.
-> Plan sync may read relevant commits, documentation, and the bound tracker's
+> The sync agent may read relevant commits, documentation, and the bound tracker's
 > task descriptions and comments. It may update affected open task
 > descriptions and append journal comments with the tracker CLI. This covers
 > all my projects. Exclude credentials, unrelated material and other destinations.
@@ -394,9 +397,9 @@ local.
 
 ## Plan sync
 
-Plan sync is a separate agent that keeps task descriptions in line with
-decisions and merged code: it fixes stale statements and references in
-affected open tasks, and never touches project files, Git or lifecycle.
+During plan sync, the sync agent updates stale descriptions and references in
+open tracker tasks to reflect decisions and merged code. Run it on demand with
+`agent-box workflow sync TASK` or configure the events below.
 
 | Setting | Behaviour |
 | --- | --- |
@@ -405,9 +408,9 @@ affected open tasks, and never touches project files, Git or lifecycle.
 | `paths` | For `auto` after-events: run only when committed changes match (default `docs/**`, `*.md`) |
 | `scope` | `project` (default) or the source `parent` tree |
 | `references` | Maintain `path#heading` reference sections (default on) |
-| `models`, `tiers.N` | Its own candidate list |
+| `models`, `tiers.N` | Sync model candidates |
 
-`begin`, a subtask's `finish` and the parent's landing return a Plan sync
+`begin`, a subtask's `finish` and the parent's landing return a plan sync
 request, which the coordinator runs through `ab-sync`. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
@@ -472,7 +475,7 @@ expected. A cleanup failure never undoes the merge or Done.
 | `workflow.balance.mode` | `off` | `off` preserves list order; `weighted` spreads workflow launches by vendor (global only) |
 | `workflow.balance.weights` | `{}` | Vendor → nonnegative whole weight; weighted mode needs a positive weight (global only) |
 | `workflow.language` | — | [Engineering language](../configuration.md#the-configuration-menu) of repository text, commits, PRs and review replies; also the tracker fallback. Empty uses English for engineering |
-| `workflow.tracker_language` | — | Tracker tasks, plans, comments, normalization, adoption and Plan sync; empty inherits `workflow.language`, then each task's language |
+| `workflow.tracker_language` | — | Tracker tasks, plans, comments, normalization, adoption and plan sync; empty inherits `workflow.language`, then each task's language |
 | `workflow.timeout_seconds` | 3600 | Limit for each managed run |
 | `workflow.text_max_bytes` | 65536 | Total UTF-8 bytes per complete delivery (global only) |
 | `workflow.text_retention_days` | 7 | Creation-time expiry of temporary texts (global only) |
@@ -500,9 +503,9 @@ and `--no-push` override them for one session; see
 `workflow delegate TASK --role worker|scout --brief FILE --native` prepares the
 same full task requirements, separate assignment scope, repository guidance and
 effective role behavior as managed execution. Pass its returned `message` unchanged
-to the configured fresh native profile. Native review and Plan sync use the same
+to the configured fresh native profile. Native review and plan sync use the same
 file bootstrap. Native profiles set the role boundary. Each assignment supplies
-the full contract once. Plan sync can read a task journal for missing evidence
+the full contract once. The sync agent can read a task journal for missing evidence
 or an uncertain write. Restricted Claude readers keep Read/Grep/Glob; no shell permission
 is added. Managed processes still receive the canonical text directly on stdin;
 native final answers still return through the provider's native transport.
@@ -587,11 +590,11 @@ an oversized/invalid summary or oversized authoritative input stops delivery.
 
 A summary is explicitly labelled and carries source size/hash, route and usage
 metadata where returned. Captured originals keep their existing storage/receipt
-meaning. Review verdict and finding bullets and Plan sync outcome lines are
+meaning. Review verdict and finding bullets and plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
 Inspect and result reads reuse saved summaries. Explicit reconciliation may
-summarize the original managed report or Plan sync recovery file to fit the
+summarize the original managed report or plan sync recovery file to fit the
 current delivery budget.
 Native final answers remain direct and are exempt from this report guard.
 
@@ -706,7 +709,7 @@ history and foreign ownership instead of recreating a branch from the base.
 It claims the task through the normal begin path; a task deliberately deferred
 to Backlog first needs your decision to return it to Ready. Read its journal
 and run `workflow inspect` afterwards: review and validation evidence remains
-valid only for its recorded scope. Handle any returned Plan sync request.
+valid only for its recorded scope. Handle any returned plan sync request.
 
 ## When something goes wrong
 

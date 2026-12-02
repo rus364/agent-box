@@ -105,7 +105,7 @@ agent-box --host --no-tmux codex exec "run the tests"
 or `claude@deepseek:deepseek-v4`. `--worker`, `--reviewer`, `--scout` and
 `--sync` pin that model outright: the role's candidate lists and task tiers
 choose no other. `--[no-]tiers` decides whether a task's tier selects the
-worker, Plan sync and reviewer lists. Workflow options need the workflow
+worker, sync and reviewer lists. Workflow options need the workflow
 enabled in `agent-box config`. Options that only a container can honour
 (mounts, KVM, credential forwarding) are refused with `--host` rather than
 ignored.

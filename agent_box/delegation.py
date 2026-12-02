@@ -95,7 +95,7 @@ def profile_instructions(role):
     }[role]
     behavior = (f" If the assignment omits Workflow behavior, read `agent-box workflow behavior --role {role}`."
                 if role in ("worker", "scout") else "")
-    return (f"Act only as the assigned {role}. {boundary} Do not delegate. Report in English. "
+    return (f"Act only in the {role} role. {boundary} Do not delegate. Report in English. "
             "Read the complete assignment before acting. Stop and report missing or truncated delivery." + behavior)
 
 

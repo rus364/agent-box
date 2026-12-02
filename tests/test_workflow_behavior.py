@@ -104,7 +104,7 @@ class BehaviorConfigTests(unittest.TestCase):
                 guidance = behavior.instructions(version, role)
                 if role == "coordinator":
                     self.assertTrue(result["instructions"].startswith(guidance))
-                    for subject in ("reviewer, worker, scout or Plan sync", "scout summaries",
+                    for subject in ("reviewer, worker, scout and sync roles", "scout summaries",
                                     "session pins and fallbacks", "during recovery", "standing grants",
                                     "GitHub and the pull request audience", "uncovered transfers", "host refusals"):
                         self.assertIn(subject, result["instructions"])

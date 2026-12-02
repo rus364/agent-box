@@ -40,7 +40,7 @@ CLAUDE_NATIVE_OVERRIDE_ENV = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_EFFORT_
 def require_sync_coordinator():
     """Diagnose accidental recursion before configuration or read-only lock access."""
     if os.environ.get(SYNC_EXECUTOR_ENV) == "1":
-        raise AgentBoxError("Already a managed sync executor; use agent-box tracker directly. "
+        raise AgentBoxError("Already a managed sync agent; use agent-box tracker directly. "
                             "Workflow sync launch/results/recovery belong to the coordinator")
 
 

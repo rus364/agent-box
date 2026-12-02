@@ -94,9 +94,10 @@ class ConfigMenuTests(unittest.TestCase):
     def test_role_model_settings_read_as_their_purpose(self):
         """Labels name what a role's lists hold rather than the storage key."""
         self.assertEqual(config_menu.label_for("use_tiers", ("workflow",)), "Use tiers")
-        for role in ("worker", "scout", "review"):
+        self.assertEqual(config_menu.label_for("sync", ("workflow",)), "Sync")
+        for role in ("worker", "scout", "review", "sync"):
             self.assertEqual(config_menu.label_for("models", ("workflow", role)), "Models")
-        for role in ("worker", "review"):
+        for role in ("worker", "review", "sync"):
             self.assertEqual(config_menu.label_for("tiers", ("workflow", role)), "Models by tier")
         self.assertEqual(config_menu.label_for("1", ("workflow", "worker", "tiers")), "Tier 1")
 
