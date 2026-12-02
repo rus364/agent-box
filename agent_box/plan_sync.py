@@ -13,7 +13,7 @@ from .workflow_state import lock
 
 RULES = """Use the tracker CLI; never invoke workflow or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: agent-box tracker get REF --no-comments. Inspect decisions, commits and references. Use tracker search by path/anchor/term substring; follow relations, including unreferenced tasks. Use --include-done for history. Read in-scope candidates with get --no-comments. For missing evidence, use tracker comments ID. Never fetch task URLs directly.
 Edit only in-scope open task descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership; otherwise report uncertainty without editing. Done is read-only history; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
-Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git/sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
+Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git or plan sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
 When enabled, repair missing/stale implementation references only in affected tasks. Keep its heading/location; add missing References under Context. Verify path#heading and purpose; avoid line numbers or invented decisions.
 Reread before editing. Send the full description to agent-box tracker update ID --revision REV --description-file - by direct heredoc, without pipes or temporary files. Verify each saved update and journal the correction with agent-box tracker comment ID --file -. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run tracker get REF --comments with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. If verification fails, report the unknown outcome with Sync: ERROR and stop.
 Report in English: IDs, saved/partial corrections, evidence, unresolved issues. Include exactly one standalone line: Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading/writing/verification failed.
@@ -131,7 +131,7 @@ def prepare_report(root, config, result, *, reconciliation=False):
             and len(delivery["text"].encode("utf-8")) <= budget):
         return
     protected = outcome_lines(report)
-    text, summary = compact(report, config, root, label="Plan sync report", budget=budget, protected=protected)
+    text, summary = compact(report, config, root, label="plan sync report", budget=budget, protected=protected)
     if summary:
         summary_outcomes = outcome_lines(text)
         if summary_outcomes != protected:

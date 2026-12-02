@@ -166,7 +166,7 @@ HELP = {
     "workflow.worker.models": "Delegated worker candidates in preference order; Balance may choose another vendor's opener. The rest stay fallbacks. Empty, or Delegate off: the coordinator implements in its own session. Used unless Use tiers is on and the task's tier has its own list. A candidate of the other CLI than the coordinator's runs as a managed CLI process.",
     "workflow.worker.tiers": "Optional worker candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
     "workflow.sync": "The sync agent reads project files and updates only tracker task descriptions and comments. Choose its models and when plan sync runs.",
-    "workflow.sync.policy": "Off disables automatic runs. Always runs at every selected event; auto runs before work/after planning and after changes matching Paths. Manual sync works in every mode, independently of review.",
+    "workflow.sync.policy": "Off disables automatic runs. Always runs at every selected event; auto runs before work/after planning and after changes matching Paths. Manual plan sync works in every mode, independently of review.",
     "workflow.sync.events": "Events that start automatic plan sync: before (before implementation), after (after integration), plan (after planning or an accepted decision).",
     "workflow.sync.scope": "Discovery boundary: source parent tree or bound project, respecting recursion. Read affected candidates, not every task.",
     "workflow.sync.references": "Repair references needed by affected tasks: repository path#heading and purpose. Never edit documents or backfill unrelated tasks.",

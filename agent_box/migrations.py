@@ -72,7 +72,7 @@ GLOBAL_CONFIG = Schema("global configuration", 3, key="version")
 PROJECT_CONFIG = Schema("project configuration", 2, key="version")
 WORKFLOW_EVIDENCE = Schema("workflow evidence")
 REVIEW_BUDGET = Schema("review budget")
-PLAN_SYNC = Schema("Plan sync record")
+PLAN_SYNC = Schema("plan sync record")
 IMPORT_STATE = Schema("tracker import mapping")
 MOVE_JOURNAL = Schema("tracker move journal")
 ADOPTION_RECEIPT = Schema("tracker adoption receipt")
@@ -84,7 +84,7 @@ APPLIED_PACKAGE = Schema("applied package")
 
 
 def _regular_bytes(path):
-    # The checkout can replace a Plan sync file between lookup and open.
+    # The checkout can replace a plan sync file between lookup and open.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError as exc:
@@ -121,7 +121,7 @@ def _lock(path, schema):
     lock_name = "write.lock"
     with ExitStack() as locks:
         if schema == PLAN_SYNC:
-            # Active runtimes may hold the original format lock. All Plan sync
+            # Active runtimes may hold the original format lock. All plan sync
             # writers also hold the checkout's work lock, including on first creation.
             try:
                 existing = os.open(directory / "write.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

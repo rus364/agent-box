@@ -20,7 +20,7 @@ from test_text_delivery import delivered_bytes
 
 class BehaviorConfigTests(unittest.TestCase):
     def test_first_page_failure_exposes_a_parseable_outcome_before_any_role_contract(self):
-        """A native reviewer or sync executor must be able to report an unreadable assignment."""
+        """A native reviewer or sync agent must be able to report an unreadable assignment."""
         from agent_box import plan_sync, provider_runner
         artifact = {"id": "missing", "bytes": 10, "pages": 1, "path": "/missing/0001.txt"}
         for role, marker in (("reviewer", "Verdict: INCONCLUSIVE"), ("sync", "Sync: ERROR")):

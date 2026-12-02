@@ -149,7 +149,7 @@ empty.
   applies with or without task tiers; session pins and external API candidates
   bypass it. An all-excluded error names the list and reserve. Explicit
   `--native` also checks the configured opener; at the reserve it refuses before
-  creating a handoff or pending review/sync run and names the managed command
+  creating a handoff or starting a review or plan sync run and names the managed command
   to select a fallback. This check consumes no balancing turn. An empty reviewer
   list has no candidate to check.
 - **Native handoff at launch.** The plain managed command (`workflow delegate`,
@@ -157,12 +157,12 @@ empty.
   selects after reserve filtering and any balancing. When the pick belongs to
   the session's detected CLI and exactly matches the candidate (model, effort,
   speed, built-in API) in an intact agent-box-owned profile, it returns a
-  `launch: native` handoff (`profile`, `message`, and a review/sync
+  `launch: native` handoff (`profile`, `message`, and for review or plan sync,
   `result_command`) on any route, including a reserve fallback after inspection
   reported `managed`. An undetected session or one launched through `ext` uses
   managed execution. If native spawning fails before work starts, rerun with
   `--managed` to select again and run the pick and fallbacks managed, following
-  review failure-budget and sync reconciliation rules.
+  review failure-budget and plan sync reconciliation rules.
   Inspection and launch check the installed profile against its ownership
   digest and the current rendering from the saved list at the effective role or
   tier path. Configured candidates run managed if no verified native profile matches.

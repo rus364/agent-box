@@ -1365,7 +1365,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if exc.stage not in ("preflight", "launch"):
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
                 if exc.category not in ("unavailable", "model-unavailable", "authentication", "quota"):
-                    raise ProviderFailures("Plan sync configuration failed; no provider fallback", failures) from None
+                    raise ProviderFailures("Could not configure the sync agent; no provider fallback", failures) from None
             if role == "reviewer" and exc.category not in (
                     "unavailable", "model-unavailable", "authentication", "quota", "timeout"):
                 raise ProviderFailures("Reviewer failure does not establish provider unavailability; "

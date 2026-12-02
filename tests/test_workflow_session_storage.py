@@ -677,7 +677,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                                 self.fail("concurrent owners acquired the same work slot")
 
     def test_only_a_bound_git_worktree_can_reuse_handoffs_at_the_same_path(self):
-        """A copied binding alone must never reopen the checkout's handoffs or Plan sync records."""
+        """A copied binding alone must never reopen the checkout's handoffs or plan sync records."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             checkout = root / "project"

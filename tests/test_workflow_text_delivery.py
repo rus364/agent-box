@@ -171,7 +171,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(delivered_bytes(pages), report.encode())
 
     def test_sync_reference_and_overflow_keep_the_saved_report_and_partial_write_status(self):
-        """Plan sync may have written tasks before output refusal; never disguise it as safe retry."""
+        """The sync agent may have written tasks before output refusal; never disguise it as safe retry."""
         report = "日本語" * 700 + "\nSync: UNCHANGED\n"
         with patch.object(workflow, "run", return_value=report), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -513,7 +513,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(Path(result["result_path"]).is_file())
 
     def test_report_summaries_keep_originals_and_recovery_reads_do_not_call_models(self):
-        """A paid summary is saved once; review identity and Plan sync outcome still come from the original."""
+        """A paid summary is saved once; review identity and plan sync outcome still come from the original."""
         finding = "- [HIGH] change.py:1 — Preserve the boundary."
         report = "Verdict: NEEDS_WORK\n" + finding + "\n" + "x" * 70000
         summary = "Verdict: NEEDS_WORK\n" + finding + "\nConfirmed by source inspection."

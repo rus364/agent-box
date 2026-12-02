@@ -100,7 +100,7 @@ with existing-only branch switching. It never recreates lost work from base.
   and, for a detected CLI, `for_this_session: balanced`; explicit `--native` is
   then refused with the plain command.
 - The plain `managed` command (no `--native`, no `--managed`) of a delegate,
-  review or sync selects once, after reserve filtering and any balancing, then
+  review or plan sync selects once, after reserve filtering and any balancing, then
   returns a `launch: native` handoff on any route when the pick belongs to the
   detected session CLI, matches the saved profile candidate (model, effort,
   inherited speed, built-in API, no `ext` session), and the installed file
@@ -110,9 +110,9 @@ with existing-only branch switching. It never recreates lost work from base.
   is nonempty because either can override the profile. Safe mode hides custom
   profiles, so Claude picks also stay managed in `--safe-mode` sessions
   launched through agent-box, including print sessions.
-  Review and sync also require non-default effort. A reserve fallback can
+  Review and plan sync also require non-default effort. A reserve fallback can
   therefore run natively although static inspection reported `managed`. The
-  handoff names `profile`, `message` and, for review/sync, `result_command`; it
+  handoff names `profile`, `message` and, for review or plan sync, `result_command`; it
   has no automatic fallback, so a spawn failing before work starts is rerun
   with `--managed`. Unknown sessions and `--managed` run managed.
 - With workflow enabled, interactive `agent-box codex` and `--host codex`
@@ -139,7 +139,7 @@ with existing-only branch switching. It never recreates lost work from base.
   terms and relations. Scope bounds discovery; it does not read every task.
 - It writes only for a concrete stale assertion, a decision changing scope or
   acceptance, or a missing or stale reference an affected task needs. No
-  recaps, commit hashes, sync bookkeeping or copies of workflow instructions; no
+  recaps, commit hashes, plan sync bookkeeping or copies of workflow instructions; no
   correction means no write. It preserves requirements, progress marks and an
   existing reference section's heading and location, uses the resolved tracker
   language for edited descriptions, and verifies
@@ -159,7 +159,7 @@ with existing-only branch switching. It never recreates lost work from base.
   tracker access or locks. This diagnoses accidental recursion, not isolation.
   The coordinator passes a task reference and scope, never assembled texts.
 - No provider fallback after possible writes; a failure before launch may use
-  the next candidate. `--reconcile FILE` updates only the local sync record
+  the next candidate. `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. For managed runs it can send the saved report or the recovery file
   through the effective scout route to fit the delivery budget.
@@ -310,7 +310,7 @@ would also need to earn back its own usage while preserving review coverage.
   applies with or without task tiers; 0 skips only exhausted windows. Session
   pins and external API candidates bypass the reserve. If all candidates are
   excluded, the error names the list path and reserve. Explicit `--native` on a
-  configured list checks the opener before creating a handoff, round or sync
+  configured list checks the opener before creating a handoff, round or plan sync
   record, without consuming a balance turn. If excluded, it refuses with the
   reserve and managed command, which selects a usable fallback, handed off
   natively when the session's profile runs it exactly, or reports that all are
