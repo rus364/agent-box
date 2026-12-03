@@ -114,8 +114,10 @@ For unlinked decisions, search by a relevant term with `--include-done`.
 - **Claiming** checks state, dependencies and assignees, then assigns you and
   moves the task to In progress. Assignment is a cooperative lock, not a
   distributed one: coordinate when several machines share one account.
-- **Done** belongs to `agent-box workflow finish`, which proves the work was
-  integrated. `state ... Done --reason` closes tasks that were never
+- **Done** follows verified integration. `agent-box workflow finish CHILD` marks
+  a subtask Done after integrating it into its parent. `agent-box workflow finish PARENT`
+  moves the parent to In review. `agent-box workflow land PARENT merge` marks it
+  Done after merge into the base. `state ... Done --reason` closes tasks that were never
   implemented, and refuses while a task's `ab/<id>-` branch still holds commits
   that were not integrated.
 - **Priority** is a field, not text: `create --priority N` or
