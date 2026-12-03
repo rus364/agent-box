@@ -141,7 +141,9 @@ empty.
   or an allowed managed-run failure occurs. Every managed role tries the next
   candidate when its CLI shows the provider rejected the first request before
   the agent could act, for example on an expired login or an exhausted quota.
-  A worker also checks that its working tree is clean before switching.
+  A worker whose failed attempt could have edited files checks that its working
+  tree is clean before switching. Pre-existing edits allow a retry when the
+  provider rejected the attempt before work.
   Reviewers may also fall back after authentication, quota or timeout failures.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
@@ -421,8 +423,8 @@ unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
 A rejected native or managed report is retained with its format diagnostic.
-If every managed candidate rejects the launch before work, the sync stays
-`REQUIRED`. Restore an available provider and rerun the same event.
+If all attempts ended before work, the sync stays `REQUIRED`. Restore an
+available provider or correct the reported configuration error and rerun the same event.
 If the CLI failed after possible tracker writes, the sync records `ERROR`.
 The run remains pending recovery: inspect the report, stop or await the sync agent
 and reread affected tasks before `workflow sync TASK --reconcile FILE`.

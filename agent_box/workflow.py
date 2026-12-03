@@ -1338,7 +1338,7 @@ class ProviderFailures(AgentBoxError):
 
 
 class NoSyncProvider(ProviderFailures):
-    """Every candidate failed before it could write tracker tasks."""
+    """Every attempted candidate failed before it could write tracker tasks."""
 
 
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None):
@@ -1369,7 +1369,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if not exc.before_work:
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
                 if exc.category not in ("unavailable", "model-unavailable", "authentication", "quota"):
-                    raise ProviderFailures("Could not configure the sync agent; no provider fallback", failures) from None
+                    raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
             if role == "reviewer" and exc.category not in (
                     "unavailable", "model-unavailable", "authentication", "quota", "timeout"):
                 raise ProviderFailures("Reviewer failure does not establish provider unavailability; "
@@ -1379,7 +1379,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     and not (exc.before_work and exc.category == "authentication")):
                 raise ProviderFailures(f"Worker failed ({exc.category}); reconcile files and task progress "
                                        "before retrying", failures) from None
-            if role == "worker" and not gw._worktree_clean(root):
+            if role == "worker" and not exc.before_work and not gw._worktree_clean(root):
                 raise ProviderFailures("Worker left changes before failure; reconcile before retrying",
                                        failures) from None
     if role == "sync":

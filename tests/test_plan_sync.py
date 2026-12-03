@@ -646,6 +646,19 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(run.call_count, 2)
         self.assertEqual(result["route"]["model"], "two")
 
+    def test_rejected_opener_then_invalid_backup_can_retry_after_configuration_repair(self):
+        """A preflight refusal stops routing without inventing tracker writes to reconcile."""
+        self.config.workflow.sync.models += [candidate("claude", "two", "high"), candidate("codex", "three", "high")]
+        failures = [ProviderFailure("Initial quota rejection", "quota", stage="initial-rejection"),
+                    ProviderFailure("Unsupported setting", "unsupported", stage="preflight")]
+        with patch.object(workflow, "run", side_effect=failures) as run:
+            with self.assertRaisesRegex(AgentBoxError, "Could not configure the sync agent"):
+                self.run_workflow("sync", "1", "--managed")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
+        with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
+            self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
+
     def test_project_scope_and_launch_pin_reach_the_live_role_without_a_native_substitute(self):
         self.config = apply(self.config, {"workflow": {"sync": {"scope": "parent", "references": False}}})
         # dispatch's config mock holds the original object, so exercise the shared helper directly.

@@ -730,6 +730,16 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(changed.read_text(), "unfinished = True\n")
         self.assertEqual(caught.exception.failures[0]["category"], "quota")
 
+    def test_initial_rejection_does_not_attribute_existing_edits_to_the_worker(self):
+        """The same working tree is valid for the backup if the opener never acted."""
+        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
+        existing = self.root / "existing.py"
+        existing.write_text("existing = True\n")
+        failure = provider_runner.ProviderFailure("Initial quota rejection", "quota", stage="initial-rejection")
+        with patch.object(workflow, "run", side_effect=[failure, ANSWER]):
+            self.assertEqual(self.delegate("worker", "--managed")["route"]["model"], "worker-fallback")
+        self.assertEqual(existing.read_text(), "existing = True\n")
+
     def test_initial_authentication_rejection_preserves_each_delegated_role(self):
         """An account rejected before work should not require a coordinator substitution."""
         selected = {**candidate("claude", "one", "high"), "fallbacks": [candidate("codex", "two", "high")]}

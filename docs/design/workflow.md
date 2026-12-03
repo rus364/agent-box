@@ -87,8 +87,8 @@ with existing-only branch switching. It never recreates lost work from base.
   answer. Workflow records nothing about the run, so editing the task or
   committing while a delegate works affects no later command.
 - A managed worker needs the task branch checked out and holds the local work
-  lock, so validation cannot run under it. The worker checks the tree is clean
-  before using any fallback under the [model routing rules](#model-routing).
+  lock, so validation cannot run under it. When a failed worker could have
+  edited files, the [model routing rules](#model-routing) require a clean tree before retrying.
 - `workflow.worker.delegate` and `workflow.scout.delegate` (on by default)
   switch a role to `self` without emptying its list, which was the only switch
   and discarded the saved candidates. Launch pins and `--model` still delegate;
@@ -160,7 +160,8 @@ with existing-only branch switching. It never recreates lost work from base.
   The coordinator passes a task reference and scope, never assembled texts.
 - Managed sync advances past an unavailable candidate before launch or on a
   verified initial provider rejection. Exhausting those candidates leaves the
-  event REQUIRED. Possible tracker writes require reconciliation.
+  event REQUIRED. A configuration refusal before work stops selection and also
+  leaves the event REQUIRED. Possible tracker writes require reconciliation.
   `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. For managed runs it can send the saved report or the recovery file
@@ -340,10 +341,10 @@ would also need to earn back its own usage while preserving review coverage.
   must report an unsuccessful first API turn with zero usage and no model activity.
   Codex must end its first turn with a recognized provider error and no agent
   items or final answer. Incomplete evidence leaves sync writes uncertain.
-- A managed worker advances after a verified initial authentication rejection,
-  unavailability, model unavailability or quota
-  failure only when the working tree is clean. A dirty tree or any other
-  failure stops for reconciliation before retrying.
+- A managed worker can advance past a verified initial rejection even with
+  pre-existing edits. After possible work, unavailability, model unavailability
+  or quota failure allows a retry only with a clean tree. Other failures stop
+  for reconciliation.
 - A managed reviewer advances to the next candidate only after observed
   unavailability, authentication, quota or `timeout_seconds` in the same round.
   Unknown errors, unsupported settings and answers without a verdict stop the
