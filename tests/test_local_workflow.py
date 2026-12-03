@@ -283,10 +283,16 @@ class LocalLandTests(LandingCase):
         return self.dispatch(["approve", "7", "--reason", reason])
 
     def test_local_finish_and_inspect_name_the_runnable_landing_command(self):
-        """A coordinator mistook the skill name for a CLI command and stopped before landing."""
+        """Both hints must explain how to reach landing without promising premature completion."""
         self.parent.state = "In progress"
         self.approve()
-        hint = self.dispatch(["finish", "7"])["next"]
+        before = self.dispatch(["inspect", "7"])["next_step"]
+        self.assertIn("In review", before)
+        command = before.split("agent-box workflow ", 1)[1].split()
+        self.assertEqual(command, ["finish", "7"])
+        finished = self.dispatch(command)
+        self.assertEqual(finished["state"], "In review")
+        hint = finished["next"]
         self.parent.state = "In review"
         self.assertEqual(self.dispatch(["inspect", "7"])["next_step"], hint)
         self.assertIn("ab-land skill", hint)

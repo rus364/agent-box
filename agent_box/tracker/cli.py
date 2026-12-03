@@ -248,8 +248,8 @@ def unintegrated(root, adapter, task):
                 f"fetch origin before deciding that task {task.id} has nothing left to land")
     if left["unmerged"]:
         return (f"Task {task.id} branch {', '.join(left['unmerged'])} has commits that "
-                f"{' and '.join(targets)} do not contain; run agent-box workflow finish {task.id}, "
-                f"or land the work, before Done")
+                f"{' and '.join(targets)} do not contain. Use agent-box workflow inspect {task.id} "
+                "for the next integration step")
     return None
 
 
@@ -477,7 +477,7 @@ def dispatch(args):
                 if found.state != "Done":
                     raise TrackerError("Staging adoption cannot mark unfinished work Done")
             elif not args.reason:
-                raise TrackerError("Use agent-box workflow finish to verify integration or merge before Done, "
+                raise TrackerError(f"Use agent-box workflow inspect {found.id} for the next step toward Done, "
                                    "or pass --reason TEXT to close a task that was never implemented")
             elif reason := unintegrated(root, adapter, found):
                 raise TrackerError(reason, "conflict")

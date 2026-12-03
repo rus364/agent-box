@@ -1110,9 +1110,9 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
         return (f"Obtain acceptance for this head with ab-review: agent-box workflow review {task.id} [--native]; "
                 "choose the backend from execution.reviewer, for_this_session when present")
     if task.id != parent.id:
-        return f"Integrate the accepted subtask with agent-box workflow finish {task.id}"
+        return f"Integrate the subtask into its parent and mark it Done with agent-box workflow finish {task.id}"
     if task.state != "In review":
-        return f"Complete the parent with agent-box workflow finish {task.id}"
+        return f"To move the parent to In review before landing, run agent-box workflow finish {task.id}"
     if merged_recovery:
         return f"Reconcile the merged pull request with agent-box workflow land {task.id} inspect"
     return landing_step(config, task, cloud)
@@ -1934,6 +1934,8 @@ def parser():
                       "--native writes the input for a native reviewer and --result records its answer.",
             "review-result": "Read a private completed result or apply it without spending another review attempt",
             "validate": f"Run the project validation command on the clean task scope: {VALIDATE_FORM}",
+            "finish": "Integrate a subtask into its parent branch and mark the subtask Done. "
+                      "For a parent, move it to In review. Landing records Done after merge.",
             "approve": "Record the user's explicit acceptance of the current head instead of a required review",
         }.get(name)
         cmd = sub.add_parser(name, **({"help": description, "description": description} if description else {}))

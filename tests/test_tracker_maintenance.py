@@ -54,7 +54,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_closing_without_a_reason_still_sends_the_user_to_the_workflow(self):
         """The shortcut is for unbuilt work; implemented work still proves integration."""
-        with self.assertRaisesRegex(TrackerError, 'workflow finish'):
+        with self.assertRaisesRegex(TrackerError, 'workflow inspect 5'):
             self.run_cli('state', '5', 'Done')
         self.assertEqual(self.client.writes, [])
         with self.assertRaisesRegex(TrackerError, 'belongs to Done'):
@@ -64,7 +64,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_a_branch_whose_commits_nothing_contains_stops_the_whole_batch(self):
         """Closing that task by hand would abandon commits finish or land would move."""
         self.commit_on('ab/5-work')
-        with self.assertRaisesRegex(TrackerError, 'ab/5-work.*workflow finish 5'):
+        with self.assertRaisesRegex(TrackerError, 'ab/5-work.*workflow inspect 5'):
             self.run_cli('state', '8', '5', 'Done', '--reason', 'Nicht mehr nötig')
         self.assertEqual(self.client.writes, [])
         gw.git(self.root, 'merge', '--ff-only', 'ab/5-work')
@@ -100,7 +100,7 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(TrackerError, "has not fetched"):
             self.run_cli("state", "5", "Done", "--reason", "Nicht mehr nötig")
         gw.git(self.root, "fetch", "-q", "origin")
-        with self.assertRaisesRegex(TrackerError, "workflow finish 5"):
+        with self.assertRaisesRegex(TrackerError, "workflow inspect 5"):
             self.run_cli("state", "5", "Done", "--reason", "Nicht mehr nötig")
         self.assertEqual(self.client.writes, [])
         gw.git(self.root, "merge", "--ff-only", "origin/ab/5-work")
