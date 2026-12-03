@@ -649,6 +649,47 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 failure = self.fail_response(json.dumps(envelope).encode(), code=code, stderr=stderr)
                 self.assertEqual(failure.category, category)
 
+    def test_claude_quota_with_missing_or_contradictory_activity_cannot_restart_sync(self):
+        """HTTP status alone also describes an API failure after a tool call."""
+        refusal = json.loads((Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text())
+        for override in ({"num_turns": 2}, {"num_turns": True}, {"terminal_reason": None},
+                         {"modelUsage": {"model": {}}}, {"usage": {}}, {"permission_denials": ["Bash"]},
+                         {"total_cost_usd": 1}, {"subagent_stats": {"spawned": 1}},
+                         {"usage": {**refusal["usage"], "output_tokens": 3}},
+                         {"usage": {**refusal["usage"], "server_tool_use": {"web_search_requests": 1}}}):
+            with self.subTest(override=override):
+                failure = self.fail_response(json.dumps({**refusal, **override}).encode(), code=1)
+                self.assertEqual((failure.category, failure.stage), ("quota", "envelope"))
+        raw = json.dumps(refusal).encode()
+        with patch.object(self.r, "RESPONSE_LIMIT", len(raw)):
+            self.assertFalse(self.fail_response(raw + b" \nextra output", code=1).before_work)
+
+    def test_codex_first_rejection_requires_a_complete_turn_without_agent_items(self):
+        """A terminal HTTP error is safe only when every preceding event rules out tool activity."""
+        route = {**self.route, "provider": "codex"}
+        start = [{"type": "thread.started"}, {"type": "item.completed", "item": {"type": "error"}},
+                 {"type": "turn.started"}]
+        for message, category in (("unexpected status 401 Unauthorized: rejected", "authentication"),
+                                  ("exceeded retry limit, last status: 429 Too Many Requests", "quota"),
+                                  ("You’ve hit your usage limit. Try again later.", "quota"),
+                                  ("The model fixture does not exist", "model-unavailable"),
+                                  ("unexpected status 503 Service Unavailable", "unavailable")):
+            events = [*start, {"type": "error", "message": message},
+                      {"type": "turn.failed", "error": {"message": message}}]
+            data = b"\n".join(json.dumps(e).encode() for e in events)
+            with self.subTest(message=message):
+                failure = self.fail_response(data, code=1, route=route, result=b"")
+                self.assertEqual((failure.category, failure.stage), (category, "initial-rejection"))
+        clean_trace = data
+        for extra in ({"type": "item.started", "item": {"type": "command_execution"}},
+                      {"type": "turn.completed"}, {"type": "turn.started"}, {}, {"type": "unknown"}):
+            data = b"\n".join(json.dumps(e).encode() for e in [*start, extra, events[-1]])
+            with self.subTest(extra=extra):
+                self.assertFalse(self.fail_response(data, code=1, route=route).before_work)
+        for data, result in ((clean_trace.splitlines()[-1], None), (b"not json\n" + clean_trace, None),
+                             (clean_trace + b"\nbroken", None), (clean_trace, b"partial work")):
+            self.assertFalse(self.fail_response(data, code=1, route=route, result=result).before_work)
+
     def test_delegate_answers_are_the_final_markdown_message_without_a_schema(self):
         """A worker or scout answer is returned as written; only an empty or missing answer fails."""
         answer = "## Done\nEdited parser.\n\n## Evidence\n- tests passed\n\n## Limitations\nNone."

@@ -340,8 +340,14 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             output = workflow.execute(config.workflow, selected, "sync", root, prompt)
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
+            if output.get("failures"):
+                result["failures"] = output["failures"]
             complete(root, task, result, report)
             prepare_report(root, config, result)
+        except workflow.NoSyncProvider as exc:
+            result.update(status="REQUIRED", reason=str(exc))
+            save(root, task, result)
+            raise
         except (AgentBoxError, OSError) as exc:
             result.update(status="ERROR", reason=str(exc))
             save(root, task, result)

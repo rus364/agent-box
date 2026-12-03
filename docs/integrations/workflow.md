@@ -138,9 +138,10 @@ empty.
 
 - **With balancing off, the first available candidate runs**; the rest are fallbacks, used only
   when a CLI or model is unavailable, subscription usage reaches the reserve,
-  or an allowed managed-run failure occurs. Workers fall back after a quota
-  failure only when the working tree is clean; a dirty tree or other worker
-  errors stop for reconciliation.
+  or an allowed managed-run failure occurs. Every managed role tries the next
+  candidate when its CLI shows the provider rejected the first request before
+  the agent could act, for example on an expired login or an exhausted quota.
+  A worker also checks that its working tree is clean before switching.
   Reviewers may also fall back after authentication, quota or timeout failures.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
@@ -420,6 +421,9 @@ unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
 A rejected native or managed report is retained with its format diagnostic.
+If every managed candidate rejects the launch before work, the sync stays
+`REQUIRED`. Restore an available provider and rerun the same event.
+If the CLI failed after possible tracker writes, the sync records `ERROR`.
 The run remains pending recovery: inspect the report, stop or await the sync agent
 and reread affected tasks before `workflow sync TASK --reconcile FILE`.
 Recovery requires checked-write evidence plus one standalone outcome line;

@@ -60,6 +60,10 @@ class ProviderFailure(AgentBoxError):
         self.reason = reason or category
         self.diagnostic = {}
 
+    @property
+    def before_work(self):
+        return self.stage in ("preflight", "launch", "initial-rejection")
+
 
 def invalid(stage, reason):
     raise ProviderFailure(f"Invalid provider report ({stage}: {reason}); no acceptance recorded",
@@ -119,6 +123,29 @@ def response_metadata(result, *, model_usage=None):
     return {"usage": safe or None}
 
 
+HTTP_REJECTIONS = {401: "authentication", 403: "authentication", 404: "model-unavailable",
+                   429: "quota", 500: "unavailable", 502: "unavailable", 503: "unavailable", 504: "unavailable"}
+
+
+def claude_initial_rejection(result):
+    """A final quota error can follow edits. Require the CLI's first, unused API turn."""
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    tools = usage.get("server_tool_use", {})
+    subagents = result.get("subagent_stats", {})
+    return (result.get("type") == "result" and result.get("is_error") is True
+            and result.get("terminal_reason") == "api_error"
+            and type(result.get("num_turns")) is int and result["num_turns"] == 1
+            and result.get("modelUsage") == {}
+            and all(type(usage.get(key)) is int and usage[key] == 0 for key in
+                    ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            and isinstance(tools, dict) and all(count == 0 for count in tools.values())
+            and isinstance(subagents, dict) and subagents.get("spawned", 0) == 0
+            and result.get("total_cost_usd", 0) == 0
+            and not usage.get("iterations") and not result.get("permission_denials"))
+
+
 def parse_result(provider, returncode, output, stderr, *, metadata=None):
     """An agent's final message as written; Claude wraps it in a JSON envelope."""
     metadata = metadata if metadata is not None else {}
@@ -146,9 +173,17 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None):
             category = "authentication"
         elif envelope.get("api_error_status") == 429 or any(s in lowered for s in ("rate limit", "quota", "usage limit")):
             category = "quota"
+        stage = "envelope" if failed_envelope else "execution"
+        if returncode >= 0 and claude_initial_rejection(envelope):
+            status = envelope.get("api_error_status")
+            if type(status) is int and status in HTTP_REJECTIONS:
+                category = HTTP_REJECTIONS[status]
+                stage = "initial-rejection"
+            elif claude_account_hold:
+                stage = "initial-rejection"
         reason = subtype if subtype in ("error_max_structured_output_retries", "error_max_turns", "error_during_execution", "error_max_budget_usd") else "provider error envelope" if failed_envelope else "nonzero exit"
         raise ProviderFailure(f"{provider} failed ({category}: {reason}, exit {returncode}); no task verdict",
-                              category, stage="envelope" if failed_envelope else "execution", reason=reason)
+                              category, stage=stage, reason=reason)
     if provider == "claude":
         if not isinstance(result, dict) or not isinstance(result.get("result"), str):
             invalid("envelope", "Claude envelope has no result text")
@@ -370,6 +405,38 @@ def codex_final_message(stream):
         invalid("response", "response is not valid UTF-8")
 
 
+def codex_initial_rejection(stream):
+    """Only a complete first failed turn without agent activity proves a safe restart."""
+    if os.fstat(stream.fileno()).st_size > RESPONSE_LIMIT:
+        return
+    events = codex_events(stream, RESPONSE_LIMIT)
+    if next(events, {}).get("type") != "thread.started":
+        return
+    started = False
+    for event in events:
+        kind = event.get("type")
+        if not started and kind == "item.completed" and isinstance(event.get("item"), dict):
+            if event["item"].get("type") == "error":  # CLI startup warnings, e.g. missing model metadata.
+                continue
+        if not started and kind == "turn.started":
+            started = True
+            continue
+        if started and kind == "error":
+            continue
+        if started and kind == "turn.failed" and isinstance(event.get("error"), dict):
+            message = event["error"].get("message")
+            if isinstance(message, str) and next(events, None) is None:
+                status = re.match(r"(?:unexpected status |exceeded retry limit, last status: )(\d{3})\b", message)
+                if status:
+                    return HTTP_REJECTIONS.get(int(status[1]))
+                # Codex replaces some HTTP errors with its own terminal message.
+                if message.startswith(("You’ve hit your usage limit.", "You've hit your usage limit.")):
+                    return "quota"
+                if re.match(r"The (?:'[^']+' model|model .+?) (?:does not exist|is not supported)\b", message):
+                    return "model-unavailable"
+        return
+
+
 def codex_usage(stream):
     """Read turn counters from JSONL; the final report file contains no usage."""
     totals = {}
@@ -544,6 +611,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         signal.signal(signum, handler)
                 stdout.flush()
                 stderr.flush()
+                if (route["provider"] == "codex" and process.returncode > 0
+                        and (json_reply or not result.exists() or not result.stat().st_size)):
+                    category = codex_initial_rejection(stdout.buffer)
+                    if category:
+                        metadata["response_source"] = "stdout.turn.failed"
+                        raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
+                                              stage="initial-rejection")
                 if json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -557,8 +631,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
                     output = stdout.buffer.read(RESPONSE_LIMIT + 1)
-                if len(output) > RESPONSE_LIMIT and not process.returncode:
-                    invalid("response", "response exceeds 4 MiB limit")
+                if len(output) > RESPONSE_LIMIT:
+                    if not process.returncode:
+                        invalid("response", "response exceeds 4 MiB limit")
+                    # A valid JSON prefix cannot attest to a complete failed attempt.
+                    output = b""
                 stderr.buffer.seek(0)
                 error = stderr.buffer.read(STDERR_LIMIT)
                 try:

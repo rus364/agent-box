@@ -730,6 +730,16 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(changed.read_text(), "unfinished = True\n")
         self.assertEqual(caught.exception.failures[0]["category"], "quota")
 
+    def test_initial_authentication_rejection_preserves_each_delegated_role(self):
+        """An account rejected before work should not require a coordinator substitution."""
+        selected = {**candidate("claude", "one", "high"), "fallbacks": [candidate("codex", "two", "high")]}
+        for role in ("worker", "scout", "sync", "reviewer"):
+            failure = provider_runner.ProviderFailure("Account rejected", "authentication", stage="initial-rejection")
+            with self.subTest(role=role), patch.object(workflow, "run", side_effect=[failure, ANSWER]) as run:
+                result = workflow.execute(self.config.workflow, selected, role, self.root, "brief")
+                self.assertEqual([call.args[1] for call in run.call_args_list], [role, role])
+                self.assertEqual(result["route"]["model"], "two")
+
     def test_clean_workers_still_stop_on_failures_other_than_quota_or_unavailability(self):
         """A clean tree alone does not authorize retrying authentication, settings or execution errors."""
         self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))

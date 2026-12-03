@@ -87,8 +87,8 @@ with existing-only branch switching. It never recreates lost work from base.
   answer. Workflow records nothing about the run, so editing the task or
   committing while a delegate works affects no later command.
 - A managed worker needs the task branch checked out and holds the local work
-  lock, so validation cannot run under it. Unavailability or quota failure can
-  fall back only while the working tree is clean; other failures stop.
+  lock, so validation cannot run under it. The worker checks the tree is clean
+  before using any fallback under the [model routing rules](#model-routing).
 - `workflow.worker.delegate` and `workflow.scout.delegate` (on by default)
   switch a role to `self` without emptying its list, which was the only switch
   and discarded the saved candidates. Launch pins and `--model` still delegate;
@@ -158,8 +158,10 @@ with existing-only branch switching. It never recreates lost work from base.
   environment; `workflow sync` refuses such callers before configuration,
   tracker access or locks. This diagnoses accidental recursion, not isolation.
   The coordinator passes a task reference and scope, never assembled texts.
-- No provider fallback after possible writes; a failure before launch may use
-  the next candidate. `--reconcile FILE` updates only the local plan sync record
+- Managed sync advances past an unavailable candidate before launch or on a
+  verified initial provider rejection. Exhausting those candidates leaves the
+  event REQUIRED. Possible tracker writes require reconciliation.
+  `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. For managed runs it can send the saved report or the recovery file
   through the effective scout route to fit the delivery budget.
@@ -334,7 +336,12 @@ would also need to earn back its own usage while preserving review coverage.
   runs managed. Inspection checks lists statically without consuming turns:
   multiple positive vendor shares, or a sole weighted vendor that does not
   open the list, require the balanced launch route.
-- A managed worker advances after unavailability, model unavailability or quota
+- Every managed role can advance on a recognized initial API rejection. Claude
+  must report an unsuccessful first API turn with zero usage and no model activity.
+  Codex must end its first turn with a recognized provider error and no agent
+  items or final answer. Incomplete evidence leaves sync writes uncertain.
+- A managed worker advances after a verified initial authentication rejection,
+  unavailability, model unavailability or quota
   failure only when the working tree is clean. A dirty tree or any other
   failure stops for reconciliation before retrying.
 - A managed reviewer advances to the next candidate only after observed

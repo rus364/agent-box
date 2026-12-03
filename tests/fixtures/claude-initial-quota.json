@@ -1,0 +1,20 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": true,
+  "result": "API Error: Request rejected (429) · usage limit reached",
+  "api_error_status": 429,
+  "terminal_reason": "api_error",
+  "num_turns": 1,
+  "duration_api_ms": 0,
+  "modelUsage": {},
+  "permission_denials": [],
+  "usage": {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "iterations": [],
+    "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0}
+  }
+}

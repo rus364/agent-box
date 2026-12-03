@@ -611,6 +611,29 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(plan_sync.describe(self.root, self.task, self.config)["last_result"], scheduled)
         self.assertIn("Reconcile", self.run_workflow("inspect", "1")["next_step"])
 
+    def test_initial_quota_rejections_reach_the_first_working_sync_without_reconciliation(self):
+        """An exhausted API opens the next configured route, even when two models share its quota."""
+        first = candidate("claude", "one", "high")
+        second = candidate("claude", "two", "high")
+        last = candidate("codex", "three", "high")
+        envelope = (Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text()
+        def command(route, role, root, result, read_paths):
+            if route["provider"] == "claude":
+                return [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", envelope]
+            return [sys.executable, "-c", "from pathlib import Path; import sys; "
+                    "Path(sys.argv[1]).write_text('Sync: UNCHANGED')", str(result)]
+
+        self.config.workflow.sync.models = [first, second]
+        with patch.object(provider_runner, "build_command", side_effect=command):
+            with self.assertRaisesRegex(workflow.NoSyncProvider, "No available plan sync provider"):
+                self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
+            self.config.workflow.sync.models.append(last)
+            result = self.run_workflow("sync", "1", "--managed")
+        self.assertEqual((result["status"], result["route"]["model"]), ("UNCHANGED", "three"))
+        self.assertEqual([(f["model"], f["stage"]) for f in result["failures"]],
+                         [("one", "initial-rejection"), ("two", "initial-rejection")])
+
     def test_provider_failure_after_dispatch_does_not_repeat_possible_tracker_writes(self):
         selected = {**candidate("codex", "one", "high"), "fallbacks": [candidate("claude", "two", "high")]}
         with patch.object(workflow, "run", side_effect=ProviderFailure("quota after edit", "quota")) as run:
