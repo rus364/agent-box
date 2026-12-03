@@ -656,6 +656,10 @@ class FailureDiagnosticsTests(unittest.TestCase):
                          {"modelUsage": {"model": {}}}, {"usage": {}}, {"permission_denials": ["Bash"]},
                          {"total_cost_usd": 1}, {"subagent_stats": {"spawned": 1}},
                          {"usage": {**refusal["usage"], "output_tokens": 3}},
+                         {"usage": {**refusal["usage"], "reasoning_output_tokens": 9}},
+                         {"usage": {**refusal["usage"], "cached_input_tokens": 1}},
+                         {"usage": {**refusal["usage"], "output_tokens_details": {"thinking_tokens": 2}}},
+                         {"usage": {**refusal["usage"], "cache_creation": {"ephemeral_1h_input_tokens": 1}}},
                          {"usage": {**refusal["usage"], "server_tool_use": {"web_search_requests": 1}}}):
             with self.subTest(override=override):
                 failure = self.fail_response(json.dumps({**refusal, **override}).encode(), code=1)
@@ -663,6 +667,15 @@ class FailureDiagnosticsTests(unittest.TestCase):
         raw = json.dumps(refusal).encode()
         with patch.object(self.r, "RESPONSE_LIMIT", len(raw)):
             self.assertFalse(self.fail_response(raw + b" \nextra output", code=1).before_work)
+
+    def test_claude_api_error_prefix_can_identify_a_missing_http_status(self):
+        """Only the CLI's explicit status on an unused turn permits the text-only quota fallback."""
+        refusal = json.loads((Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text())
+        del refusal["api_error_status"]
+        for result, stage in ((refusal["result"], "initial-rejection"), ("API Error: 429 quota", "initial-rejection"),
+                              ("Task output mentions 429 and quota", "envelope")):
+            failure = self.fail_response(json.dumps({**refusal, "result": result}).encode(), code=1)
+            self.assertEqual((failure.category, failure.stage), ("quota", stage))
 
     def test_codex_first_rejection_requires_a_complete_turn_without_agent_items(self):
         """A terminal HTTP error is safe only when every preceding event rules out tool activity."""

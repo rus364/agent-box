@@ -98,6 +98,10 @@ def review_report(text):
     return {"verdict": verdict[1], "findings": findings}
 
 
+TOKEN_COUNTERS = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                  "reasoning_output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
 def response_metadata(result, *, model_usage=None):
     """Whitelist numeric counters; arbitrary provider keys may contain secrets."""
     def number(value):
@@ -106,8 +110,7 @@ def response_metadata(result, *, model_usage=None):
     usage = result.get("usage")
     safe = {}
     if isinstance(usage, dict):
-        for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                    "reasoning_output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        for key in TOKEN_COUNTERS:
             safe[key] = number(usage.get(key))
         for key, fields in (("cache_creation", ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")),
                             ("server_tool_use", ("web_search_requests", "web_fetch_requests"))):
@@ -132,15 +135,21 @@ def claude_initial_rejection(result):
     usage = result.get("usage")
     if not isinstance(usage, dict):
         return False
-    tools = usage.get("server_tool_use", {})
+    required = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    if not all(key in usage for key in required):
+        return False
+    counters = [usage[key] for key in TOKEN_COUNTERS if key in usage]
+    for key in ("server_tool_use", "cache_creation", "output_tokens_details"):
+        details = usage.get(key, {})
+        if not isinstance(details, dict):
+            return False
+        counters.extend(details.values())
     subagents = result.get("subagent_stats", {})
     return (result.get("type") == "result" and result.get("is_error") is True
             and result.get("terminal_reason") == "api_error"
             and type(result.get("num_turns")) is int and result["num_turns"] == 1
             and result.get("modelUsage") == {}
-            and all(type(usage.get(key)) is int and usage[key] == 0 for key in
-                    ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-            and isinstance(tools, dict) and all(count == 0 for count in tools.values())
+            and all(type(count) is int and count == 0 for count in counters)
             and isinstance(subagents, dict) and subagents.get("spawned", 0) == 0
             and result.get("total_cost_usd", 0) == 0
             and not usage.get("iterations") and not result.get("permission_denials"))
@@ -176,6 +185,11 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None):
         stage = "envelope" if failed_envelope else "execution"
         if returncode >= 0 and claude_initial_rejection(envelope):
             status = envelope.get("api_error_status")
+            if status is None:
+                # Claude can omit the structured status while retaining its own API error prefix.
+                match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
+                if match:
+                    status = int(match[1] or match[2])
             if type(status) is int and status in HTTP_REJECTIONS:
                 category = HTTP_REJECTIONS[status]
                 stage = "initial-rejection"
