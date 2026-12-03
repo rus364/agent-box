@@ -247,8 +247,8 @@ def _current_head(root, pr):
 
 
 #: GitHub's closing keywords: in a PR into the default branch they link an issue, which
-#: moves its card back to In progress, and merging closes it before workflow finish has
-#: proved anything.
+#: moves its card back to In progress. Automatic closure on merge can preempt
+#: workflow land verifying the merge and recording Done.
 CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s+"
                      r"(?:[\w.-]+/[\w.-]+#\d+|#\d+|https?://\S+/issues/\d+)", re.IGNORECASE)
 
