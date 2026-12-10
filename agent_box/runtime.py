@@ -2860,21 +2860,22 @@ class TmuxSession:
             host_root=host_root,
         )
 
-    def recorded_status(self) -> int | None:
+    def recorded_status(self, *, host=False) -> int | None:
         try:
             recorded = self.status_path.read_text().strip()
         except OSError:
             return None
-        finally:
-            self.status_path.unlink(missing_ok=True)
-        return int(recorded) if recorded.isdigit() else None
+        rc = int(recorded) if recorded.isdigit() else None
+        if rc == 0 and (pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name)):
+            # Keep zero visible until the restore record has been revoked.
+            herdr.retire(*pane.groups(), host=host)
+        self.status_path.unlink(missing_ok=True)
+        return rc
 
     def finish(self, container: str | None, rc: int, *, host_root: Path | None = None) -> int:
         """Translate the tmux client's exit into the launch's own exit."""
-        recorded = self.recorded_status()
+        recorded = self.recorded_status(host=host_root is not None)
         if recorded is not None:
-            if recorded == 0 and (pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name)):
-                herdr.retire(*pane.groups(), host=host_root is not None)
             if recorded:
                 # The pane dies with its session and the terminal is restored,
                 # so a command that fails before anyone can read it -- an
@@ -3766,10 +3767,11 @@ def _runtime_main(
                 launch_args["pane_env"] = pane_env
             rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)
         if session is not None:
-            if herdr_key and rc and not session.status_path.exists() and session.name in tmux_sessions(spec.name):
-                warn("Herdr terminal connection lost; reconnecting to the same running session")
-                rc = attach_main([session.name], options.workspace)
             crashed = herdr_key and herdr.recorded_exit(session.status_path)
+            if herdr_key and crashed is None:
+                # A lost exec or a destroyed box cannot leave a provider exit code.
+                current = inspect_workspace_container(spec.name)
+                crashed = rc != 0 or not current or current.get("State", {}).get("Status") != "running"
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
         herdr_rollback.close()
@@ -4283,12 +4285,15 @@ def _host_main(
             if tmux is not None:
                 if herdr_terminal:
                     key = uuid.uuid4().hex
-                    herdr.start_record(key, agent, workspace, config, options, rest, api_provider)
                     env[herdr.RUN_ENV] = f"{agent}/{key}"
                     command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
                     with ExitStack() as rollback:
-                        rollback.callback(herdr.retire, agent, key, host=True)
+                        def prepare_recovery():
+                            herdr.start_record(key, agent, workspace, config, options, rest, api_provider)
+                            rollback.callback(herdr.retire, agent, key, host=True)
+
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
+                                                before_start=prepare_recovery,
                                                 on_started=lambda: herdr.confirmed_start(agent, rollback, host=True))
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
@@ -4372,7 +4377,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
-                     environment: dict[str, str], executable: str, *, herdr_key=None, on_started=None) -> int:
+                     environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None, on_started=None) -> int:
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
@@ -4406,9 +4411,17 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     launch_finished = False
     try:
         if on_started:
-            with subprocess.Popen(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env)) as process:
+            # A successful detached creation is tmux's acknowledgement. Stop can
+            # now see and kill the pane even if it runs before the client attaches.
+            wrapped.insert(wrapped.index("new-session") + 1, "-d")
+            with workspace_transition_lock(workspace):
+                before_start()
+                rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
+                if rc:
+                    return rc
                 on_started()
-                rc = process.wait()
+            rc = subprocess.call(tmux_argv("attach-session", "-t", "=" + name, host_root=root),
+                                 env=host_tmux_env())
         else:
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         launch_finished = True
@@ -4458,11 +4471,12 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     if stop:
         workspace = resolved_workspace(workspace_root)
         owned = host_k3s.stop(workspace_runtime_state(workspace).root)
-        if shutil.which("tmux"):
-            names = stop_host_sessions(root)
-        else:
-            herdr.retire_workspace(root.name, host=True)
-            names = []
+        with workspace_transition_lock(workspace):
+            if shutil.which("tmux"):
+                names = stop_host_sessions(root)
+            else:
+                herdr.retire_workspace(root.name, host=True)
+                names = []
         names = list(dict.fromkeys([*names, *owned]))
         if not names:
             print("agent-box: no host sessions for this project", file=sys.stderr)

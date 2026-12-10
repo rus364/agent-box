@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 from .atomicio import atomic_write_json
@@ -90,6 +91,61 @@ def _unique(pairs):
     return result
 
 
+def swap_registry(staged, path):
+    """Exchange both names atomically so an editor's last-second save stays recoverable."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    a, b = os.fsencode(staged), os.fsencode(path)
+    if hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    elif hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(a, b, 2)  # Darwin RENAME_SWAP
+    else:
+        raise AgentBoxError("Herdr Desktop requires atomic file exchange to edit an existing program registry")
+    if result:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(path))
+
+
+def write_registry(path, data, original, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=".agent-box-programs-", dir=path.parent))
+    staged = directory / "programs.json"
+    disposable = True
+    conflict = f"Herdr Desktop: {path} changed during apply; retry"
+    try:
+        atomic_write_json(staged, data, stat.S_IMODE(mode))
+        candidate = staged.stat()
+        proposed = staged.read_bytes()
+        if original is None:
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                raise AgentBoxError(conflict) from None
+            return
+        swap_registry(staged, path)
+        disposable = False
+        # Inspect exactly the file displaced by the exchange, even if the
+        # editor saved after our staging write had already been flushed.
+        previous = staged.lstat()
+        if previous.st_mode == mode and staged.read_bytes() == original:
+            disposable = True
+            return
+        if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
+            swap_registry(staged, path)
+            disposable = os.path.samestat(staged.lstat(), candidate) and staged.read_bytes() == proposed
+        if disposable:
+            raise AgentBoxError(conflict)
+        raise AgentBoxError(f"{conflict}; concurrent file preserved at {staged}")
+    except OSError as exc:
+        saved = "" if disposable else f"; displaced file preserved at {staged}"
+        raise AgentBoxError(f"Herdr Desktop: cannot update {path}: {exc}{saved}") from exc
+    finally:
+        if disposable:
+            staged.unlink(missing_ok=True)
+            directory.rmdir()
+
+
 def reconcile(enabled: bool) -> list[str]:
     try:
         path = paths.herdr_programs()
@@ -129,13 +185,7 @@ def reconcile(enabled: bool) -> list[str]:
         elif enabled or isinstance(programs[key], dict) and programs[key].get("agent-box-owned") is True:
             report.append(f"Herdr Desktop: preserved customized or conflicting entry {key} in {path}")
     if changed:
-        try:
-            current = path.read_bytes()
-        except FileNotFoundError:
-            current = None
-        if current != original:
-            raise AgentBoxError(f"Herdr Desktop: {path} changed during apply; retry")
-        atomic_write_json(path, data, stat.S_IMODE(mode))
+        write_registry(path, data, original, mode)
         report.append(f"updated Herdr Desktop launch entries in {path}")
     return report
 
@@ -444,11 +494,10 @@ def recorded_exit(status_file):
 
 def recover_crash(key, rc):
     """Core considers a returning launcher final. Recover once while its original PTY is attached."""
-    if _replacing.get() is None:
-        try:
-            return restore(key)
-        except (AgentBoxError, OSError, ValueError) as exc:
-            print(f"agent-box: {exc}", file=sys.stderr)
+    try:
+        return restore(key, allow_cold=_replacing.get() is None)
+    except (AgentBoxError, OSError, ValueError) as exc:
+        print(f"agent-box: {exc}", file=sys.stderr)
     return rc
 
 
@@ -463,7 +512,7 @@ def read_identity(agent, key, *, host=False):
     return None
 
 
-def restore(key):
+def restore(key, *, allow_cold=True):
     from . import runtime, upgrades
     from .launch_options import LaunchOptions
     from .sessions import host_tmux_env, tmux_argv, tmux_sessions
@@ -539,9 +588,8 @@ def restore(key):
                 os.write(1, OPEN + root_status + END)
             rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True) if options.host
                   else runtime.attach_main([name], options.workspace))
-            ended = runtime.TmuxSession(name, status_file).recorded_status()
+            ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
             if ended == 0:
-                retire(agent, key, host=options.host)
                 return 0
             if ended is None:
                 if not path.exists():
@@ -551,6 +599,11 @@ def restore(key):
                     live = current and current.get("State", {}).get("Status") == "running"
                 if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
                     return rc
+        # The recorder writes before tmux drops the pane. Recheck in that order
+        # so a clean quit during session discovery cannot turn into a new launch.
+        if recorded_exit(status_file) == 0:
+            retire(agent, key, host=options.host)
+            raise AgentBoxError("Herdr: this agent already exited")
         if policy(config) != record["policy"]:
             raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
         manual = f"agent-box {'--host ' if options.host else ''}{agent} " + ("resume" if agent == "codex" else "--resume")
@@ -562,7 +615,7 @@ def restore(key):
             raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; "
                                 f"start a new session with agent-box {'--host ' if options.host else ''}"
                                 f"ext {record['api_provider']} {agent}")
-        if not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
+        if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
             raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically; use {manual} "
                                 "and select the original conversation")
         # Keep the old record locked until the new publisher takes ownership. A refused

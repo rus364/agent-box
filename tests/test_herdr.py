@@ -40,6 +40,27 @@ class HerdrTests(unittest.TestCase):
         original["programs"]["agent-box-codex-box"] = data["programs"]["agent-box-codex-box"]
         self.assertEqual(json.loads(self.path.read_text()), original)
 
+    def test_registry_save_during_staging_preserves_the_editors_version(self):
+        """An editor creating or replacing the registry during fsync keeps its last save."""
+        edit = b'{"programs":{"personal":{"icon":"new.svg"}}}'
+        write = herdr.atomic_write_json
+
+        def editor(staged, data, mode):
+            write(staged, data, mode)
+            incoming = self.root / "editor-save"
+            incoming.write_bytes(edit)
+            os.replace(incoming, self.path)
+
+        for present in (False, True):
+            if present:
+                self.path.write_bytes(b"{}")
+            with mock.patch.object(herdr, "atomic_write_json", side_effect=editor):
+                with self.assertRaisesRegex(AgentBoxError, "changed during apply"):
+                    herdr.reconcile(True)
+            self.assertEqual(self.path.read_bytes(), edit)
+            self.assertEqual(list(self.root.iterdir()), [self.path])
+            self.path.unlink()
+
     def test_registry_damage_and_symlinks_never_replace_user_data(self):
         """A duplicate key cannot safely survive a parsed JSON edit."""
         for raw in ('{', '[]', '{"programs":[]}', '{"programs":{},"programs":{}}'):
@@ -206,6 +227,17 @@ class HerdrTests(unittest.TestCase):
         herdr.identity_path("codex", key, host=True).write_text(session)
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
+        status_dir = self.root / "host-sessions" / runtime.workspace_identity(workspace)
+        status_dir.mkdir(parents=True)
+        def quit_before_list(*args, **kwargs):
+            (status_dir / f"codex-{key}.status").write_text("0")
+            return []
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", status_dir.parent),
+              mock.patch("agent_box.sessions.tmux_sessions", side_effect=quit_before_list),
+              mock.patch.object(herdr, "retire") as retire,
+              self.assertRaisesRegex(AgentBoxError, "already exited")):
+            herdr.restore(key)
+        retire.assert_called_once_with("codex", key, host=True)
         def launch(*args):
             from contextlib import ExitStack
             with ExitStack() as rollback:
@@ -258,6 +290,46 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
             self.assertEqual(herdr.identity_path("codex", key, host=key == keys[1]).exists(), key != keys[0])
 
+    def test_host_creation_and_stop_share_admission_until_tmux_acknowledges_the_pane(self):
+        """Stop must observe an admitted pane, including before the original client attaches."""
+        import fcntl
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "tmux_sessions", return_value=[]))
+        self.enterContext(mock.patch.object(runtime.host_k3s, "stop", return_value=[]))
+        self.enterContext(mock.patch("shutil.which", return_value="/usr/bin/true"))
+
+        def locked():
+            with runtime.workspace_lock_path(workspace).open() as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+
+        def tmux(argv, **kwargs):
+            if "new-session" in argv:
+                self.assertIn("-d", argv)
+                self.assertTrue(locked())
+            else:
+                self.assertIn("attach-session", argv)
+                self.assertFalse(locked())
+            return 0
+
+        with (mock.patch("subprocess.call", side_effect=tmux),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            runtime.host_tmux_launch(workspace, "codex", ["codex"], {}, "/usr/bin/true",
+                                     herdr_key="a" * 32, before_start=lambda: self.assertTrue(locked()),
+                                     on_started=lambda: self.assertTrue(locked()))
+        def stopping(root):
+            self.assertTrue(locked())
+            return []
+        with mock.patch.object(runtime, "stop_host_sessions", side_effect=stopping):
+            runtime.host_session_main([], stop=True)
+
     def test_clean_quit_retires_recovery_while_crash_keeps_the_conversation(self):
         """A provider failure in a surviving wrapper allows one recovery without a crash loop."""
         key = "f" * 32
@@ -269,14 +341,14 @@ class HerdrTests(unittest.TestCase):
         session.status_path.write_text("137")
         self.assertEqual(session.finish(None, 0, host_root=self.root), 137)
         self.assertTrue(receipt.exists())
-        with mock.patch.object(herdr, "restore", return_value=3) as restore:
+        with mock.patch.object(herdr, "restore", side_effect=[3, AgentBoxError("resume manually")]) as restore:
             self.assertEqual(herdr.recover_crash(key, 137), 3)
             token = herdr._replacing.set((key, None))
             try:
                 self.assertEqual(herdr.recover_crash(key, 137), 137)
             finally:
                 herdr._replacing.reset(token)
-            restore.assert_called_once_with(key)
+            self.assertEqual(restore.call_args_list, [mock.call(key, allow_cold=True), mock.call(key, allow_cold=False)])
         session.status_path.write_text("0")
         self.assertEqual(session.finish(None, 0, host_root=self.root), 0)
         self.assertFalse(receipt.exists())
