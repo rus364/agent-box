@@ -3908,7 +3908,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         # A manual client must revoke a clean exit before the idle keeper removes the box.
         status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
         recorded = herdr.recorded_exit(status)
-        crashed = recorded not in (None, 0) or (recorded is None and not tmux_session_exists(name, session))
+        crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(name, session)
         rc = TmuxSession(session, status).finish(name, rc)
     try:
         with workspace_transition_lock(workspace):
@@ -4653,7 +4653,7 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     status = root / f"{name}.status"
     if desktop_session(name):
         recorded = herdr.recorded_exit(status)
-        crashed = recorded not in (None, 0) or (recorded is None and not tmux_session_exists(None, name, host_root=root))
+        crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(None, name, host_root=root)
         rc = TmuxSession(name, status).finish(None, rc, host_root=root)
         return herdr.recover_attachment(name, rc) if crashed else rc
     return TmuxSession(name, status).finish(None, rc, host_root=root)
