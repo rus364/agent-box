@@ -193,7 +193,7 @@ def run(agent, command):
         if subprocess.run([tmux, "wait-for", "agent-box-ready-" + key]).returncode:
             raise AgentBoxError("Herdr host pane lost its tmux client before startup")
         subprocess.run([tmux, "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
-    command = [sys.executable, str(launcher), "_herdr-provider", *command]
+    command = [sys.executable, "-I", "-S", str(launcher), "_herdr-provider", *command]
     option = [tmux, "set-option", "-p", "-t", pane]
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
     if passthrough.returncode:

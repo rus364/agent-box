@@ -150,6 +150,8 @@ def reconcile_hook_entries(
         raise AgentBoxError(f"preserved non-regular hook file {settings_path}")
     settings = (parse_shared_json(original) if shared else json.loads(original)) if original is not None else {}
     if not isinstance(settings, dict):
+        if shared:
+            raise ValueError(f"{settings_path} must contain a JSON object")
         raise AgentBoxError(f"{settings_path} must contain a JSON object")
     changed = _remove_hook_commands(settings, owned)
     changed = _install_hook_entries(settings, entries) or changed

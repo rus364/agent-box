@@ -74,9 +74,11 @@ def parent_pid(pid):
 def owned_command(pid, args):
     process = Path(f"/proc/{pid}")
     argv = (process / "cmdline").read_bytes().split(b"\0")
-    if len(argv) < 2 or argv[2:2 + len(args)] != list(map(os.fsencode, args)):
+    script_index = 3 if argv[1:3] == [b"-I", b"-S"] else 1
+    arguments = script_index + 1
+    if len(argv) <= script_index or argv[arguments:arguments + len(args)] != list(map(os.fsencode, args)):
         return False
-    script = process / "cwd" / os.fsdecode(argv[1])
+    script = process / "cwd" / os.fsdecode(argv[script_index])
     return script.samefile(CONTAINER_LAUNCHER) and (process / "exe").samefile(sys.executable)
 
 

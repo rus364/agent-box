@@ -269,6 +269,11 @@ def reconcile_identity_hooks(settings, enabled, path, report):
 def reconcile_codex_hooks(enabled, codex_home):
     from .claude_settings import reconcile_hook_entries
     path = codex_home / "hooks.json"
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return [f"Herdr Desktop: preserved non-regular hook file {path}"] if enabled else []
+    except FileNotFoundError:
+        pass
     report = []
     try:
         if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):

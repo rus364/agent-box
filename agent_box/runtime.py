@@ -3726,7 +3726,7 @@ def _runtime_main(
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
                                                 herdr_desktop=herdr_terminal)
             if herdr_terminal and agent == "codex" and not codex_remote:
-                command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-codex", *prefix, "--", *command]
+                command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-codex", *prefix, "--", *command]
             else:
                 command = [*prefix, *command]
             handoff_dir = roots[0] if roots and not codex_remote else ""
@@ -3764,7 +3764,7 @@ def _runtime_main(
                                                        route_env=route_env, telegram=bool(channel))
                     if recovery_gate is not None:
                         herdr_rollback.callback(herdr.close_gate, recovery_gate)
-                        command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
+                        command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
