@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -244,7 +244,7 @@ def bound_workflow_checkout(config, root):
 
 def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=..., writable=True):
     """Add local handoff storage only to sessions that start in this checkout."""
-    if not host_interactive_invocation("codex", rest, fresh=True):
+    if not host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True):
         return []
     from .provider_runner import prune_delegate_responses
     from .repo_binding import NoWorktree, repository_root
@@ -3105,7 +3105,9 @@ def launch_in_workspace_container(
     """Start one exec under the transition lock, then clean up after it exits."""
     # Per-invocation terminal eligibility, never a saved configuration choice.
     with ExitStack() as handoffs, clipboard.launcher(spec.name if clipboard_input else "") as start:
-        with workspace_transition_lock(workspace):
+        with (host_k3s.admission_lock() if on_started else nullcontext()), workspace_transition_lock(workspace):
+            if on_started:
+                herdr.check_recovery_admission()
             host_k3s.verify(spec.creation_config, spec.runtime_state.root)
             if not spec.admitted_id:
                 confirm_k3s(spec)
@@ -3563,7 +3565,7 @@ def _runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in {"claude", "codex", "shell", "doctor"}:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
-    fresh_codex = agent == "codex" and host_interactive_invocation("codex", rest, fresh=True)
+    fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, workspace_runtime_state(workspace).root)
     nested = list(dict.fromkeys(requested + withhold_from_nested_box(config)))
@@ -3718,7 +3720,8 @@ def _runtime_main(
                     # The shared tmux server keeps its first client's environment.
                     command = ["env", marker, *command]
             if herdr_key:
-                herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec)
+                herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec,
+                                   workflow_dirs=roots if not codex_remote else ())
                 herdr_rollback.callback(herdr.retire, agent, herdr_key)
                 pane_workflow.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
                 command = ["python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, *command]
@@ -3902,7 +3905,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
                 if sessions:
                     print(f"agent-box: ending {len(sessions)} session(s): {', '.join(sessions)}", file=sys.stderr)
             remove_workspace_container_then_confirm_absent(name)
-        herdr.retire_workspace(workspace_identity(workspace), host=False)
+        herdr.retire_records(workspace_identity(workspace), host=False)
         retire_workspace_launch_files(runtime_state)
         if current is None:
             print("agent-box: no workspace container for this project", file=sys.stderr)
@@ -4048,6 +4051,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     done: list[str] = []
 
     from . import upgrades
+    herdr.retire_records()
     upgrades.forget()
 
     names = managed_container_names() if shutil.which("podman") else []
@@ -4289,7 +4293,8 @@ def _host_main(
                     command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
                     with ExitStack() as rollback:
                         def prepare_recovery():
-                            herdr.start_record(key, agent, workspace, config, options, rest, api_provider)
+                            herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
+                                               workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else ())
                             rollback.callback(herdr.retire, agent, key, host=True)
 
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
@@ -4414,10 +4419,15 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             # A successful detached creation is tmux's acknowledgement. Stop can
             # now see and kill the pane even if it runs before the client attaches.
             wrapped.insert(wrapped.index("new-session") + 1, "-d")
-            with workspace_transition_lock(workspace):
+            channel = "agent-box-ready-" + herdr_key
+            wrapped.extend([";", "set-hook", "-t", "=" + name + ":", "client-attached", "wait-for -S " + channel])
+            with host_k3s.admission_lock(), workspace_transition_lock(workspace):
                 before_start()
                 rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
                 if rc:
+                    if name in tmux_sessions(None, host_root=root):
+                        subprocess.run(tmux_argv("kill-session", "-t", "=" + name, host_root=root),
+                                       env=host_tmux_env(), capture_output=True)
                     return rc
                 on_started()
             rc = subprocess.call(tmux_argv("attach-session", "-t", "=" + name, host_root=root),
@@ -4426,6 +4436,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         launch_finished = True
         crashed = herdr_key and herdr.recorded_exit(session.status_path)
+        if herdr_key and crashed is None:
+            crashed = rc != 0 or name not in tmux_sessions(None, host_root=root, strict=True)
         rc = session.finish(None, rc, host_root=root)
         return herdr.recover_crash(herdr_key, rc) if crashed else rc
     except OSError:
@@ -4443,14 +4455,14 @@ def stop_host_sessions(root: Path) -> list[str]:
     if (root / "browser").exists():
         browser.stop(root.name, "host")
     if not names:
-        herdr.retire_workspace(root.name, host=True)
+        herdr.retire_records(root.name, host=True)
         retire_session_environments(root)
         return []
     result = subprocess.run(tmux_argv("kill-server", host_root=root), capture_output=True, text=True,
                             env=host_tmux_env())
     if result.returncode:
         raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
-    herdr.retire_workspace(root.name, host=True)
+    herdr.retire_records(root.name, host=True)
     for name in names:
         if re.fullmatch(r"(?:claude|codex)-(?:[0-9a-f]{12}|[0-9a-f]{32})", name):
             (root / f"{name}.status").unlink(missing_ok=True)
@@ -4470,12 +4482,15 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     root = HOST_SESSIONS_ROOT / workspace_identity(resolved_workspace(workspace_root))
     if stop:
         workspace = resolved_workspace(workspace_root)
+        # A host k3s owner can be the provider itself. Revoke before signalling it.
+        with workspace_transition_lock(workspace):
+            herdr.retire_records(root.name, host=True)
         owned = host_k3s.stop(workspace_runtime_state(workspace).root)
         with workspace_transition_lock(workspace):
             if shutil.which("tmux"):
                 names = stop_host_sessions(root)
             else:
-                herdr.retire_workspace(root.name, host=True)
+                herdr.retire_records(root.name, host=True)
                 names = []
         names = list(dict.fromkeys([*names, *owned]))
         if not names:

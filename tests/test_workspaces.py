@@ -120,7 +120,7 @@ class RemovalTests(WorkspacesTestCase):
             mock.patch.object(k3s, "remove", self.removed.cluster),
             mock.patch.object(runtime, "remove_nested_podman_volume", self.removed.podman),
             mock.patch.object(runtime, "stop_host_sessions", self.removed.host_sessions),
-            mock.patch.object(runtime.herdr, "retire_workspace", self.removed.herdr),
+            mock.patch.object(runtime.herdr, "retire_records", self.removed.herdr),
             mock.patch.object(workspaces.shutil, "which", return_value="/usr/bin/tmux"),
         ):
             patch.start()

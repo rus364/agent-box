@@ -40,7 +40,9 @@ launch settings and root conversation ID, then uses `codex resume ID` or
 `claude --resume ID` in the original mode. The first prompt is never resent.
 If the provider crashes while the launcher is attached, agent-box attempts
 one recovery. A second failure returns control. A normal provider exit,
-explicit stop or workspace removal ends recovery.
+explicit stop, workspace removal or uninstall ends recovery. A restored Codex
+session receives the same checkout-specific workflow directories as its
+original launch. If these permissions changed, use manual recovery.
 Saved conversation history survives subject to the provider's own storage.
 In-flight commands and unsubmitted input belong to the lost process.
 

@@ -99,6 +99,17 @@ def run(agent, command):
     pane = os.environ.get("TMUX_PANE", "")
     if not re.fullmatch(r"%\d+", pane):
         raise AgentBoxError("Herdr pane needs an agent-box tmux pane")
+    from . import herdr, runtime
+    if not runtime.inside_box():
+        marker = os.environ.get(herdr.RUN_ENV, "")
+        if not re.fullmatch(agent + "/[0-9a-f]{32}", marker):
+            raise AgentBoxError("Herdr host pane needs its registered session")
+        key = marker.split("/")[1]
+        # Detached admission lets stop serialize with creation. Delay provider
+        # output until the initial client can see even a single startup question.
+        if subprocess.run(["tmux", "wait-for", "agent-box-ready-" + key]).returncode:
+            raise AgentBoxError("Herdr host pane lost its tmux client before startup")
+        subprocess.run(["tmux", "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
     option = ["tmux", "set-option", "-p", "-t", pane]
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
     if passthrough.returncode:

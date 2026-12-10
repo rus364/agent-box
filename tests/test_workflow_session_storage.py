@@ -40,6 +40,18 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 for checkout in ("one", "two"):
                     bind_checkout(root / checkout)
                 directories = runtime.codex_workflow_storage(settings, [], root / "one", state)
+                resume = ["resume", "12345678-abcd-1234-abcd-123456789012"]
+                self.assertEqual(runtime.codex_workflow_storage(settings, resume, root / "one", state), [])
+                previous = {"workflow_dirs": [str(p) for p in directories]}
+                token = runtime.herdr._replacing.set(previous)
+                try:
+                    self.assertEqual(runtime.codex_workflow_storage(settings, resume, root / "one", state), directories)
+                    mounted = Path("/box/workflow")
+                    self.assertEqual(runtime.codex_workflow_storage(settings, resume, root / "one", state,
+                                                                   destination=mounted),
+                                     [mounted / p.relative_to(state) for p in directories])
+                finally:
+                    runtime.herdr._replacing.reset(token)
                 second = runtime.codex_workflow_storage(settings, [], root / "two", state)
                 self.assertTrue(directories)
                 self.assertFalse(set(directories) & set(second))

@@ -309,7 +309,7 @@ def identity_hook():
 
 def validate_shape(spec):
     previous = _replacing.get()
-    if previous and previous[1] != [spec.base_config_hash, spec.extra_mounts_hash]:
+    if previous and previous["box_shape"] != [spec.base_config_hash, spec.extra_mounts_hash]:
         raise AgentBoxError("Herdr recovery: original box settings differ; use agent-box to resume manually")
 
 
@@ -410,11 +410,25 @@ def publish(key, cwd):
     return True
 
 
-def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None):
+def check_recovery_admission():
+    previous = _replacing.get()
+    if previous and not (private_root() / previous["key"]).is_file():
+        raise AgentBoxError("Herdr recovery was stopped before the launch")
+
+
+def codex_storage_args(args):
+    """Recompute existing checkout grants for a verified recovery of a fresh session."""
+    previous = _replacing.get()
+    return [] if previous and previous["workflow_dirs"] else args
+
+
+def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None, workflow_dirs=()):
     from . import runtime
-    if previous := _replacing.get():
-        if not (private_root() / previous[0]).is_file():
-            raise AgentBoxError("Herdr recovery was stopped before the launch")
+    previous = _replacing.get()
+    check_recovery_admission()
+    workflow_dirs = [str(directory) for directory in workflow_dirs]
+    if previous and previous["workflow_dirs"] != workflow_dirs:
+        raise AgentBoxError("Herdr recovery: checkout workflow permissions changed; resume manually")
     directory = private_root()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     identity = identity_path(agent, key, host=options.host)
@@ -433,7 +447,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "box_policy": spec.policy_id if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
-              "cold": cold, "workspace_arg": options.workspace != ""}
+              "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
     identity.parent.mkdir(parents=True, exist_ok=True)
     with identity.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
@@ -456,7 +470,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
 def confirmed_start(agent, rollback, *, host=False):
     rollback.pop_all()
     if previous := _replacing.get():
-        retire(agent, previous[0], host=host)
+        retire(agent, previous["key"], host=host)
 
 
 def retire(agent, key, *, host=False):
@@ -464,8 +478,8 @@ def retire(agent, key, *, host=False):
     identity_path(agent, key, host=host).unlink(missing_ok=True)
 
 
-def retire_workspace(workspace_id, *, host):
-    """An explicit stop revokes this workspace's parked and live restore plans."""
+def retire_records(workspace_id=None, *, host=None):
+    """Revoke parked and live plans for a workspace, or every plan during uninstall."""
     for path in private_root().glob("*"):
         if not re.fullmatch(r"[0-9a-f]{32}", path.name):
             continue
@@ -475,9 +489,9 @@ def retire_workspace(workspace_id, *, host):
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     continue
                 record = json.load(stream)
-            if (isinstance(record, dict) and record.get("workspace") == workspace_id
-                    and record.get("host") is host and record.get("agent") in {"claude", "codex"}):
-                retire(record["agent"], path.name, host=host)
+            if (isinstance(record, dict) and (workspace_id is None or record.get("workspace") == workspace_id)
+                    and (host is None or record.get("host") is host) and record.get("agent") in {"claude", "codex"}):
+                retire(record["agent"], path.name, host=record["host"])
         except (FileNotFoundError, ValueError):
             continue
         except OSError as exc:
@@ -494,6 +508,8 @@ def recorded_exit(status_file):
 
 def recover_crash(key, rc):
     """Core considers a returning launcher final. Recover once while its original PTY is attached."""
+    if not (private_root() / key).exists():
+        return rc
     try:
         return restore(key, allow_cold=_replacing.get() is None)
     except (AgentBoxError, OSError, ValueError) as exc:
@@ -521,7 +537,6 @@ def restore(key, *, allow_cold=True):
     if (not re.fullmatch(r"[0-9a-f]{32}", key) or not sys.stdin.isatty() or not sys.stdout.isatty()
             or runtime.inside_box() or not terminal(True)):
         raise AgentBoxError("Herdr recovery needs the original host Desktop terminal")
-    upgrades.before_launch()
     path = private_root() / key
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -549,6 +564,10 @@ def restore(key, *, allow_cold=True):
         if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)
                 or record["location"] != [location.st_dev, location.st_ino]):
             raise AgentBoxError("Herdr recovery: original worktree unavailable; select the correct folder manually")
+        with runtime.host_k3s.admission_lock():
+            if not path.exists():
+                raise AgentBoxError("Herdr recovery was stopped")
+            upgrades.before_launch()
         config = runtime.launch_config(options)
         if not config.host.herdr_desktop:
             raise AgentBoxError("Herdr Desktop integration is disabled; use agent-box attach or resume manually")
@@ -621,7 +640,7 @@ def restore(key, *, allow_cold=True):
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
         resume_args = ["resume" if agent == "codex" else "--resume", identity]
-        previous = _replacing.set((key, record["box_shape"]))
+        previous = _replacing.set({**record, "key": key})
         try:
             if options.host:
                 return runtime.host_main(agent, resume_args, options)

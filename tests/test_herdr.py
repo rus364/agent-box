@@ -191,6 +191,7 @@ class HerdrTests(unittest.TestCase):
         write = self.enterContext(mock.patch("os.write"))
         self.enterContext(mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123}))
         self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
         self.enterContext(mock.patch("agent_box.runtime.inside_box", return_value=False))
         self.enterContext(mock.patch("agent_box.upgrades.before_launch"))
         self.enterContext(mock.patch("agent_box.runtime.resolved_workspace", return_value=workspace))
@@ -246,8 +247,9 @@ class HerdrTests(unittest.TestCase):
         with mock.patch("agent_box.runtime.host_main", side_effect=launch) as execute:
             herdr.restore(key)
         self.assertEqual(execute.call_args.args, ("codex", ["resume", session], LaunchOptions(host=True)))
-        with self.assertRaisesRegex(AgentBoxError, "expired"):
+        with mock.patch("agent_box.upgrades.before_launch") as apply, self.assertRaisesRegex(AgentBoxError, "expired"):
             herdr.restore(key)
+        apply.assert_not_called()
 
     def test_hook_installation_preserves_sibling_handlers_and_disabled_invalid_files(self):
         """Shared native settings and an unrelated broken profile must survive a configuration apply."""
@@ -285,7 +287,7 @@ class HerdrTests(unittest.TestCase):
         for key, workspace, host in zip(keys, ("one", "one", "two"), (False, True, False)):
             herdr.identity_path("codex", key, host=host).touch()
             (herdr.private_root() / key).write_text(json.dumps(dict(agent="codex", workspace=workspace, host=host)))
-        herdr.retire_workspace("one", host=False)
+        herdr.retire_records("one", host=False)
         for key in keys:
             self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
             self.assertEqual(herdr.identity_path("codex", key, host=key == keys[1]).exists(), key != keys[0])
@@ -343,7 +345,7 @@ class HerdrTests(unittest.TestCase):
         self.assertTrue(receipt.exists())
         with mock.patch.object(herdr, "restore", side_effect=[3, AgentBoxError("resume manually")]) as restore:
             self.assertEqual(herdr.recover_crash(key, 137), 3)
-            token = herdr._replacing.set((key, None))
+            token = herdr._replacing.set({"key": key, "workflow_dirs": []})
             try:
                 self.assertEqual(herdr.recover_crash(key, 137), 137)
             finally:

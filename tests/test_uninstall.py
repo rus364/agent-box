@@ -35,6 +35,7 @@ class UninstallTestCase(unittest.TestCase):
         self.shared = self.root / "home/.agents/skills"
         self.shipped = self.root / "shipped"
         self.state = self.root / "state"
+        self.enterContext(mock.patch.object(runtime.herdr.paths, "STATE_ROOT", self.state))
         self.config_root = self.root / "config"
         self.credentials = self.state / "runtime/tracker"
         self.notify_credentials = self.state / "runtime/notify.json"
@@ -112,6 +113,25 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_uninstall_revokes_parked_recovery_before_removing_any_container(self):
+        """An attached launcher must see revocation before a missing box can trigger recovery."""
+        key = "e" * 32
+        directory = runtime.herdr.private_root()
+        directory.mkdir(parents=True)
+        record = directory / key
+        record.write_text(json.dumps({"workspace": "example", "host": True, "agent": "codex"}))
+        identity = runtime.herdr.identity_path("codex", key, host=True)
+        identity.touch()
+        def removed(name):
+            self.assertFalse(record.exists())
+            self.assertFalse(identity.exists())
+        with (mock.patch.object(runtime, "managed_container_names", return_value=["box"]),
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent", side_effect=removed) as stop,
+              mock.patch.object(runtime.k3s, "all_workspaces", return_value=[]),
+              mock.patch.object(runtime, "nested_podman_workspaces", return_value=[])):
+            self._uninstall(podman="/bin/true")
+        stop.assert_called_once_with("box")
+
     def test_host_admission_waits_until_uninstall_and_purge_finish(self):
         """A host cannot join after preflight and lose its cluster or record to uninstall."""
         self._installed_state()
