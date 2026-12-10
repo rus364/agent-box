@@ -257,6 +257,26 @@ Path(sys.argv[4]).write_text(str(root))
                 self._uninstall()
         self.assertEqual(json.loads(settings.read_text()), {"model": "personal"})
 
+    def test_corrupt_claude_settings_do_not_prevent_cleaning_other_desktop_files(self):
+        """A damaged user file must survive, with the unrelated owned entries still removed."""
+        import contextlib
+        import io
+        settings = self._installed_state()
+        settings.write_bytes(b"{broken")
+        output = io.StringIO()
+        herdr = runtime.herdr
+        with mock.patch.dict("os.environ", {"HERDR_APP_HOME": str(self.root / "desktop")}):
+            herdr.reconcile(True)
+            herdr.reconcile_codex_hooks(True, runtime.CODEX_HOME)
+            programs = herdr.paths.herdr_programs()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(self._uninstall(), 1)
+        self.assertEqual(settings.read_bytes(), b"{broken")
+        self.assertIn(f"preserved {settings}", output.getvalue())
+        self.assertIn("rerun agent-box uninstall", output.getvalue())
+        self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
+        self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
+
     def test_the_status_line_is_removed(self):
         settings = self._installed_state()
         self._uninstall()

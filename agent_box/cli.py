@@ -968,7 +968,7 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 @herdr.host_publisher
 def main() -> None:
     if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"], ["_herdr-codex"],
-                         ["_herdr-collect"], ["_herdr-start"], ["_herdr-policy"], ["_herdr-process"], ["_herdr-record"]):
+                         ["_herdr-collect"], ["_herdr-start"], ["_herdr-provider"], ["_herdr-policy"], ["_herdr-process"], ["_herdr-record"]):
         from . import herdr_pane, runtime
         try:
             if sys.argv[1] == "_herdr-process" and len(sys.argv) == 3 and runtime.inside_box():
@@ -987,6 +987,9 @@ def main() -> None:
             if sys.argv[1] == "_herdr-start" and len(sys.argv) >= 5 and runtime.inside_box():
                 from .herdr_identity import start_provider
                 start_provider(sys.argv[2], sys.argv[3], sys.argv[4:])
+                return
+            if sys.argv[1] == "_herdr-provider" and len(sys.argv) >= 3:
+                herdr_pane.exec_provider(sys.argv[2:])
                 return
             if sys.argv[1] == "_herdr-codex":
                 herdr.exec_codex(sys.argv[2:])

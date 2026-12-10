@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
 import signal
-import shutil
 import subprocess
 import sys
 
@@ -162,20 +160,26 @@ def record(path, command):
         return status
 
 
+def exec_provider(command):
+    # Preserve the PID across the Codex probe without a shell startup file
+    # changing the environment or directory agent-box already admitted.
+    from .herdr import ROOT_PID_ENV
+    os.environ[ROOT_PID_ENV] = str(os.getpid())
+    os.execvp(command[0], command)
+
+
 def run(agent, command):
     if agent not in {"codex", "claude"} or not command:
         raise AgentBoxError("Herdr pane needs a provider command")
     pane = os.environ.get("TMUX_PANE", "")
     if not re.fullmatch(r"%\d+", pane):
         raise AgentBoxError("Herdr pane needs an agent-box tmux pane")
-    from . import herdr, runtime
+    from . import herdr, paths, runtime
     if runtime.inside_box():
         from .herdr_identity import pane_environment
         key, *command = command
         env = pane_environment(agent, key)
-        tmux, shell = "tmux", shutil.which("bash", path=os.defpath)
-        if not shell:
-            raise AgentBoxError("Herdr pane requires bash in the workspace image")
+        tmux, launcher = "tmux", paths.CONTAINER_LAUNCHER
         env["TERM"] = os.environ.get("TERM", "xterm-256color")
     else:
         env = dict(os.environ)
@@ -183,14 +187,13 @@ def run(agent, command):
         if not re.fullmatch(agent + "/[0-9a-f]{32}", marker):
             raise AgentBoxError("Herdr host pane needs its registered session")
         key = marker.split("/")[1]
-        tmux, shell = json.loads(env.pop(herdr.HELPERS_ENV))
+        tmux, launcher = env.pop(herdr.HELPERS_ENV), paths.HOST_LAUNCHER
         # Detached admission lets stop serialize with creation. Delay provider
         # output until the initial client can see even a single startup question.
         if subprocess.run([tmux, "wait-for", "agent-box-ready-" + key]).returncode:
             raise AgentBoxError("Herdr host pane lost its tmux client before startup")
         subprocess.run([tmux, "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
-    # exec preserves the original provider PID across the box's Codex probe.
-    command = [shell, "-c", f'export {herdr.ROOT_PID_ENV}=$$; exec "$@"', "agent-box-provider", *command]
+    command = [sys.executable, str(launcher), "_herdr-provider", *command]
     option = [tmux, "set-option", "-p", "-t", pane]
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
     if passthrough.returncode:

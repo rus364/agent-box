@@ -269,19 +269,14 @@ def reconcile_identity_hooks(settings, enabled, path, report):
 def reconcile_codex_hooks(enabled, codex_home):
     from .claude_settings import reconcile_hook_entries
     path = codex_home / "hooks.json"
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
-        if not enabled:
-            return []
-    else:
-        if not stat.S_ISREG(mode):
-            return [f"Herdr Desktop: preserved non-regular hook file {path}"] if enabled else []
-        if not enabled and b"agent-box _herdr-identity" not in path.read_bytes():
-            return []
     report = []
-    if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
-        report.append(f"updated Herdr session identity hooks in {path}")
+    try:
+        if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
+            report.append(f"updated Herdr session identity hooks in {path}")
+    except ValueError as exc:
+        if enabled:
+            raise AgentBoxError(f"Herdr Desktop: preserved {path} ({exc})") from exc
+        report.append(f"Herdr Desktop: preserved {path} ({exc}); repair the file and retry to finish cleanup")
     return report
 
 
@@ -478,7 +473,7 @@ def owns_terminal(pid):
         return False
     try:
         source, target = sys.stdin.fileno(), sys.stdout.fileno()
-        return (os.getsid(pid) == os.getsid(0) and os.tcgetpgrp(source) > 0
+        return (os.getsid(pid) == os.getsid(0) and os.tcgetpgrp(source) == os.getpgrp()
                 and os.fstat(source).st_rdev == os.fstat(target).st_rdev)
     except (OSError, ValueError, OverflowError):
         return False

@@ -4206,10 +4206,14 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
             done.append(f"warning: nested Podman volumes were not listed: {exc}")
 
     settings = CLAUDE_HOME / "settings.json"
-    if claude_settings.reconcile_claude_settings(
-            settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
-        done.append(f"removed the agent-box status line and notification hooks from {settings}")
-
+    claude_cleanup_incomplete = False
+    try:
+        if claude_settings.reconcile_claude_settings(
+                settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
+            done.append(f"removed the agent-box status line and hooks from {settings}")
+    except ValueError as exc:
+        claude_cleanup_incomplete = True
+        done.append(f"preserved {settings} ({exc}); repair the file and rerun agent-box uninstall")
 
     from . import codex_settings
     done.extend(herdr.reconcile(False, removing=True))
@@ -4278,7 +4282,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                   + " ".join(nested_podman_volume(w) for w in podman_data))
     print(f"  container image           podman rmi {IMAGE}")
     print("  Python package            uv tool uninstall agent-box-tool (or pipx uninstall agent-box-tool)")
-    return 0
+    return int(claude_cleanup_incomplete)
 
 
 def prepare_repository_guidance(config, workspace, agent, rest):
@@ -4552,7 +4556,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         if locale_value := environment.get(key):
             server_env[key] = locale_value
     if herdr_key:
-        environment = environment | {herdr.HELPERS_ENV: json.dumps([executable, shell])}
+        environment = environment | {herdr.HELPERS_ENV: executable}
     write_session_environment(env_path, environment)
     launch_finished = False
     try:

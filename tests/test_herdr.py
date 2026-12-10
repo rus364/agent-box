@@ -283,6 +283,12 @@ class HerdrTests(unittest.TestCase):
         if not pid:
             try:
                 correct = herdr.owns_terminal(os.getpid()) and not herdr.owns_terminal(os.getppid())
+                background = os.fork()
+                if not background:
+                    os.setpgid(0, 0)
+                    os._exit(1 if herdr.owns_terminal(os.getsid(0)) else 0)
+                _, result = os.waitpid(background, 0)
+                correct = correct and os.waitstatus_to_exitcode(result) == 0
                 os._exit(0 if correct else 1)
             except BaseException:
                 os._exit(2)
@@ -778,7 +784,7 @@ class HerdrTests(unittest.TestCase):
         claude.mkdir()
         hookfile = codex / "hooks.json"
         hookfile.write_text("{invalid")
-        self.assertEqual(herdr.reconcile_codex_hooks(False, codex), [])
+        self.assertIn(f"preserved {hookfile}", herdr.reconcile_codex_hooks(False, codex)[0])
         self.assertEqual(hookfile.read_text(), "{invalid")
         user = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "original"}]}]}}
         hookfile.write_text(json.dumps(user))
@@ -786,6 +792,7 @@ class HerdrTests(unittest.TestCase):
         before = hookfile.stat().st_ino
         self.assertEqual(herdr.reconcile_codex_hooks(True, codex), [])
         self.assertEqual(before, hookfile.stat().st_ino)
+        hookfile.write_text(hookfile.read_text().replace("agent-box _herdr-identity", r"agent-box\u0020_herdr-identity"))
         herdr.reconcile_codex_hooks(False, codex)
         self.assertEqual(json.loads(hookfile.read_bytes()), user)
 
