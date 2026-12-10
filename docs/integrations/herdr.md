@@ -71,7 +71,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   and launches in ordinary terminal mode. If Core restarts after verification
   and the terminal survives, the same launch can continue. Use the manual
   attach or resume commands below if automatic recovery is unavailable.
-  Add `--no-tmux` to bypass tmux for a direct session.
+  If the box cannot admit its identity collector, rerun the original command
+  with `--no-tmux` as its first option to start a direct session.
 - If the public `agent-box` command is absent from `PATH`, an absolute or
   Python module invocation can still start the session. Use the same launcher
   with `attach` to return to it. Automatic recovery requires the public command.

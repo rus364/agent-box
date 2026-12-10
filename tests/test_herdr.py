@@ -431,6 +431,37 @@ class HerdrTests(unittest.TestCase):
         runtime.apply_desktop_settings(cfg)
         self.assertFalse(marker.exists())
 
+    def test_disabling_after_switching_claude_homes_cleans_app_and_codex_despite_read_failure(self):
+        """The new triple's marker cannot decide ownership of the App profile or Codex home."""
+        import errno
+        from agent_box.errors import HerdrApplyError
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        runtime.apply_desktop_settings(cfg, first_use=True)
+        alternate = self.root / "alternate-claude"
+        alternate.mkdir()
+        settings = alternate / "settings.json"
+        settings.write_text("{}\n")
+        read = Path.read_bytes
+
+        def read_bytes(path):
+            if path.parent == Path("/proc/self/fd") and path.samefile(settings):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return read(path)
+
+        cfg.host.herdr_desktop = False
+        with (mock.patch.object(runtime, "CLAUDE_HOME", alternate),
+              mock.patch.object(Path, "read_bytes", read_bytes),
+              self.assertRaisesRegex(HerdrApplyError, "Permission denied") as err):
+            self.assertFalse(herdr.activation_marker(runtime.CODEX_HOME, alternate).exists())
+            runtime.apply_desktop_settings(cfg)
+        self.assertIn(str(settings), str(err.exception))
+        self.assertEqual(settings.read_text(), "{}\n")
+        self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
+        self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
+
     def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
         """An optional menu cannot make a first provider launch depend on valid App JSON."""
         from agent_box import upgrades
@@ -787,7 +818,7 @@ class HerdrTests(unittest.TestCase):
                     herdr.admit_box_provider(gate, key, self.root)
                     self.assertEqual(stream.write.call_args_list[-1], mock.call(b"1"))
                 else:
-                    with self.assertRaisesRegex(AgentBoxError, "retry the launch"):
+                    with self.assertRaisesRegex(AgentBoxError, "with --no-tmux as its first option"):
                         herdr.admit_box_provider(gate, key, self.root)
                     self.assertEqual(stream.write.call_args_list, [mock.call(b"{}\n")])
                 stream.close.assert_called_once()

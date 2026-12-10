@@ -4102,7 +4102,7 @@ def apply_desktop_settings(config, *, first_use=False):
     # even when the current terminal has never used Desktop.
     settings = CLAUDE_HOME / "settings.json"
     report = []
-    cleanup_errors = [] if registered and not enabled else None
+    cleanup_errors = [] if not enabled else None
     if first_use:
         # Keep failed partial setup retryable through either a launch or config apply.
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

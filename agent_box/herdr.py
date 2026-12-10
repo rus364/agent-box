@@ -1192,8 +1192,11 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                            agent, key, initial]
                 gate = subprocess.Popen(command, stdin=subprocess.PIPE,
                                         stdout=output, stderr=subprocess.PIPE, start_new_session=True)
-                gate.stdin.write(environment_frame(route_env or {}))
-                gate.stdin.flush()
+                try:
+                    gate.stdin.write(environment_frame(route_env or {}))
+                    gate.stdin.flush()
+                except BrokenPipeError as exc:
+                    raise box_admission_error(previous) from exc
         observe(key, record)
         if not previous and not container:
             publish_initial(key, agent, workspace, options)
@@ -1228,6 +1231,13 @@ def close_gate(collector):
         collector.stderr.close()
 
 
+def box_admission_error(previous):
+    if previous:
+        return AgentBoxError("Herdr replacement pane did not start. Retry the original recovery.")
+    return AgentBoxError("Herdr workspace pane did not start. For a direct launch, rerun the original command "
+                         "with --no-tmux as its first option.")
+
+
 def admit_box_provider(collector, key, cwd):
     # The process that will exec the provider must acknowledge admission from inside the pane.
     import select
@@ -1245,8 +1255,7 @@ def admit_box_provider(collector, key, cwd):
             message += chunk
             stamp = re.search(rb"^ready ([1-9][0-9]*/[0-9]+)\n", message, re.MULTILINE)
         if not stamp:
-            hint = "retry the original recovery" if previous else "retry the launch"
-            raise AgentBoxError(f"Herdr workspace pane did not start; {hint}")
+            raise box_admission_error(previous)
         if not (private_root() / key).is_file():
             raise AgentBoxError("Herdr workspace launch was stopped before the provider started")
         if previous:
@@ -1259,9 +1268,11 @@ def admit_box_provider(collector, key, cwd):
                 raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
         collector.stdin.write(b"1")
         collector.stdin.flush()
-    except BaseException:
+    except BaseException as exc:
         if previous and (private_root() / previous["key"]).exists():
             publish(previous["key"], cwd)
+        if isinstance(exc, BrokenPipeError):
+            raise box_admission_error(previous) from exc
         raise
     finally:
         close_gate(collector)
