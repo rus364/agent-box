@@ -194,6 +194,34 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
 
+    def test_disabling_registered_profile_reports_symlinks_and_keeps_cleanup_retryable(self):
+        """Disabling preserves user links and retains ownership until a repair can be applied."""
+        from agent_box.errors import HerdrApplyError
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        runtime.apply_desktop_settings(cfg, first_use=True)
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        files = (self.path, runtime.CODEX_HOME / "hooks.json")
+        for path in files:
+            target = path.with_suffix(".saved")
+            path.rename(target)
+            path.symlink_to(target)
+        cfg.host.herdr_desktop = False
+        with self.assertRaises(HerdrApplyError) as trouble:
+            runtime.apply_desktop_settings(cfg)
+        self.assertTrue(marker.exists())
+        for path in files:
+            self.assertIn(str(path), str(trouble.exception))
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+            path.with_suffix(".saved").rename(path)
+        runtime.apply_desktop_settings(cfg)
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
+        self.assertEqual(json.loads(files[1].read_bytes()), {})
+
     def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
         """An optional menu cannot make a first provider launch depend on valid App JSON."""
         from agent_box import upgrades
@@ -594,7 +622,7 @@ class HerdrTests(unittest.TestCase):
         env = {"CLAUDE_CONFIG_DIR": str(home), "AWS_PROFILE": "same-name"}
         self.assertIsNotNone(herdr.provider_settings("claude", self.root, env))
         for variable in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-                         "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"):
+                         "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"):
             self.assertIsNone(herdr.provider_settings("claude", self.root, env | {variable: "1"}))
             cfg.write_text(json.dumps({"env": {variable: "1"}}))
             self.assertIsNone(herdr.provider_settings("claude", self.root, env))

@@ -41,22 +41,28 @@ class AudioPassthroughTests(unittest.TestCase):
         server.bind(str(self.pulse / "native"))
         self.addCleanup(server.close)
 
+    def _argv(self, enabled=True):
+        cwd = self.pulse.parent / "checkout"
+        cfg = audio_config(enabled)
+        workspace = runtime.Workspace(cwd, cwd)
+        return runtime.container_lifetime_args(workspace, [], runtime.PACKAGE_ROOT, cfg, kvm=False)
+
     def test_disabled_exposes_nothing_even_with_a_sound_server(self):
         self._serve()
-        self.assertEqual(runtime.audio_args(audio_config(False)), [])
+        self.assertFalse(any(str(self.pulse) in arg for arg in self._argv(False)))
         self.assertEqual(runtime.audio_warnings(audio_config(False)), [])
 
     def test_enabled_mounts_the_socket_directory_read_only_and_points_clients_at_it(self):
         """Read-only: the box connects to the host's socket but must not be
         able to unlink or replace it under the host's other clients."""
         self._serve()
-        args = runtime.audio_args(audio_config())
+        args = self._argv()
         self.assertIn(f"type=bind,src={self.pulse},dst={self.pulse},ro=true", args)
         self.assertIn(f"--env=PULSE_SERVER=unix:{self.pulse / 'native'}", args)
         self.assertEqual(runtime.audio_warnings(audio_config()), [])
 
     def test_enabled_without_a_sound_server_warns_and_mounts_nothing(self):
-        self.assertEqual(runtime.audio_args(audio_config()), [])
+        self.assertFalse(any(str(self.pulse) in arg for arg in self._argv()))
         warnings = runtime.audio_warnings(audio_config())
         self.assertEqual(len(warnings), 1)
         self.assertIn(str(self.pulse / "native"), warnings[0])
@@ -65,7 +71,7 @@ class AudioPassthroughTests(unittest.TestCase):
         """Mounting a stale file would give the agent a box that silently
         records nothing, instead of the warning that explains it."""
         (self.pulse / "native").write_text("")
-        self.assertEqual(runtime.audio_args(audio_config()), [])
+        self.assertFalse(any(str(self.pulse) in arg for arg in self._argv()))
         self.assertEqual(len(runtime.audio_warnings(audio_config())), 1)
 
 

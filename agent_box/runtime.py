@@ -1679,6 +1679,10 @@ def workspace_binds(
     binds = {spec.path: (spec.path, spec.read_only) for spec in project_mounts}
     for src, dst, ro in pairs:
         binds.setdefault(dst, (src.resolve() if dst == CONTAINER_WORKFLOW_STATE else src, ro))
+    if config.box.audio and (PULSE_DIR / "native").is_socket():
+        # The directory keeps the endpoint reachable after an audio server restart.
+        # A read-only bind prevents replacing the socket while allowing connections.
+        binds[PULSE_DIR] = (PULSE_DIR, True)
     return binds
 
 
@@ -1801,24 +1805,6 @@ def kvm_args(config: Config, enabled: bool = True) -> list[str]:
 
 
 PULSE_DIR = HOST_RUNTIME_DIR / "pulse"
-
-
-def audio_args(config: Config) -> list[str]:
-    """The host's PulseAudio socket, when the audio switch asks for it.
-
-    The directory is mounted rather than the socket file: a restarted sound
-    server replaces the socket inode, which a file bind would keep pointing at.
-    Read-only, because a client only connects: the kernel exempts sockets from
-    the read-only mount check, while the box can no longer unlink or replace
-    the host's socket. PipeWire's pulse server and PulseAudio both accept the
-    same-uid client that ``--userns=keep-id`` maps back, so no cookie is
-    involved. A host without the socket gets no mount; :func:`audio_warnings`
-    says so.
-    """
-    socket = PULSE_DIR / "native"
-    if not config.box.audio or not socket.is_socket():
-        return []
-    return ["--mount", f"type=bind,src={PULSE_DIR},dst={PULSE_DIR},ro=true", f"--env=PULSE_SERVER=unix:{socket}"]
 
 
 def audio_warnings(config: Config) -> list[str]:
@@ -2210,9 +2196,13 @@ def container_lifetime_args(
     """
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = runtime_state or legacy_runtime_state(workspace)
+    if binds is None:
+        binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state)
+    pulse = PULSE_DIR / "native"
+    audio_env = [f"--env=PULSE_SERVER=unix:{pulse}"] if config.box.audio and PULSE_DIR in binds and pulse.is_socket() else []
     home = HOST_HOME
     args = [
-        "--userns=keep-id", *kvm_args(config, kvm), *audio_args(config),
+        "--userns=keep-id", *kvm_args(config, kvm), *audio_env,
         "--cap-drop=all", "--security-opt=no-new-privileges", "--hostname=agent-box", "--tz=local",
         *nested_podman_args(config, workspace),
         f"--env=HOME={home}",
@@ -2229,8 +2219,7 @@ def container_lifetime_args(
         # A workspace box is shared by shell/Claude/Codex, while notification
         # access is an agent-invocation capability.  The hooks receive their
         # two credentials through podman exec instead (see notification_env).
-        *(mount_flags(binds) if binds is not None else
-          build_mounts(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state)),
+        *mount_flags(binds),
         # The Vikunja server URL is not passed as an environment variable: it
         # is rendered into the credential directory mounted just above, so
         # the address and the token have one source instead of two that can
@@ -2329,6 +2318,7 @@ class WorkspaceContainerSpec:
     browser_mounts: list[MountSpec] = field(default_factory=list)
     binds: dict = field(default_factory=dict, repr=False)
     workflow_seed: Path | None = None
+    desktop: bool = False
 
 
 def explicit_mounts_hash(mounts):
@@ -2339,7 +2329,7 @@ def explicit_mounts_hash(mounts):
 
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
-    kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
+    kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None, desktop=False,
 ) -> WorkspaceContainerSpec:
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
@@ -2395,6 +2385,7 @@ def workspace_container_spec(
         policy_id=policy_id,
         image=image,
         workspace_path=str(workspace.host_root.resolve()),
+        desktop=desktop,
     )
 
 
@@ -2558,7 +2549,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             policy_id, current["Id"], current["Image"],
             browser_mounts=verified_browser_mounts(policy, current),
             binds={
-                Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") == "bind" and m.get("Source") else None,
+                Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") in {"bind", "volume"} and m.get("Source") else None,
                                          not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
             },
         )
@@ -2783,6 +2774,14 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         record_workspace_path(spec.workspace_id, spec.workspace_path)
         if spec.creation_config.box.tools.groups["podman"]:
             ensure_nested_podman_volume(spec.workspace_id, spec.workspace_path)
+            if spec.desktop:
+                volume = nested_podman_volume(spec.workspace_id)
+                info = subprocess.run(["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", volume],
+                                      text=True, capture_output=True)
+                source = Path(info.stdout.strip())
+                if info.returncode or not source.is_absolute():
+                    raise AgentBoxError("Herdr could not verify the nested Podman volume mount")
+                herdr.protect_mounts({HOST_HOME / ".local/share/containers": (source, False)})
         created = subprocess.run(spec.create_argv, text=True, capture_output=True)
         if created.returncode:
             # Podman's name uniqueness is the final arbiter when two first
@@ -3703,7 +3702,7 @@ def _runtime_main(
                 herdr.protect_mounts(binds)
             prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
-                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds)
+                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds, desktop=herdr_terminal)
         else:
             spec = existing
             if herdr_terminal:
@@ -4003,7 +4002,7 @@ def desktop_launch(config, agent, rest):
     if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
         return True
     from . import upgrades
-    with upgrades.apply_lock():
+    with host_k3s.admission_lock(), upgrades.apply_lock():
         saved = load_config()
         if not saved.host.herdr_desktop:
             herdr.require_recovery_terminal()
@@ -4100,9 +4099,12 @@ def apply_desktop_settings(config, *, first_use=False):
             report.append(f"reconciled {settings}"
                           + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
-            hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME)
-            report.extend(herdr.reconcile(enabled, removing=bool(hooks)))
+            cleanup_errors = [] if registered and not enabled else None
+            hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
+            report.extend(herdr.reconcile(enabled, removing=registered or bool(hooks), cleanup_errors=cleanup_errors))
             report.extend(hooks)
+            if cleanup_errors:
+                raise AgentBoxError("; ".join(cleanup_errors))
             if enabled and not herdr.registration_ready(marker):
                 atomic_write_json(marker, "ready", 0o600)
             if not enabled:

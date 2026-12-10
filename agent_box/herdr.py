@@ -821,7 +821,7 @@ def claude_unverified_auth(environment):
     # profile name, launch environment and Claude's own files are unchanged.
     return any(environment.get(name) is not None and str(environment[name]).casefold() not in ("", "0", "false")
                for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
-                            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"))
+                            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"))
 
 
 def provider_settings(agent, cwd, environment, *, confirmed=False):

@@ -853,10 +853,14 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
     def test_audio_change_is_a_running_base_configuration_mismatch(self):
         """A running box cannot gain or lose a bind mount, so flipping audio
         must recreate it rather than report sound that is not there."""
-        with mock.patch.object(runtime, "audio_args", return_value=[]):
+        pulse = self.script_dir / "pulse"
+        with (mock.patch.object(runtime, "PULSE_DIR", pulse),
+              mock.patch("pathlib.Path.is_socket", side_effect=lambda path=None: True)):
+            self.config.box.audio = False
             without_audio = runtime.workspace_container_spec(self.workspace, [], self.script_dir, self.config)
-        with mock.patch.object(runtime, "audio_args", return_value=["--env=PULSE_SERVER=unix:/run/user/1/pulse/native"]):
+            self.config.box.audio = True
             with_audio = runtime.workspace_container_spec(self.workspace, [], self.script_dir, self.config)
+        self.assertEqual(with_audio.binds[pulse], (pulse, True))
         self.assertNotEqual(without_audio.base_config_hash, with_audio.base_config_hash)
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=self._container(base_hash=without_audio.base_config_hash)):
             with self.assertRaisesRegex(AgentBoxError, "incompatible container-level configuration"):

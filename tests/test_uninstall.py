@@ -115,6 +115,42 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_package_refresh_and_first_desktop_registration_wait_for_uninstall(self):
+        """While purge awaits the operator, neither startup path can reinstall shared files."""
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
+        from threading import Event
+        from agent_box import config
+        self._installed_state()
+        prompt_open = Event()
+        continue_purge = Event()
+        current = Config()
+        current.host.herdr_desktop = False
+        def confirm(_message):
+            prompt_open.set()
+            self.assertTrue(continue_purge.wait(5))
+            return "yes"
+        with (mock.patch("builtins.input", side_effect=confirm),
+              mock.patch.object(config, "CONFIG_FILE", self.config_root / "config.json"),
+              mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.config_root / "package-apply.lock"),
+              mock.patch.object(runtime.herdr, "terminal", return_value=True),
+              mock.patch.object(runtime.herdr, "terminal_created", return_value=1),
+              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime, "load_config", return_value=current),
+              ThreadPoolExecutor(3) as pool):
+            uninstall = pool.submit(self._uninstall, "--purge")
+            try:
+                self.assertTrue(prompt_open.wait(3))
+                startup = pool.submit(runtime.desktop_launch, Config(), "claude", [])
+                refresh = pool.submit(upgrades.reconcile)
+                for command in (startup, refresh):
+                    with self.assertRaises(TimeoutError):
+                        command.result(timeout=0.2)
+            finally:
+                continue_purge.set()
+            self.assertEqual(uninstall.result(3), 0)
+            self.assertFalse(startup.result(3))
+            self.assertEqual(refresh.result(3), [])
+
     def test_uninstall_revokes_parked_recovery_before_removing_any_container(self):
         """An attached launcher must see revocation before a missing box can trigger recovery."""
         key = "e" * 32

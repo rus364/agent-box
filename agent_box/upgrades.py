@@ -39,7 +39,9 @@ def reconcile(*, force=False):
     if runtime.inside_box():
         raise AgentBoxError("Host integration settings must be applied on the host")
     try:
-        with apply_lock():
+        with runtime.host_k3s.admission_lock(), apply_lock():
+            if not force and not config.CONFIG_FILE.is_file():
+                return []
             identity = runtime_bundle.identity(PACKAGE_ROOT)
             try:
                 previous = migrations.read(APPLIED_PACKAGE, migrations.APPLIED_PACKAGE)
