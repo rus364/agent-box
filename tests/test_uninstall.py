@@ -120,7 +120,7 @@ class UninstallTests(UninstallTestCase):
         directory.mkdir(parents=True)
         record = directory / key
         record.write_text(json.dumps({"workspace": "example", "host": True, "agent": "codex"}))
-        identity = runtime.herdr.identity_path("codex", key, host=True)
+        identity = runtime.herdr.identity_path("codex", key)
         identity.touch()
         def removed(name):
             self.assertFalse(record.exists())
