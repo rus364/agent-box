@@ -208,9 +208,50 @@ HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
 
 
-def identity_hook_plan(enabled):
-    entries = [(event, {"hooks": [{"type": "command", "command": HOOK}]}) for event in EVENTS]
-    return ({}, entries) if enabled else ({event: (HOOK,) for event in EVENTS}, [])
+def reconcile_identity_hooks(settings, enabled, path, report):
+    from .claude_settings import uses_command, _install_hook_entries
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        if enabled:
+            raise AgentBoxError("hooks must be a JSON object")
+        return False
+    original = {"type": "command", "command": HOOK}
+    changed = False
+    for event in EVENTS:
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            if enabled:
+                raise AgentBoxError(f"hooks.{event} must be a list")
+            continue
+        present = False
+        kept = []
+        for group in groups:
+            if not uses_command(group, HOOK):
+                kept.append(group)
+                continue
+            present = True
+            handlers = group["hooks"]
+            owned_group = group.keys() == {"hooks"}
+            if not owned_group or any(h != original and uses_command({"hooks": [h]}, HOOK) for h in handlers):
+                if report is not None:
+                    report.append(f"Herdr Desktop: preserved customized {event} hook in {path}")
+            if enabled or not owned_group:
+                kept.append(group)
+            else:
+                remaining = [h for h in handlers if h != original]
+                if remaining:
+                    kept.append({"hooks": remaining})
+        if enabled and not present:
+            changed |= _install_hook_entries(settings, [(event, {"hooks": [original.copy()]})])
+        elif groups != kept:
+            changed = True
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+    if not enabled and changed and not hooks:
+        settings.pop("hooks")
+    return changed
 
 
 def reconcile_codex_hooks(enabled, codex_home):
@@ -226,8 +267,10 @@ def reconcile_codex_hooks(enabled, codex_home):
             return [f"Herdr Desktop: preserved non-regular hook file {path}"] if enabled else []
         if not enabled and b"agent-box _herdr-identity" not in path.read_bytes():
             return []
-    changed = reconcile_hook_entries(path, *identity_hook_plan(enabled), shared=True)
-    return [f"updated Herdr session identity hooks in {path}"] if changed else []
+    report = []
+    if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
+        report.append(f"updated Herdr session identity hooks in {path}")
+    return report
 
 
 def identity_path(agent, key):
@@ -463,8 +506,7 @@ def profile_ready(marker, codex_home, claude_home):
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     return False
                 hooks = parse_shared_json(stream.read()).get("hooks", {})
-            if not all(any(isinstance(item, dict) and item.get("matcher") is None and uses_command(item, HOOK)
-                           for item in hooks.get(event, [])) for event in EVENTS):
+            if not all(any(uses_command(item, HOOK) for item in hooks.get(event, [])) for event in EVENTS):
                 return False
         except (OSError, TypeError, ValueError, AttributeError, AgentBoxError):
             return False
@@ -507,29 +549,44 @@ def watch_exit(key):
     """An explicit Core kill also ends its private tmux pane. A lost client leaves it alive."""
     import select
     from . import runtime
-    from .sessions import host_tmux_env, tmux_argv
     if not re.fullmatch(r"[0-9a-f]{32}", key) or runtime.inside_box():
         return
-    record = json.loads((private_root() / key).read_bytes())
-    poller = select.poll()
-    poller.register(0, select.POLLIN | select.POLLHUP)
-    poller.poll()
-    if not (private_root() / key).is_file():
+    receipt = private_root() / key
+    try:
+        handle = receipt.open("r+b")
+    except FileNotFoundError:
         return
-    for _ in range(20):
-        info = terminal_info(record["socket"], record["terminal"])
-        if not info:
-            time.sleep(0.1)
-            continue
-        if info.get("created_ms") != record["created_ms"]:
+    with handle:
+        # One observer survives repeated detach/attach. Restore serializes the
+        # receipt with flock, independent of this local POSIX record lock.
+        try:
+            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
             return
-        if info.get("reason") == "killed":
-            break
-        if info.get("reason"):
+        record = json.load(handle)
+        poller = select.poll()
+        poller.register(0, select.POLLIN | select.POLLHUP)
+        poller.poll()
+        delay = 0.1
+        while receipt.is_file():
+            info = terminal_info(record["socket"], record["terminal"])
+            if info:
+                if info.get("created_ms") != record["created_ms"]:
+                    return
+                if info.get("reason") == "killed":
+                    break
+                if info.get("reason"):
+                    return
+            time.sleep(delay)
+            delay = min(delay * 2, 2)
+        else:
             return
-        time.sleep(0.1)
-    else:
-        return
+        _stop_killed_pane(key, record)
+
+
+def _stop_killed_pane(key, record):
+    from . import runtime
+    from .sessions import host_tmux_env, tmux_argv
     agent = record["agent"]
     identity_path(agent, key)
     if not re.fullmatch(r"[0-9a-f]{16}", record["workspace"]):

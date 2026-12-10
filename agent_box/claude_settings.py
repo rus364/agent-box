@@ -124,6 +124,8 @@ def reconcile_hook_entries(
     statusline: bool | None = None,
     shared: bool = False,
     protecting: bytes = b"",
+    herdr_desktop: bool | None = None,
+    report: list[str] | None = None,
 ) -> bool:
     """Reconcile everything agent-box manages, with at most one file write.
 
@@ -133,7 +135,7 @@ def reconcile_hook_entries(
     untouched.  ``statusline`` is tri-state: ``None`` leaves the status line
     alone entirely, which is what a caller that only owns hooks wants.
     """
-    creates_file = bool(entries) or statusline is True
+    creates_file = bool(entries) or statusline is True or herdr_desktop is True
     try:
         mode = settings_path.lstat().st_mode
         if shared and not stat.S_ISREG(mode):
@@ -151,6 +153,9 @@ def reconcile_hook_entries(
         raise AgentBoxError(f"{settings_path} must contain a JSON object")
     changed = _remove_hook_commands(settings, owned)
     changed = _install_hook_entries(settings, entries) or changed
+    if herdr_desktop is not None:
+        from .herdr import reconcile_identity_hooks
+        changed = reconcile_identity_hooks(settings, herdr_desktop, settings_path, report) or changed
     if statusline is not None:
         changed = _apply_statusline(settings, statusline) or changed
     if changed:
@@ -235,6 +240,7 @@ def reconcile_statusline(settings_path: Path, enabled: bool) -> bool:
 
 def reconcile_claude_settings(
     settings_path: Path, *, notifications: bool, statusline: bool | None, herdr_desktop: bool | None = None,
+    report: list[str] | None = None,
 ) -> bool:
     """Everything agent-box owns in ``settings.json``, in one read and write.
 
@@ -247,12 +253,9 @@ def reconcile_claude_settings(
     owned, entries = claude_notify_plan(notifications)
     # Applying the current integration also removes its retired owned handler.
     owned["Stop"] = (*owned.get("Stop", ()), "agent-box flow-next stop")
-    from .herdr import identity_hook_plan
-    remove, add = identity_hook_plan(herdr_desktop) if herdr_desktop is not None else ({}, [])
-    owned.update(remove)
     try:
-        return reconcile_hook_entries(settings_path, owned, entries + add, statusline=statusline, shared=herdr_desktop is not None,
-                                      protecting=b"agent-box _herdr-identity")
+        return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=herdr_desktop is not None,
+                                      herdr_desktop=herdr_desktop, report=report, protecting=b"agent-box _herdr-identity")
     except (AgentBoxError, OSError, ValueError) as exc:
         if not herdr_desktop:
             raise

@@ -4071,12 +4071,12 @@ def apply_desktop_settings(config, *, first_use=False):
         atomic_write_json(marker, "pending", 0o600)
     try:
         if first_use:
-            claude_settings.reconcile_hook_entries(settings, *herdr.identity_hook_plan(True), shared=True)
+            claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
         else:
             statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
             claude_settings.reconcile_claude_settings(
                 settings, notifications=config.host.notifications.enabled, statusline=statusline,
-                herdr_desktop=enabled if manage else None)
+                herdr_desktop=enabled if manage else None, report=report)
             report.append(f"reconciled {settings}"
                           + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
@@ -4187,7 +4187,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     settings = CLAUDE_HOME / "settings.json"
     if claude_settings.reconcile_claude_settings(
-            settings, notifications=False, statusline=False, herdr_desktop=False):
+            settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
         done.append(f"removed the agent-box status line and notification hooks from {settings}")
 
 

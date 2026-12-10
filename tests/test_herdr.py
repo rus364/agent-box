@@ -760,6 +760,24 @@ class HerdrTests(unittest.TestCase):
         herdr.reconcile_codex_hooks(False, codex)
         self.assertEqual(json.loads(hookfile.read_bytes()), user)
 
+    def test_cleanup_preserves_customized_identity_hooks_in_both_provider_files(self):
+        """Modified conditions and handler options belong to the user, even when they keep our command."""
+        from agent_box import claude_settings
+        handler = {"type": "command", "command": herdr.HOOK}
+        custom = [{"matcher": "resume", "hooks": [handler]}, {"hooks": [{**handler, "timeout": 7}]}]
+        other = {"type": "command", "command": "personal-hook"}
+        for provider in ("claude", "codex"):
+            path = self.root / ("settings.json" if provider == "claude" else "hooks.json")
+            events = {"SessionStart": [*custom, {"hooks": [handler, other]}], "UserPromptSubmit": [{"hooks": [handler]}]}
+            path.write_text(json.dumps({"hooks": events}))
+            if provider == "claude":
+                report = []
+                claude_settings.reconcile_claude_settings(path, notifications=False, statusline=None, herdr_desktop=False, report=report)
+            else:
+                report = herdr.reconcile_codex_hooks(False, self.root)
+            self.assertEqual(json.loads(path.read_bytes())["hooks"], {"SessionStart": [*custom, {"hooks": [other]}]})
+            self.assertTrue(any("preserved customized SessionStart" in line and str(path) in line for line in report))
+
     def test_uncertain_tmux_connection_never_authorizes_cold_start(self):
         """Only confirmed absence permits a replacement provider after an interrupted terminal."""
         from agent_box.sessions import tmux_sessions
@@ -866,7 +884,7 @@ class HerdrTests(unittest.TestCase):
               mock.patch("subprocess.run") as kill):
             herdr.watch_exit(key)
             kill.assert_not_called()
-        with (mock.patch.object(herdr, "terminal_info", side_effect=[{}, {"created_ms": 10, "reason": "killed"}]),
+        with (mock.patch.object(herdr, "terminal_info", side_effect=[{}, *[{"created_ms": 10, "state": "live"}] * 40, {"created_ms": 10, "reason": "killed"}]),
               mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as kill):
             herdr.watch_exit(key)
             self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
