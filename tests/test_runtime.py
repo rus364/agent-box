@@ -845,8 +845,8 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
                  mock.patch.object(runtime, "ensure_state_dirs"), \
                  mock.patch.object(runtime.notify_module, "sync_credentials"), \
                  mock.patch.object(
-                     claude_settings, "atomic_write_json",
-                     wraps=claude_settings.atomic_write_json) as write_json:
+                     claude_settings, "write_shared_json",
+                     wraps=claude_settings.write_shared_json) as write_json:
                 runtime.apply_config(self._notifying())
                 self.assertEqual(write_json.call_count, 1)
                 write_json.reset_mock()
