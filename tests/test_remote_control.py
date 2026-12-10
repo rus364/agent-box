@@ -130,13 +130,28 @@ class RemoteControlTests(unittest.TestCase):
     def test_incompatible_codex_options_keep_original_launch(self):
         """Profiles and unsupported CLI features must remain available without RC."""
         for args in (['-p', 'provider'], ['--profile=work'], ['--remote', 'unix:///user'],
-                     ['--oss'], ['--future-flag'], ['resume', 'id'], ['--worktree'], ['--add-dir', '/data']):
+                     ['--oss'], ['--no-daemon'], ['--future-flag'], ['resume', 'id'], ['--worktree'], ['--add-dir', '/data']):
             with self.subTest(args=args), mock.patch.object(rc, 'wait_for_client', return_value=23) as run, \
                  contextlib.redirect_stderr(io.StringIO()) as output:
                 command = ['codex', *args]
                 self.assertEqual(rc.run_codex(command), 23)
                 run.assert_called_once_with(command)
                 self.assertIn('ordinary launch', output.getvalue())
+
+    def test_only_desktop_probes_the_local_remote_control_fallback(self):
+        """Remote Control sees original options; a Desktop fallback can isolate its local daemon."""
+        config = Config()
+        config.agents.codex.remote_control = True
+        for container in (True, False):
+            for desktop in (True, False):
+                command = ["codex", "--profile", "work"]
+                wrapped = runtime.remote_control_command(command, "codex", config, container=container, herdr_desktop=desktop)
+                with (mock.patch.object(rc, "wait_for_client", return_value=0) as launch,
+                      mock.patch("agent_box.herdr.codex_args", return_value=["codex", "--no-daemon", *command[1:]]) as probe,
+                      contextlib.redirect_stderr(io.StringIO())):
+                    rc.main(wrapped[wrapped.index("_session") + 1:])
+                    self.assertEqual(probe.called, desktop)
+                    self.assertEqual("--no-daemon" in launch.call_args.args[0], desktop)
 
     def test_local_fallback_alone_receives_checkout_handoff_grants(self):
         """Failure to start Remote Control must preserve the privileges of the actual local session."""

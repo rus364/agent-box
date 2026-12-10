@@ -93,11 +93,6 @@ def codex_commands(command: list[str]) -> tuple[list[str], list[str], Path]:
     while index < len(args):
         arg = args[index]
         key, equal, value = arg.partition("=")
-        if arg == "--no-daemon":
-            # The remote client connects to our private server; the original argv
-            # still isolates the local fallback from any shared Codex daemon.
-            index += 1
-            continue
         if key in incompatible or any(arg.startswith(short) and arg != short for short in ("-p", "-w")):
             raise Unavailable("this Codex profile/provider/remote/workspace option needs the native launcher")
         if not arg.startswith("-"):
@@ -408,7 +403,7 @@ def pairing_notice(rpc: Rpc, status: dict) -> None:
           "----------------------------\n", file=sys.stderr)
 
 
-def run_codex(command: list[str], fallback_roots=()) -> int:
+def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False) -> int:
     client_started = False
     try:
         server, client, cwd = codex_commands(command)
@@ -445,6 +440,9 @@ def run_codex(command: list[str], fallback_roots=()) -> int:
         if client_started:
             raise
         notice(str(exc) if isinstance(exc, Unavailable) else "Codex Remote Control startup failed")
+    if herdr_fallback:
+        from .herdr import codex_args
+        command = codex_args(command)
     if fallback_roots:
         from .workflow_state import HANDOFF_DIR_ENV
         args = [arg for path in fallback_roots for arg in ("--add-dir", str(path))]
@@ -464,9 +462,12 @@ def main(arguments: list[str]) -> int:
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, interrupted)
         if provider == "codex":
-            if command[0] == "--local-handoffs" and len(command) >= 4:
-                return run_codex(command[3:], command[1:3])
-            return run_codex(command)
+            desktop = command[:1] == ["--herdr-fallback"]
+            if desktop:
+                command = command[1:]
+            if command[:1] == ["--local-handoffs"] and len(command) >= 4:
+                return run_codex(command[3:], command[1:3], herdr_fallback=desktop)
+            return run_codex(command, herdr_fallback=desktop)
         try:
             candidate = claude_command(command)
             if candidate != command:

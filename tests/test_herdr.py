@@ -110,7 +110,9 @@ class HerdrTests(unittest.TestCase):
             remote = ["codex", "--remote=unix:///tmp/sock"]
             self.assertEqual(herdr.codex_args(remote), remote)
             self.assertEqual(probe.call_count, 1)
-            server, client, _ = remote_control.codex_commands(isolated)
+            with self.assertRaises(remote_control.Unavailable):
+                remote_control.codex_commands(isolated)
+            server, client, _ = remote_control.codex_commands(command)
             self.assertNotIn("--no-daemon", server)
             self.assertEqual(client[-2:], command[-2:])
             self.assertNotIn("--no-daemon", client)
@@ -340,18 +342,21 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(herdr_pane.run("codex", ["f" * 32, "codex"]), 137)
             self.assertIn(b"state=clear", output.call_args.args[1])
 
-    @unittest.skipUnless(Path("/proc/self/stat").exists(), "box identity uses Linux process ancestry")
-    def test_box_identity_accepts_only_the_original_pane_process_tree(self):
-        """A second pane under the same account has its own root conversation."""
-        import sys
-        from agent_box.herdr_identity import descendant
-        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                              stdin=subprocess.PIPE) as other:
-            try:
-                self.assertTrue(descendant(other.pid, os.getpid()))
-                self.assertFalse(descendant(os.getpid(), other.pid))
-            finally:
-                other.stdin.close()
+    def test_box_confirms_hook_parent_against_the_admitted_pane(self):
+        """The receiver authenticates the root even when a nested CLI has the same launch environment."""
+        from agent_box import herdr_identity
+        pane, provider, nested, hook = 90, 91, 92, 93
+        parents = {provider: pane, nested: provider, hook: provider}
+        with (mock.patch.object(herdr_identity, "parent_pid", side_effect=parents.__getitem__),
+              mock.patch("os.getsid", return_value=provider),
+              mock.patch.object(herdr_identity, "owned_command", return_value=True) as owned):
+            self.assertTrue(herdr_identity.provider_report(hook, pane, "claude"))
+            parents[hook] = nested
+            self.assertFalse(herdr_identity.provider_report(hook, pane, "claude"))
+            parents[hook] = provider
+            owned.return_value = False
+            self.assertFalse(herdr_identity.provider_report(hook, pane, "claude"))
+
 
     def test_recovery_signs_only_wrapper_and_resumes_exact_thread_through_original_mode(self):
         """A lost process may resume its own conversation, without replaying even a shell-shaped first prompt."""
@@ -380,6 +385,10 @@ class HerdrTests(unittest.TestCase):
         for stream in ("stdin", "stdout"):
             self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        with mock.patch.object(herdr, "terminal_info", return_value={}), self.assertRaisesRegex(AgentBoxError, "--no-tmux"):
+            herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), [], "")
+        write.assert_not_called()
+        self.assertFalse(herdr.identity_path("codex", key).exists())
         herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), ["first $(literal)"], "")
         wire = write.call_args.args[1].decode()
         body, mac = wire.removeprefix("\x1b]7577;").removesuffix("\x1b\\").rsplit(":mac=", 1)

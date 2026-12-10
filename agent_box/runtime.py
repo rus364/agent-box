@@ -3705,8 +3705,9 @@ def _runtime_main(
             if api_provider:
                 prefix = external_command([], agent, api_provider, container=True)
             elif remote:
-                prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots)
-            if herdr_terminal and agent == "codex":
+                prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
+                                                herdr_desktop=herdr_terminal)
+            if herdr_terminal and agent == "codex" and not codex_remote:
                 command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-codex", *prefix, "--", *command]
             else:
                 command = [*prefix, *command]
@@ -4297,12 +4298,13 @@ def _host_main(
         herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
-        if herdr_terminal and agent == "codex":
+        if herdr_terminal and agent == "codex" and not (remote and config.agents.codex.remote_control):
             command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
         elif remote:
-            command = remote_control_command(command, agent, config, container=False, fallback_roots=roots)
+            command = remote_control_command(command, agent, config, container=False, fallback_roots=roots,
+                                             herdr_desktop=herdr_terminal)
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
             tmux = shutil.which("tmux")
             if tmux is not None:
@@ -4338,13 +4340,15 @@ def external_command(command: list[str], agent: str, name: str, *, container: bo
     return [*launcher, "_external", name, agent, *command]
 
 
-def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool, fallback_roots=()) -> list[str]:
+def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool, fallback_roots=(),
+                           herdr_desktop=False) -> list[str]:
     if not getattr(config.agents, agent).remote_control:
         return command
     launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
     # Only the ordinary local fallback receives the host-verified directories.
     local = ["--local-handoffs", *map(str, fallback_roots)] if fallback_roots else []
-    return [*launcher, "_session", agent, *local, *command]
+    desktop = ["--herdr-fallback"] if herdr_desktop and agent == "codex" else []
+    return [*launcher, "_session", agent, *desktop, *local, *command]
 
 
 def remote_control_invocation(agent: str, rest: list[str]) -> bool:

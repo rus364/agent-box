@@ -331,13 +331,11 @@ def confirmed_identity(agent, session, cwd):
     return identity_bytes(session, policy) if policy else b"!"
 
 
-def root_hook(agent):
+def root_hook(agent, expected, parent):
     # Native hooks exec our command directly. In the npm distribution the
     # Codex JS launcher waits for a native child that owns the actual hooks.
-    expected = int(os.environ.get(ROOT_PID_ENV, "0"))
     if expected <= 1:
         return False
-    parent = os.getppid()
     if parent == expected:
         return True
     if agent != "codex" or not sys.platform.startswith("linux"):
@@ -359,7 +357,7 @@ def identity_hook():
     try:
         from . import runtime
         path = identity_path(*marker)
-        if not root_hook(marker[0]):
+        if not root_hook(marker[0], int(os.environ.get(ROOT_PID_ENV, "0")), os.getppid()):
             return
         # An identity hook is silent, including in unrelated or untrusted sessions.
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
@@ -438,7 +436,8 @@ def terminal_info(endpoint, address):
             client.sendall(json.dumps(request).encode() + b"\n")
             with client.makefile("rb") as stream:
                 reply = json.loads(stream.readline(256 * 1024))
-        return reply.get("result") or {}
+        result = reply.get("result")
+        return result if isinstance(result, dict) else {}
     except (OSError, ValueError, AttributeError):
         return {}
 
@@ -683,6 +682,15 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     workflow_dirs = [str(directory) for directory in workflow_dirs]
     if previous and previous["workflow_dirs"] != workflow_dirs:
         raise AgentBoxError("Herdr recovery: checkout workflow permissions changed; resume manually")
+    socket_path, terminal_id = core_env()["HC_TERMINAL_SOCKET"], core_env()["HC_TERMINAL_ID"]
+    for _ in range(2):
+        created = terminal_info(socket_path, terminal_id).get("created_ms")
+        if type(created) is int and created > 0:
+            break
+    else:
+        raise AgentBoxError("Herdr could not verify this terminal; retry or add --no-tmux for a direct launch")
+    if previous and created != previous["created_ms"]:
+        raise AgentBoxError("Herdr terminal changed during recovery; select the original conversation manually")
     directory = private_root()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     identity = identity_path(agent, key)
@@ -693,7 +701,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     cold = (not api_provider and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
     location = workspace.cwd.stat()
-    record = {"terminal": core_env()["HC_TERMINAL_ID"], "socket": core_env()["HC_TERMINAL_SOCKET"],
+    record = {"terminal": terminal_id, "socket": socket_path, "created_ms": created,
               "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
@@ -709,7 +717,6 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         # Codex can restore a transcript before firing its next prompt hook.
         if previous and exact:
             handle.write(identity_bytes(args[1], previous["binding_policy"]))
-    record["created_ms"] = terminal_info(record["socket"], record["terminal"]).get("created_ms")
     try:
         atomic_write_json(directory / key, record, 0o600)
         if container:
@@ -822,8 +829,8 @@ def restore(key, *, allow_cold=True):
             raise AgentBoxError("Herdr recovery record is unavailable or unsafe")
         record = json.load(handle)
         if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
-                or (record["created_ms"] and record["created_ms"] != terminal_info(
-                    record["socket"], record["terminal"]).get("created_ms"))):
+                or type(record.get("created_ms")) is not int or record["created_ms"] <= 0
+                or record["created_ms"] != terminal_info(record["socket"], record["terminal"]).get("created_ms")):
             raise AgentBoxError("Herdr recovery belongs to a different terminal")
         agent = record["agent"]
         identity_path(agent, key)

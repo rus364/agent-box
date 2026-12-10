@@ -50,6 +50,9 @@ In-flight commands and unsubmitted input belong to the lost process.
 
 **Troubleshooting.**
 
+- If Core cannot confirm the terminal at startup, retry or add `--no-tmux`
+  to the same launch command for a direct session with manual recovery.
+
 - On first launch Codex may ask you to review the `agent-box _herdr-identity`
   hooks. Review them through Codex's normal trust prompt. Both providers use
   session hooks to record only the root conversation ID. In a box, a private

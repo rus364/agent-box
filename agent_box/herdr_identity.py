@@ -7,10 +7,11 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import time
 
-from .herdr import confirmed_identity, conversation, identity_path
-from .paths import CONTAINER_HERDR_IPC
+from .herdr import confirmed_identity, conversation, identity_path, root_hook
+from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
 
 
@@ -49,14 +50,26 @@ def report(key, session):
         peer.recv(1)  # Keep the sender alive until its ancestry has been checked.
 
 
-def descendant(pid, root):
-    while pid > 1 and pid != root:
-        status = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
-        parent = int(status[1])
-        if parent == pid:
-            break
-        pid = parent
-    return pid == root
+def parent_pid(pid):
+    return int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[1])
+
+
+def owned_command(pid, args):
+    process = Path(f"/proc/{pid}")
+    argv = (process / "cmdline").read_bytes().split(b"\0")
+    expected = [os.fsencode(CONTAINER_LAUNCHER), *map(os.fsencode, args)]
+    return (argv[1:1 + len(expected)] == expected and (process / "exe").samefile(sys.executable))
+
+
+def provider_report(pid, pane, agent):
+    # The proxy creates a new terminal session for its immediate child. On
+    # older tmux it execs the provider in place. Both facts are kernel-owned.
+    if not pane or not owned_command(pid, ["_herdr-identity", ""]):
+        return False
+    parent = parent_pid(pid)
+    leader = os.getsid(parent)
+    expected = leader if leader > 1 and parent_pid(leader) == pane else pane
+    return root_hook(agent, expected, parent)
 
 
 def collect(agent, key, initial):
@@ -85,23 +98,28 @@ def collect(agent, key, initial):
         root = int(fields[1])
         life = os.pidfd_open(root)
         cleanup.callback(os.close, life)
-        delivered = False
+        pane = None
+        lifetimes = [life]
         while True:
-            ready = select.select([server, life], [], [])[0]
-            if life in ready:
+            ready = select.select([server, *lifetimes], [], [])[0]
+            if any(fd in ready for fd in lifetimes):
                 return
             peer, _ = server.accept()
             with peer, contextlib.suppress(OSError, ValueError, IndexError):
                 peer.settimeout(1)
                 pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                if uid != os.getuid() or not descendant(pid, root):
+                if uid != os.getuid():
                     continue
                 with peer.makefile("rb") as stream:
                     value = stream.readline(64).rstrip(b"\n").decode("ascii")
-                if value == "env" and not delivered:
+                if (value == "env" and pane is None and parent_pid(pid) == root
+                        and owned_command(pid, ["_herdr-pane", agent, key])):
+                    pane_life = os.pidfd_open(pid)
+                    cleanup.callback(os.close, pane_life)
+                    lifetimes.append(pane_life)
                     peer.sendall(json.dumps(dict(os.environ), ensure_ascii=True).encode("ascii"))
-                    delivered = True
-                elif conversation(value):
+                    pane = pid
+                elif conversation(value) and provider_report(pid, pane, agent):
                     if not initial:
                         os.write(1, confirmed_identity(agent, value, Path.cwd()))
                         initial = value
