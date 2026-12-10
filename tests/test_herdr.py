@@ -152,6 +152,19 @@ class HerdrTests(unittest.TestCase):
                 herdr.reconcile(True)
         self.assertEqual(json.loads(self.path.read_bytes()), {"personal": True})
 
+    def test_editor_write_to_displaced_inode_during_destination_check_is_preserved(self):
+        """An existing writable descriptor can change the displaced file while we verify its replacement."""
+        self.path.write_text("{}")
+        compare = os.path.samestat
+        with self.path.open("r+b", buffering=0) as editor:
+            def save(a, b):
+                editor.seek(0)
+                editor.write(b'{"personal": true}')
+                return compare(a, b)
+            with mock.patch("os.path.samestat", side_effect=save), self.assertRaisesRegex(AgentBoxError, "changed"):
+                herdr.reconcile(True)
+        self.assertEqual(json.loads(self.path.read_bytes()), {"personal": True})
+
     def test_native_provider_environment_selects_account_and_tenant_at_recovery(self):
         """An unchanged native config can route to a different account after a shell restart."""
         (self.root / "config.toml").write_text(
@@ -263,17 +276,19 @@ class HerdrTests(unittest.TestCase):
     def test_box_exec_failure_keeps_the_original_resume_plan_and_closes_provider_admission(self):
         """A failed Podman exec cannot consume the old plan or start a late orphaned replacement."""
         from io import BytesIO
+        from types import SimpleNamespace
         old, new = "1" * 32, "2" * 32
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         herdr.private_root().mkdir()
         (herdr.private_root() / old).touch()
         token = herdr._replacing.set({"key": old})
         self.addCleanup(herdr._replacing.reset, token)
-        gate = BytesIO()
-        with mock.patch.object(herdr, "publish", return_value=True) as publish, self.assertRaisesRegex(AgentBoxError, "did not start"):
-            herdr.admit_box_replacement(gate, new, self.root / "missing.status", mock.Mock(**{"poll.return_value": 125}), self.root)
+        gate = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO())
+        with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
+              mock.patch.object(herdr, "publish", return_value=True) as publish, self.assertRaisesRegex(AgentBoxError, "did not start")):
+            herdr.admit_box_replacement(gate, new, self.root)
         publish.assert_called_once_with(old, self.root)
-        self.assertTrue(gate.closed)
+        self.assertTrue(gate.stdin.closed and gate.stderr.closed)
         self.assertTrue((herdr.private_root() / old).is_file())
 
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):

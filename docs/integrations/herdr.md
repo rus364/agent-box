@@ -17,7 +17,9 @@ Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` 
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
 launching after a package update, or uninstalling. If a file changes during
 reconciliation and agent-box detects the conflict, it stops and reports the
-file. Reopen the current file before editing it again.
+file. These checks compare the displaced and installed files. An editor that
+still holds the old inode can write after the final check, even while agent-box
+finishes other files. Reopen the current file before editing it again.
 
 Install Herdr Desktop separately and make the public `agent-box` launcher
 available on the desktop login shell's PATH. Host entries use the installed

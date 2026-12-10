@@ -834,7 +834,7 @@ def config_check() -> None:
 def config_interactive(project=False, *, baseline=None) -> None:
     if not project and session_snapshot_only():
         die("refusing to edit the saved configuration: this session reads the rendered "
-            f"configuration {effective_config_source()['path']} and does not mount the file; "
+            f"configuration {effective_config_source()['path']} and cannot manage host settings here; "
             "run 'agent-box config' on the host")
     from . import config_menu
     from . import project_config
@@ -978,8 +978,7 @@ def main() -> None:
             if (sys.argv[1] == "_herdr-collect" and runtime.inside_box()
                     and (len(sys.argv) == 5 or sys.argv[5:] == ["--await-pane"])):
                 from .herdr_identity import collect
-                if len(sys.argv) == 5 or sys.stdin.buffer.read(1) == b"1":
-                    collect(*sys.argv[2:5])
+                collect(*sys.argv[2:5], await_pane=len(sys.argv) == 6)
                 return
             if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
                 print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ, confirmed=len(sys.argv) == 4) or "")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
@@ -129,11 +130,31 @@ class Reports:
         return bytes(out)
 
 
+def wait_for_provider(command, stop):
+    """The recorder can still stop its own child when the tmux socket is missing."""
+    with subprocess.Popen(command) as child:
+        while not stop.exists():
+            try:
+                return child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                continue
+        child.terminate()
+        try:
+            return child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            return child.wait()
+
+
 def record(path, command):
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb", buffering=0) as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
-        rc = subprocess.call(command)
+        stop = Path(path).with_suffix(".stop")
+        try:
+            rc = 0 if stop.exists() else wait_for_provider(command, stop)
+        finally:
+            stop.unlink(missing_ok=True)
         status = 128 - rc if rc < 0 else rc
         stream.write(str(status).encode("ascii"))
         return status

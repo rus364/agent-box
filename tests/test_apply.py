@@ -270,6 +270,18 @@ class ApplyConfigTests(unittest.TestCase):
             cli.config_interactive()
         self.assertIn("Configuration unchanged.", output.getvalue())
 
+    def test_rendered_box_with_visible_saved_config_cannot_apply_desktop_settings(self):
+        """An explicit bind of the global config does not turn a workspace into the host."""
+        saved, snapshot = self.root / "saved.json", self.root / "rendered.json"
+        saved.write_text(json.dumps(self._enabled().to_dict()))
+        snapshot.write_text(saved.read_text())
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+              mock.patch.object(config_module, "CONFIG_FILE", saved),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "apply_desktop_settings", side_effect=AssertionError("host settings writer")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            cli.config_apply()
+
     def test_config_apply_still_applies_when_the_saved_file_is_present(self):
         """A host session on the real host keeps applying: the file is mounted there."""
         config = self._enabled()

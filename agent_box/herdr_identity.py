@@ -72,7 +72,7 @@ def provider_report(pid, pane, agent):
     return root_hook(agent, expected, parent)
 
 
-def collect(agent, key, initial):
+def collect(agent, key, initial, *, await_pane=False):
     """An unmounted stream and kernel peer identity bind each update to the named pane."""
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
     if initial and not conversation(initial):
@@ -118,6 +118,10 @@ def collect(agent, key, initial):
                     pane_life = os.pidfd_open(pid)
                     cleanup.callback(os.close, pane_life)
                     lifetimes.append(pane_life)
+                    if await_pane:
+                        os.write(2, b"ready\n")
+                        if sys.stdin.buffer.read(1) != b"1":
+                            return
                     peer.sendall(json.dumps(dict(os.environ), ensure_ascii=True).encode("ascii"))
                     pane = pid
                 elif conversation(value) and provider_report(pid, pane, agent):

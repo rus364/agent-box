@@ -3762,7 +3762,7 @@ def _runtime_main(
                     recovery_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        spec=spec, workflow_dirs=roots if not codex_remote else (), route_env=route_env)
                     if recovery_gate is not None:
-                        herdr_rollback.callback(recovery_gate.close)
+                        herdr_rollback.callback(herdr.close_gate, recovery_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
@@ -3792,7 +3792,7 @@ def _runtime_main(
         if herdr_key:
             def box_started(process):
                 if recovery_gate is not None:
-                    herdr.admit_box_replacement(recovery_gate, herdr_key, session.status_path, process, workspace.cwd)
+                    herdr.admit_box_replacement(recovery_gate, herdr_key, workspace.cwd)
                 herdr.confirmed_start(agent, herdr_rollback)
             launch_args["on_started"] = box_started
         if shell_proxy is not None:

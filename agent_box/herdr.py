@@ -416,6 +416,22 @@ def registration_ready(marker):
         return False
 
 
+def request_pane_stop(directory, name):
+    # Only create a marker for this launch. Never follow or overwrite a box-supplied file.
+    try:
+        parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            fd = os.open(name + ".stop", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=parent)
+        except FileExistsError:
+            return
+        os.close(fd)
+    finally:
+        os.close(parent)
+
+
 def watch_exit(key):
     """An explicit Core kill also ends its private tmux pane. A lost client leaves it alive."""
     import select
@@ -448,10 +464,16 @@ def watch_exit(key):
     if not re.fullmatch(r"[0-9a-f]{16}", record["workspace"]):
         return
     host_root = paths.HOST_SESSIONS_ROOT / record["workspace"] if record["host"] else None
-    cmd = tmux_argv("kill-session", "-t", "=" + agent + "-" + key, host_root=host_root, desktop=True)
+    name = agent + "-" + key
+    cmd = tmux_argv("kill-session", "-t", "=" + name, host_root=host_root, desktop=True)
     retire(agent, key)
     if record["host"]:
-        subprocess.run(cmd, env=host_tmux_env(), timeout=8)
+        try:
+            if not subprocess.run(cmd, env=host_tmux_env(), timeout=8).returncode:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        request_pane_stop(host_root, name)
         return
     original = record["container"]
     while True:
@@ -464,8 +486,9 @@ def watch_exit(key):
                 return
             if state == "running":
                 result = subprocess.run(["podman", "exec", original, *cmd], env=host_tmux_env(), timeout=8)
-                if not result.returncode or agent + "-" + key not in runtime.tmux_sessions(original, strict=True, desktop=True):
-                    return
+                if result.returncode:
+                    request_pane_stop(runtime.workspace_state_root(record["workspace"]) / "sessions", name)
+                return
         except (AgentBoxError, OSError, subprocess.SubprocessError):
             pass
         # Podman refuses exec while paused. The receipt is already revoked;
@@ -722,41 +745,46 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                            str(paths.CONTAINER_LAUNCHER), "_herdr-collect", agent, key, initial, *(["--await-pane"] if previous else [])]
                 collector = subprocess.Popen(command, env=os.environ | environment,
                                              stdin=subprocess.PIPE if previous else subprocess.DEVNULL,
-                                             stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
-                gate = collector.stdin
+                                             stdout=output, stderr=subprocess.PIPE if previous else subprocess.DEVNULL,
+                                             start_new_session=True)
+                gate = collector if previous else None
         observe(key, record)
         if not previous and not publish(key, workspace.cwd):
             attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
             print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
     except BaseException:
         if gate is not None:
-            gate.close()
+            close_gate(gate)
         retire(agent, key)
         raise
     return gate
 
 
-def admit_box_replacement(gate, key, status_path, process, cwd):
-    # A spawned Podman client can fail before tmux ever sees its command.
-    # The unique recorder appears before the pane requests its environment.
+def close_gate(collector):
+    collector.stdin.close()
+    collector.stderr.close()
+
+
+def admit_box_replacement(collector, key, cwd):
+    # The box acknowledges the authenticated pane's request before we authorize
+    # its collector to hand over the provider environment.
+    import select
     previous = _replacing.get()
     try:
-        deadline = time.monotonic() + 15
-        while not status_path.exists():
-            if process.poll() is not None or time.monotonic() >= deadline:
-                raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
-            time.sleep(0.02)
+        ready, _, _ = select.select([collector.stderr], [], [], 15)
+        if not ready or collector.stderr.read1(64) != b"ready\n":
+            raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
         check_recovery_admission()
         if not publish(key, cwd):
             raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
-        gate.write(b"1")
-        gate.flush()
+        collector.stdin.write(b"1")
+        collector.stdin.flush()
     except BaseException:
         if (private_root() / previous["key"]).exists():
             publish(previous["key"], cwd)
         raise
     finally:
-        gate.close()
+        close_gate(collector)
 
 
 def confirmed_start(agent, rollback):

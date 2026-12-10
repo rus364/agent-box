@@ -159,10 +159,12 @@ def write_shared_json(path, data, original, mode):
         # editor saved after our staging write had already been flushed.
         previous = staged.lstat()
         if previous.st_mode == mode and staged.read_bytes() == original:
-            disposable = True
-            if not os.path.samestat(path.lstat(), candidate) or path.read_bytes() != proposed:
-                raise AgentBoxError(conflict)
-            return
+            installed = os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed
+            if staged.lstat().st_mode == mode and staged.read_bytes() == original:
+                disposable = True
+                if not installed:
+                    raise AgentBoxError(conflict)
+                return
         if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
             _exchange_files(staged, path)
             disposable = os.path.samestat(staged.lstat(), candidate) and staged.read_bytes() == proposed

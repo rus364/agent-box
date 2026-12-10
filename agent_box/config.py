@@ -1775,4 +1775,5 @@ def session_snapshot_only() -> bool:
     the sections that cross into a box (tracker, workflow), so reading the
     missing path as "no integrations" is how the 2026-09-13 wipe happened.
     """
-    return bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) and not CONFIG_FILE.is_file()
+    from .runtime import inside_box
+    return bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) and (inside_box() or not CONFIG_FILE.is_file())
