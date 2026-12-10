@@ -106,6 +106,7 @@ HELP = {
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
+    "host.herdr_desktop": "Install Codex and Claude Code launch choices for host and box sessions in Herdr Desktop. Reconnect to a live pane or resume its saved conversation.",
     "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
     "host.personal_browser.enabled": "Requires Playwright Extension in the chosen profile. At launch, missing registration opens its store page; install it and start a new session. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
@@ -211,7 +212,7 @@ LABELS = {
     "default": "Default agent", "statusline": "Status line",
     "claude": "Claude", "codex": "Codex", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
     "claude_usage": "Claude usage", "codex_usage": "Codex usage", "custom_usage": "Custom usage",
-    "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "personal_browser": "Personal browser",
+    "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
     "env": "Environment", "host_env": "Provider environment", "tools": "Image tools",
     "registries": "Container registries", "hosts": "Registry hosts", "helm_repositories": "Helm repositories",
     "url": "URL", "token": "Access token", "effort": "Reasoning effort",
@@ -362,7 +363,7 @@ MENU_GROUPS = {
         ("", ("git", "github", "gitlab", "registries", "kubernetes", "cloud")),
     ),
     ("host",): (
-        ("", ("notifications", "personal_browser", "claude_skill_links")),
+        ("", ("notifications", "personal_browser", "herdr_desktop", "claude_skill_links")),
     ),
     ("workflow",): (
         ("Workflow", ("enabled",)),

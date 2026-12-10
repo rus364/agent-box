@@ -21,7 +21,7 @@ def isolated_environment(directory):
         "XDG_CACHE_HOME": "cache", "XDG_STATE_HOME": "xdg-state",
         "AGENT_BOX_STATE_DIR": "state", "AGENT_BOX_CONFIG_DIR": "config",
         "AGENT_BOX_WORKFLOW_STATE": "workflow", "AGENT_BOX_AGENTS_DIR": "agents",
-        "CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex",
+        "HERDR_APP_HOME": "herdr-app", "CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex",
         "CODEX_AUTH_PATH": "codex/auth.json",
         "CLAUDE_CREDENTIALS_PATH": "claude/.credentials.json",
     }.items():

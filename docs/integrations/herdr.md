@@ -1,0 +1,74 @@
+# Herdr Desktop
+
+Enable **Host → Herdr Desktop** in `agent-box config` and save. Open a project
+in Herdr Desktop, open the new-terminal menu and choose a provider and mode.
+Herdr runs the following commands in the selected folder. They also work when
+typed in a Desktop shell.
+
+| Menu choice | Command |
+| --- | --- |
+| Claude Code · agent-box (box) | `agent-box claude` |
+| Claude Code · agent-box (host) | `agent-box --host claude` |
+| Codex · agent-box (box) | `agent-box codex` |
+| Codex · agent-box (host) | `agent-box --host codex` |
+
+Install Herdr Desktop separately and make the public `agent-box` launcher
+available on the desktop login shell's PATH. Host entries use the installed
+provider CLI. Box entries use the workspace image and normal rootless Podman
+admission, including the project's mount and network policy. The App/Core
+integration is off by default. Standalone Herdr TUI uses a different runtime.
+
+**Status.** The provider reports working, waiting for permission or an answer,
+and done or ready for input. Child reports have separate IDs. The box receives
+terminal capabilities per launch. The signing token, Core socket and host
+recovery commands stay on the host. A workspace mount that would include the
+Core state, socket or private recovery directory needs a narrower path.
+Noninteractive commands, other terminals and workflow delegates use their
+ordinary launch paths.
+
+**Returning to a session.** A closed Desktop window keeps its terminals. A
+Core restart with a surviving terminal holder also retains the same processes.
+After a lost terminal connection, agent-box looks for the original, uniquely
+named tmux session first. This preserves work in progress and unanswered
+questions, including when another pane shares the box. The host uses its
+installed tmux and bash. The workspace image provides both for box sessions.
+
+When the pane's agent process is gone, a kept terminal can start the same
+conversation through agent-box. It validates the terminal, working directory,
+launch settings and root conversation ID, then uses `codex resume ID` or
+`claude --resume ID` in the original mode. The first prompt is never resent.
+Saved conversation history survives subject to the provider's own storage.
+In-flight commands and unsubmitted input belong to the lost process.
+
+**Troubleshooting.**
+
+- On first launch Codex may ask you to review the `agent-box _herdr-identity`
+  hooks. Review them through Codex's normal trust prompt. Both providers use
+  session hooks to record only the root conversation ID. Missing, disabled or
+  conflicting identity hooks make automatic cold recovery unavailable.
+- For manual recovery, open the original folder and use `agent-box attach` or
+  `agent-box --host attach` to find a live session. If the agent ended, use
+  the original mode with `codex resume` or `claude --resume` and select the
+  conversation. A moved worktree or changed launch policy requires manual
+  selection. An explicit quit or terminal kill ends the interaction.
+- `--no-tmux` and host launches without tmux use a direct terminal. After
+  process loss, select the conversation manually. An older provider may offer
+  fewer terminal states. Codex gets `--no-daemon` only when the executable in
+  the selected environment supports it.
+- Session-only flags, Remote Control and `ext` can reattach to the live pane.
+  Automatic cold recovery is limited to ordinary launches whose settings
+  agent-box can reproduce. Start a new `agent-box [--host] ext NAME PROVIDER`
+  session if its process ended. External providers have their own access policy.
+- Host image paste uses the CLI's desktop clipboard. The box uses the
+  [Ctrl+V image bridge](clipboard.md). A terminal shortcut that consumes Ctrl+V
+  must allow the keystroke to reach the focused prompt.
+- To remove the integration, turn the setting off and save, or run
+  `agent-box uninstall` before removing the package. Agent-box updates its
+  four entries in Herdr App's `programs.json` and its provider hooks. Conflicting
+  or edited menu entries are preserved and reported. Fix malformed JSON in the
+  reported file and retry with `agent-box config apply`.
+
+Verified on Linux with Herdr App 0.1.21, herdr-core 0.1.23, Codex CLI 0.175.0
+and Claude Code 2.1.340. The integration uses Core's [Program Status
+Protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/status.rs)
+and [Program Resume Protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/resume.rs).

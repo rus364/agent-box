@@ -93,6 +93,11 @@ def codex_commands(command: list[str]) -> tuple[list[str], list[str], Path]:
     while index < len(args):
         arg = args[index]
         key, equal, value = arg.partition("=")
+        if arg == "--no-daemon":
+            # The remote client connects to our private server; the original argv
+            # still isolates the local fallback from any shared Codex daemon.
+            index += 1
+            continue
         if key in incompatible or any(arg.startswith(short) and arg != short for short in ("-p", "-w")):
             raise Unavailable("this Codex profile/provider/remote/workspace option needs the native launcher")
         if not arg.startswith("-"):

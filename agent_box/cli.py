@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import channel as channel_module
-from . import claude_settings
+from . import claude_settings, herdr
 from . import notify as notify_module
 from . import statusline as statusline_module
 from . import usage as usage_module
@@ -963,7 +963,25 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
     return (args[0], args[1:]) if args and args[0] in HOST_ONLY_AGENTS else (None, args)
 
 
+@herdr.host_publisher
 def main() -> None:
+    if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"]):
+        from . import herdr_pane
+        try:
+            if sys.argv[1] == "_herdr-watch" and len(sys.argv) == 3:
+                key = sys.argv[2]
+                herdr.watch_exit(key)
+                return
+            if sys.argv[1:] == ["_herdr-identity"]:
+                herdr.identity_hook()
+                return
+            if sys.argv[1] == "_herdr-restore" and len(sys.argv) == 3:
+                raise SystemExit(herdr.restore(sys.argv[2]))
+            if sys.argv[1] == "_herdr-pane" and len(sys.argv) >= 4:
+                raise SystemExit(herdr_pane.run(sys.argv[2], sys.argv[3:]))
+            die("Invalid Herdr launcher arguments")
+        except (AgentBoxError, OSError, ValueError) as exc:
+            die(str(exc))
     if sys.argv[1:2] == ["_browser"]:
         from . import browser
         raise SystemExit(browser.main(sys.argv[2:]))

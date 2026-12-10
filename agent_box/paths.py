@@ -87,6 +87,14 @@ XDG_CACHE_HOME = env_path("XDG_CACHE_HOME", HOST_HOME / ".cache")
 XDG_STATE_HOME = env_path("XDG_STATE_HOME", HOST_HOME / ".local/state")
 
 
+def herdr_programs() -> Path:
+    directory = env_path("HERDR_APP_HOME", env_path("XDG_CONFIG_HOME", HOST_HOME / ".config") / "herdr-app")
+    if not directory.is_absolute():
+        from .errors import AgentBoxError
+        raise AgentBoxError("Herdr Desktop needs an absolute configuration directory")
+    return directory / "programs.json"
+
+
 def glab_config_dir() -> Path:
     """Follow glab's user config precedence without letting HOME redirect it."""
     default = HOST_HOME / ".config/glab-cli"

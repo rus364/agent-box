@@ -1,0 +1,511 @@
+"""Host-owned Herdr Desktop program entries and per-terminal launch policy."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+import base64
+from functools import wraps
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .atomicio import atomic_write_json
+from .errors import AgentBoxError, WorkspaceAppeared
+from . import paths
+
+
+CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
+
+
+_publisher = ContextVar("herdr_publisher", default=None)
+
+
+def core_env():
+    private = _publisher.get()
+    return os.environ if private is None else private
+
+
+@contextmanager
+def publisher_environment():
+    """Only the host publisher keeps Core coordinates and its per-PTY signing token."""
+    saved = {key: os.environ.pop(key) for key in CORE_ENV if key in os.environ}
+    token = _publisher.set(saved)
+    try:
+        yield
+    finally:
+        _publisher.reset(token)
+        os.environ.update(saved)
+
+
+def host_publisher(function):
+    @wraps(function)
+    def run():
+        if terminal(True) and sys.stdin.isatty() and sys.stdout.isatty():
+            from .config import load_config
+            if load_config().host.herdr_desktop:
+                with publisher_environment():
+                    return function()
+        return function()
+    return run
+
+
+def protect_mounts(binds):
+    endpoint = Path(core_env()["HC_TERMINAL_SOCKET"]).resolve()
+    protected = (endpoint, endpoint.with_suffix(".holder.sock"), private_root().resolve(),
+                 (paths.XDG_STATE_HOME / "herdr-core").resolve(), paths.herdr_programs().parent.resolve())
+    for source, _ in binds.values():
+        if source is None:
+            continue
+        source = Path(source).resolve()
+        holder = source.parent == endpoint.parent and source.name.startswith(endpoint.stem + ".holder.")
+        if holder or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
+            raise AgentBoxError(f"Herdr Desktop: workspace mount {source} overlaps private host state; "
+                                "choose a narrower project or mount")
+
+
+def _programs():
+    for provider, label in (("claude", "Claude Code"), ("codex", "Codex")):
+        for mode in ("host", "box"):
+            yield f"agent-box-{provider}-{mode}", {
+                "agent-box-owned": True,
+                "name": f"{label} · agent-box ({mode})",
+                "icon": f"icons/{provider}.svg",
+                "run": ["agent-box", *(["--host"] if mode == "host" else []), provider],
+            }
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reconcile(enabled: bool) -> list[str]:
+    try:
+        path = paths.herdr_programs()
+    except AgentBoxError as exc:
+        if enabled:
+            raise
+        return [str(exc)]
+    try:
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError("expected a regular file")
+        original = path.read_bytes()
+        data = json.loads(original, object_pairs_hook=_unique)
+        if not isinstance(data, dict) or not isinstance(data.get("programs", {}), dict):
+            raise ValueError("expected a JSON object with a programs object")
+    except FileNotFoundError:
+        if not enabled:
+            return []
+        data, original, mode = {}, None, 0o600
+    except (OSError, UnicodeError, ValueError) as exc:
+        message = f"Herdr Desktop: preserved {path} ({exc})"
+        if enabled:
+            raise AgentBoxError(message) from exc
+        return [message]
+    programs = data.setdefault("programs", {})
+    changed = False
+    report = []
+    for key, entry in _programs():
+        if key not in programs:
+            if enabled:
+                programs[key] = entry
+                changed = True
+        elif programs[key] == entry:
+            if not enabled:
+                del programs[key]
+                changed = True
+        elif enabled or isinstance(programs[key], dict) and programs[key].get("agent-box-owned") is True:
+            report.append(f"Herdr Desktop: preserved customized or conflicting entry {key} in {path}")
+    if changed:
+        try:
+            current = path.read_bytes()
+        except FileNotFoundError:
+            current = None
+        if current != original:
+            raise AgentBoxError(f"Herdr Desktop: {path} changed during apply; retry")
+        atomic_write_json(path, data, stat.S_IMODE(mode))
+        report.append(f"updated Herdr Desktop launch entries in {path}")
+    return report
+
+
+def terminal(enabled):
+    """Identify a top-level Core terminal without connecting to its control plane."""
+    if not enabled or any(os.environ.get(name) for name in (
+            "AGENT_BOX_RUNTIME_CONFIG", "CODEX_THREAD_ID", "CLAUDECODE", "TMUX")):
+        return False
+    if not re.fullmatch(r"t[1-9][0-9bcdfghjkmnpqrstvwxyz]*", core_env().get("HC_TERMINAL_ID", "")):
+        return False
+    socket = Path(core_env().get("HC_TERMINAL_SOCKET", ""))
+    return socket.is_absolute() and socket.is_socket()
+
+
+def direct_notice(agent, host, api_provider=""):
+    if api_provider:
+        return "Herdr direct terminal: this external provider does not support cold recovery"
+    route = "agent-box " + ("--host " if host else "") + agent
+    return f"Herdr direct terminal: after process loss, select the original conversation with {route} " + (
+        "resume" if agent == "codex" else "--resume")
+
+
+def codex_args(command, *, container=None):
+    """Probe the actual executable; a running box may have different tools from the host."""
+    if "--no-daemon" in command or any(arg.partition("=")[0] == "--remote" for arg in command):
+        return command
+    probe = ["podman", "exec", container, command[0]] if container else [command[0]]
+    try:
+        result = subprocess.run([*probe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return command
+    if result.returncode == 0 and re.search(rb"(?m)^\s+--no-daemon(?:\s|$)", result.stdout):
+        return [command[0], "--no-daemon", *command[1:]]
+    return command
+
+
+_replacing = ContextVar("herdr_replacing", default=None)
+
+RUN_ENV = "AGENT_BOX_HERDR_RUN"
+TOKEN = "OSC7577_TOKEN"
+HOOK = "agent-box _herdr-identity"
+EVENTS = ("SessionStart", "UserPromptSubmit")
+
+
+def reconcile_identity_hooks(enabled, codex_home, claude_home):
+    from .claude_settings import reconcile_hook_entries
+    entries = [(event, {"hooks": [{"type": "command", "command": HOOK}]}) for event in EVENTS]
+    owned = {} if enabled else {event: (HOOK,) for event in EVENTS}
+    report = []
+    for path in (codex_home / "hooks.json", claude_home / "settings.json"):
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if not enabled:
+                continue
+        else:
+            if not stat.S_ISREG(mode):
+                report.append(f"Herdr Desktop: preserved non-regular hook file {path}")
+                continue
+            if not enabled and HOOK.encode() not in path.read_bytes():
+                continue
+        if reconcile_hook_entries(path, owned, entries if enabled else []):
+            report.append(f"updated Herdr session identity hooks in {path}")
+    return report
+
+
+def identity_path(agent, key):
+    if agent not in ("claude", "codex") or not re.fullmatch(r"[0-9a-f]{32}", key):
+        raise AgentBoxError("Invalid Herdr session reference")
+    home = paths.CLAUDE_HOME if agent == "claude" else paths.CODEX_HOME
+    return home / f".agent-box-herdr-{key}"
+
+
+def conversation(value):
+    return isinstance(value, str) and re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is not None
+
+
+def identity_hook():
+    marker = os.environ.get(RUN_ENV, "").split("/")
+    if len(marker) != 2:
+        return
+    try:
+        path = identity_path(*marker)
+        # An identity hook is silent, including in unrelated or untrusted sessions.
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return
+        event = json.loads(raw)
+        session = event.get("session_id")
+        if event.get("hook_event_name") not in EVENTS or event.get("agent_id") or not conversation(session):
+            return
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb+", buffering=0) as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            previous = stream.read(64)
+            # A pane which changed threads must never silently resume the wrong one.
+            value = session.encode() if previous in (b"", session.encode()) else b"ambiguous"
+            if value != previous:
+                stream.seek(0)
+                stream.write(value)
+                stream.truncate()
+    except (OSError, ValueError, AttributeError, AgentBoxError):
+        return
+
+
+def validate_shape(spec):
+    previous = _replacing.get()
+    if previous and previous[1] != [spec.base_config_hash, spec.extra_mounts_hash]:
+        raise AgentBoxError("Herdr recovery: original box settings differ; use agent-box to resume manually")
+
+
+def private_root():
+    return paths.STATE_ROOT / "herdr-desktop"
+
+
+def policy(config):
+    return hashlib.sha256(json.dumps(config.to_dict(), sort_keys=True).encode()).hexdigest()
+
+
+def terminal_info(endpoint, address):
+    """Use the running host socket. Starting a new Core during shutdown would undo a stop."""
+    request = {"jsonrpc": "2.0", "id": 1, "method": "terminal.get", "params": {"terminal": address}}
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            client.connect(endpoint)
+            client.sendall(json.dumps(request).encode() + b"\n")
+            with client.makefile("rb") as stream:
+                reply = json.loads(stream.readline(256 * 1024))
+        return reply.get("result") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def watch_exit(key):
+    """An explicit Core kill also ends its private tmux pane. A lost client leaves it alive."""
+    import select
+    from . import runtime
+    from .sessions import host_tmux_env, tmux_argv
+    if not re.fullmatch(r"[0-9a-f]{32}", key) or runtime.inside_box():
+        return
+    record = json.loads((private_root() / key).read_bytes())
+    poller = select.poll()
+    poller.register(0, select.POLLIN | select.POLLHUP)
+    poller.poll()
+    if not (private_root() / key).is_file():
+        return
+    for _ in range(20):
+        info = terminal_info(record["socket"], record["terminal"])
+        if info.get("created_ms") != record["created_ms"]:
+            return
+        if info.get("reason") == "killed":
+            break
+        if info.get("reason"):
+            return
+        time.sleep(0.1)
+    else:
+        return
+    workspace = runtime.resolved_workspace(record["root"] if record["workspace_arg"] else "")
+    if str(workspace.host_root) != record["root"] or str(workspace.cwd) != record["cwd"]:
+        return
+    agent = record["agent"]
+    identity_path(agent, key)
+    host_root = paths.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if record["host"] else None
+    cmd = tmux_argv("kill-session", "-t", "=" + agent + "-" + key, host_root=host_root)
+    if not record["host"]:
+        box = runtime.workspace_container_name(workspace)
+        current = runtime.inspect_workspace_container(box) or {}
+        if current.get("Config", {}).get("Labels", {}).get(runtime.WORKSPACE_CONTAINER_POLICY_LABEL) != record["box_policy"]:
+            return
+        cmd = ["podman", "exec", current["Id"], *cmd]
+    if subprocess.run(cmd, env=host_tmux_env(), timeout=8).returncode == 0:
+        retire(agent, key)
+
+
+def observe(key, record):
+    if not record.get("created_ms"):
+        return
+    # The launch owns the write end until its process exits, even on SIGHUP or SIGKILL.
+    reader, writer = os.pipe()
+    try:
+        subprocess.Popen([sys.executable, str(paths.HOST_LAUNCHER), "_herdr-watch", key],
+                         stdin=reader, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         cwd=record["cwd"], start_new_session=True,
+                         env={k: v for k, v in os.environ.items() if k not in CORE_ENV})
+    except BaseException:
+        os.close(writer)
+        raise
+    finally:
+        os.close(reader)
+
+
+def publish(key, cwd):
+    token = core_env().get(TOKEN, "")
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        return False
+    def encode(arg):
+        return base64.b64encode(os.fsencode(arg)).decode("ascii")
+    argv = [str(paths.public_launcher()), "_herdr-restore", key]
+    body = f"pid={os.getpid()}:time={int(time.time())}:argv={','.join(map(encode, argv))}:cwd={encode(cwd)}"
+    mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
+    os.write(sys.stdout.fileno(), f"\x1b]7577;{body}:mac={mac}\x1b\\".encode())
+    return True
+
+
+def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None):
+    from . import runtime
+    directory = private_root()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    identity = identity_path(agent, key)
+    plain = not args or (len(args) == 1 and not args[0].startswith("-")
+                         and args[0] not in {"resume", "fork", "continue"})
+    exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
+             and conversation(args[1]))
+    cold = (not api_provider and (plain or exact) and not getattr(config.agents, agent).remote_control
+            and all(option.name in {"host", "workspace"} for option in options.given()))
+    location = workspace.cwd.stat()
+    record = {"terminal": core_env()["HC_TERMINAL_ID"], "socket": core_env()["HC_TERMINAL_SOCKET"],
+              "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
+              "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
+              "policy": policy(runtime.launch_config(options) if spec and spec.admitted_id else config),
+              "box_policy": spec.policy_id if spec else None,
+              "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
+              "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
+              "cold": cold, "workspace_arg": options.workspace != ""}
+    identity.parent.mkdir(parents=True, exist_ok=True)
+    with identity.open("xb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+    record["created_ms"] = terminal_info(record["socket"], record["terminal"]).get("created_ms")
+    try:
+        atomic_write_json(directory / key, record, 0o600)
+        observe(key, record)
+        if not publish(key, workspace.cwd):
+            print("agent-box: Herdr cold recovery unavailable; return to the live session with "
+                  f"agent-box {'--host ' if options.host else ''}attach {agent}-{key}", file=sys.stderr)
+    except BaseException:
+        retire(agent, key)
+        raise
+    if previous := _replacing.get():
+        retire(agent, previous[0])
+    return key
+
+
+def retire(agent, key):
+    identity_path(agent, key).unlink(missing_ok=True)
+    (private_root() / key).unlink(missing_ok=True)
+
+
+def read_identity(agent, key):
+    fd = os.open(identity_path(agent, key), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
+            value = stream.read(64).decode("ascii", errors="replace")
+            if conversation(value):
+                return value
+    return None
+
+
+def restore(key):
+    from . import runtime, upgrades
+    from .launch_options import LaunchOptions
+    from .sessions import host_tmux_env, tmux_argv, tmux_sessions
+    from .herdr_pane import OPEN, END, OPTION, status
+
+    if (not re.fullmatch(r"[0-9a-f]{32}", key) or not sys.stdin.isatty() or not sys.stdout.isatty()
+            or runtime.inside_box() or not terminal(True)):
+        raise AgentBoxError("Herdr recovery needs the original host Desktop terminal")
+    upgrades.before_launch()
+    path = private_root() / key
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise AgentBoxError("Herdr recovery record expired; use agent-box attach or select the original conversation") from None
+    with os.fdopen(fd, "rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AgentBoxError("another client is already restoring this Herdr session") from None
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & 0o077 or not os.path.samestat(info, path.lstat())):
+            raise AgentBoxError("Herdr recovery record is unavailable or unsafe")
+        record = json.load(handle)
+        if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
+                or (record["created_ms"] and record["created_ms"] != terminal_info(
+                    record["socket"], record["terminal"]).get("created_ms"))):
+            raise AgentBoxError("Herdr recovery belongs to a different terminal")
+        agent = record["agent"]
+        identity_path(agent, key)
+        options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "")
+        workspace = runtime.resolved_workspace(options.workspace)
+        location = workspace.cwd.stat()
+        if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)
+                or record["location"] != [location.st_dev, location.st_ino]):
+            raise AgentBoxError("Herdr recovery: original worktree unavailable; select the correct folder manually")
+        config = runtime.launch_config(options)
+        if not config.host.herdr_desktop:
+            raise AgentBoxError("Herdr Desktop integration is disabled; use agent-box attach or resume manually")
+        name = f"{agent}-{key}"
+        host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
+        status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
+        if (status_dir / f"{name}.status").is_file():
+            retire(agent, key)
+            raise AgentBoxError("Herdr: this agent already exited")
+        box = None
+        if options.host:
+            names = tmux_sessions(None, host_root=host_root, strict=True)
+        else:
+            runtime.host_podman.require()
+            box = runtime.workspace_container_name(workspace)
+            current = runtime.inspect_workspace_container(box)
+            live = current and current.get("State", {}).get("Status") == "running"
+            if live:
+                labels = current.get("Config", {}).get("Labels", {})
+                shape = [labels.get(runtime.WORKSPACE_CONTAINER_BASE_CONFIG_LABEL),
+                         labels.get(runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL)]
+                if (labels.get(runtime.WORKSPACE_CONTAINER_LABEL) != "true"
+                        or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != runtime.workspace_identity(workspace)
+                        or shape != record["box_shape"]):
+                    raise AgentBoxError("Herdr recovery: another box occupies this workspace; inspect agent-box attach")
+            names = tmux_sessions(box, strict=True) if live else []
+        if policy(config) != record["policy"]:
+            raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
+        if name in names:
+            observe(key, record)
+            publish(key, workspace.cwd)
+            # Restore the last reported root status even if the provider is waiting silently.
+            read = tmux_argv("show-options", "-p", "-v", "-t", "=" + name + ":", OPTION, host_root=host_root)
+            cmd = ["podman", "exec", box, *read] if box else read
+            saved = subprocess.run(cmd, env=host_tmux_env(), capture_output=True, timeout=5)
+            root_status = status(saved.stdout.strip(), agent) if saved.returncode == 0 else None
+            if root_status:
+                os.write(1, OPEN + root_status + END)
+            rc = (runtime.host_session_main([name], workspace_root=options.workspace) if options.host
+                  else runtime.attach_main([name], options.workspace))
+            if not options.host and not runtime.inspect_workspace_container(box):
+                retire(agent, key)
+            elif name not in tmux_sessions(box, host_root=host_root, strict=True):
+                retire(agent, key)
+            return rc
+        manual = f"agent-box {'--host ' if options.host else ''}{agent} " + ("resume" if agent == "codex" else "--resume")
+        try:
+            identity = read_identity(agent, key)
+        except OSError:
+            identity = None
+        if record["api_provider"]:
+            raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; "
+                                f"start a new session with agent-box {'--host ' if options.host else ''}"
+                                f"ext {record['api_provider']} {agent}")
+        if not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
+            raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically; use {manual} "
+                                "and select the original conversation")
+        # Keep the old record locked until the new publisher takes ownership. A refused
+        # box admission can be retried because no provider process has started yet.
+        resume_args = ["resume" if agent == "codex" else "--resume", identity]
+        previous = _replacing.set((key, record["box_shape"]))
+        try:
+            if options.host:
+                return runtime.host_main(agent, resume_args, options)
+            try:
+                runtime.runtime_main([agent, *resume_args], paths.PACKAGE_ROOT, options)
+            except WorkspaceAppeared:
+                runtime.runtime_main([agent, *resume_args], paths.PACKAGE_ROOT, options)
+        finally:
+            _replacing.reset(previous)

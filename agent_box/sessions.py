@@ -35,7 +35,7 @@ def tmux_argv(*args: str, host_root: Path | None = None) -> list[str]:
     return ["tmux", "-f", str(TMUX_CONFIG_PATH), "-L", TMUX_SOCKET, *args]
 
 
-def tmux_sessions(container: str | None, *, host_root: Path | None = None) -> list[str]:
+def tmux_sessions(container: str | None, *, host_root: Path | None = None, strict: bool = False) -> list[str]:
     """Every live session in a running box.
 
     Deliberately just names.  tmux still counts the client a closed terminal
@@ -57,8 +57,9 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None) -> li
         # An empty box has no server yet; that is an answer, not a failure.
         # A server that exits while the client connects (just after
         # kill-server) leaves no sessions either.
-        if any(text in detail for text in ("no server running", "error connecting",
-                                           "server exited unexpectedly")):
+        if ("no server running" in detail or
+                ("error connecting" in detail and ("No such file or directory" in detail or not strict)) or
+                ("server exited unexpectedly" in detail and not strict)):
             return []
         if "not found" in detail:
             if host_root is not None:

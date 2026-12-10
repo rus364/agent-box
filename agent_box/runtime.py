@@ -33,7 +33,7 @@ from pathlib import Path
 import tomllib
 import urllib.parse
 
-from . import personal_browser, clipboard, workflow_state
+from . import personal_browser, clipboard, herdr, workflow_state
 from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
@@ -44,7 +44,7 @@ from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, 
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import AgentBoxError
+from .errors import AgentBoxError, WorkspaceAppeared
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -1997,7 +1997,7 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             # Only the creation path calls this: a box found now won the
             # race and owns its cluster policy, even when its hash matches.
             if box_running:
-                raise AgentBoxError("a workspace box appeared while this launch was starting; run the command again")
+                raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
             if not box_running:
                 # A box-bound cluster whose box ended on its own is noticed
                 # only now, and the new box must not inherit it.
@@ -2701,7 +2701,7 @@ def _container_mounts_match(container: dict, spec: WorkspaceContainerSpec) -> bo
 def _confirm_creation_policy(container: dict, spec: WorkspaceContainerSpec) -> None:
     """Equal mounts cannot authorize refreshing another launch's credential selection."""
     if container.get("Config", {}).get("Labels", {}).get(WORKSPACE_CONTAINER_POLICY_LABEL) != spec.policy_id:
-        raise AgentBoxError("a workspace box appeared while this launch was starting; run the command again")
+        raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
 
 
 def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
@@ -2901,12 +2901,12 @@ class TmuxSession:
         return rc
 
 
-def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState) -> TmuxSession:
+def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState, *, key=None) -> TmuxSession:
     sessions = runtime_state.root / "sessions"
     sessions.mkdir(parents=True, exist_ok=True)
     # The launcher's PID is unique among the live launches of one workspace,
     # which is all the uniqueness a session name needs.
-    name = f"{agent}-{os.getpid()}"
+    name = f"{agent}-{key or os.getpid()}"
     return TmuxSession(name=name, status_path=sessions / f"{name}.status")
 
 
@@ -3591,7 +3591,11 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
-    session = tmux_session(agent, runtime_state) if tmux_enabled(agent, options.tmux) else None
+    herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
+    if herdr_terminal and not options.tmux:
+        warn(herdr.direct_notice(agent, False, api_provider))
+    herdr_key = uuid.uuid4().hex if herdr_terminal and options.tmux else None
+    session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, options.tmux) else None
     # The session directory is already mounted; browser choice is per invocation.
     browser_dir = browser_session(config, workspace, runtime_state, agent)
     if browser_dir is not None:
@@ -3675,9 +3679,14 @@ def _runtime_main(
                                             scoped_handoffs=scoped_git and not codex_remote)
         else:
             spec = existing
+        if herdr_terminal:
+            herdr.protect_mounts(spec.binds)
+            herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         def invocation_for(roots, command=command):
+            if herdr_terminal and agent == "codex":
+                command = herdr.codex_args(command, container=spec.name)
             pane_env = None
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
@@ -3691,6 +3700,10 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
+            if herdr_terminal:
+                invocation = [item for item in invocation if item.partition("=")[0] not in herdr.CORE_ENV]
+                if os.environ.get("TERM_PROGRAM") == "ghostty":
+                    invocation.append("TERM_PROGRAM=ghostty")
             if claude_safe_mode_invocation(agent, rest):
                 marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
                 if session is None:
@@ -3698,6 +3711,10 @@ def _runtime_main(
                 else:
                     # The shared tmux server keeps its first client's environment.
                     command = ["env", marker, *command]
+            if herdr_key:
+                herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec)
+                pane_workflow.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
+                command = ["python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, *command]
             if session is not None:
                 announce_existing_sessions(spec.name)
                 if agent == "shell":
@@ -3723,24 +3740,29 @@ def _runtime_main(
             return command, invocation, process_env, pane_env
 
         def box_invocation():
-            roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env)
+            roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
             return invocation_for(roots)
 
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
         if shell_proxy is not None:
             launch_args["shell_proxy"] = shell_proxy
-        if scoped_git:
+        if fresh_codex and not scoped_git:
+            source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
+            codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
+        if scoped_git or herdr_terminal:
             rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
         else:
-            if fresh_codex:
-                source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
-                codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
             command, invocation, process_env, pane_env = invocation_for([])
             if pane_env is not None:
                 launch_args["pane_env"] = pane_env
             rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)
         if session is not None:
+            if herdr_key and session.status_path.is_file():
+                herdr.retire(agent, herdr_key)
+            elif herdr_key and rc and session.name in tmux_sessions(spec.name):
+                warn("Herdr terminal connection lost; reconnecting to the same running session")
+                rc = attach_main([session.name], options.workspace)
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
         # The lock names this PID and would go stale the moment we exit, but
@@ -3921,6 +3943,8 @@ def apply_config(config: Config, *, session=False) -> list[str]:
 
     ensure_state_dirs()
     if not session:
+        report.extend(herdr.reconcile(config.host.herdr_desktop))
+        report.extend(herdr.reconcile_identity_hooks(config.host.herdr_desktop, CODEX_HOME, CLAUDE_HOME))
         notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
         from . import codex_settings
         report.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", config.host.notifications.enabled))
@@ -4046,6 +4070,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
 
     from . import codex_settings
+    done.extend(herdr.reconcile(False))
+    done.extend(herdr.reconcile_identity_hooks(False, CODEX_HOME, CLAUDE_HOME))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -4232,6 +4258,12 @@ def _host_main(
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
+        herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
+        if herdr_terminal:
+            for name in herdr.CORE_ENV:
+                env.pop(name, None)
+            if agent == "codex":
+                command = herdr.codex_args(command)
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
         elif remote:
@@ -4239,8 +4271,16 @@ def _host_main(
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
             tmux = shutil.which("tmux")
             if tmux is not None:
+                if herdr_terminal:
+                    key = uuid.uuid4().hex
+                    herdr.start_record(key, agent, workspace, config, options, rest, api_provider)
+                    env[herdr.RUN_ENV] = f"{agent}/{key}"
+                    command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
+                    return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key)
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
+        if herdr_terminal:
+            warn(herdr.direct_notice(agent, True, api_provider))
         if reservation:
             command = [sys.executable, str(HOST_SESSION_RUNNER), "--direct", *command]
         return subprocess.call(command, cwd=str(workspace.cwd), env=env)
@@ -4319,7 +4359,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
-                     environment: dict[str, str], executable: str) -> int:
+                     environment: dict[str, str], executable: str, *, herdr_key=None) -> int:
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
@@ -4332,7 +4372,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     if existing:
         print(f"agent-box: host sessions already running ({', '.join(existing)}); "
               "return with 'agent-box --host attach'", file=sys.stderr)
-    name = f"{agent}-{uuid.uuid4().hex[:12]}"
+    name = f"{agent}-{herdr_key or uuid.uuid4().hex[:12]}"
     session = TmuxSession(name, root / f"{name}.status")
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
@@ -4354,6 +4394,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     try:
         rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         launch_finished = True
+        if herdr_key and session.status_path.is_file():
+            herdr.retire(agent, herdr_key)
         return session.finish(None, rc, host_root=root)
     except OSError:
         if not launch_finished:

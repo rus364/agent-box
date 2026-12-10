@@ -1,0 +1,232 @@
+"""Herdr Desktop owns the PTY and shares its program registry with the user."""
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agent_box import herdr, paths, remote_control
+from agent_box.config import Config
+from agent_box.errors import AgentBoxError
+
+
+class HerdrTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp.name}, clear=True))
+        self.path = paths.herdr_programs()
+
+    def test_menu_preserves_native_and_edited_entries_across_apply_and_disable(self):
+        """A customized item becomes user-owned even when an older copy carries our marker."""
+        original = {"programs": {"codex": {"icon": "mine.svg"}, "agent-box-claude-host": {"name": "Mine"}},
+                    "shells": ["custom"]}
+        self.path.write_text(json.dumps(original))
+        self.assertIn("conflicting", " ".join(herdr.reconcile(True)))
+        data = json.loads(self.path.read_text())
+        self.assertEqual(data["programs"]["agent-box-codex-host"]["run"],
+                         ["agent-box", "--host", "codex"])
+        self.assertEqual(data["programs"]["agent-box-claude-box"]["run"], ["agent-box", "claude"])
+        data["programs"]["agent-box-codex-box"]["icon"] = "custom.svg"
+        self.path.write_text(json.dumps(data))
+        before = self.path.stat().st_ino
+        herdr.reconcile(True)
+        self.assertEqual(self.path.stat().st_ino, before)
+        herdr.reconcile(False)
+        original["programs"]["agent-box-codex-box"] = data["programs"]["agent-box-codex-box"]
+        self.assertEqual(json.loads(self.path.read_text()), original)
+
+    def test_registry_damage_and_symlinks_never_replace_user_data(self):
+        """A duplicate key cannot safely survive a parsed JSON edit."""
+        for raw in ('{', '[]', '{"programs":[]}', '{"programs":{},"programs":{}}'):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw)
+                with self.assertRaises(AgentBoxError):
+                    herdr.reconcile(True)
+                herdr.reconcile(False)
+                self.assertEqual(self.path.read_text(), raw)
+        self.path.rename(self.root / "shared")
+        self.path.symlink_to(self.root / "shared")
+        with self.assertRaises(AgentBoxError):
+            herdr.reconcile(True)
+        self.assertTrue(self.path.is_symlink())
+
+    def test_only_opted_in_top_level_core_terminals_enable_the_integration(self):
+        """Ghostty, providers' children and stale terminal variables are common outside Desktop."""
+        self.assertFalse(Config().host.herdr_desktop)
+        self.assertEqual(herdr.reconcile(False), [])
+        self.assertFalse(self.path.exists())
+        os.environ["TERM_PROGRAM"] = "ghostty"
+        self.assertFalse(herdr.terminal(True))
+        endpoint = self.root / "core.sock"
+        os.environ.update(HC_TERMINAL_ID="t1", HC_TERMINAL_SOCKET=str(endpoint))
+        self.assertFalse(herdr.terminal(True))
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint))
+            self.assertTrue(herdr.terminal(True))
+            self.assertFalse(herdr.terminal(False))
+            for key in ("AGENT_BOX_RUNTIME_CONFIG", "CLAUDECODE", "CODEX_THREAD_ID", "TMUX"):
+                with mock.patch.dict(os.environ, {key: "nested"}):
+                    self.assertFalse(herdr.terminal(True))
+
+    def test_no_daemon_checks_the_admitted_executable_and_preserves_remote_clients(self):
+        """A box can run another CLI version and Remote Control has its own private server."""
+        command = ["codex", "--", "two words"]
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"  --no-daemon\n")) as probe:
+            isolated = herdr.codex_args(command, container="workspace")
+            self.assertEqual(probe.call_args.args[0], ["podman", "exec", "workspace", "codex", "--help"])
+            self.assertEqual(isolated, ["codex", "--no-daemon", "--", "two words"])
+            self.assertEqual(herdr.codex_args(isolated), isolated)
+            remote = ["codex", "--remote=unix:///tmp/sock"]
+            self.assertEqual(herdr.codex_args(remote), remote)
+            self.assertEqual(probe.call_count, 1)
+            server, client, _ = remote_control.codex_commands(isolated)
+            self.assertNotIn("--no-daemon", server)
+            self.assertEqual(client[-2:], command[-2:])
+            self.assertNotIn("--no-daemon", client)
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"older CLI")):
+            self.assertEqual(herdr.codex_args(command), command)
+
+    def test_private_core_environment_is_unavailable_to_helpers_and_wide_mounts(self):
+        """Only the host publisher needs the token, including during box admission and helper startup."""
+        endpoint = self.root / "core.sock"
+        os.environ.update(OSC7577_TOKEN="a" * 32, HC_TERMINAL_SOCKET=str(endpoint), HC_TERMINAL_ID="t10")
+        with herdr.publisher_environment():
+            self.assertTrue(herdr.CORE_ENV.isdisjoint(os.environ))
+            self.assertEqual(herdr.core_env()[herdr.TOKEN], "a" * 32)
+            herdr.protect_mounts({"/src": (self.root.parent / "project", False)})
+            for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
+                with self.subTest(path=path), self.assertRaises(AgentBoxError):
+                    herdr.protect_mounts({"/src": (path, True)})
+        self.assertIn(herdr.TOKEN, os.environ)
+
+    def test_native_status_query_fragmentation_and_child_attribution(self):
+        """Splitting an escape sequence at any byte must preserve state and ordinary terminal text."""
+        from agent_box.herdr_pane import CAPABILITIES, END, OPEN, Reports
+        raw = (b"hello" + OPEN + b"?" + END + OPEN + b"state=working\x07" +
+               OPEN + b"state=blocked:kind=question:id=child" + END +
+               OPEN + b"state=made-up\x07" + OPEN + b"state=done:id=bad\x1b[31m\x07bye")
+        for width in range(1, len(raw) + 1):
+            remembered, incoming = [], bytearray()
+            reports = Reports("claude", remembered.append)
+            output = b"".join(reports.feed(raw[n:n + width], incoming) for n in range(0, len(raw), width))
+            self.assertEqual(incoming, CAPABILITIES)
+            self.assertEqual(remembered, [b"state=working:app=claude-code"])
+            self.assertIn(b"state=blocked:app=claude-code:kind=question:id=child", output)
+            self.assertTrue(output.startswith(b"hello") and output.endswith(b"bye"))
+            self.assertNotIn(b"made-up", output)
+            self.assertNotIn(b"bad", output)
+
+    def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
+        """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
+        from io import BytesIO
+        self.enterContext(mock.patch.object(paths, "CODEX_HOME", self.root))
+        key = "f" * 32
+        os.environ[herdr.RUN_ENV] = "codex/" + key
+        identity = herdr.identity_path("codex", key)
+        identity.touch(mode=0o600)
+        session = "12345678-abcd-1234-abcd-123456789012"
+
+        def event(value, **extra):
+            body = json.dumps({"session_id": value, "hook_event_name": "SessionStart", **extra}).encode()
+            with mock.patch("sys.stdin", buffer=BytesIO(body)):
+                herdr.identity_hook()
+
+        event(session, agent_id="child")
+        event("../bad")
+        self.assertIsNone(herdr.read_identity("codex", key))
+        event(session)
+        event(session)
+        self.assertEqual(herdr.read_identity("codex", key), session)
+        event("a" + session[1:])
+        self.assertIsNone(herdr.read_identity("codex", key))
+        identity.unlink()
+        target = self.root / "user"
+        target.write_text("keep")
+        identity.symlink_to(target)
+        event(session)
+        self.assertEqual(target.read_text(), "keep")
+
+    def test_recovery_signs_only_wrapper_and_resumes_exact_thread_through_original_mode(self):
+        """A lost process may resume its own conversation, without replaying even a shell-shaped first prompt."""
+        import base64
+        import hashlib
+        from types import SimpleNamespace
+        from agent_box.launch_options import LaunchOptions
+        key = "c" * 32
+        session = "12345678-abcd-1234-abcd-123456789012"
+        workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
+        config = Config()
+        config.host.herdr_desktop = True
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "CODEX_HOME", self.root))
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
+        os.environ.update(OSC7577_TOKEN="d" * 32, HC_TERMINAL_SOCKET=str(self.root / "socket"), HC_TERMINAL_ID="t10")
+        write = self.enterContext(mock.patch("os.write"))
+        self.enterContext(mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123}))
+        self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch("agent_box.runtime.inside_box", return_value=False))
+        self.enterContext(mock.patch("agent_box.upgrades.before_launch"))
+        self.enterContext(mock.patch("agent_box.runtime.resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch("agent_box.runtime.launch_config", return_value=config))
+        self.enterContext(mock.patch("agent_box.sessions.tmux_sessions", return_value=[]))
+        for stream in ("stdin", "stdout"):
+            self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), ["first $(literal)"], "")
+        wire = write.call_args.args[1].decode()
+        body, mac = wire.removeprefix("\x1b]7577;").removesuffix("\x1b\\").rsplit(":mac=", 1)
+        self.assertEqual(mac, hashlib.sha256((body + ":" + os.environ[herdr.TOKEN]).encode()).hexdigest())
+        argv = body.split(":argv=")[1].split(":cwd=")[0].split(",")
+        self.assertEqual([base64.b64decode(x).decode() for x in argv], ["/bin/agent-box", "_herdr-restore", key])
+        with self.assertRaisesRegex(AgentBoxError, "select the original conversation"):
+            herdr.restore(key)
+        with mock.patch.object(config.host, "herdr_desktop", False), self.assertRaisesRegex(AgentBoxError, "disabled"):
+            herdr.restore(key)
+        with mock.patch.object(config.host, "claude_skill_links", False), self.assertRaisesRegex(AgentBoxError, "settings changed"):
+            herdr.restore(key)
+        elsewhere = self.root / "other"
+        elsewhere.mkdir()
+        with mock.patch("agent_box.runtime.resolved_workspace", return_value=SimpleNamespace(
+                cwd=elsewhere, host_root=self.root)), self.assertRaisesRegex(AgentBoxError, "worktree unavailable"):
+            herdr.restore(key)
+        herdr.identity_path("codex", key).write_text(session)
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
+            herdr.restore(key)
+        with mock.patch("agent_box.runtime.host_main", side_effect=lambda *_: herdr.start_record(
+                "d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")) as execute:
+            herdr.restore(key)
+        self.assertEqual(execute.call_args.args, ("codex", ["resume", session], LaunchOptions(host=True)))
+        with self.assertRaisesRegex(AgentBoxError, "expired"):
+            herdr.restore(key)
+
+    def test_hook_installation_preserves_sibling_handlers_and_disabled_invalid_files(self):
+        """Shared native settings and an unrelated broken profile must survive a configuration apply."""
+        codex, claude = self.root / "codex", self.root / "claude"
+        codex.mkdir()
+        claude.mkdir()
+        hookfile = codex / "hooks.json"
+        hookfile.write_text("{invalid")
+        self.assertEqual(herdr.reconcile_identity_hooks(False, codex, claude), [])
+        self.assertEqual(hookfile.read_text(), "{invalid")
+        user = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "original"}]}]}}
+        hookfile.write_text(json.dumps(user))
+        herdr.reconcile_identity_hooks(True, codex, claude)
+        before = hookfile.stat().st_ino
+        self.assertEqual(herdr.reconcile_identity_hooks(True, codex, claude), [])
+        self.assertEqual(before, hookfile.stat().st_ino)
+        herdr.reconcile_identity_hooks(False, codex, claude)
+        self.assertEqual(json.loads(hookfile.read_bytes()), user)
+
+    def test_uncertain_tmux_connection_never_authorizes_cold_start(self):
+        """Only confirmed absence permits a replacement provider after an interrupted terminal."""
+        from agent_box.sessions import tmux_sessions
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "error connecting: Permission denied")):
+            with self.assertRaises(AgentBoxError):
+                tmux_sessions("box", strict=True)
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "error connecting: No such file or directory")):
+            self.assertEqual(tmux_sessions("box", strict=True), [])

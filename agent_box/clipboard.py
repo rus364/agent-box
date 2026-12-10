@@ -239,8 +239,9 @@ def _child_terminal():
 class TerminalProxy:
     """Own only the exec client and its PTY; a detached tmux server stays alive."""
 
-    def __init__(self, container):
+    def __init__(self, container, *, output_filter=None):
         self.container = container
+        self.output_filter = output_filter
         self.master = None
         self.process = None
         self.restore = []
@@ -297,7 +298,7 @@ class TerminalProxy:
             self.handlers[number] = signal.signal(number, self._resize if number == signal.SIGWINCH else self._signal)
         outgoing, incoming = bytearray(), bytearray()
         parser = InputFilter(lambda: paste_image(self.container),
-                             lambda message: outgoing.extend(("\r\n" + message + "\r\n").encode()))
+                             lambda message: outgoing.extend(("\r\n" + message + "\r\n").encode())) if self.container else None
         ended = None
         last_input = time.monotonic()
         try:
@@ -311,7 +312,7 @@ class TerminalProxy:
                     readers.append(self.master)
                 writers = ([self.master] if incoming else []) + ([self.output] if outgoing else [])
                 readable, writable, _ = select.select(readers, writers, [], 0.05)
-                if time.monotonic() - last_input >= 0.05:
+                if parser and time.monotonic() - last_input >= 0.05:
                     incoming.extend(parser.flush())
                 for fd in readable:
                     try:
@@ -332,9 +333,9 @@ class TerminalProxy:
                         return 128 + signal.SIGHUP
                     if fd == self.input:
                         last_input = time.monotonic()
-                        incoming.extend(parser.feed(chunk))
+                        incoming.extend(parser.feed(chunk) if parser else chunk)
                     else:
-                        outgoing.extend(chunk)
+                        outgoing.extend(self.output_filter(chunk, incoming) if self.output_filter else chunk)
                 for fd in writable:
                     buffer = incoming if fd == self.master else outgoing
                     try:
