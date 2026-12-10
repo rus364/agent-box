@@ -835,6 +835,26 @@ class HerdrTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "waiting for the original exit status"):
                 herdr.restore(key)
         status_file.unlink()
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", status_dir.parent),
+              mock.patch.object(herdr, "original_exited", return_value=True),
+              mock.patch.object(runtime, "host_main") as cold):
+            os.mkfifo(status_file)
+            with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
+                  mock.patch.object(runtime, "host_session_main", return_value=0) as attach):
+                self.assertEqual(herdr.restore(key), 0)
+                attach.assert_called_once()
+            with self.assertRaisesRegex(AgentBoxError, "could not verify the original exit status"):
+                herdr.restore(key)
+            status_file.unlink()
+            def late_status(*args):
+                status_file.write_text("256")
+                return True
+            with (mock.patch.object(herdr, "original_exited", side_effect=late_status),
+                  self.assertRaisesRegex(AgentBoxError, "could not verify the original exit status")):
+                herdr.restore(key)
+            status_file.unlink()
+            cold.assert_not_called()
+            self.assertTrue(receipt.is_file())
         def quit_before_list(*args, **kwargs):
             (status_dir / f"codex-{key}.status").write_text("0")
             return []
@@ -867,12 +887,19 @@ class HerdrTests(unittest.TestCase):
                 self.assertRaisesRegex(AgentBoxError, "provider routing changed"):
             herdr.restore(key)
         self.assertFalse((herdr.private_root() / ("d" * 32)).exists())
-        with (mock.patch("agent_box.sessions.tmux_sessions", side_effect=[["codex-" + key], [], []]),
+        status_file.write_bytes(b"")
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", status_dir.parent),
+              mock.patch.object(runtime, "host_main", return_value=42)):
+            self.assertEqual(herdr.restore(key), 42)
+        status_file.write_bytes(b"137")
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", status_dir.parent),
+              mock.patch("agent_box.sessions.tmux_sessions", side_effect=[["codex-" + key], [], []]),
               mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, b"", b"")),
               mock.patch.object(runtime, "host_session_main", side_effect=AgentBoxError("pane gone")),
               mock.patch("agent_box.runtime.host_main", side_effect=launch) as execute):
             herdr.restore(key)
         self.assertEqual(execute.call_args.args, ("codex", ["resume", session], LaunchOptions(host=True)))
+        self.assertFalse(status_file.exists())
         with mock.patch("agent_box.upgrades.before_launch") as apply, self.assertRaisesRegex(AgentBoxError, "expired"):
             herdr.restore(key)
         apply.assert_not_called()
@@ -1115,6 +1142,8 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
         directory = runtime.workspace_state_root(workspace) / "sessions"
         directory.mkdir(parents=True)
+        # An unreadable exit status must leave the explicit Core kill observable.
+        os.mkfifo(directory / ("codex-" + key + ".status"))
         herdr.private_root().mkdir()
         receipt = herdr.private_root() / key
         receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace=workspace, terminal="t1",

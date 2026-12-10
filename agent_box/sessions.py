@@ -5,10 +5,14 @@ path instead. Neither shares a server with the user's ordinary tmux sessions.
 """
 from __future__ import annotations
 
-import subprocess
+from contextlib import ExitStack, contextmanager
+import fcntl
 import hashlib
 import os
 import re
+import stat
+import subprocess
+import tempfile
 from pathlib import Path
 
 from . import paths
@@ -21,6 +25,75 @@ TMUX_CONFIG_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf"
 #: A private server socket, so a tmux the user starts by hand inside the box
 #: never shares a server with agent-box's own agent sessions.
 TMUX_SOCKET = "agent-box"
+
+
+@contextmanager
+def exit_status(path: Path):
+    """Yield the recorder's code and pinned file, or (None, None) for a missing/empty record."""
+    with ExitStack() as stack:
+        try:
+            parent = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            yield None, None
+            return
+        stack.callback(os.close, parent)
+        # Pin even a device without opening its driver. Only reopen a verified
+        # regular inode for I/O, regardless of subsequent changes to the name.
+        try:
+            entry = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        except FileNotFoundError:
+            if not os.path.samestat(os.fstat(parent), path.parent.lstat()):
+                raise ValueError("exit status directory changed")
+            yield None, None
+            return
+        stack.callback(os.close, entry)
+        info = os.fstat(entry)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("unsafe exit status file")
+        fd = os.open(f"/proc/self/fd/{entry}", os.O_RDONLY | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        data = os.read(fd, 5)
+        if data and (not re.fullmatch(rb"(?:0|[1-9][0-9]{0,2})\n?", data) or int(data) > 255):
+            raise ValueError("invalid exit status")
+        current = os.fstat(fd)
+        if not (os.path.samestat(info, os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                and os.path.samestat(os.fstat(parent), path.parent.lstat())
+                and current.st_nlink == 1 and current.st_size == len(data)):
+            raise ValueError("exit status changed")
+        # An unlocked empty file is left by a recorder lost before its final write.
+        yield (int(data), (parent, info)) if data else (None, None)
+
+
+def discard_status(path, opened, *, host):
+    """Remove only the validated inode, even if the box replaces the directory entry."""
+    parent, info = opened
+    try:
+        if not os.path.samestat(info, os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
+            return
+    except FileNotFoundError:
+        return
+    # Linux has no conditional unlink by inode. Move the reserved basename out
+    # of the box's writable tree before deciding whether the displaced file is ours.
+    staging_root = path.parent if host else path.parent.parent.parent
+    directory = Path(tempfile.mkdtemp(prefix=".agent-box-status-", dir=staging_root))
+    claimed = directory / path.name
+    try:
+        os.rename(path.name, claimed, src_dir_fd=parent)
+    except FileNotFoundError:
+        directory.rmdir()
+        return
+    except OSError:
+        directory.rmdir()
+        raise
+    if not os.path.samestat(info, claimed.lstat()):
+        try:
+            os.link(claimed, path.name, dst_dir_fd=parent, follow_symlinks=False)
+        except OSError:
+            # Another writer may already own the name, or have moved a directory here.
+            raise AgentBoxError(f"exit status changed during cleanup; displaced entry preserved at {claimed}") from None
+    claimed.unlink()
+    directory.rmdir()
 
 
 def host_tmux_env(environment: dict[str, str] | None = None) -> dict[str, str]:
@@ -43,7 +116,7 @@ def tmux_argv(*args: str, host_root: Path | None = None, desktop: bool = False) 
 
 
 def tmux_sessions(container: str | None, *, host_root: Path | None = None, strict: bool = False,
-                  desktop: bool | None = None) -> list[str]:
+                  desktop: bool | None = None, on_partial=None) -> list[str]:
     """Every live session in a running box.
 
     Deliberately just names.  tmux still counts the client a closed terminal
@@ -52,9 +125,21 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
     the sessions this is used to find.
     """
     if desktop is None and container and paths.herdr_state_root().is_dir():
-        return (tmux_sessions(container, strict=strict, desktop=False)
-                + tmux_sessions(container, strict=strict, desktop=True))
+        names, errors = [], []
+        for server in (False, True):
+            try:
+                names.extend(tmux_sessions(container, strict=strict, desktop=server))
+            except AgentBoxError as exc:
+                errors.append(str(exc))
+        if errors:
+            problem = "; ".join(errors)
+            if strict or on_partial is None or not names:
+                raise AgentBoxError(problem)
+            on_partial(problem)
+        return names
     command = tmux_argv("list-sessions", "-F", "#{session_name}", host_root=host_root, desktop=bool(desktop))
+    server = "host" if host_root is not None else "Desktop" if desktop else "ordinary"
+    failure = f"could not list {server} tmux sessions"
     try:
         result = subprocess.run(
             ["podman", "exec", container, *command] if container is not None else command,
@@ -62,23 +147,26 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
             **({"env": host_tmux_env()} if host_root is not None else {}),
         )
     except subprocess.TimeoutExpired as exc:
-        raise AgentBoxError("could not list workspace sessions: tmux did not answer in 5 seconds") from exc
+        raise AgentBoxError(f"{failure}: tmux did not answer in 5 seconds") from exc
+    except UnicodeDecodeError as exc:
+        raise AgentBoxError(f"{failure}: unreadable tmux output") from exc
     except OSError as exc:
-        raise AgentBoxError(f"could not list workspace sessions: {exc}") from exc
+        raise AgentBoxError(f"{failure}: {exc}") from exc
     if result.returncode:
         detail = (result.stderr or result.stdout or "").strip()
         # An empty box has no server yet; that is an answer, not a failure.
         # A server that exits while the client connects (just after
         # kill-server) leaves no sessions either.
         if ("no server running" in detail or
-                ("error connecting" in detail and ("No such file or directory" in detail or not strict)) or
+                ("error connecting" in detail and ("No such file or directory" in detail
+                                                   or not strict and "Connection refused" in detail)) or
                 ("server exited unexpectedly" in detail and not strict)):
             return []
         if "not found" in detail:
             if host_root is not None:
                 raise AgentBoxError("tmux not found on the host")
-            raise AgentBoxError("this workspace image has no tmux; run 'agent-box build'")
-        raise AgentBoxError(f"could not list workspace sessions: {detail or 'no diagnostic from podman'}")
+            raise AgentBoxError(f"{failure}: this workspace image has no tmux; run 'agent-box build'")
+        raise AgentBoxError(f"{failure}: {detail or 'no diagnostic from podman'}")
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 

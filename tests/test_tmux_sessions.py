@@ -1,6 +1,9 @@
 import contextlib
 import io
 import os
+import socket
+import stat
+import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -75,6 +78,76 @@ class TmuxSessionCommandTests(unittest.TestCase):
         # Reading consumes it: nothing is left to mislead a later launch.
         self.assertFalse(session.status_path.exists())
 
+    def test_only_a_complete_regular_exit_code_can_finish_a_session(self):
+        """A shared filename may be absent, still in use, or occupied by an unrelated object."""
+        session = runtime.tmux_session("codex", self.state)
+        path = session.status_path
+        valid = path.with_name("valid")
+        valid.write_bytes(b"255\n")
+        self.assertIsNone(runtime.herdr.recorded_exit(path, strict=True))
+        for value in (b"256", b"-1", b"0\x00", b"1 2", b"0" * 6):
+            with self.subTest(value=value):
+                path.write_bytes(value)
+                with self.assertRaises(ValueError):
+                    runtime.herdr.recorded_exit(path, strict=True)
+                self.assertIsNone(session.recorded_status())
+                path.unlink()
+        with path.open("wb") as sparse:
+            sparse.truncate(32 * 1024 * 1024)
+        with mock.patch.object(os, "read", wraps=os.read) as read:
+            self.assertIsNone(session.recorded_status())
+            self.assertLessEqual(read.call_args.args[1], 5)
+        path.unlink()
+        with socket.socket(socket.AF_UNIX) as sock:
+            for make in (lambda: os.mkfifo(path), lambda: sock.bind(str(path)), lambda: path.symlink_to(valid),
+                         lambda: os.link(valid, path), path.mkdir):
+                make()
+                with self.assertRaises((ValueError, OSError)):
+                    runtime.herdr.recorded_exit(path, strict=True)
+                self.assertIsNone(session.recorded_status())
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+        path.touch()
+        with (mock.patch.object(os, "fstat", return_value=mock.Mock(st_mode=stat.S_IFCHR)),
+              mock.patch.object(os, "open", wraps=os.open) as opened):
+            self.assertIsNone(session.recorded_status())
+            self.assertTrue(opened.call_args.args[1] & os.O_PATH)
+        self.assertIsNone(runtime.herdr.recorded_exit(path, strict=True))
+        path.write_bytes(valid.read_bytes())
+        self.assertEqual(session.recorded_status(), 255)
+        self.assertEqual(valid.read_bytes(), b"255\n")
+
+    def test_cleanup_preserves_an_entry_swapped_after_status_validation(self):
+        """Consuming one exit code must never delete a replacement at the reserved name."""
+        session = runtime.tmux_session("codex", self.state)
+        path = session.status_path
+        path.write_bytes(b"1")
+        replacement = path.with_name("replacement")
+        replacement.write_bytes(b"2")
+        rename = os.rename
+        def save_before_claim(*args, **kwargs):
+            replacement.replace(path)
+            return rename(*args, **kwargs)
+        with sessions.exit_status(path) as (rc, opened):
+            self.assertEqual(rc, 1)
+            with mock.patch.object(os, "rename", side_effect=save_before_claim):
+                sessions.discard_status(path, opened, host=False)
+        self.assertEqual(path.read_bytes(), b"2")
+        directory = path.parent
+        with sessions.exit_status(path) as (_, opened):
+            directory.rename(directory.with_name("original"))
+            other = directory.with_name("other")
+            other.mkdir()
+            (other / path.name).write_bytes(b"3")
+            directory.symlink_to(other)
+            sessions.discard_status(path, opened, host=False)
+        with self.assertRaises(OSError):
+            runtime.herdr.recorded_exit(path, strict=True)
+        self.assertIsNone(session.recorded_status())
+        self.assertEqual(path.read_bytes(), b"3")
+
     def test_failed_session_says_its_output_went_with_the_terminal(self):
         """A pane dies with its session, so a failure to read is unrecoverable.
 
@@ -139,6 +212,37 @@ class TmuxSessionListingTests(unittest.TestCase):
     def test_box_without_a_server_has_no_sessions(self):
         with self._run(returncode=1, stderr="no server running on /tmp/tmux-1000/agent-box"):
             self.assertEqual(sessions.tmux_sessions("box"), [])
+
+    def test_partial_discovery_reports_the_failed_socket_and_keeps_live_names(self):
+        """A peer timeout leaves live panes attachable, but cannot prove any pane absent."""
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sessions.paths, "STATE_ROOT", Path(directory)):
+            sessions.paths.herdr_state_root().mkdir()
+            for desktop in (True, False):
+                failed = "Desktop" if desktop else "ordinary"
+                name = "claude-123" if desktop else "codex-" + "a" * 32
+                def listing(argv, **kwargs):
+                    if ("-S" in argv) == desktop:
+                        raise subprocess.TimeoutExpired(argv, 5)
+                    return subprocess.CompletedProcess(argv, 0, name, "")
+                with self.subTest(desktop=desktop), mock.patch.object(subprocess, "run", side_effect=listing) as run:
+                    notices = []
+                    names = sessions.tmux_sessions("box", on_partial=notices.append)
+                    self.assertEqual(runtime.choose_session(names, None), name)
+                    self.assertEqual(len(notices), 1)
+                    self.assertIn(failed, notices[0])
+                    run.reset_mock()
+                    with self.assertRaisesRegex(AgentBoxError, failed):
+                        sessions.tmux_sessions("box", desktop=desktop, strict=True)
+                    self.assertEqual(run.call_count, 1)
+                    with self.assertRaisesRegex(AgentBoxError, failed):
+                        sessions.tmux_sessions("box", strict=True, on_partial=notices.append)
+            empty = subprocess.CompletedProcess([], 1, "", "no server running")
+            broken = subprocess.CompletedProcess([], 1, "", "error connecting: Permission denied")
+            for peer, error in ((broken, "ordinary.*Desktop"), (empty, "ordinary")):
+                with mock.patch.object(subprocess, "run", side_effect=[broken, peer]), self.assertRaisesRegex(AgentBoxError, error):
+                    sessions.tmux_sessions("box", on_partial=self.fail)
+            with mock.patch.object(subprocess, "run", return_value=empty):
+                self.assertEqual(sessions.tmux_sessions("box", on_partial=self.fail), [])
 
     def test_missing_tmux_binary_asks_for_a_rebuild(self):
         with self._run(returncode=127, stderr='exec: "tmux": executable file not found in $PATH'):

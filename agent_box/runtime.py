@@ -84,7 +84,7 @@ from .paths import (
     WORKFLOW_STATE,
     XDG_CACHE_HOME,
 )
-from .sessions import desktop_session, host_tmux_env, tmux_argv, tmux_session_exists, tmux_sessions
+from .sessions import desktop_session, discard_status, exit_status, host_tmux_env, tmux_argv, tmux_session_exists, tmux_sessions
 from .workspace import Workspace, resolve_workspace
 
 IMAGE = os.environ.get("AGENT_BOX_IMAGE", "localhost/agent-box:latest")
@@ -2867,19 +2867,25 @@ class TmuxSession:
             *run, host_root=host_root, desktop=desktop_session(self.name),
         )
 
-    def recorded_status(self, *, host=False) -> int | None:
-        try:
-            recorded = self.status_path.read_text().strip()
-        except OSError:
-            return None
-        if not recorded.isdigit():
-            return None
-        rc = int(recorded)
-        if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
-            # Keep the recorder's status visible until an unusable plan is revoked.
-            herdr.retire_after_exit(*pane.groups(), rc, host=host)
-        self.status_path.unlink(missing_ok=True)
-        return rc
+    def recorded_status(self, *, host=False, strict=False) -> int | None:
+        with ExitStack() as stack:
+            try:
+                rc, opened = stack.enter_context(exit_status(self.status_path))
+            except (OSError, ValueError):
+                if strict:
+                    raise
+                return None
+            if rc is None:
+                return None
+            if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
+                # Preserve the record across finalization while a cold plan can still inspect it.
+                if not herdr.retire_after_exit(*pane.groups(), rc, host=host):
+                    return rc
+            try:
+                discard_status(self.status_path, opened, host=host)
+            except (AgentBoxError, OSError) as exc:
+                warn(f"could not clean up session exit status: {exc}")
+            return rc
 
     def finish(self, container: str | None, rc: int, *, host_root: Path | None = None) -> int:
         """Translate the tmux client's exit into the launch's own exit."""
@@ -2974,7 +2980,8 @@ def retire_finished_handoff(path: Path, session: TmuxSession, container: str | N
         # live box. Only a successful exec confirms tmux received the command.
         if process is not None and process.poll() != 0:
             return
-        if session.name not in tmux_sessions(container, host_root=host_root):
+        if session.name not in tmux_sessions(container, host_root=host_root, desktop=desktop_session(session.name),
+                                             strict=True):
             path.unlink(missing_ok=True)
 
 
@@ -2987,7 +2994,7 @@ def announce_existing_sessions(container: str) -> None:
     try:
         if inspect_workspace_container(container) is None:
             return
-        existing = tmux_sessions(container)
+        existing = tmux_sessions(container, on_partial=warn)
     except AgentBoxError:
         return
     if existing:
@@ -3881,7 +3888,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             release_k3s(workspace)
             release_nested_podman(workspace)
         raise
-    available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name)
+    available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
     session = choose_session(available, args[0] if args else None)
     # ``-d`` evicts whichever client still holds the session. After a closed
     # terminal that client is a ghost: conmon keeps its pty open, so it never
@@ -3957,7 +3964,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         if current is not None:
             if current.get("State", {}).get("Status") == "running":
                 try:
-                    sessions = tmux_sessions(name)
+                    sessions = tmux_sessions(name, on_partial=warn)
                 except AgentBoxError:
                     sessions = []
                 if sessions:

@@ -1,7 +1,7 @@
 """Host-owned Herdr Desktop program entries and per-terminal launch policy."""
 from __future__ import annotations
 
-from contextlib import chdir, contextmanager, suppress
+from contextlib import ExitStack, chdir, contextmanager, suppress
 from contextvars import ContextVar
 import base64
 import errno
@@ -22,6 +22,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
 from .errors import AgentBoxError, WorkspaceAppeared
 from . import paths
+from .sessions import discard_status, exit_status
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
@@ -1135,6 +1136,7 @@ def confirmed_start(agent, rollback):
     rollback.pop_all()
     if previous := _replacing.get():
         retire(agent, previous["key"])
+        previous["release_status"]()
 
 
 def retire(agent, key):
@@ -1195,10 +1197,13 @@ def retire_records(workspace_id=None, *, host=None):
                 raise AgentBoxError(f"Could not revoke Herdr recovery record {path}: {exc}") from exc
 
 
-def recorded_exit(status_file):
+def recorded_exit(status_file, *, strict=False):
     try:
-        return int(status_file.read_text())
+        with exit_status(status_file) as (rc, _):
+            return rc
     except (OSError, ValueError):
+        if strict:
+            raise
         return None
 
 
@@ -1272,7 +1277,7 @@ def restore(key, *, allow_cold=True):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         raise AgentBoxError("Herdr recovery record expired; use agent-box attach or select the original conversation") from None
-    with os.fdopen(fd, "rb") as handle:
+    with os.fdopen(fd, "rb") as handle, ExitStack() as recorder:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1307,10 +1312,42 @@ def restore(key, *, allow_cold=True):
         host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
         status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
         status_file = status_dir / f"{name}.status"
-        if recorded_exit(status_file) == 0:
+        manual_attach = launcher_command(options.host, str(workspace.host_root), "attach", name)
+        invalid_status = False
+
+        def checked_exit(*, cold=False, finish=False):
+            nonlocal invalid_status
+            try:
+                if cold:
+                    status, opened = recorder.enter_context(exit_status(status_file))
+                    if opened:
+                        recorder.callback(discard_retired_status, opened)
+                elif finish:
+                    status = runtime.TmuxSession(name, status_file).recorded_status(host=options.host, strict=True)
+                else:
+                    status = recorded_exit(status_file, strict=True)
+            except BlockingIOError:
+                if cold:
+                    raise AgentBoxError(f"Herdr is waiting for the original exit status; inspect {attach} before retrying") from None
+                return None
+            except (OSError, ValueError):
+                invalid_status = True
+                status = None
+            if cold and invalid_status and status != 0:
+                raise AgentBoxError(f"Herdr could not verify the original exit status; inspect {manual_attach} or resume manually")
+            return status
+
+        def discard_retired_status(opened):
+            # Keep the exact inode pinned through admission. A refused launch keeps its evidence.
+            if not path.exists():
+                try:
+                    discard_status(status_file, opened, host=options.host)
+                except (AgentBoxError, OSError) as exc:
+                    print(f"agent-box: could not clean up replaced session exit status: {exc}", file=sys.stderr)
+
+        if checked_exit() == 0:
             retire(agent, key)
             raise AgentBoxError("Herdr: this agent already exited")
-        manual_attach = launcher_command(options.host, str(workspace.host_root), "attach", name)
 
         def live_sessions(box):
             try:
@@ -1348,7 +1385,7 @@ def restore(key, *, allow_cold=True):
                     if (not box or live) and name in live_sessions(box):
                         raise AgentBoxError(f"Herdr could not reattach; use {attach} {name}: {exc}") from exc
                     rc = 1
-                ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
+                ended = checked_exit(finish=True)
                 if ended == 0:
                     return 0
                 if not path.exists():
@@ -1372,7 +1409,7 @@ def restore(key, *, allow_cold=True):
                 raise AgentBoxError(f"Herdr could not reattach after repeated client failures; use {manual_attach}")
         # The recorder writes before tmux drops the pane. Recheck in that order
         # so a clean quit during session discovery cannot turn into a new launch.
-        if recorded_exit(status_file) == 0:
+        if checked_exit() == 0:
             retire(agent, key)
             raise AgentBoxError("Herdr: this agent already exited")
         if policy(config) != record["policy"]:
@@ -1397,21 +1434,13 @@ def restore(key, *, allow_cold=True):
                 raise AgentBoxError(f"Herdr cannot confirm the original provider exited; inspect {attach} before using {manual}")
         # The process may have exited while we were verifying it. An active
         # recorder owns this lock until its final status is on disk.
-        try:
-            with status_file.open("rb") as recorder:
-                fcntl.flock(recorder, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                clean = recorder.read(16).strip() == b"0"
-        except FileNotFoundError:
-            clean = False
-        except BlockingIOError:
-            raise AgentBoxError(f"Herdr is waiting for the original exit status; inspect {attach} before retrying") from None
-        if clean:
+        if checked_exit(cold=True) == 0:
             retire(agent, key)
             raise AgentBoxError("Herdr: this agent already exited")
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
         resume_args = ["resume" if agent == "codex" else "--resume", identity]
-        previous = _replacing.set({**record, "key": key, "binding_policy": binding_policy})
+        previous = _replacing.set({**record, "key": key, "binding_policy": binding_policy, "release_status": recorder.close})
         try:
             if options.host:
                 return runtime.host_main(agent, resume_args, options)
