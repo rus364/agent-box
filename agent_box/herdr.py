@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import shlex
 import socket
 import subprocess
 import sys
@@ -232,10 +233,14 @@ def terminal(enabled):
     return socket.is_absolute() and socket.is_socket()
 
 
-def direct_notice(agent, host, api_provider=""):
+def launcher_command(host, workspace, *args):
+    return shlex.join(["agent-box", *(["--host"] if host else []), *(["--workspace", workspace] if workspace else []), *args])
+
+
+def direct_notice(agent, host, api_provider="", workspace=""):
     if api_provider:
         return "Herdr direct terminal: this external provider does not support cold recovery"
-    route = "agent-box " + ("--host " if host else "") + agent
+    route = launcher_command(host, workspace, agent)
     return f"Herdr direct terminal: after process loss, select the original conversation with {route} " + (
         "resume" if agent == "codex" else "--resume")
 
@@ -365,16 +370,16 @@ def identity_hook():
         return
 
 
-def box_access(config):
+def admitted_access(config):
     # Inherited creation flags decide what a new box will expose, including
     # snapshots whose paths are identical whether credentials are present or not.
     values = [config.credentials.to_dict(), config.box.k3s.to_dict(), config.box.network.to_dict(), config.box.podman.to_dict()]
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
-def check_box_access(config):
+def check_admitted_access(config):
     previous = _replacing.get()
-    if previous and box_access(config) != previous["box_access"]:
+    if previous and admitted_access(config) != previous["admitted_access"]:
         raise AgentBoxError("Herdr recovery: workspace credential access or sidecar settings changed; resume manually")
 
 
@@ -523,7 +528,7 @@ def route_identity(config, environment):
     from . import runtime
     from .external_launch import auth_name
     names = set(config.box.env.forward) | set(config.box.env.set) | set(runtime.PROVIDER_TRANSPORT_ENV)
-    names.update(("PATH", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "ALL_PROXY", "all_proxy",
+    names.update(("PATH", "KUBECONFIG", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "ALL_PROXY", "all_proxy",
                   *runtime.AGENT_PROXY_VARIABLES))
     prefixes = ("OPENAI_", "AZURE_", "GOOGLE_", "AWS_", "CLOUD_ML_", "CLAUDE_CODE_USE_", "VERTEX_")
     selected = {k: v for k, v in environment.items() if k in names or auth_name(k) or k.startswith(prefixes)}
@@ -594,6 +599,8 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
                 return None  # A keyring or transient store has no verified local account identity.
             # Native project trust is written on first use, after the original launch.
             projects = data.pop("projects", {})
+            if not isinstance(projects, dict) or not all(isinstance(v, dict) for v in projects.values()):
+                return None
             if confirmed:
                 current = {k: v for k, v in projects.items() if Path(k).is_absolute() and cwd.is_relative_to(Path(k))}
                 if current:
@@ -630,6 +637,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     from . import runtime
     previous = _replacing.get()
     check_recovery_admission()
+    check_admitted_access(config)
     container = None
     if spec:
         admitted = runtime.inspect_workspace_container(spec.name) or {}
@@ -665,9 +673,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
-              "policy": policy(runtime.launch_config(options) if spec and spec.admitted_id else config),
+              "policy": policy(runtime.launch_config(options) if options.host or spec and spec.admitted_id else config),
               "box_policy": spec.policy_id if spec else None, "container": container,
-              "box_access": box_access(config) if spec else None, "shared_policy": shared_policy(spec) if spec else None,
+              "admitted_access": admitted_access(config), "shared_policy": shared_policy(spec) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
@@ -691,8 +699,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                  stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
         observe(key, record)
         if not publish(key, workspace.cwd):
-            print("agent-box: Herdr cold recovery unavailable; return to the live session with "
-                  f"agent-box {'--host ' if options.host else ''}attach {agent}-{key}", file=sys.stderr)
+            attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
+            print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
     except BaseException:
         retire(agent, key)
         raise
@@ -796,6 +804,7 @@ def restore(key, *, allow_cold=True):
         agent = record["agent"]
         identity_path(agent, key)
         options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "")
+        attach = launcher_command(options.host, options.workspace, "attach")
         workspace = runtime.resolved_workspace(options.workspace)
         location = workspace.cwd.stat()
         if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)
@@ -807,7 +816,7 @@ def restore(key, *, allow_cold=True):
             upgrades.before_launch()
         config = runtime.launch_config(options)
         if not config.host.herdr_desktop:
-            raise AgentBoxError("Herdr Desktop integration is disabled; use agent-box attach or resume manually")
+            raise AgentBoxError(f"Herdr Desktop integration is disabled; use {attach} or resume manually")
         name = f"{agent}-{key}"
         host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
         status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
@@ -830,7 +839,7 @@ def restore(key, *, allow_cold=True):
                 if (labels.get(runtime.WORKSPACE_CONTAINER_LABEL) != "true"
                         or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != runtime.workspace_identity(workspace)
                         or shape != record["box_shape"]):
-                    raise AgentBoxError("Herdr recovery: another box occupies this workspace; inspect agent-box attach")
+                    raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
             names = tmux_sessions(box, strict=True) if live else []
         if name in names:
             observe(key, record)
@@ -844,8 +853,7 @@ def restore(key, *, allow_cold=True):
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))
                     if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
-                        raise AgentBoxError(f"Herdr could not reattach; use agent-box "
-                                            f"{'--host ' if options.host else ''}attach {name}: {exc}") from exc
+                        raise AgentBoxError(f"Herdr could not reattach; use {attach} {name}: {exc}") from exc
                     rc = 1
                 ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
                 if ended == 0:
@@ -873,16 +881,15 @@ def restore(key, *, allow_cold=True):
             retire(agent, key)
             raise AgentBoxError("Herdr: this agent already exited")
         if policy(config) != record["policy"]:
-            raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
-        manual = f"agent-box {'--host ' if options.host else ''}{agent} " + ("resume" if agent == "codex" else "--resume")
+            raise AgentBoxError(f"Herdr recovery: launch settings changed; inspect {attach} or resume manually")
+        manual = launcher_command(options.host, options.workspace, agent, "resume" if agent == "codex" else "--resume")
         try:
             identity, binding_policy = read_binding(agent, key)
         except OSError:
             identity, binding_policy = None, None
         if record["api_provider"]:
-            raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; "
-                                f"start a new session with agent-box {'--host ' if options.host else ''}"
-                                f"ext {record['api_provider']} {agent}")
+            external = launcher_command(options.host, options.workspace, "ext", record["api_provider"], agent)
+            raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; start a new session with {external}")
         if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
             raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically; use {manual} "
                                 "and select the original conversation")

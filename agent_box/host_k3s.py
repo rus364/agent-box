@@ -208,6 +208,7 @@ def _reserve(config, options, workspace):
         policy = box_policy(root, workspace)
         if policy is not None:
             apply(config, options, policy)
+        runtime.herdr.check_admitted_access(config)
         needs_cleanup = policy is None and (not data or not data["owners"])
         # Both starting and cleaning up a previous cluster use this endpoint.
         # Reject unsupported topology before changing its resources or policy.

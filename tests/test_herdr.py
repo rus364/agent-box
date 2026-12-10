@@ -249,18 +249,46 @@ class HerdrTests(unittest.TestCase):
         proposed.credentials.gitlab.config = True
         spec = SimpleNamespace(admitted_id="id", base_config_hash="same", extra_mounts_hash="same",
                                creation_config=SimpleNamespace(_box_policy={"credentials": {"gitlab": {"config": False}}}))
-        token = herdr._replacing.set({"box_access": herdr.box_access(original), "shared_policy": herdr.shared_policy(spec),
+        token = herdr._replacing.set({"admitted_access": herdr.admitted_access(original), "shared_policy": herdr.shared_policy(spec),
                                       "box_shape": ["same", "same"]})
         try:
-            herdr.check_box_access(original)
+            herdr.check_admitted_access(original)
             herdr.validate_shape(spec)
             with self.assertRaisesRegex(AgentBoxError, "credential access"):
-                herdr.check_box_access(proposed)
+                herdr.check_admitted_access(proposed)
             spec.creation_config._box_policy["credentials"]["gitlab"]["config"] = True
             with self.assertRaisesRegex(AgentBoxError, "box settings differ"):
                 herdr.validate_shape(spec)
         finally:
             herdr._replacing.reset(token)
+
+    def test_host_recovery_checks_inherited_cluster_grants_before_reserving_a_cluster(self):
+        """A sibling can change the effective k3s policy between the saved-settings check and admission."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        workspace = Workspace(self.root, self.root)
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        key = "a" * 32
+        herdr.private_root().mkdir()
+        (herdr.private_root() / key).touch()
+        token = herdr._replacing.set({"key": key, "admitted_access": herdr.admitted_access(config)})
+        try:
+            with (mock.patch.object(runtime.host_k3s, "inherit"),
+                  mock.patch.object(runtime.host_k3s, "box_policy", return_value={"k3s": {"enabled": True}}),
+                  mock.patch.object(runtime.host_k3s, "local_podman") as podman,
+                  self.assertRaisesRegex(AgentBoxError, "sidecar settings changed")):
+                runtime.host_k3s._reserve(config, LaunchOptions(host=True), workspace)
+            podman.assert_not_called()
+        finally:
+            herdr._replacing.reset(token)
+
+    def test_manual_resume_retains_the_explicit_workspace_and_quotes_its_path(self):
+        """A nested checkout can select a different box without its original workspace flag."""
+        import shlex
+        args = shlex.split(herdr.launcher_command(True, "/root with spaces", "codex", "resume"))
+        self.assertEqual(args, ["agent-box", "--host", "--workspace", "/root with spaces", "codex", "resume"])
 
     def test_claude_permission_and_sandbox_changes_require_manual_recovery(self):
         """An unchanged API endpoint cannot authorize an expanded native permission or sandbox policy."""
@@ -289,6 +317,8 @@ class HerdrTests(unittest.TestCase):
         initial = trust("trusted", "untrusted")
         self.assertEqual(initial, trust("trusted", "trusted"))
         self.assertNotEqual(initial, trust("untrusted", "trusted"))
+        config.write_text("projects = []")
+        self.assertIsNone(herdr.provider_settings("codex", self.root, home, confirmed=True))
 
     def test_signalled_pane_clears_attention_and_returns_shell_signal_status(self):
         """A provider killed during a permission request cannot leave a stale Desktop status."""
@@ -356,6 +386,14 @@ class HerdrTests(unittest.TestCase):
         self.assertNotEqual(herdr.identity_path("codex", key).parent, runtime.CODEX_HOME)
         with self.assertRaisesRegex(AgentBoxError, "select the original conversation"):
             herdr.restore(key)
+        receipt = herdr.private_root() / key
+        original = receipt.read_bytes()
+        with receipt.open("w") as saved:
+            json.dump(dict(json.loads(original), workspace_arg=True), saved)
+        with self.assertRaises(AgentBoxError) as manual:
+            herdr.restore(key)
+        self.assertIn(herdr.launcher_command(True, str(self.root), "codex", "resume"), str(manual.exception))
+        receipt.write_bytes(original)
         with mock.patch.object(config.host, "herdr_desktop", False), self.assertRaisesRegex(AgentBoxError, "disabled"):
             herdr.restore(key)
         with mock.patch.object(config.host, "claude_skill_links", False), self.assertRaisesRegex(AgentBoxError, "settings changed"):

@@ -3564,7 +3564,6 @@ def _runtime_main(
     options, requested = nested_launch_options(options)
     existing = existing_workspace_spec(workspace, options, script_dir)
     config = launch_config(options, box_policy=existing.creation_config._box_policy if existing else None)
-    herdr.check_box_access(config)
     agent, rest = config.agents.default, args
     if args and args[0] in {"claude", "codex", "shell", "doctor"}:
         agent, rest = args[0], args[1:]
@@ -3573,6 +3572,7 @@ def _runtime_main(
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, workspace_runtime_state(workspace).root)
+        herdr.check_admitted_access(config)
     nested = list(dict.fromkeys(requested + withhold_from_nested_box(config)))
     errors = config.box.validate()
     if errors:
@@ -3605,7 +3605,7 @@ def _runtime_main(
     runtime_state = workspace_runtime_state(workspace)
     herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
     if herdr_terminal and not options.tmux:
-        warn(herdr.direct_notice(agent, False, api_provider))
+        warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if herdr_terminal and options.tmux else None
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, options.tmux) else None
     # The session directory is already mounted; browser choice is per invocation.
@@ -3787,7 +3787,8 @@ def _runtime_main(
             if herdr_key and crashed is None:
                 # A lost exec or a destroyed box cannot leave a provider exit code.
                 current = inspect_workspace_container(spec.name)
-                crashed = rc != 0 or not current or current.get("State", {}).get("Status") != "running"
+                crashed = (rc != 0 or not current or current.get("State", {}).get("Status") != "running"
+                           or session.name not in tmux_sessions(spec.name, strict=True))
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
         herdr_rollback.close()
@@ -4321,7 +4322,7 @@ def _host_main(
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
         if herdr_terminal:
-            warn(herdr.direct_notice(agent, True, api_provider))
+            warn(herdr.direct_notice(agent, True, api_provider, options.workspace))
         if reservation:
             command = [sys.executable, str(HOST_SESSION_RUNNER), "--direct", *command]
         return subprocess.call(command, cwd=str(workspace.cwd), env=env)
