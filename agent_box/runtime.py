@@ -3803,14 +3803,16 @@ def _runtime_main(
             source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
             codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
         if scoped_git or herdr_terminal:
-            rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
+            try:
+                rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
+            finally:
+                if herdr_terminal:
+                    herdr.clear_status()
         else:
             command, invocation, process_env, pane_env = invocation_for([])
             if pane_env is not None:
                 launch_args["pane_env"] = pane_env
             rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)
-        if herdr_key:
-            herdr.clear_status()
         if session is not None:
             crashed = herdr_key and herdr.recorded_exit(session.status_path)
             if herdr_key and crashed is None:
@@ -4434,7 +4436,11 @@ def _host_main(
             warn(herdr.direct_notice(agent, True, api_provider, options.workspace))
         if reservation:
             command = [sys.executable, str(HOST_SESSION_RUNNER), "--direct", *command]
-        return subprocess.call(command, cwd=str(workspace.cwd), env=env)
+        try:
+            return subprocess.call(command, cwd=str(workspace.cwd), env=env)
+        finally:
+            if herdr_terminal:
+                herdr.clear_status()
 
     finally:
         if reservation:
