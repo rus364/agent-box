@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 
 from .clipboard import TerminalProxy
 from .errors import AgentBoxError
@@ -39,12 +40,21 @@ class Reports:
         self.remember = remember
         self.pending = b""
         self.root = None
+        self.skipping = False
 
     def feed(self, chunk, incoming):
         data = self.pending + chunk
         self.pending = b""
         out = bytearray()
         while data:
+            if self.skipping:
+                end = re.search(rb"\x07|\x1b\\|\x18|\x1a", data)
+                if not end:
+                    self.pending = b"\x1b" if data.endswith(b"\x1b") else b""
+                    break
+                self.skipping = False
+                data = data[end.end():]
+                continue
             start = data.find(OPEN)
             if start < 0:
                 # A PTY read can end partway through the OSC introducer.
@@ -61,7 +71,8 @@ class Reports:
                 if len(data) <= 8192:
                     self.pending = data
                 else:
-                    out.extend(data)
+                    self.skipping = True
+                    self.pending = b"\x1b" if data.endswith(b"\x1b") else b""
                 break
             body = data[len(OPEN):end.start()]
             terminator = end.group()
@@ -89,7 +100,11 @@ def run(agent, command):
     if not re.fullmatch(r"%\d+", pane):
         raise AgentBoxError("Herdr pane needs an agent-box tmux pane")
     option = ["tmux", "set-option", "-p", "-t", pane]
-    subprocess.run([*option, "allow-passthrough", "on"], check=True)
+    passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
+    if passthrough.returncode:
+        print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
+              file=sys.stderr, flush=True)
+        os.execvp(command[0], command)
     def remember(value):
         subprocess.run([*option, OPTION, value.decode("ascii")], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

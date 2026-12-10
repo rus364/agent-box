@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import herdr, paths, remote_control
+from agent_box import herdr, paths, remote_control, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -124,7 +124,7 @@ class HerdrTests(unittest.TestCase):
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
         from io import BytesIO
-        self.enterContext(mock.patch.object(paths, "CODEX_HOME", self.root))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         key = "f" * 32
         os.environ[herdr.RUN_ENV] = "codex/" + key
         identity = herdr.identity_path("codex", key)
@@ -163,7 +163,7 @@ class HerdrTests(unittest.TestCase):
         config = Config()
         config.host.herdr_desktop = True
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
-        self.enterContext(mock.patch.object(paths, "CODEX_HOME", self.root))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
         os.environ.update(OSC7577_TOKEN="d" * 32, HC_TERMINAL_SOCKET=str(self.root / "socket"), HC_TERMINAL_ID="t10")
         write = self.enterContext(mock.patch("os.write"))
@@ -194,11 +194,21 @@ class HerdrTests(unittest.TestCase):
         with mock.patch("agent_box.runtime.resolved_workspace", return_value=SimpleNamespace(
                 cwd=elsewhere, host_root=self.root)), self.assertRaisesRegex(AgentBoxError, "worktree unavailable"):
             herdr.restore(key)
+        with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
+              mock.patch.object(config.host, "claude_skill_links", False),
+              mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"state=working", b"")),
+              mock.patch("agent_box.runtime.host_session_main", return_value=7) as attach):
+            self.assertEqual(herdr.restore(key), 7)
+            attach.assert_called_once_with(["codex-" + key], workspace_root="")
         herdr.identity_path("codex", key).write_text(session)
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
-        with mock.patch("agent_box.runtime.host_main", side_effect=lambda *_: herdr.start_record(
-                "d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")) as execute:
+        def launch(*args):
+            from contextlib import ExitStack
+            with ExitStack() as rollback:
+                herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")
+                herdr.confirmed_start("codex", rollback)
+        with mock.patch("agent_box.runtime.host_main", side_effect=launch) as execute:
             herdr.restore(key)
         self.assertEqual(execute.call_args.args, ("codex", ["resume", session], LaunchOptions(host=True)))
         with self.assertRaisesRegex(AgentBoxError, "expired"):
@@ -230,3 +240,94 @@ class HerdrTests(unittest.TestCase):
                 tmux_sessions("box", strict=True)
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "error connecting: No such file or directory")):
             self.assertEqual(tmux_sessions("box", strict=True), [])
+
+    def test_explicit_stop_revokes_only_the_selected_workspace_and_mode(self):
+        """Even a parked provider whose server disappeared must not come back after an explicit stop."""
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
+        herdr.private_root().mkdir()
+        keys = ["a" * 32, "b" * 32, "c" * 32]
+        for key, workspace, host in zip(keys, ("one", "one", "two"), (False, True, False)):
+            herdr.identity_path("codex", key).touch()
+            (herdr.private_root() / key).write_text(json.dumps(dict(agent="codex", workspace=workspace, host=host)))
+        herdr.retire_workspace("one", host=False)
+        for key in keys:
+            self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
+            self.assertEqual(herdr.identity_path("codex", key).exists(), key != keys[0])
+
+    def test_watch_retries_transient_loss_and_kills_only_the_confirmed_pane(self):
+        """A lost socket is not a terminal kill; the same Core terminal must confirm the reason."""
+        from types import SimpleNamespace
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch("select.poll"))
+        self.enterContext(mock.patch("time.sleep"))
+        key = "f" * 32
+        herdr.private_root().mkdir()
+        path = herdr.private_root() / key
+        record = dict(agent="codex", host=True, cwd=str(self.root), root=str(self.root),
+                      workspace_arg=False, created_ms=10, socket="/unused", terminal="t1")
+        path.write_text(json.dumps(record))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=SimpleNamespace(
+            cwd=self.root, host_root=self.root)))
+        with (mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 10, "reason": "server_stop"}),
+              mock.patch("subprocess.run") as kill):
+            herdr.watch_exit(key)
+            kill.assert_not_called()
+        with (mock.patch.object(herdr, "terminal_info", side_effect=[{}, {"created_ms": 10, "reason": "killed"}]),
+              mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as kill):
+            herdr.watch_exit(key)
+            self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
+            self.assertFalse(path.exists())
+
+    def test_oversized_unterminated_record_is_dropped_through_split_terminator(self):
+        """Untrusted status bytes cannot turn into terminal text or consume the next valid report."""
+        from agent_box.herdr_pane import Reports, END, OPEN
+        reports = Reports("codex", lambda _: None)
+        incoming = bytearray()
+        self.assertEqual(reports.feed(b"before" + OPEN + b"x" * 9000, incoming), b"before")
+        self.assertEqual(reports.feed(b"tail\x1b", incoming), b"")
+        self.assertEqual(reports.feed(b"\\after", incoming), b"after")
+        self.assertIn(b"state=done", reports.feed(OPEN + b"state=done" + END, incoming))
+
+    def test_piped_host_provider_does_not_inherit_core_variables(self):
+        """Batch and nested host clients cannot publish their own signed recovery command."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        config.host.herdr_desktop = True
+        config.box.env.set = {"HC_TERMINAL_SOCKET": "/other"}
+        self.enterContext(mock.patch.dict(os.environ, {key: "test" for key in herdr.CORE_ENV}))
+        self.enterContext(mock.patch("sys.stdin.isatty", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(self.root, self.root)))
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "prepare_repository_guidance"))
+        self.enterContext(mock.patch.object(runtime, "session_runtime", return_value=self.root / "session"))
+        self.enterContext(mock.patch("shutil.which", return_value="/bin/true"))
+        self.enterContext(mock.patch.object(runtime, "codex_workflow_storage", return_value=[]))
+        with mock.patch("subprocess.call", return_value=3) as call:
+            self.assertEqual(runtime.host_main("codex", ["exec", "ok"], LaunchOptions(host=True)), 3)
+            self.assertTrue(herdr.CORE_ENV.isdisjoint(call.call_args.kwargs["env"]))
+
+    def test_standalone_interactive_launcher_needs_no_desktop_for_either_setting(self):
+        """Enabling the menu must not make ordinary interactive host launches depend on a Core."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        self.enterContext(mock.patch("sys.stdin.isatty", return_value=True))
+        self.enterContext(mock.patch("sys.stdout.isatty", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(self.root, self.root)))
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "prepare_repository_guidance"))
+        self.enterContext(mock.patch.object(runtime.host_k3s, "reserve", return_value=None))
+        self.enterContext(mock.patch.object(runtime, "session_runtime", return_value=self.root / "session"))
+        self.enterContext(mock.patch("shutil.which", side_effect=lambda cmd: "/bin/" + cmd if cmd in {"codex", "tmux"} else None))
+        self.enterContext(mock.patch.object(runtime, "codex_workflow_storage", return_value=[]))
+        with (mock.patch.object(runtime, "host_tmux_launch", return_value=0) as launch,
+              mock.patch.object(herdr, "terminal_info", side_effect=AssertionError("unexpected Core request"))):
+            for config.host.herdr_desktop in (False, True):
+                self.assertEqual(runtime.host_main("codex", [], LaunchOptions(host=True)), 0)
+                self.assertEqual(launch.call_args.args[2][0], "/bin/codex")
+                self.assertNotIn("_herdr-pane", launch.call_args.args[2])
+                self.assertNotIn("herdr_key", launch.call_args.kwargs)

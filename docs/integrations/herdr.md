@@ -1,6 +1,7 @@
 # Herdr Desktop
 
-Enable **Host → Herdr Desktop** in `agent-box config` and save. Open a project
+Ordinary agent-box launches work without Herdr installed or running.
+To enable the integration, select **Host → Herdr Desktop** in `agent-box config` and save. Open a project
 in Herdr Desktop, open the new-terminal menu and choose a provider and mode.
 Herdr runs the following commands in the selected folder. They also work when
 typed in a Desktop shell.
@@ -68,7 +69,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   or edited menu entries are preserved and reported. Fix malformed JSON in the
   reported file and retry with `agent-box config apply`.
 
-Verified on Linux with Herdr App 0.1.21, herdr-core 0.1.23, Codex CLI 0.175.0
-and Claude Code 2.1.340. The integration uses Core's [Program Status
+The lowest versions verified together on Linux are Herdr App 0.1.21,
+herdr-core 0.1.23, Codex CLI 0.175.0, Claude Code 2.1.340, tmux 3.8a and
+Podman 6.2.1. The integration uses Core's [Program Status
 Protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/status.rs)
 and [Program Resume Protocol](https://github.com/herdrdev/herdr-core/blob/v0.1.23/crates/herdr-core/src/resume.rs).

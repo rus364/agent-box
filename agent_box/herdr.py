@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 import base64
+import errno
 from functools import wraps
 import fcntl
 import hashlib
@@ -48,11 +49,9 @@ def publisher_environment():
 def host_publisher(function):
     @wraps(function)
     def run():
-        if terminal(True) and sys.stdin.isatty() and sys.stdout.isatty():
-            from .config import load_config
-            if load_config().host.herdr_desktop:
-                with publisher_environment():
-                    return function()
+        if not CORE_ENV.isdisjoint(os.environ):
+            with publisher_environment():
+                return function()
         return function()
     return run
 
@@ -94,10 +93,10 @@ def _unique(pairs):
 def reconcile(enabled: bool) -> list[str]:
     try:
         path = paths.herdr_programs()
-    except AgentBoxError as exc:
+    except AgentBoxError:
         if enabled:
             raise
-        return [str(exc)]
+        return []
     try:
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode):
@@ -114,7 +113,7 @@ def reconcile(enabled: bool) -> list[str]:
         message = f"Herdr Desktop: preserved {path} ({exc})"
         if enabled:
             raise AgentBoxError(message) from exc
-        return [message]
+        return []
     programs = data.setdefault("programs", {})
     changed = False
     report = []
@@ -179,7 +178,7 @@ _replacing = ContextVar("herdr_replacing", default=None)
 
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
 TOKEN = "OSC7577_TOKEN"
-HOOK = "agent-box _herdr-identity"
+HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
 
 
@@ -196,11 +195,16 @@ def reconcile_identity_hooks(enabled, codex_home, claude_home):
                 continue
         else:
             if not stat.S_ISREG(mode):
-                report.append(f"Herdr Desktop: preserved non-regular hook file {path}")
+                if enabled:
+                    report.append(f"Herdr Desktop: preserved non-regular hook file {path}")
                 continue
-            if not enabled and HOOK.encode() not in path.read_bytes():
+            if not enabled and b"agent-box _herdr-identity" not in path.read_bytes():
                 continue
-        if reconcile_hook_entries(path, owned, entries if enabled else []):
+        try:
+            changed = reconcile_hook_entries(path, owned, entries if enabled else [])
+        except (ValueError, AgentBoxError) as exc:
+            raise AgentBoxError(f"Herdr Desktop: cannot update hooks in {path}: {exc}") from exc
+        if changed:
             report.append(f"updated Herdr session identity hooks in {path}")
     return report
 
@@ -208,7 +212,8 @@ def reconcile_identity_hooks(enabled, codex_home, claude_home):
 def identity_path(agent, key):
     if agent not in ("claude", "codex") or not re.fullmatch(r"[0-9a-f]{32}", key):
         raise AgentBoxError("Invalid Herdr session reference")
-    home = paths.CLAUDE_HOME if agent == "claude" else paths.CODEX_HOME
+    from . import runtime
+    home = runtime.CLAUDE_HOME if agent == "claude" else runtime.CODEX_HOME
     return home / f".agent-box-herdr-{key}"
 
 
@@ -292,6 +297,9 @@ def watch_exit(key):
         return
     for _ in range(20):
         info = terminal_info(record["socket"], record["terminal"])
+        if not info:
+            time.sleep(0.1)
+            continue
         if info.get("created_ms") != record["created_ms"]:
             return
         if info.get("reason") == "killed":
@@ -350,6 +358,9 @@ def publish(key, cwd):
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None):
     from . import runtime
+    if previous := _replacing.get():
+        if not (private_root() / previous[0]).is_file():
+            raise AgentBoxError("Herdr recovery was stopped before the launch")
     directory = private_root()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     identity = identity_path(agent, key)
@@ -362,6 +373,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     location = workspace.cwd.stat()
     record = {"terminal": core_env()["HC_TERMINAL_ID"], "socket": core_env()["HC_TERMINAL_SOCKET"],
               "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
+              "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
               "policy": policy(runtime.launch_config(options) if spec and spec.admitted_id else config),
               "box_policy": spec.policy_id if spec else None,
@@ -381,14 +393,39 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     except BaseException:
         retire(agent, key)
         raise
-    if previous := _replacing.get():
-        retire(agent, previous[0])
     return key
 
 
+def confirmed_start(agent, rollback):
+    rollback.pop_all()
+    if previous := _replacing.get():
+        retire(agent, previous[0])
+
+
 def retire(agent, key):
-    identity_path(agent, key).unlink(missing_ok=True)
     (private_root() / key).unlink(missing_ok=True)
+    identity_path(agent, key).unlink(missing_ok=True)
+
+
+def retire_workspace(workspace_id, *, host):
+    """An explicit stop revokes this workspace's parked and live restore plans."""
+    for path in private_root().glob("*"):
+        if not re.fullmatch(r"[0-9a-f]{32}", path.name):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                record = json.load(stream)
+            if (isinstance(record, dict) and record.get("workspace") == workspace_id
+                    and record.get("host") is host and record.get("agent") in {"claude", "codex"}):
+                retire(record["agent"], path.name)
+        except (FileNotFoundError, ValueError):
+            continue
+        except OSError as exc:
+            if exc.errno != errno.ELOOP:
+                raise AgentBoxError(f"Could not revoke Herdr recovery record {path}: {exc}") from exc
 
 
 def read_identity(agent, key):
@@ -465,8 +502,6 @@ def restore(key):
                         or shape != record["box_shape"]):
                     raise AgentBoxError("Herdr recovery: another box occupies this workspace; inspect agent-box attach")
             names = tmux_sessions(box, strict=True) if live else []
-        if policy(config) != record["policy"]:
-            raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
@@ -484,6 +519,8 @@ def restore(key):
             elif name not in tmux_sessions(box, host_root=host_root, strict=True):
                 retire(agent, key)
             return rc
+        if policy(config) != record["policy"]:
+            raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
         manual = f"agent-box {'--host ' if options.host else ''}{agent} " + ("resume" if agent == "codex" else "--resume")
         try:
             identity = read_identity(agent, key)

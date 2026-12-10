@@ -3097,7 +3097,7 @@ def launch_in_workspace_container(
     spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str] | None = None, extra_env: list[str] | None = None,
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
-    shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None,
+    shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     # Per-invocation terminal eligibility, never a saved configuration choice.
@@ -3140,6 +3140,8 @@ def launch_in_workspace_container(
                     write_session_environment(path, environment)
                     written.append(path)
                 process = start(argv, env=process_env)
+                if on_started:
+                    on_started()
             except (OSError, subprocess.SubprocessError):
                 for written_path in written:
                     written_path.unlink(missing_ok=True)
@@ -3635,6 +3637,7 @@ def _runtime_main(
     codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
     scoped_git = fresh_codex and config.workflow.enabled
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
+    herdr_rollback = ExitStack()
     shell_proxy = None
     if agent == "shell" and proxy:
         path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
@@ -3700,10 +3703,10 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
-            if herdr_terminal:
+            if agent in {"codex", "claude"}:
                 invocation = [item for item in invocation if item.partition("=")[0] not in herdr.CORE_ENV]
-                if os.environ.get("TERM_PROGRAM") == "ghostty":
-                    invocation.append("TERM_PROGRAM=ghostty")
+            if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
+                invocation.append("TERM_PROGRAM=ghostty")
             if claude_safe_mode_invocation(agent, rest):
                 marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
                 if session is None:
@@ -3713,6 +3716,7 @@ def _runtime_main(
                     command = ["env", marker, *command]
             if herdr_key:
                 herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec)
+                herdr_rollback.callback(herdr.retire, agent, herdr_key)
                 pane_workflow.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
                 command = ["python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, *command]
             if session is not None:
@@ -3745,6 +3749,8 @@ def _runtime_main(
 
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
+        if herdr_key:
+            launch_args["on_started"] = lambda: herdr.confirmed_start(agent, herdr_rollback)
         if shell_proxy is not None:
             launch_args["shell_proxy"] = shell_proxy
         if fresh_codex and not scoped_git:
@@ -3765,6 +3771,7 @@ def _runtime_main(
                 rc = attach_main([session.name], options.workspace)
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
+        herdr_rollback.close()
         # The lock names this PID and would go stale the moment we exit, but
         # releasing it explicitly means a failed launch never leaves a record
         # that `agent-box config check` would report as an active session.
@@ -3890,6 +3897,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
                 if sessions:
                     print(f"agent-box: ending {len(sessions)} session(s): {', '.join(sessions)}", file=sys.stderr)
             remove_workspace_container_then_confirm_absent(name)
+        herdr.retire_workspace(workspace_identity(workspace), host=False)
         retire_workspace_launch_files(runtime_state)
         if current is None:
             print("agent-box: no workspace container for this project", file=sys.stderr)
@@ -4259,11 +4267,10 @@ def _host_main(
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
-        if herdr_terminal:
-            for name in herdr.CORE_ENV:
-                env.pop(name, None)
-            if agent == "codex":
-                command = herdr.codex_args(command)
+        for name in herdr.CORE_ENV:
+            env.pop(name, None)
+        if herdr_terminal and agent == "codex":
+            command = herdr.codex_args(command)
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
         elif remote:
@@ -4276,7 +4283,10 @@ def _host_main(
                     herdr.start_record(key, agent, workspace, config, options, rest, api_provider)
                     env[herdr.RUN_ENV] = f"{agent}/{key}"
                     command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
-                    return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key)
+                    with ExitStack() as rollback:
+                        rollback.callback(herdr.retire, agent, key)
+                        return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
+                                                on_started=lambda: herdr.confirmed_start(agent, rollback))
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
         if herdr_terminal:
@@ -4359,7 +4369,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
-                     environment: dict[str, str], executable: str, *, herdr_key=None) -> int:
+                     environment: dict[str, str], executable: str, *, herdr_key=None, on_started=None) -> int:
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
@@ -4392,7 +4402,12 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     write_session_environment(env_path, environment)
     launch_finished = False
     try:
-        rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
+        if on_started:
+            with subprocess.Popen(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env)) as process:
+                on_started()
+                rc = process.wait()
+        else:
+            rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         launch_finished = True
         if herdr_key and session.status_path.is_file():
             herdr.retire(agent, herdr_key)
@@ -4412,14 +4427,16 @@ def stop_host_sessions(root: Path) -> list[str]:
     if (root / "browser").exists():
         browser.stop(root.name, "host")
     if not names:
+        herdr.retire_workspace(root.name, host=True)
         retire_session_environments(root)
         return []
     result = subprocess.run(tmux_argv("kill-server", host_root=root), capture_output=True, text=True,
                             env=host_tmux_env())
     if result.returncode:
         raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
+    herdr.retire_workspace(root.name, host=True)
     for name in names:
-        if re.fullmatch(r"(?:claude|codex)-[0-9a-f]{12}", name):
+        if re.fullmatch(r"(?:claude|codex)-(?:[0-9a-f]{12}|[0-9a-f]{32})", name):
             (root / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
     retire_session_environments(root, stopped_sessions=names)
@@ -4438,7 +4455,11 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     if stop:
         workspace = resolved_workspace(workspace_root)
         owned = host_k3s.stop(workspace_runtime_state(workspace).root)
-        names = stop_host_sessions(root) if shutil.which("tmux") else []
+        if shutil.which("tmux"):
+            names = stop_host_sessions(root)
+        else:
+            herdr.retire_workspace(root.name, host=True)
+            names = []
         names = list(dict.fromkeys([*names, *owned]))
         if not names:
             print("agent-box: no host sessions for this project", file=sys.stderr)
