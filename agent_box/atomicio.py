@@ -91,7 +91,9 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
 
 
 def atomic_write_json(path: Path, value: Any, mode: int | None = None) -> None:
-    atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", mode)
+    data = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    # Escape filesystem surrogates inside JSON strings while keeping ordinary Unicode readable.
+    atomic_write_bytes(path, data.encode("utf-8", "backslashreplace"), mode)
 
 
 def _invalid_json_constant(value):

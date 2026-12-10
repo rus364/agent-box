@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
@@ -828,13 +829,17 @@ def publish(key, cwd):
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         return False
     def encode(arg):
-        return base64.b64encode(os.fsencode(arg)).decode("ascii")
+        # Core's OSC command only accepts UTF-8 and rejects control characters.
+        arg = os.fspath(arg)
+        if any(unicodedata.category(character) == "Cc" for character in arg):
+            raise ValueError("Core resume argument contains a control character")
+        return base64.b64encode(arg.encode("utf-8")).decode("ascii")
     try:
-        launcher = paths.public_launcher()
-    except AgentBoxError:
+        argv = ",".join(map(encode, (paths.public_launcher(), "_herdr-restore", key)))
+        directory = encode(cwd)
+    except (AgentBoxError, ValueError):
         return False
-    argv = [str(launcher), "_herdr-restore", key]
-    body = f"pid={os.getpid()}:time={int(time.time())}:argv={','.join(map(encode, argv))}:cwd={encode(cwd)}"
+    body = f"pid={os.getpid()}:time={int(time.time())}:argv={argv}:cwd={directory}"
     mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
     frame = f"\x1b]7577;{body}:mac={mac}\x1b\\".encode()
     try:
@@ -1021,7 +1026,8 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False):
         return None
 
 
-def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None, workflow_dirs=(), route_env=None, telegram=False):
+def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
+                 spec=None, workflow_dirs=(), route_env=None, telegram=False):
     from . import runtime
     previous = _replacing.get()
     check_recovery_admission()
@@ -1060,10 +1066,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     if previous and previous["workflow_dirs"] != workflow_dirs:
         raise AgentBoxError("Herdr recovery: checkout workflow permissions changed; resume manually")
     socket_path, terminal_id = core_env()["HC_TERMINAL_SOCKET"], core_env()["HC_TERMINAL_ID"]
-    created = terminal_created()
-    if not created:
-        raise AgentBoxError("Herdr could not verify this terminal; retry or add --no-tmux for a direct launch")
-    if previous and created != previous["created_ms"]:
+    # Fresh launches retain the accepted terminal even if Core restarts. A
+    # cold replacement must still belong to that same terminal at admission.
+    if previous and (created_ms != previous["created_ms"] or terminal_created() != created_ms):
         raise AgentBoxError("Herdr terminal changed during recovery; select the original conversation manually")
     directory = private_root()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1086,7 +1091,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         print("agent-box: Herdr live reattachment only: the native provider settings or account could not be verified",
               file=sys.stderr)
     location = workspace.cwd.stat()
-    record = {"terminal": terminal_id, "socket": socket_path, "created_ms": created,
+    record = {"terminal": terminal_id, "socket": socket_path, "created_ms": created_ms,
               "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],

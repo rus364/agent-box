@@ -63,12 +63,16 @@ In-flight commands and unsubmitted input belong to the lost process.
 
 **Troubleshooting.**
 
-- If Core cannot confirm the terminal at startup, agent-box warns and launches
-  as it would in a regular terminal. Use the manual attach or resume commands
-  below. Add `--no-tmux` to bypass tmux for a direct session.
+- If Core cannot confirm the terminal at the initial check, agent-box warns
+  and launches in ordinary terminal mode. If Core restarts after verification
+  and the terminal survives, the same launch can continue. Use the manual
+  attach or resume commands below if automatic recovery is unavailable.
+  Add `--no-tmux` to bypass tmux for a direct session.
 - If the public `agent-box` command is absent from `PATH`, an absolute or
   Python module invocation can still start the session. Use the same launcher
   with `attach` to return to it. Automatic recovery requires the public command.
+  For host sessions, use manual attachment if Core cannot represent the
+  working directory. Podman needs a UTF-8 working directory.
 
 - To use a separate provider home, set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
   the host shell before launching agent-box. A provider-only override can select

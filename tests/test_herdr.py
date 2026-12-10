@@ -182,6 +182,33 @@ class HerdrTests(unittest.TestCase):
                 self.assertIn(herdr.launcher_command(host, "", "attach", "codex-" + key), output.getvalue())
             write.assert_not_called()
 
+    def test_working_directory_with_raw_bytes_keeps_the_exact_live_receipt(self):
+        """Core cannot represent the path in OSC. A manual client can still reattach by session name."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        cwd = self.root / os.fsdecode(b"project-\xff")
+        cwd.mkdir()
+        workspace = Workspace(self.root, cwd)
+        config = Config()
+        key = "a" * 32
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
+        self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.dict(os.environ, {herdr.TOKEN: "b" * 32, "HC_TERMINAL_ID": "t1",
+                                                      "HC_TERMINAL_SOCKET": str(self.root / "core.sock")}))
+        output = StringIO()
+        with redirect_stderr(output), mock.patch("os.write") as write:
+            herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), [], "", created_ms=123)
+            write.assert_not_called()
+        receipt = json.loads((herdr.private_root() / key).read_bytes())
+        self.assertEqual(os.fsencode(receipt["cwd"]), os.fsencode(cwd))
+        self.assertEqual(receipt["created_ms"], 123)
+        self.assertIn(f"agent-box --host attach codex-{key}", output.getvalue())
+
     def test_provider_without_public_launcher_skips_its_identity_hook(self):
         """A working TUI must not emit hook failures for an unavailable command."""
         from agent_box import herdr_pane
@@ -644,7 +671,8 @@ class HerdrTests(unittest.TestCase):
             stream = mock.Mock()
             gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
             with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
-                self.assertIs(herdr.start_record(key, "codex", workspace, admitted, LaunchOptions(), [], "", spec=spec), gate)
+                self.assertIs(herdr.start_record(key, "codex", workspace, admitted, LaunchOptions(), [], "",
+                                                 created_ms=123, spec=spec), gate)
             data = json.loads((herdr.private_root() / key).read_bytes())
             self.assertEqual(data["policy"], herdr.policy(requested))
             self.assertEqual(data["effective_policy"], herdr.policy(admitted))
@@ -945,11 +973,8 @@ class HerdrTests(unittest.TestCase):
         for stream in ("stdin", "stdout"):
             self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
-        with mock.patch.object(herdr, "terminal_info", return_value={}), self.assertRaisesRegex(AgentBoxError, "--no-tmux"):
-            herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), [], "")
-        write.assert_not_called()
-        self.assertFalse(herdr.identity_path("codex", key).exists())
-        herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), ["--", "first $(literal)"], "")
+        with mock.patch.object(herdr, "terminal_info", side_effect=AssertionError("queried Core after initial admission")):
+            herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), ["--", "first $(literal)"], "", created_ms=123)
         wire = write.call_args.args[1].decode()
         body, mac = wire.removeprefix("\x1b]7577;").removesuffix("\x1b\\").rsplit(":mac=", 1)
         self.assertEqual(mac, hashlib.sha256((body + ":" + os.environ[herdr.TOKEN]).encode()).hexdigest())
@@ -1053,7 +1078,7 @@ class HerdrTests(unittest.TestCase):
         def launch(*args):
             from contextlib import ExitStack
             with ExitStack() as rollback:
-                herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")
+                herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "", created_ms=123)
                 herdr.confirmed_start("codex", rollback)
         def changed_permissions(*args):
             with mock.patch.object(config.agents.claude, "bypass_permissions", not config.agents.claude.bypass_permissions):
@@ -1066,9 +1091,13 @@ class HerdrTests(unittest.TestCase):
         with mock.patch.object(runtime, "host_main", side_effect=launch), self.assertRaisesRegex(AgentBoxError, "native provider settings changed"):
             herdr.restore(key)
         native.unlink()
+        with (mock.patch.object(runtime, "host_main", side_effect=launch),
+              mock.patch.object(herdr, "terminal_created", side_effect=[123, None]),
+              self.assertRaisesRegex(AgentBoxError, "terminal changed during recovery")):
+            herdr.restore(key)
         def changed_route(*args):
             herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session],
-                               "", route_env={"OPENAI_BASE_URL": "https://changed.invalid"})
+                               "", created_ms=123, route_env={"OPENAI_BASE_URL": "https://changed.invalid"})
         with mock.patch.object(runtime, "host_main", side_effect=changed_route), \
                 self.assertRaisesRegex(AgentBoxError, "provider routing changed"):
             herdr.restore(key)

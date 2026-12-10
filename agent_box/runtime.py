@@ -3616,7 +3616,8 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
-    herdr_terminal = desktop_launch(config, agent, rest)
+    desktop_created = desktop_launch(config, agent, rest)
+    herdr_terminal = bool(desktop_created)
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if herdr_terminal and options.tmux else None
@@ -3766,7 +3767,8 @@ def _runtime_main(
                         if sep or key in process_env:
                             route_env[key] = val if sep else process_env[key]
                     provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
-                                                       spec=spec, workflow_dirs=roots if not codex_remote else (),
+                                                       created_ms=desktop_created, spec=spec,
+                                                       workflow_dirs=roots if not codex_remote else (),
                                                        route_env=route_env, telegram=bool(channel))
                     herdr_rollback.callback(herdr.close_gate, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
@@ -3997,7 +3999,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     return 0
 
 
-def desktop_launch(config, agent, rest):
+def desktop_launch(config, agent, rest) -> int | None:
     """The first interactive launch from a real Core terminal owns initial registration."""
     def unavailable():
         if not herdr.recovering():
@@ -4006,20 +4008,20 @@ def desktop_launch(config, agent, rest):
 
     if (inside_box() or not remote_control_invocation(agent, rest)
             or not herdr.terminal(config.host.herdr_desktop, on_unavailable=unavailable)
-            or not herdr.terminal_created(on_unavailable=unavailable)):
+            or not (created_ms := herdr.terminal_created(on_unavailable=unavailable))):
         herdr.require_recovery_terminal()
-        return False
+        return None
     if herdr.registration_deferred():
-        return True
+        return created_ms
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
-        return True
+        return created_ms
     from . import upgrades
     with host_k3s.admission_lock(), upgrades.apply_lock():
         saved = load_config()
         if not saved.host.herdr_desktop:
             herdr.require_recovery_terminal()
-            return False
+            return None
         if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
             try:
                 report = apply_config(saved, desktop_first_use=True)
@@ -4032,7 +4034,7 @@ def desktop_launch(config, agent, rest):
                 for line in report:
                     if "preserved" in line:
                         warn(line)
-    return True
+    return created_ms
 
 
 def apply_config(config: Config, *, session=False, desktop_first_use=False) -> list[str]:
@@ -4428,7 +4430,8 @@ def _host_main(
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
-        herdr_terminal = desktop_launch(config, agent, rest)
+        desktop_created = desktop_launch(config, agent, rest)
+        herdr_terminal = bool(desktop_created)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex" and not api_provider and not (remote and config.agents.codex.remote_control):
@@ -4448,6 +4451,7 @@ def _host_main(
                     with ExitStack() as rollback:
                         def prepare_recovery():
                             herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
+                                               created_ms=desktop_created,
                                                workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else (),
                                                route_env=env)
                             rollback.callback(herdr.retire, agent, key)
