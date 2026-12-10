@@ -3503,7 +3503,7 @@ def claude_channel_args(
     isolated = ["TELEGRAM_BOT_TOKEN="]
     if not is_claude_session_invocation(rest or []):
         return [], isolated
-    if not config.agents.claude.telegram_channel:
+    if not config.agents.claude.telegram_channel or not herdr.allows_telegram_claim():
         return [], isolated
     missing = channel_module.missing_requirements()
     if missing:
@@ -3760,7 +3760,8 @@ def _runtime_main(
                         if sep or key in process_env:
                             route_env[key] = val if sep else process_env[key]
                     recovery_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
-                                                       spec=spec, workflow_dirs=roots if not codex_remote else (), route_env=route_env)
+                                                       spec=spec, workflow_dirs=roots if not codex_remote else (),
+                                                       route_env=route_env, telegram=bool(channel))
                     if recovery_gate is not None:
                         herdr_rollback.callback(herdr.close_gate, recovery_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
@@ -3988,9 +3989,16 @@ def desktop_launch(config, agent, rest):
             herdr.require_recovery_terminal()
             return False
         if not herdr.registration_ready(marker):
-            for line in apply_config(saved, desktop_first_use=True):
-                if "preserved" in line:
-                    warn(line)
+            try:
+                report = apply_config(saved, desktop_first_use=True)
+            except HerdrApplyError as exc:
+                if herdr.recovering():
+                    raise
+                warn(str(exc))
+            else:
+                for line in report:
+                    if "preserved" in line:
+                        warn(line)
     return True
 
 
@@ -4516,6 +4524,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     for key in ("LANG", "LC_ALL", "LC_CTYPE"):
         if locale_value := environment.get(key):
             server_env[key] = locale_value
+    if herdr_key:
+        environment = environment | {herdr.HELPERS_ENV: json.dumps([executable, shell])}
     write_session_environment(env_path, environment)
     launch_finished = False
     try:

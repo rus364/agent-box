@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import sys
 
@@ -171,6 +173,9 @@ def run(agent, command):
         from .herdr_identity import pane_environment
         key, *command = command
         env = pane_environment(agent, key)
+        tmux, shell = "tmux", shutil.which("bash", path=os.defpath)
+        if not shell:
+            raise AgentBoxError("Herdr pane requires bash in the workspace image")
         env["TERM"] = os.environ.get("TERM", "xterm-256color")
     else:
         env = dict(os.environ)
@@ -178,14 +183,15 @@ def run(agent, command):
         if not re.fullmatch(agent + "/[0-9a-f]{32}", marker):
             raise AgentBoxError("Herdr host pane needs its registered session")
         key = marker.split("/")[1]
+        tmux, shell = json.loads(env.pop(herdr.HELPERS_ENV))
         # Detached admission lets stop serialize with creation. Delay provider
         # output until the initial client can see even a single startup question.
-        if subprocess.run(["tmux", "wait-for", "agent-box-ready-" + key]).returncode:
+        if subprocess.run([tmux, "wait-for", "agent-box-ready-" + key]).returncode:
             raise AgentBoxError("Herdr host pane lost its tmux client before startup")
-        subprocess.run(["tmux", "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
+        subprocess.run([tmux, "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
     # exec preserves the original provider PID across the box's Codex probe.
-    command = ["bash", "-c", f'export {herdr.ROOT_PID_ENV}=$$; exec "$@"', "agent-box-provider", *command]
-    option = ["tmux", "set-option", "-p", "-t", pane]
+    command = [shell, "-c", f'export {herdr.ROOT_PID_ENV}=$$; exec "$@"', "agent-box-provider", *command]
+    option = [tmux, "set-option", "-p", "-t", pane]
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
     if passthrough.returncode:
         print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
@@ -195,7 +201,7 @@ def run(agent, command):
     # Newly attached clients receive the current state from the same ordered PTY
     # stream as native events, including events emitted while tmux was attaching.
     signal.signal(signal.SIGUSR1, reports.request_replay)
-    hook = ["tmux", "set-hook", "-t", pane, "client-attached", f"run-shell 'kill -USR1 {os.getpid()}'"]
+    hook = [tmux, "set-hook", "-t", pane, "client-attached", f"run-shell 'kill -USR1 {os.getpid()}'"]
     subprocess.run(hook, check=True)
     proxy = TerminalProxy("", output_filter=reports.feed, replay_output=reports.replay)
     env = {k: v for k, v in env.items() if k not in ("TMUX", "TMUX_PANE")}

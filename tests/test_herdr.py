@@ -136,6 +136,48 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
         self.assertFalse(herdr.activation_marker(codex, claude).exists())
 
+    def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
+        """An optional menu cannot make a first provider launch depend on valid App JSON."""
+        from agent_box import upgrades
+        config = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "lock"))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.path.write_text("broken")
+        with mock.patch.object(runtime, "warn") as warning:
+            self.assertTrue(runtime.desktop_launch(config, "claude", []))
+            self.assertIn(str(self.path), warning.call_args.args[0])
+        self.assertEqual(self.path.read_text(), "broken")
+        self.assertFalse(herdr.registration_ready(herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)))
+        self.path.write_text("{}")
+        self.assertTrue(runtime.desktop_launch(config, "claude", []))
+        self.assertIn("agent-box-claude-box", self.path.read_text())
+
+    def test_recovery_of_local_claude_does_not_claim_a_newly_free_telegram_channel(self):
+        """The original non-owner keeps the plugin token empty and retains prompt notifications."""
+        from agent_box import channel
+        config = Config()
+        config.agents.claude.telegram_channel = True
+        token = herdr._replacing.set({"telegram": None})
+        self.addCleanup(herdr._replacing.reset, token)
+        with mock.patch.object(channel, "acquire_channel", side_effect=AssertionError("unexpected claim")):
+            self.assertEqual(runtime.claude_channel_args("claude", config, None, ["--resume", "test"]),
+                             ([], ["TELEGRAM_BOT_TOKEN="]))
+        self.enterContext(mock.patch.object(channel, "CLAUDE_HOME", self.root))
+        stored = self.root / channel.CHANNEL_STATE / ".env"
+        stored.parent.mkdir(parents=True)
+        stored.write_text("TELEGRAM_BOT_TOKEN=first")
+        bot = herdr.telegram_binding(True, {})
+        stored.write_text("TELEGRAM_BOT_TOKEN=other")
+        self.assertNotEqual(bot, herdr.telegram_binding(True, {}))
+        self.assertEqual(herdr.telegram_binding(True, {"TELEGRAM_BOT_TOKEN": ""}), "unverified")
+
     def test_registry_replaced_after_exchange_aborts_apply(self):
         """A successful refresh must still own the installed settings at verification."""
         self.path.write_text("{}")

@@ -84,6 +84,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   process loss, select the conversation manually. An older provider may offer
   fewer terminal states. Codex gets `--no-daemon` only when the executable in
   the selected environment supports it.
+- A boxed Claude session started without the Telegram channel stays local on
+  recovery. A session that owned the channel needs the same bot and an available
+  channel to resume automatically.
 - Session-only flags, Remote Control and `ext` can reattach to the live pane.
   Automatic cold recovery is limited to ordinary launches whose settings
   agent-box can reproduce. Start a new `agent-box [--host] ext NAME PROVIDER`
@@ -96,7 +99,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   four entries in Herdr App's `programs.json` and its provider hooks. Conflicting
   or edited menu entries are preserved and reported. If another command owns
   a menu key, agent-box adds its launch choice under a free key. Ordinary
-  launches can continue while a damaged Desktop registry awaits repair. Fix malformed JSON in the
+  launches and new Desktop sessions can continue while a damaged menu registry awaits repair. Fix malformed JSON in the
   reported file and retry with `agent-box config apply`.
 
 The lowest versions verified together on Linux are Herdr App 0.1.21,

@@ -201,7 +201,8 @@ _replacing = ContextVar("herdr_replacing", default=None)
 
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
 ROOT_PID_ENV = "AGENT_BOX_HERDR_PROVIDER_PID"
-PRIVATE_ENV = CORE_ENV | {RUN_ENV, ROOT_PID_ENV}
+HELPERS_ENV = "AGENT_BOX_HERDR_HELPERS"
+PRIVATE_ENV = CORE_ENV | {RUN_ENV, ROOT_PID_ENV, HELPERS_ENV}
 TOKEN = "OSC7577_TOKEN"
 HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
@@ -350,6 +351,28 @@ def admitted_access(config):
     # snapshots whose paths are identical whether credentials are present or not.
     values = [config.credentials.to_dict(), config.box.k3s.to_dict(), config.box.network.to_dict(), config.box.podman.to_dict()]
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def allows_telegram_claim():
+    previous = _replacing.get()
+    return previous is None or bool(previous["telegram"])
+
+
+def telegram_binding(enabled, environment):
+    """Pin the effective bot for a box that actually obtained the channel."""
+    from . import channel
+    if not enabled:
+        return None
+    if "TELEGRAM_BOT_TOKEN" in environment:
+        token = environment["TELEGRAM_BOT_TOKEN"]
+        return hashlib.sha256(token.encode()).hexdigest() if token else "unverified"
+    home = paths.env_path("CLAUDE_CONFIG_DIR", channel.CLAUDE_HOME, environment)
+    if home != channel.CLAUDE_HOME:
+        return "unverified"
+    try:
+        return hashlib.sha256((home / channel.CHANNEL_STATE / ".env").read_bytes()).hexdigest()
+    except OSError:
+        return "unverified"
 
 
 def check_admitted_access(config):
@@ -673,7 +696,7 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False):
         return None
 
 
-def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None, workflow_dirs=(), route_env=None):
+def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None, workflow_dirs=(), route_env=None, telegram=False):
     from . import runtime
     previous = _replacing.get()
     check_recovery_admission()
@@ -693,6 +716,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         actual = native_policy(agent, workspace, route_env or {}, container, confirmed=True)
         if not actual or actual != previous["binding_policy"]:
             raise AgentBoxError("Herdr recovery: confirmed Codex project trust or settings changed; resume manually")
+    bot = telegram_binding(telegram, route_env or {})
+    if previous and bot != previous["telegram"]:
+        raise AgentBoxError("Herdr recovery: the original Telegram channel is unavailable or changed; resume manually")
     route = route_identity(config, route_env or {})
     if previous and route != previous["route"]:
         raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
@@ -714,7 +740,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         plain = True
     exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
              and conversation(args[1]))
-    cold = (not api_provider and (plain or exact) and not getattr(config.agents, agent).remote_control
+    cold = (not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
     location = workspace.cwd.stat()
     record = {"terminal": terminal_id, "socket": socket_path, "created_ms": created,
@@ -726,7 +752,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "admitted_access": admitted_access(config), "shared_policy": shared_policy(spec) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
-              "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+              "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
     identity.parent.mkdir(parents=True, exist_ok=True)
     with identity.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
