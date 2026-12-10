@@ -98,7 +98,10 @@ In-flight commands and unsubmitted input belong to the lost process.
 - Host image paste uses the CLI's desktop clipboard. The box uses the
   [Ctrl+V image bridge](clipboard.md). A terminal shortcut that consumes Ctrl+V
   must allow the keystroke to reach the focused prompt.
-- To remove the integration, turn the setting off and save, or run
+- If you used multiple profiles, turn off Herdr Desktop in agent-box settings, then run
+  `agent-box config apply` from each combination of `HERDR_APP_HOME` (or XDG configuration),
+  `CODEX_HOME` and `CLAUDE_CONFIG_DIR` that you used. This removes the owned entries in each profile.
+- To remove the integration from a single profile, turn the setting off and save, or run
   `agent-box uninstall` from a host terminal outside agent-box before removing the package. Agent-box updates its
   four entries in Herdr App's `programs.json` and its provider hooks. Conflicting
   or edited menu entries are preserved and reported. If another command owns

@@ -275,10 +275,10 @@ def original_exited(stamp, container=None):
     return result.returncode == 0 and result.stdout == b"gone\n"
 
 
-def confirmed_identity(agent, session, cwd):
+def confirmed_identity(agent, session, cwd, environment=None):
     if agent == "claude":
         return identity_bytes(session, None)
-    policy = provider_settings(agent, cwd, os.environ, confirmed=True)
+    policy = provider_settings(agent, cwd, os.environ if environment is None else environment, confirmed=True)
     return identity_bytes(session, policy) if policy else b"!"
 
 
@@ -697,14 +697,27 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
     return hashlib.sha256(json.dumps(selection, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def environment_frame(environment):
+    return json.dumps(environment, ensure_ascii=True).encode("ascii") + b"\n"
+
+
+def read_environment(stream):
+    frame = stream.readline()
+    if not frame.endswith(b"\n"):
+        raise AgentBoxError("Herdr provider environment was interrupted")
+    environment = json.loads(frame)
+    if not isinstance(environment, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in environment.items()):
+        raise AgentBoxError("Invalid Herdr provider environment")
+    return environment
+
+
 def native_policy(agent, workspace, environment, container, *, confirmed=False):
     try:
         if not container:
             return provider_settings(agent, workspace.cwd, environment, confirmed=confirmed)
-        names = environment.keys()
-        cmd = ["podman", "exec", f"--workdir={workspace.container_cwd}", *("--env=" + name for name in sorted(names)),
+        cmd = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
                container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-policy", agent, *(["confirmed"] if confirmed else [])]
-        result = subprocess.run(cmd, env=os.environ | {name: environment[name] for name in names},
+        result = subprocess.run(cmd, input=environment_frame(environment),
                                 capture_output=True, timeout=10)
         value = result.stdout.strip().decode("ascii")
         return value if not result.returncode and re.fullmatch(r"[0-9a-f]{64}", value) else None
@@ -717,6 +730,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     previous = _replacing.get()
     check_recovery_admission()
     check_admitted_access(config)
+    effective_policy = policy(config)
+    if previous and effective_policy != previous["effective_policy"]:
+        raise AgentBoxError("Herdr recovery: effective launch settings changed; resume manually")
     container = None
     home_var = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
     registered_home = runtime.CODEX_HOME if agent == "codex" else runtime.CLAUDE_HOME
@@ -776,7 +792,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
               "policy": policy(runtime.launch_config(options) if options.host or spec and spec.admitted_id else config),
-              "box_policy": spec.policy_id if spec else None, "container": container,
+              "effective_policy": effective_policy, "box_policy": spec.policy_id if spec else None, "container": container,
               "admitted_access": admitted_access(config), "shared_policy": shared_policy(spec) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
@@ -793,15 +809,19 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         if container:
             initial = args[1] if previous and exact else ""
             with identity.open("ab") as output:
-                environment = route_env or {}
-                command = ["podman", "exec", *(["--interactive"] if previous else []), f"--workdir={workspace.container_cwd}",
-                           *("--env=" + name for name in environment), container, "/usr/bin/python3",
-                           str(paths.CONTAINER_LAUNCHER), "_herdr-collect", agent, key, initial, *(["--await-pane"] if previous else [])]
-                collector = subprocess.Popen(command, env=os.environ | environment,
-                                             stdin=subprocess.PIPE if previous else subprocess.DEVNULL,
+                command = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
+                           container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-collect",
+                           agent, key, initial, *(["--await-pane"] if previous else [])]
+                collector = subprocess.Popen(command, stdin=subprocess.PIPE,
                                              stdout=output, stderr=subprocess.PIPE if previous else subprocess.DEVNULL,
                                              start_new_session=True)
                 gate = collector if previous else None
+                try:
+                    collector.stdin.write(environment_frame(route_env or {}))
+                    collector.stdin.flush()
+                finally:
+                    if not previous:
+                        collector.stdin.close()
         observe(key, record)
         if not previous and not publish(key, workspace.cwd):
             attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
@@ -815,13 +835,16 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
 
 
 def close_gate(collector):
-    collector.stdin.close()
-    collector.stderr.close()
+    try:
+        collector.stdin.close()
+    except BrokenPipeError:
+        pass
+    finally:
+        collector.stderr.close()
 
 
 def admit_box_replacement(collector, key, cwd):
-    # The box acknowledges the authenticated pane's request before we authorize
-    # its collector to hand over the provider environment.
+    # The authenticated pane has received its full environment and is waiting for permission to exec.
     import select
     previous = _replacing.get()
     try:

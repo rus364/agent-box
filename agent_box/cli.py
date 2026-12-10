@@ -677,7 +677,7 @@ def config_proposal_command(args: list[str]) -> None:
         print(f"Discarded the global proposal: {file}")
         return
     # Any agent session, in a box or --host, reads a snapshot; consent belongs to the user's own terminal.
-    session = effective_config_source()["kind"] == "runtime"
+    session = _inside_session()
     if args == ["apply"] and session:
         die("config proposal apply runs in your own host terminal, outside agent sessions; nothing changed")
     proposal = config_proposal.load(file)
@@ -833,8 +833,7 @@ def config_check() -> None:
 
 def config_interactive(project=False, *, baseline=None) -> None:
     if not project and session_snapshot_only():
-        die("refusing to edit the saved configuration: this session reads the rendered "
-            f"configuration {effective_config_source()['path']} and cannot manage host settings here; "
+        die("refusing to edit the saved configuration: this session cannot manage host settings here; "
             "run 'agent-box config' on the host")
     from . import config_menu
     from . import project_config
@@ -874,6 +873,8 @@ def config_apply() -> None:
     """
     from . import runtime, upgrades
     session = session_snapshot_only()
+    if session and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        die("config apply requires a rendered session configuration inside a workspace box; run agent-box config apply on the host")
     config = effective_config() if session else load_config()
     if session:
         print(f"agent-box: applying the rendered session configuration "
@@ -978,10 +979,10 @@ def main() -> None:
             if (sys.argv[1] == "_herdr-collect" and runtime.inside_box()
                     and (len(sys.argv) == 5 or sys.argv[5:] == ["--await-pane"])):
                 from .herdr_identity import collect
-                collect(*sys.argv[2:5], await_pane=len(sys.argv) == 6)
+                collect(*sys.argv[2:5], os.environ | herdr.read_environment(sys.stdin.buffer), await_pane=len(sys.argv) == 6)
                 return
             if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
-                print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ, confirmed=len(sys.argv) == 4) or "")
+                print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ | herdr.read_environment(sys.stdin.buffer), confirmed=len(sys.argv) == 4) or "")
                 return
             if sys.argv[1] == "_herdr-codex":
                 herdr.exec_codex(sys.argv[2:])

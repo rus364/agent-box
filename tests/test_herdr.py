@@ -349,6 +349,32 @@ class HerdrTests(unittest.TestCase):
         self.assertTrue(gate.stdin.closed and gate.stderr.closed)
         self.assertTrue((herdr.private_root() / old).is_file())
 
+    def test_box_pane_acknowledges_its_environment_before_waiting_for_permission_to_exec(self):
+        """A delivered environment alone cannot start a replacement whose host admission was lost."""
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext
+        import socket
+        from agent_box import herdr_identity
+        for release in (False, True):
+            with ThreadPoolExecutor(1) as pool:
+                client, server = socket.socketpair()
+                with client, server, mock.patch.object(herdr_identity, "connection", return_value=nullcontext(client)):
+                    server.settimeout(2)
+                    future = pool.submit(herdr_identity.pane_environment, "codex", "a" * 32)
+                    with server.makefile("rb") as stream:
+                        self.assertEqual(stream.readline(), b"env\n")
+                        values = {"PATH": "/provider-only", "EXAMPLE": "two\nlines"}
+                        server.sendall(herdr.environment_frame(values))
+                        self.assertEqual(stream.read(1), b"1")
+                        self.assertFalse(future.done())
+                        if release:
+                            server.sendall(b"G")
+                            self.assertEqual(future.result(2), values)
+                        else:
+                            server.shutdown(socket.SHUT_WR)
+                            with self.assertRaisesRegex(AgentBoxError, "admission was interrupted"):
+                                future.result(2)
+
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
         from io import BytesIO
@@ -631,6 +657,12 @@ class HerdrTests(unittest.TestCase):
             with ExitStack() as rollback:
                 herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")
                 herdr.confirmed_start("codex", rollback)
+        def changed_permissions(*args):
+            with mock.patch.object(config.agents.claude, "bypass_permissions", not config.agents.claude.bypass_permissions):
+                launch(*args)
+        with mock.patch.object(runtime, "host_main", side_effect=changed_permissions), self.assertRaisesRegex(AgentBoxError, "effective launch settings changed"):
+            herdr.restore(key)
+        self.assertEqual(receipt.read_bytes(), original)
         native = runtime.CODEX_HOME / "config.toml"
         native.write_text('model_provider = "alternate"\n')
         with mock.patch.object(runtime, "host_main", side_effect=launch), self.assertRaisesRegex(AgentBoxError, "native provider settings changed"):

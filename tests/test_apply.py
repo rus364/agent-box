@@ -282,6 +282,15 @@ class ApplyConfigTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             cli.config_apply()
 
+    def test_box_without_rendered_snapshot_refuses_to_apply_a_mounted_host_config(self):
+        """Clearing the snapshot variable inside a real workspace must never enable host writers."""
+        with (mock.patch.dict(os.environ), mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(cli, "load_config", side_effect=AssertionError("read host config")),
+              contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit)):
+            os.environ.pop("AGENT_BOX_RUNTIME_CONFIG", None)
+            cli.config_apply()
+        self.assertIn("requires a rendered session configuration", errors.getvalue())
+
     def test_config_apply_still_applies_when_the_saved_file_is_present(self):
         """A host session on the real host keeps applying: the file is mounted there."""
         config = self._enabled()

@@ -36,6 +36,8 @@ def reconcile(*, force=False):
     if not force and (in_session() or not config.CONFIG_FILE.is_file()):
         return []
     from . import runtime
+    if runtime.inside_box():
+        raise AgentBoxError("Host integration settings must be applied on the host")
     try:
         with apply_lock():
             identity = runtime_bundle.identity(PACKAGE_ROOT)

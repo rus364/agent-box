@@ -1,6 +1,5 @@
 """Receive root conversation IDs from one admitted Linux tmux pane."""
 import contextlib
-import json
 import os
 from pathlib import Path
 import select
@@ -10,7 +9,8 @@ import subprocess
 import sys
 import time
 
-from .herdr import confirmed_identity, conversation, identity_path, process_stamp, root_hook
+from .errors import AgentBoxError
+from .herdr import confirmed_identity, conversation, environment_frame, identity_path, process_stamp, read_environment, root_hook
 from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
 
@@ -41,7 +41,11 @@ def pane_environment(agent, key):
     with connection(key) as peer:
         peer.sendall(b"env\n")
         with peer.makefile("rb") as stream:
-            return json.load(stream)
+            environment = read_environment(stream)
+            peer.sendall(b"1")
+            if stream.read(1) != b"G":
+                raise AgentBoxError("Herdr pane admission was interrupted")
+            return environment
 
 
 def report(key, session):
@@ -72,7 +76,7 @@ def provider_report(pid, pane, agent):
     return root_hook(agent, expected, parent)
 
 
-def collect(agent, key, initial, *, await_pane=False):
+def collect(agent, key, initial, environment, *, await_pane=False):
     """An unmounted stream and kernel peer identity bind each update to the named pane."""
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
     if initial and not conversation(initial):
@@ -88,7 +92,7 @@ def collect(agent, key, initial, *, await_pane=False):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             query = subprocess.run(tmux_argv("display-message", "-p", "-t", target, "#{session_name} #{pane_pid}", desktop=True),
-                                   capture_output=True, timeout=2)
+                                   capture_output=True, timeout=2, env=os.environ | {"PATH": os.defpath})
             fields = query.stdout.split()
             if len(fields) == 2 and fields[0].decode() == agent + "-" + key and fields[1].isdigit():
                 break
@@ -118,18 +122,21 @@ def collect(agent, key, initial, *, await_pane=False):
                     pane_life = os.pidfd_open(pid)
                     cleanup.callback(os.close, pane_life)
                     lifetimes.append(pane_life)
+                    peer.sendall(environment_frame(environment))
+                    if peer.recv(1) != b"1":
+                        return
                     if await_pane:
                         os.write(2, b"ready\n")
                         if sys.stdin.buffer.read(1) != b"1":
                             return
-                    peer.sendall(json.dumps(dict(os.environ), ensure_ascii=True).encode("ascii"))
+                    peer.sendall(b"G")
                     pane = pid
                 elif conversation(value) and provider_report(pid, pane, agent):
                     if initial and value != initial:
                         os.write(1, b"!")
                         return
                     if not initial:
-                        os.write(1, confirmed_identity(agent, value, Path.cwd()))
+                        os.write(1, confirmed_identity(agent, value, Path.cwd(), environment))
                         initial = value
                     if not stamped:
                         stamp = process_stamp(parent_pid(pid))

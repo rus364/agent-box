@@ -1776,4 +1776,4 @@ def session_snapshot_only() -> bool:
     missing path as "no integrations" is how the 2026-09-13 wipe happened.
     """
     from .runtime import inside_box
-    return bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) and (inside_box() or not CONFIG_FILE.is_file())
+    return inside_box() or (bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) and not CONFIG_FILE.is_file())
