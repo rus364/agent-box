@@ -15,12 +15,14 @@ user -- agent-box is one of several things with an entry in it.
 """
 from __future__ import annotations
 
+import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
-from .atomicio import atomic_write_json, read_json
-from .errors import AgentBoxError
+from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
+from .errors import AgentBoxError, HerdrApplyError
 
 
 def uses_command(entry: Any, command: str) -> bool:
@@ -120,6 +122,8 @@ def reconcile_hook_entries(
     entries: list[tuple[str, dict[str, Any]]],
     *,
     statusline: bool | None = None,
+    shared: bool = False,
+    protecting: bytes = b"",
 ) -> bool:
     """Reconcile everything agent-box manages, with at most one file write.
 
@@ -130,9 +134,19 @@ def reconcile_hook_entries(
     alone entirely, which is what a caller that only owns hooks wants.
     """
     creates_file = bool(entries) or statusline is True
-    if not settings_path.exists() and not creates_file:
-        return False
-    settings = read_json(settings_path) if settings_path.exists() else {}
+    try:
+        mode = settings_path.lstat().st_mode
+        if shared and not stat.S_ISREG(mode):
+            raise AgentBoxError(f"preserved non-regular hook file {settings_path}")
+        original = settings_path.read_bytes()
+    except FileNotFoundError:
+        if not creates_file:
+            return False
+        original, mode = None, 0o600
+    shared = shared or bool(protecting and original and protecting in original)
+    if shared and original is not None and not stat.S_ISREG(mode):
+        raise AgentBoxError(f"preserved non-regular hook file {settings_path}")
+    settings = (parse_shared_json(original) if shared else json.loads(original)) if original is not None else {}
     if not isinstance(settings, dict):
         raise AgentBoxError(f"{settings_path} must contain a JSON object")
     changed = _remove_hook_commands(settings, owned)
@@ -140,7 +154,10 @@ def reconcile_hook_entries(
     if statusline is not None:
         changed = _apply_statusline(settings, statusline) or changed
     if changed:
-        atomic_write_json(settings_path, settings)
+        if shared:
+            write_shared_json(settings_path, settings, original, mode)
+        else:
+            atomic_write_json(settings_path, settings)
     return changed
 
 
@@ -217,7 +234,7 @@ def reconcile_statusline(settings_path: Path, enabled: bool) -> bool:
 
 
 def reconcile_claude_settings(
-    settings_path: Path, *, notifications: bool, statusline: bool | None,
+    settings_path: Path, *, notifications: bool, statusline: bool | None, herdr_desktop: bool = False,
 ) -> bool:
     """Everything agent-box owns in ``settings.json``, in one read and write.
 
@@ -230,5 +247,13 @@ def reconcile_claude_settings(
     owned, entries = claude_notify_plan(notifications)
     # Applying the current integration also removes its retired owned handler.
     owned["Stop"] = (*owned.get("Stop", ()), "agent-box flow-next stop")
-    return reconcile_hook_entries(
-        settings_path, owned, entries, statusline=statusline)
+    from .herdr import identity_hook_plan
+    remove, add = identity_hook_plan(herdr_desktop)
+    owned.update(remove)
+    try:
+        return reconcile_hook_entries(settings_path, owned, entries + add, statusline=statusline, shared=herdr_desktop,
+                                      protecting=b"agent-box _herdr-identity")
+    except (AgentBoxError, OSError, ValueError) as exc:
+        if not herdr_desktop:
+            raise
+        raise HerdrApplyError(f"Herdr Desktop: preserved {settings_path}; {exc}; retry agent-box config apply") from exc

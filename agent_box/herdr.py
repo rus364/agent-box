@@ -17,10 +17,9 @@ import socket
 import subprocess
 import sys
 import time
-import tempfile
 from pathlib import Path
 
-from .atomicio import atomic_write_json
+from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
 from .errors import AgentBoxError, WorkspaceAppeared
 from . import paths
 
@@ -87,82 +86,6 @@ def _programs():
             }
 
 
-def _invalid_json_constant(value):
-    raise ValueError(f"invalid JSON constant {value}")
-
-
-def _registry_float(raw):
-    from decimal import Decimal
-    number = float(raw)
-    if not Decimal.from_float(number).is_finite() or Decimal(str(number)) != Decimal(raw):
-        raise ValueError("numeric value cannot be rewritten losslessly")
-    return number
-
-
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def swap_registry(staged, path):
-    """Exchange both names atomically so an editor's last-second save stays recoverable."""
-    import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    a, b = os.fsencode(staged), os.fsencode(path)
-    if hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
-    elif hasattr(libc, "renamex_np"):
-        result = libc.renamex_np(a, b, 2)  # Darwin RENAME_SWAP
-    else:
-        raise AgentBoxError("Herdr Desktop requires atomic file exchange to edit an existing program registry")
-    if result:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), str(path))
-
-
-def write_registry(path, data, original, mode):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix=".agent-box-programs-", dir=path.parent))
-    staged = directory / "programs.json"
-    disposable = True
-    conflict = f"Herdr Desktop: {path} changed during apply; retry"
-    try:
-        atomic_write_json(staged, data, stat.S_IMODE(mode))
-        candidate = staged.stat()
-        proposed = staged.read_bytes()
-        if original is None:
-            try:
-                os.link(staged, path)
-            except FileExistsError:
-                raise AgentBoxError(conflict) from None
-            return
-        swap_registry(staged, path)
-        disposable = False
-        # Inspect exactly the file displaced by the exchange, even if the
-        # editor saved after our staging write had already been flushed.
-        previous = staged.lstat()
-        if previous.st_mode == mode and staged.read_bytes() == original:
-            disposable = True
-            return
-        if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
-            swap_registry(staged, path)
-            disposable = os.path.samestat(staged.lstat(), candidate) and staged.read_bytes() == proposed
-        if disposable:
-            raise AgentBoxError(conflict)
-        raise AgentBoxError(f"{conflict}; concurrent file preserved at {staged}")
-    except OSError as exc:
-        saved = "" if disposable else f"; displaced file preserved at {staged}"
-        raise AgentBoxError(f"Herdr Desktop: cannot update {path}: {exc}{saved}") from exc
-    finally:
-        if disposable:
-            staged.unlink(missing_ok=True)
-            directory.rmdir()
-
-
 def reconcile(enabled: bool, *, removing=False) -> list[str]:
     try:
         path = paths.herdr_programs()
@@ -176,7 +99,7 @@ def reconcile(enabled: bool, *, removing=False) -> list[str]:
         if not stat.S_ISREG(mode):
             raise ValueError("expected a regular file")
         original = path.read_bytes()
-        data = json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant, parse_float=_registry_float)
+        data = parse_shared_json(original)
         if not isinstance(data, dict) or not isinstance(data.get("programs", {}), dict):
             raise ValueError("expected a JSON object with a programs object")
     except FileNotFoundError:
@@ -218,7 +141,7 @@ def reconcile(enabled: bool, *, removing=False) -> list[str]:
             programs[key] = entry
             changed = True
     if changed:
-        write_registry(path, data, original, mode)
+        write_shared_json(path, data, original, mode)
         report.append(f"updated Herdr Desktop launch entries in {path}")
     return report
 
@@ -282,31 +205,26 @@ HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
 
 
-def reconcile_identity_hooks(enabled, codex_home, claude_home):
-    from .claude_settings import reconcile_hook_entries
+def identity_hook_plan(enabled):
     entries = [(event, {"hooks": [{"type": "command", "command": HOOK}]}) for event in EVENTS]
-    owned = {} if enabled else {event: (HOOK,) for event in EVENTS}
-    report = []
-    for path in (codex_home / "hooks.json", claude_home / "settings.json"):
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            if not enabled:
-                continue
-        else:
-            if not stat.S_ISREG(mode):
-                if enabled:
-                    report.append(f"Herdr Desktop: preserved non-regular hook file {path}")
-                continue
-            if not enabled and b"agent-box _herdr-identity" not in path.read_bytes():
-                continue
-        try:
-            changed = reconcile_hook_entries(path, owned, entries if enabled else [])
-        except (ValueError, AgentBoxError) as exc:
-            raise AgentBoxError(f"Herdr Desktop: cannot update hooks in {path}: {exc}") from exc
-        if changed:
-            report.append(f"updated Herdr session identity hooks in {path}")
-    return report
+    return ({}, entries) if enabled else ({event: (HOOK,) for event in EVENTS}, [])
+
+
+def reconcile_codex_hooks(enabled, codex_home):
+    from .claude_settings import reconcile_hook_entries
+    path = codex_home / "hooks.json"
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if not enabled:
+            return []
+    else:
+        if not stat.S_ISREG(mode):
+            return [f"Herdr Desktop: preserved non-regular hook file {path}"] if enabled else []
+        if not enabled and b"agent-box _herdr-identity" not in path.read_bytes():
+            return []
+    changed = reconcile_hook_entries(path, *identity_hook_plan(enabled), shared=True)
+    return [f"updated Herdr session identity hooks in {path}"] if changed else []
 
 
 def identity_path(agent, key):
@@ -322,6 +240,36 @@ def conversation(value):
 
 def identity_bytes(session, policy):
     return (session + ("\n" + policy if policy else "")).encode("ascii")
+
+
+def process_stamp(pid):
+    from .channel import _pid_start_ticks
+    start = _pid_start_ticks(pid)
+    return f"\n@{pid}/{start}".encode("ascii") if start else b""
+
+
+def process_gone(stamp):
+    # A missing or inaccessible procfs cannot establish that a provider exited.
+    match = re.fullmatch(r"([1-9][0-9]*)/([0-9]+)", stamp)
+    if not match or not Path("/proc/self/stat").is_file():
+        return False
+    try:
+        fields = Path(f"/proc/{match[1]}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return fields[0] == b"Z" or fields[19] != match[2].encode()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, IndexError):
+        return False
+
+
+def original_exited(stamp, container=None):
+    if not stamp:
+        return False
+    if not container:
+        return process_gone(stamp)
+    result = subprocess.run(["podman", "exec", container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER),
+                             "_herdr-process", stamp], capture_output=True, timeout=5)
+    return result.returncode == 0 and result.stdout == b"gone\n"
 
 
 def confirmed_identity(agent, session, cwd):
@@ -377,14 +325,16 @@ def identity_hook():
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
                 return
             fcntl.flock(fd, fcntl.LOCK_EX)
-            previous = stream.read(128)
+            previous = stream.read(256)
             if previous.partition(b"\n")[0] == session.encode():
-                return
-            if previous:
+                if b"\n@" in previous:
+                    return
+                value = previous + process_stamp(os.getppid())
+            elif previous:
                 value = b"!"
             else:
                 record = json.loads((private_root() / marker[1]).read_bytes())
-                value = confirmed_identity(marker[0], session, Path(record["cwd"]))
+                value = confirmed_identity(marker[0], session, Path(record["cwd"])) + process_stamp(os.getppid())
             if value != previous:
                 stream.seek(0)
                 stream.write(value)
@@ -799,10 +749,13 @@ def read_binding(agent, key):
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
-            value, _, policy = stream.read(128).decode("ascii", errors="replace").partition("\n")
+            binding, marked, stamp = stream.read(256).decode("ascii", errors="replace").partition("\n@")
+            if marked and not re.fullmatch(r"[1-9][0-9]*/[0-9]+", stamp):
+                return None, None, None
+            value, _, policy = binding.partition("\n")
             if conversation(value) and (agent == "claude" and not policy or re.fullmatch(r"[0-9a-f]{64}", policy)):
-                return value, policy
-    return None, None
+                return value, policy, stamp
+    return None, None, None
 
 
 def restore(key, *, allow_cold=True):
@@ -915,15 +868,22 @@ def restore(key, *, allow_cold=True):
             raise AgentBoxError(f"Herdr recovery: launch settings changed; inspect {attach} or resume manually")
         manual = launcher_command(options.host, options.workspace, agent, "resume" if agent == "codex" else "--resume")
         try:
-            identity, binding_policy = read_binding(agent, key)
+            identity, binding_policy, stamp = read_binding(agent, key)
         except OSError:
-            identity, binding_policy = None, None
+            identity, binding_policy, stamp = None, None, None
         if record["api_provider"]:
             external = launcher_command(options.host, options.workspace, "ext", record["api_provider"], agent)
             raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; start a new session with {external}")
         if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
             raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically; use {manual} "
                                 "and select the original conversation")
+        if options.host or box_running(runtime.inspect_workspace_container(record["container"])):
+            try:
+                exited = original_exited(stamp, record["container"])
+            except (OSError, subprocess.SubprocessError):
+                exited = False
+            if not exited:
+                raise AgentBoxError(f"Herdr cannot confirm the original provider exited; inspect {attach} before using {manual}")
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
         resume_args = ["resume" if agent == "codex" else "--resume", identity]

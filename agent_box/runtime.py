@@ -2339,12 +2339,13 @@ def explicit_mounts_hash(mounts):
 
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
-    kvm: bool = True, *, image: str = "", scoped_handoffs=True,
+    kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
 ) -> WorkspaceContainerSpec:
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
     runtime_state = workspace_runtime_state(workspace)
-    binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state)
+    if binds is None:
+        binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state)
     lifetime = container_lifetime_args(
         workspace, extra_mounts, script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm, binds=binds,
     )
@@ -3686,14 +3687,20 @@ def _runtime_main(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         if existing is None:
             prepare_network(config)
-            prepare_k3s(config, workspace, runtime_state)
             bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
+            # The sidecar port enters the box identity, but its bind plan is already final.
+            binds = None
+            if herdr_terminal:
+                binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
+                herdr.protect_mounts(binds)
+            prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
-                                            scoped_handoffs=scoped_git and not codex_remote)
+                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds)
         else:
             spec = existing
+            if herdr_terminal:
+                herdr.protect_mounts(spec.binds)
         if herdr_terminal:
-            herdr.protect_mounts(spec.binds)
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
@@ -3998,12 +4005,13 @@ def apply_config(config: Config, *, session=False) -> list[str]:
         settings = CLAUDE_HOME / "settings.json"
         statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
         claude_settings.reconcile_claude_settings(
-            settings, notifications=config.host.notifications.enabled, statusline=statusline)
+            settings, notifications=config.host.notifications.enabled, statusline=statusline,
+            herdr_desktop=config.host.herdr_desktop)
         report.append(
             f"reconciled {settings}"
             + ("" if statusline is not None else " (status line left untouched)"))
         try:
-            hooks = herdr.reconcile_identity_hooks(config.host.herdr_desktop, CODEX_HOME, CLAUDE_HOME)
+            hooks = herdr.reconcile_codex_hooks(config.host.herdr_desktop, CODEX_HOME)
             report.extend(herdr.reconcile(config.host.herdr_desktop, removing=bool(hooks)))
             report.extend(hooks)
         except (AgentBoxError, OSError, ValueError) as exc:
@@ -4108,7 +4116,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     from . import codex_settings
     done.extend(herdr.reconcile(False, removing=True))
-    done.extend(herdr.reconcile_identity_hooks(False, CODEX_HOME, CLAUDE_HOME))
+    done.extend(herdr.reconcile_codex_hooks(False, CODEX_HOME))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()

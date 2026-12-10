@@ -68,7 +68,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   selection. Restore the original API endpoint and proxy environment when
   routing changed. A paused box keeps its panes. Resume the box before
   reattaching. Closing a paused pane cancels recovery immediately and ends
-  its agent on unpause. A changed history directory, native account or unverifiable Codex keyring requires
+  its agent on unpause. If the tmux socket disappears while its agent is still running,
+  agent-box refuses to start a duplicate. Restore the socket or end the original
+  process before resuming. An unverifiable process lifetime requires manual recovery. A changed history directory, native account or unverifiable Codex keyring requires
   manual selection. An explicit quit or terminal kill ends the interaction.
 - `--no-tmux` and host launches without tmux use a direct terminal. After
   process loss, select the conversation manually. An older provider may offer

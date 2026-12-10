@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from .herdr import confirmed_identity, conversation, identity_path, root_hook
+from .herdr import confirmed_identity, conversation, identity_path, process_stamp, root_hook
 from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
 
@@ -99,6 +99,7 @@ def collect(agent, key, initial):
         life = os.pidfd_open(root)
         cleanup.callback(os.close, life)
         pane = None
+        stamped = False
         lifetimes = [life]
         while True:
             ready = select.select([server, *lifetimes], [], [])[0]
@@ -120,10 +121,14 @@ def collect(agent, key, initial):
                     peer.sendall(json.dumps(dict(os.environ), ensure_ascii=True).encode("ascii"))
                     pane = pid
                 elif conversation(value) and provider_report(pid, pane, agent):
+                    if initial and value != initial:
+                        os.write(1, b"!")
+                        return
                     if not initial:
                         os.write(1, confirmed_identity(agent, value, Path.cwd()))
                         initial = value
-                    elif value != initial:
-                        os.write(1, b"!")
-                        return
+                    if not stamped:
+                        stamp = process_stamp(parent_pid(pid))
+                        os.write(1, stamp)
+                        stamped = bool(stamp)
                     peer.sendall(b"1")

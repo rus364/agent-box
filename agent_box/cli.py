@@ -967,9 +967,12 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 @herdr.host_publisher
 def main() -> None:
     if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"], ["_herdr-codex"],
-                         ["_herdr-collect"], ["_herdr-policy"]):
+                         ["_herdr-collect"], ["_herdr-policy"], ["_herdr-process"]):
         from . import herdr_pane, runtime
         try:
+            if sys.argv[1] == "_herdr-process" and len(sys.argv) == 3 and runtime.inside_box():
+                print("gone" if herdr.process_gone(sys.argv[2]) else "unconfirmed")
+                return
             if sys.argv[1] == "_herdr-collect" and len(sys.argv) == 5 and runtime.inside_box():
                 from .herdr_identity import collect
                 collect(*sys.argv[2:])

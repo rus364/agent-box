@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from agent_box import claude_settings, notify
+from agent_box import atomicio, claude_settings, notify
 from agent_box.errors import AgentBoxError
 
 
@@ -256,6 +256,23 @@ class StatuslineReconcileTests(unittest.TestCase):
         settings = self.read()
         self.assertEqual(settings["statusLine"], self.OURS)
         self.assertEqual(len(settings["hooks"]["Notification"]), 2)
+
+    def test_desktop_hooks_share_one_write_and_preserve_a_concurrent_editor_save(self):
+        """Desktop hooks, notifications and status line must compose without losing an editor's save."""
+        edit = {"model": "user-choice", "hooks": {}}
+        self.write({"model": "before"})
+        stage = atomicio.atomic_write_json
+        def editor(path, data, mode):
+            self.assertIn("statusLine", data)
+            self.assertIn("Notification", data["hooks"])
+            self.assertIn("UserPromptSubmit", data["hooks"])
+            stage(path, data, mode)
+            self.write(edit)
+        with mock.patch.object(atomicio, "atomic_write_json", side_effect=editor) as writes:
+            with self.assertRaisesRegex(AgentBoxError, "changed during apply"):
+                claude_settings.reconcile_claude_settings(self.path, notifications=True, statusline=True, herdr_desktop=True)
+        self.assertEqual(writes.call_count, 1)
+        self.assertEqual(self.read(), edit)
 
     def test_the_combined_reconciler_can_take_both_back_out(self):
         self.write({"model": "opus"})

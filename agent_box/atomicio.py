@@ -12,6 +12,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from .errors import AgentBoxError
+
 
 def read_json(path: Path) -> Any:
     with path.open(encoding="utf-8") as f:
@@ -90,3 +92,83 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
 
 def atomic_write_json(path: Path, value: Any, mode: int | None = None) -> None:
     atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", mode)
+
+
+def _invalid_json_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _registry_float(raw):
+    from decimal import Decimal
+    number = float(raw)
+    if not Decimal.from_float(number).is_finite() or Decimal(str(number)) != Decimal(raw):
+        raise ValueError("numeric value cannot be rewritten losslessly")
+    return number
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def parse_shared_json(original):
+    return json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant, parse_float=_registry_float)
+
+
+def _exchange_files(staged, path):
+    """Exchange both names atomically so an editor's last-second save stays recoverable."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    a, b = os.fsencode(staged), os.fsencode(path)
+    if hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    elif hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(a, b, 2)  # Darwin RENAME_SWAP
+    else:
+        raise AgentBoxError("Cannot safely update a shared file: atomic file exchange is unavailable")
+    if result:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(path))
+
+
+def write_shared_json(path, data, original, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
+    staged = directory / path.name
+    disposable = True
+    conflict = f"{path} changed during apply; retry"
+    try:
+        atomic_write_json(staged, data, stat.S_IMODE(mode))
+        candidate = staged.stat()
+        proposed = staged.read_bytes()
+        if original is None:
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                raise AgentBoxError(conflict) from None
+            return
+        _exchange_files(staged, path)
+        disposable = False
+        # Inspect exactly the file displaced by the exchange, even if the
+        # editor saved after our staging write had already been flushed.
+        previous = staged.lstat()
+        if previous.st_mode == mode and staged.read_bytes() == original:
+            disposable = True
+            return
+        if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
+            _exchange_files(staged, path)
+            disposable = os.path.samestat(staged.lstat(), candidate) and staged.read_bytes() == proposed
+        if disposable:
+            raise AgentBoxError(conflict)
+        raise AgentBoxError(f"{conflict}; concurrent file preserved at {staged}")
+    except OSError as exc:
+        saved = "" if disposable else f"; displaced file preserved at {staged}"
+        raise AgentBoxError(f"cannot update {path}: {exc}{saved}") from exc
+    finally:
+        if disposable:
+            staged.unlink(missing_ok=True)
+            directory.rmdir()

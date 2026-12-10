@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import herdr, paths, remote_control, runtime
+from agent_box import atomicio, herdr, paths, remote_control, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -44,7 +44,7 @@ class HerdrTests(unittest.TestCase):
     def test_registry_save_during_staging_preserves_the_editors_version(self):
         """An editor creating or replacing the registry during fsync keeps its last save."""
         edit = b'{"programs":{"personal":{"icon":"new.svg"}}}'
-        write = herdr.atomic_write_json
+        write = atomicio.atomic_write_json
 
         def editor(staged, data, mode):
             write(staged, data, mode)
@@ -55,7 +55,7 @@ class HerdrTests(unittest.TestCase):
         for present in (False, True):
             if present:
                 self.path.write_bytes(b"{}")
-            with mock.patch.object(herdr, "atomic_write_json", side_effect=editor):
+            with mock.patch.object(atomicio, "atomic_write_json", side_effect=editor):
                 with self.assertRaisesRegex(AgentBoxError, "changed during apply"):
                     herdr.reconcile(True)
             self.assertEqual(self.path.read_bytes(), edit)
@@ -427,7 +427,14 @@ class HerdrTests(unittest.TestCase):
               mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", side_effect=[137, 137, 0]) as attach):
             self.assertEqual(herdr.restore(key), 0)
             self.assertEqual(attach.call_count, 3)
-        herdr.identity_path("codex", key).write_bytes(herdr.confirmed_identity("codex", session, self.root))
+        binding = herdr.confirmed_identity("codex", session, self.root)
+        herdr.identity_path("codex", key).write_bytes(binding + herdr.process_stamp(os.getpid()))
+        with self.assertRaisesRegex(AgentBoxError, "confirm the original provider exited"):
+            herdr.restore(key)
+        with subprocess.Popen(["true"]) as exited:
+            stamp = herdr.process_stamp(exited.pid)
+            exited.wait()
+        herdr.identity_path("codex", key).write_bytes(binding + stamp)
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
         status_dir = self.root / "host-sessions" / runtime.workspace_identity(workspace)
@@ -475,15 +482,15 @@ class HerdrTests(unittest.TestCase):
         claude.mkdir()
         hookfile = codex / "hooks.json"
         hookfile.write_text("{invalid")
-        self.assertEqual(herdr.reconcile_identity_hooks(False, codex, claude), [])
+        self.assertEqual(herdr.reconcile_codex_hooks(False, codex), [])
         self.assertEqual(hookfile.read_text(), "{invalid")
         user = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "original"}]}]}}
         hookfile.write_text(json.dumps(user))
-        herdr.reconcile_identity_hooks(True, codex, claude)
+        herdr.reconcile_codex_hooks(True, codex)
         before = hookfile.stat().st_ino
-        self.assertEqual(herdr.reconcile_identity_hooks(True, codex, claude), [])
+        self.assertEqual(herdr.reconcile_codex_hooks(True, codex), [])
         self.assertEqual(before, hookfile.stat().st_ino)
-        herdr.reconcile_identity_hooks(False, codex, claude)
+        herdr.reconcile_codex_hooks(False, codex)
         self.assertEqual(json.loads(hookfile.read_bytes()), user)
 
     def test_uncertain_tmux_connection_never_authorizes_cold_start(self):
