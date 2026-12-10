@@ -44,6 +44,11 @@ named tmux session first. This preserves work in progress and unanswered
 questions, including when another pane shares the box. The host uses its
 installed tmux and bash. The workspace image provides both for box sessions.
 
+After detaching, use `agent-box attach` or `agent-box --host attach` in another
+Herdr Desktop terminal to move the session there. Once tmux confirms the
+attachment, the new terminal handles recovery and explicit close. You can close
+the previous terminal and continue in the new one.
+
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
 launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID` or

@@ -864,6 +864,39 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(session.finish(None, 0, host_root=self.root), 0)
         self.assertFalse(receipt.exists())
 
+    def test_manual_attachment_only_transfers_ownership_after_tmux_acknowledges_the_client(self):
+        """A failed connection must leave the previous terminal responsible for the session."""
+        key, workspace = "a" * 32, "1" * 16
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=20))
+        owner = {"terminal": "t2", "socket": "/core/socket", "created_ms": 20}
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t2", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        observe = self.enterContext(mock.patch.object(herdr, "observe"))
+        publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
+        herdr.private_root().mkdir()
+        record = {"agent": "codex", "host": True, "workspace": workspace, "cwd": str(self.root),
+                  "terminal": "t1", "socket": "/core/socket", "created_ms": 10}
+        receipt = herdr.private_root() / key
+        receipt.write_text(json.dumps(record))
+        receipt.chmod(0o600)
+        process = mock.Mock()
+        start = mock.Mock(return_value=process)
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("tmux wait-for", 1)):
+            self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
+        self.assertEqual(herdr.attachment_owner(key, record)["terminal"], "t1")
+        observe.assert_not_called()
+        publish.assert_not_called()
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as acknowledged:
+            self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
+        self.assertEqual(acknowledged.call_args.args[0][-1], start.call_args.args[0][-1])
+        self.assertEqual(herdr.attachment_owner(key, record), owner)
+        self.assertEqual(json.loads(receipt.read_bytes()), record)
+        publish.assert_called_once_with(key, self.root)
+        herdr.retire("codex", key)
+        self.assertFalse(receipt.with_suffix(".terminal").exists())
+
     def test_watch_retries_transient_loss_and_kills_only_the_confirmed_pane(self):
         """A lost socket is not a terminal kill; the same Core terminal must confirm the reason."""
         from types import SimpleNamespace

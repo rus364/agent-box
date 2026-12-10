@@ -513,20 +513,65 @@ def profile_ready(marker, codex_home, claude_home):
     return True
 
 
-def observe_attachment(name, workspace_id, *, host):
-    from . import runtime
-    from .sessions import desktop_session
-    if not desktop_session(name) or runtime.inside_box() or not terminal(True):
-        return
-    agent, key = name.split("-", 1)
+def attachment_owner(key, record):
     try:
-        record = json.loads((private_root() / key).read_bytes())
-        if (record["host"] == host and record["workspace"] == workspace_id and record["agent"] == agent
-                and record["terminal"] == core_env()["HC_TERMINAL_ID"] and record["socket"] == core_env()["HC_TERMINAL_SOCKET"]
-                and record["created_ms"] and record["created_ms"] == terminal_created()):
-            observe(key, record)
-    except (OSError, ValueError, KeyError):
-        return
+        return json.loads((private_root() / (key + ".terminal")).read_bytes())
+    except FileNotFoundError:
+        return {name: record[name] for name in ("socket", "terminal", "created_ms")}
+
+
+def start_attachment(start, command, name, workspace_id, *, host, container=None, **kwargs):
+    from . import runtime
+    from .sessions import host_tmux_env, tmux_argv
+    if runtime.inside_box() or not terminal(True):
+        return start(command, **kwargs)
+    created = terminal_created()
+    if not created:
+        return start(command, **kwargs)
+    agent, key = name.split("-", 1)
+    path = private_root() / key
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return start(command, **kwargs)
+    with os.fdopen(fd, "rb") as receipt:
+        try:
+            fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AgentBoxError("Herdr recovery is using this session; detach from its current terminal and retry") from None
+        stat_info = os.fstat(fd)
+        if (not stat.S_ISREG(stat_info.st_mode) or stat_info.st_uid != os.getuid() or stat_info.st_nlink != 1
+                or stat_info.st_mode & 0o077 or not path.is_file() or not os.path.samestat(stat_info, path.stat())):
+            raise AgentBoxError("Herdr attachment record is unavailable")
+        record = json.load(receipt)
+        if (record["host"] != host or record["workspace"] != workspace_id or record["agent"] != agent):
+            raise AgentBoxError("Herdr attachment does not match the recorded workspace")
+        owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
+        if owner != attachment_owner(key, record):
+            # tmux executes the next command only after the client has attached.
+            channel = "agent-box-attached-" + os.urandom(16).hex()
+            root = runtime.HOST_SESSIONS_ROOT / workspace_id if host else None
+            wait = tmux_argv("wait-for", channel, host_root=root, desktop=True)
+            if not host:
+                wait = ["podman", "exec", container, "/usr/bin/timeout", "8", *wait]
+            process = start([*command, ";", "wait-for", "-S", channel], **kwargs)
+            try:
+                subprocess.run(wait, env=host_tmux_env(), check=True, capture_output=True, timeout=9)
+            except (OSError, subprocess.SubprocessError):
+                print("agent-box: Herdr could not confirm the attachment; the previous terminal still owns the session",
+                      file=sys.stderr)
+                return process
+            owner_file = path.with_suffix(".terminal")
+            atomic_write_json(owner_file, owner, 0o600)
+            if not path.is_file():
+                owner_file.unlink(missing_ok=True)
+                return process
+        else:
+            process = start(command, **kwargs)
+        observe(key, record)
+        if not publish(key, Path(record["cwd"])):
+            print("agent-box: Herdr could not register recovery in this terminal", file=sys.stderr)
+        return process
 
 
 def request_pane_stop(directory, name):
@@ -569,19 +614,25 @@ def watch_exit(key):
         poller.poll()
         delay = 0.1
         while receipt.is_file():
-            info = terminal_info(record["socket"], record["terminal"])
-            if info:
-                if info.get("created_ms") != record["created_ms"]:
-                    return
-                if info.get("reason") == "killed":
-                    break
-                if info.get("reason"):
-                    return
+            owner = attachment_owner(key, record)
+            info = terminal_info(owner["socket"], owner["terminal"])
+            if info and (info.get("created_ms") != owner["created_ms"] or info.get("reason")):
+                # An attach can transfer ownership while the socket request is
+                # in flight. Recheck under the receipt lock before acting.
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    try:
+                        if receipt.is_file() and attachment_owner(key, record) == owner:
+                            if info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed":
+                                _stop_killed_pane(key, record)
+                            return
+                    finally:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
             time.sleep(delay)
             delay = min(delay * 2, 2)
-        else:
-            return
-        _stop_killed_pane(key, record)
 
 
 def _stop_killed_pane(key, record):
@@ -976,6 +1027,7 @@ def confirmed_start(agent, rollback):
 def retire(agent, key):
     (private_root() / key).unlink(missing_ok=True)
     identity_path(agent, key).unlink(missing_ok=True)
+    (private_root() / (key + ".terminal")).unlink(missing_ok=True)
 
 
 def retire_records(workspace_id=None, *, host=None):
@@ -1023,6 +1075,21 @@ def recover_crash(key, rc):
     return rc
 
 
+def recover_attachment(name, rc):
+    """Only the verified terminal that owns a manual attachment can restart it."""
+    if not terminal(True):
+        return rc
+    _, key = name.split("-", 1)
+    try:
+        record = json.loads((private_root() / key).read_bytes())
+        owner = attachment_owner(key, record)
+        if owner["socket"] == core_env()["HC_TERMINAL_SOCKET"] and owner["terminal"] == core_env()["HC_TERMINAL_ID"]:
+            return recover_crash(key, rc)
+    except (OSError, ValueError):
+        pass
+    return rc
+
+
 def read_binding(agent, key):
     fd = os.open(identity_path(agent, key), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
@@ -1060,6 +1127,7 @@ def restore(key, *, allow_cold=True):
                 or info.st_mode & 0o077 or not os.path.samestat(info, path.lstat())):
             raise AgentBoxError("Herdr recovery record is unavailable or unsafe")
         record = json.load(handle)
+        record.update(attachment_owner(key, record))
         if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
                 or type(record.get("created_ms")) is not int or record["created_ms"] <= 0
                 or record["created_ms"] != terminal_created()):

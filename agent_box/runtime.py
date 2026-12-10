@@ -3880,8 +3880,6 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         raise
     available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name)
     session = choose_session(available, args[0] if args else None)
-    if observe_desktop:
-        herdr.observe_attachment(session, workspace_identity(workspace), host=False)
     # ``-d`` evicts whichever client still holds the session. After a closed
     # terminal that client is a ghost: conmon keeps its pty open, so it never
     # reads EOF and would otherwise keep the session to itself forever.
@@ -3895,12 +3893,18 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
                 raise AgentBoxError(str(exc)) from exc
             # The box is holding a live tmux server, so unlike a first launch
             # there is no idle window here for the keeper to shut down.
-            process = start(exec_argv(name, workspace, command, []))
+            argv = exec_argv(name, workspace, command, [])
+            if observe_desktop and desktop_session(session):
+                process = herdr.start_attachment(start, argv, session, workspace_identity(workspace), host=False, container=name)
+            else:
+                process = start(argv)
         rc = process.wait()
-    if observe_desktop and desktop_session(session) and not inside_box():
-        # Automatic recovery consumes the provider status itself. A manual
-        # client must revoke a clean exit before the idle keeper removes the box.
+    desktop_attach = observe_desktop and desktop_session(session) and not inside_box()
+    if desktop_attach:
+        # A manual client must revoke a clean exit before the idle keeper removes the box.
         status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
+        recorded = herdr.recorded_exit(status)
+        crashed = recorded not in (None, 0) or (recorded is None and not tmux_session_exists(name, session))
         rc = TmuxSession(session, status).finish(name, rc)
     try:
         with workspace_transition_lock(workspace):
@@ -3909,7 +3913,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             release_nested_podman(workspace)
     except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
         warn(f"could not clean up workspace container: {exc}")
-    return rc
+    return herdr.recover_attachment(session, rc) if desktop_attach and crashed else rc
 
 
 def stop_main(args: list[str], workspace_root: str = "") -> int:
@@ -4628,10 +4632,18 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         return 0
     names = tmux_sessions(None, host_root=root)
     name = choose_session(names, args[0] if args else None, location="this project's host server")
-    if not preserve_status:
-        herdr.observe_attachment(name, root.name, host=True)
-    rc = subprocess.call(tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root),
-                         env=host_tmux_env())
+    argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root)
+    if not preserve_status and desktop_session(name):
+        process = herdr.start_attachment(subprocess.Popen, argv, name, root.name, host=True, env=host_tmux_env())
+        rc = process.wait()
+    else:
+        rc = subprocess.call(argv, env=host_tmux_env())
     if preserve_status:
         return rc
-    return TmuxSession(name, root / f"{name}.status").finish(None, rc, host_root=root)
+    status = root / f"{name}.status"
+    if desktop_session(name):
+        recorded = herdr.recorded_exit(status)
+        crashed = recorded not in (None, 0) or (recorded is None and not tmux_session_exists(None, name, host_root=root))
+        rc = TmuxSession(name, status).finish(None, rc, host_root=root)
+        return herdr.recover_attachment(name, rc) if crashed else rc
+    return TmuxSession(name, status).finish(None, rc, host_root=root)
