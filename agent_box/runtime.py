@@ -3809,6 +3809,8 @@ def _runtime_main(
             if pane_env is not None:
                 launch_args["pane_env"] = pane_env
             rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)
+        if herdr_key:
+            herdr.clear_status()
         if session is not None:
             crashed = herdr_key and herdr.recorded_exit(session.status_path)
             if herdr_key and crashed is None:
@@ -3899,6 +3901,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             else:
                 process = start(argv)
         rc = process.wait()
+    if desktop_session(session) and herdr.terminal(True):
+        herdr.clear_status()
     desktop_attach = observe_desktop and desktop_session(session) and not inside_box()
     if desktop_attach:
         # A manual client must revoke a clean exit before the idle keeper removes the box.
@@ -4568,6 +4572,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                                  env=host_tmux_env())
         else:
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
+        if herdr_key:
+            herdr.clear_status()
         launch_finished = True
         crashed = herdr_key and herdr.recorded_exit(session.status_path)
         if herdr_key and crashed is None:
@@ -4640,6 +4646,8 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         rc = process.wait()
     else:
         rc = subprocess.call(argv, env=host_tmux_env())
+    if desktop_session(name) and herdr.terminal(True):
+        herdr.clear_status()
     if preserve_status:
         return rc
     status = root / f"{name}.status"

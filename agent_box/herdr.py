@@ -1,7 +1,7 @@
 """Host-owned Herdr Desktop program entries and per-terminal launch policy."""
 from __future__ import annotations
 
-from contextlib import chdir, contextmanager
+from contextlib import chdir, contextmanager, suppress
 from contextvars import ContextVar
 import base64
 import errno
@@ -1058,14 +1058,16 @@ def recorded_exit(status_file):
         return None
 
 
-def recover_crash(key, rc):
-    """Core considers a returning launcher final. Recover once while its original PTY is attached."""
+def clear_status():
+    """Clear the departing Core terminal without changing the pane's replay state."""
     if sys.stdout.isatty():
         from .herdr_pane import OPEN, END
-        from contextlib import suppress
-        # A killed server cannot flush its final pane output to the surviving Desktop shell.
         with suppress(OSError):
             os.write(1, OPEN + b"state=clear" + END)
+
+
+def recover_crash(key, rc):
+    """Core considers a returning launcher final. Recover once while its original PTY is attached."""
     if not (private_root() / key).exists():
         return rc
     try:
@@ -1083,13 +1085,19 @@ def recover_attachment(name, rc):
     try:
         record = json.loads((private_root() / key).read_bytes())
         owner = attachment_owner(key, record)
-        if owner["socket"] == core_env()["HC_TERMINAL_SOCKET"] and owner["terminal"] == core_env()["HC_TERMINAL_ID"]:
-            # A manual client may be in a different folder of the same
-            # worktree. Restore must check and use the original launch cwd.
+    except (OSError, ValueError):
+        return rc
+    if owner["socket"] == core_env()["HC_TERMINAL_SOCKET"] and owner["terminal"] == core_env()["HC_TERMINAL_ID"]:
+        # A manual client may be in a different folder of the same worktree.
+        try:
             with chdir(record["cwd"]):
                 return recover_crash(key, rc)
-    except (OSError, ValueError):
-        pass
+        except OSError:
+            agent = record["agent"]
+            workspace = record["root"] if record["workspace_arg"] else ""
+            manual = launcher_command(record["host"], workspace, agent, "resume" if agent == "codex" else "--resume")
+            print(f"agent-box: Herdr recovery: original launch folder {record['cwd']} unavailable; "
+                  f"use {manual} and select the original conversation", file=sys.stderr)
     return rc
 
 
