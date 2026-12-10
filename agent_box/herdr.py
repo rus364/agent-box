@@ -70,9 +70,12 @@ def defer_registration():
 
 
 def protect_mounts(binds):
-    endpoint = Path(core_env()["HC_TERMINAL_SOCKET"]).resolve()
-    protected = (endpoint, endpoint.with_suffix(".holder.sock"), private_root().resolve(),
-                 (paths.XDG_STATE_HOME / "herdr-core").resolve(), paths.herdr_programs().parent.resolve())
+    environment = core_env()
+    endpoints = [Path(environment[name]).resolve() for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET") if environment.get(name)]
+    protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve(),
+                 paths.herdr_programs().parent.resolve()]
+    for endpoint in endpoints:
+        protected.extend((endpoint, endpoint.with_suffix(".holder.sock")))
     for destination, (source, _) in binds.items():
         target = Path(destination)
         if any(p.is_relative_to(target) or target.is_relative_to(p)
@@ -81,7 +84,8 @@ def protect_mounts(binds):
         if source is None:
             continue
         source = Path(source).resolve()
-        holder = source.parent == endpoint.parent and source.name.startswith(endpoint.stem + ".holder.")
+        holder = any(source.parent == endpoint.parent and source.name.startswith(endpoint.stem + ".holder.")
+                     for endpoint in endpoints)
         if holder or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
             raise AgentBoxError(f"Herdr Desktop: workspace mount {source} overlaps private host state; "
                                 "choose a narrower project or mount")
@@ -227,17 +231,16 @@ def reconcile_identity_hooks(settings, enabled, path, report):
     from .claude_settings import uses_command, _install_hook_entries
     hooks = settings.get("hooks", {})
     if not isinstance(hooks, dict):
-        if enabled:
-            raise AgentBoxError("hooks must be a JSON object")
-        return False
+        raise ValueError("hooks must be a JSON object")
     original = {"type": "command", "command": HOOK}
     changed = False
     for event in EVENTS:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
-            if enabled:
-                raise AgentBoxError(f"hooks.{event} must be a list")
-            continue
+            raise ValueError(f"hooks.{event} must be a list")
+        if any(not isinstance(group, dict) or not isinstance(group.get("hooks"), list)
+               or any(not isinstance(handler, dict) for handler in group["hooks"]) for group in groups):
+            raise ValueError(f"hooks.{event} must contain groups with lists of hook objects")
         present = False
         kept = []
         for group in groups:
@@ -571,6 +574,13 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
             raise AgentBoxError("Herdr attachment does not match the recorded workspace")
         owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
         if owner != attachment_owner(key, record):
+            if not host:
+                current = runtime.inspect_workspace_container(container)
+                if not current or current.get("Id") != record["container"]:
+                    raise AgentBoxError("Herdr attachment does not match the recorded box")
+                binds = {item["Destination"]: (item["Source"], False)
+                         for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
+                protect_mounts(binds)
             # tmux executes the next command only after the client has attached.
             channel = "agent-box-attached-" + os.urandom(16).hex()
             root = runtime.HOST_SESSIONS_ROOT / workspace_id if host else None
@@ -1117,7 +1127,7 @@ def retire(agent, key):
     (private_root() / (key + ".terminal")).unlink(missing_ok=True)
 
 
-def retire_after_exit(agent, key, status):
+def retire_after_exit(agent, key, status, *, host=None):
     """A known exit can only be recovered if we have a conversation to resume."""
     if status:
         try:
@@ -1126,6 +1136,22 @@ def retire_after_exit(agent, key, status):
             identity = None
         if identity:
             return False
+        if host is not None:
+            try:
+                record = json.loads((private_root() / key).read_bytes())
+            except (OSError, ValueError):
+                record = {}
+            if not isinstance(record, dict):
+                record = {}
+            workspace = record.get("root", "") if record.get("workspace_arg") else ""
+            if api_provider := record.get("api_provider"):
+                command = launcher_command(host, workspace, "ext", api_provider, agent)
+                print(f"agent-box: Herdr could not confirm the conversation; start a new session with {command}",
+                      file=sys.stderr)
+            else:
+                command = launcher_command(host, workspace, agent, "resume" if agent == "codex" else "--resume")
+                print(f"agent-box: Herdr could not confirm the conversation; use {command} "
+                      "and select the original conversation", file=sys.stderr)
     retire(agent, key)
     return True
 

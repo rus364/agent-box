@@ -288,13 +288,15 @@ Path(sys.argv[4]).write_text(str(root))
             herdr.reconcile_codex_hooks(True, runtime.CODEX_HOME)
             files = (herdr.paths.herdr_programs(), runtime.CODEX_HOME / "hooks.json")
             saved = [path.read_bytes() for path in files]
-            for path in files:
-                path.write_text("{broken")
+            malformed = (b"{broken", b'{"hooks":{"SessionStart":{"hooks":[]}}}')
+            for path, data in zip(files, malformed):
+                path.write_bytes(data)
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(self._uninstall(), 1)
-            for path, data in zip(files, saved):
+            for path, invalid in zip(files, malformed):
                 self.assertIn(str(path), output.getvalue())
-                self.assertEqual(path.read_bytes(), b"{broken")
+                self.assertEqual(path.read_bytes(), invalid)
+            for path, data in zip(files, saved):
                 path.write_bytes(data)
             self.assertIn("rerun agent-box uninstall", output.getvalue())
             self.assertEqual(self._uninstall(), 0)

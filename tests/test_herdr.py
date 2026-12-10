@@ -348,11 +348,15 @@ class HerdrTests(unittest.TestCase):
     def test_private_core_environment_is_unavailable_to_helpers_and_wide_mounts(self):
         """Only the host publisher needs the token, including during box admission and helper startup."""
         endpoint = self.root / "core.sock"
-        os.environ.update(OSC7577_TOKEN="a" * 32, HC_TERMINAL_SOCKET=str(endpoint), HC_TERMINAL_ID="t10")
+        control = self.root.parent / "project" / "control.sock"
+        os.environ.update(OSC7577_TOKEN="a" * 32, HC_TERMINAL_SOCKET=str(endpoint), HC_TERMINAL_ID="t10", HC_SOCKET=str(control))
         with herdr.publisher_environment():
             self.assertTrue(herdr.CORE_ENV.isdisjoint(os.environ))
             self.assertEqual(herdr.core_env()[herdr.TOKEN], "a" * 32)
-            herdr.protect_mounts({"/src": (self.root.parent / "project", False)})
+            herdr.protect_mounts({"/src": (self.root.parent / "another-project", False)})
+            for source in (control, control.parent):
+                with self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    herdr.protect_mounts({"/src": (source, False)})
             for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC), str(paths.CONTAINER_HERDR_TMUX)):
                 with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
                     herdr.protect_mounts({target: (self.root.parent / "project", False)})
@@ -827,6 +831,14 @@ class HerdrTests(unittest.TestCase):
         for provider in ("claude", "codex"):
             path = self.root / ("settings.json" if provider == "claude" else "hooks.json")
             events = {"SessionStart": [*custom, {"hooks": [handler, other]}], "UserPromptSubmit": [{"hooks": [handler]}]}
+            malformed = json.dumps({"hooks": dict(events, SessionStart={"hooks": [handler]})}).encode()
+            path.write_bytes(malformed)
+            if provider == "claude":
+                with self.assertRaisesRegex(ValueError, "SessionStart must be a list"):
+                    claude_settings.reconcile_claude_settings(path, notifications=False, statusline=None, herdr_desktop=False)
+            else:
+                self.assertIn("SessionStart must be a list", herdr.reconcile_codex_hooks(False, self.root)[0])
+            self.assertEqual(path.read_bytes(), malformed)
             path.write_text(json.dumps({"hooks": events}))
             if provider == "claude":
                 report = []

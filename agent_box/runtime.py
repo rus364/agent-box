@@ -2878,7 +2878,7 @@ class TmuxSession:
         rc = int(recorded)
         if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
             # Keep the recorder's status visible until an unusable plan is revoked.
-            herdr.retire_after_exit(*pane.groups(), rc)
+            herdr.retire_after_exit(*pane.groups(), rc, host=host)
         self.status_path.unlink(missing_ok=True)
         return rc
 
