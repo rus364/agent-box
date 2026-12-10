@@ -163,8 +163,10 @@ def record(path, command):
 def exec_provider(command):
     # Preserve the PID across the Codex probe without a shell startup file
     # changing the environment or directory agent-box already admitted.
-    from .herdr import ROOT_PID_ENV
-    os.environ[ROOT_PID_ENV] = str(os.getpid())
+    from . import herdr
+    if marker := os.environ.pop(herdr.HOST_ADMISSION_ENV, ""):
+        herdr.prepare_host_provider(marker)
+    os.environ[herdr.ROOT_PID_ENV] = str(os.getpid())
     os.execvp(command[0], command)
 
 

@@ -277,6 +277,30 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
         self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
 
+    def test_uninstall_reports_incomplete_menu_and_codex_cleanup_and_retries_after_repair(self):
+        """The saved integration can remain enabled while the owner repairs files and retries removal."""
+        import contextlib
+        import io
+        self._installed_state()
+        herdr = runtime.herdr
+        with mock.patch.dict("os.environ", {"HERDR_APP_HOME": str(self.root / "desktop")}):
+            herdr.reconcile(True)
+            herdr.reconcile_codex_hooks(True, runtime.CODEX_HOME)
+            files = (herdr.paths.herdr_programs(), runtime.CODEX_HOME / "hooks.json")
+            saved = [path.read_bytes() for path in files]
+            for path in files:
+                path.write_text("{broken")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self._uninstall(), 1)
+            for path, data in zip(files, saved):
+                self.assertIn(str(path), output.getvalue())
+                self.assertEqual(path.read_bytes(), b"{broken")
+                path.write_bytes(data)
+            self.assertIn("rerun agent-box uninstall", output.getvalue())
+            self.assertEqual(self._uninstall(), 0)
+        self.assertEqual(json.loads(files[0].read_bytes())["programs"], {})
+        self.assertEqual(json.loads(files[1].read_bytes()), {})
+
     def test_the_status_line_is_removed(self):
         settings = self._installed_state()
         self._uninstall()

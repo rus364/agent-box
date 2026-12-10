@@ -4206,18 +4206,17 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
             done.append(f"warning: nested Podman volumes were not listed: {exc}")
 
     settings = CLAUDE_HOME / "settings.json"
-    claude_cleanup_incomplete = False
+    cleanup_errors = []
     try:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
             done.append(f"removed the agent-box status line and hooks from {settings}")
     except ValueError as exc:
-        claude_cleanup_incomplete = True
-        done.append(f"preserved {settings} ({exc}); repair the file and rerun agent-box uninstall")
+        cleanup_errors.append(f"preserved {settings} ({exc})")
 
     from . import codex_settings
-    done.extend(herdr.reconcile(False, removing=True))
-    done.extend(herdr.reconcile_codex_hooks(False, CODEX_HOME))
+    done.extend(herdr.reconcile(False, removing=True, cleanup_errors=cleanup_errors))
+    done.extend(herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=cleanup_errors))
     herdr.activation_marker(CODEX_HOME, CLAUDE_HOME).unlink(missing_ok=True)
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
@@ -4271,6 +4270,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
             done.append(f"deleted {CONFIG_ROOT} and {STATE_ROOT}")
     for line in done:
         print(f"agent-box: {line}")
+    for line in cleanup_errors:
+        print(f"agent-box: {line}; repair the file and rerun agent-box uninstall")
     print()
     print("Remaining, deliberately left for you:")
     if not purge:
@@ -4282,7 +4283,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                   + " ".join(nested_podman_volume(w) for w in podman_data))
     print(f"  container image           podman rmi {IMAGE}")
     print("  Python package            uv tool uninstall agent-box-tool (or pipx uninstall agent-box-tool)")
-    return int(claude_cleanup_incomplete)
+    return int(bool(cleanup_errors))
 
 
 def prepare_repository_guidance(config, workspace, agent, rest):
@@ -4430,8 +4431,6 @@ def _host_main(
                             rollback.callback(herdr.retire, agent, key)
 
                         def commit_recovery():
-                            if herdr.recovering() and not herdr.publish(key, workspace.cwd):
-                                raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
                             herdr.confirmed_start(agent, rollback)
 
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
@@ -4555,8 +4554,11 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     for key in ("LANG", "LC_ALL", "LC_CTYPE"):
         if locale_value := environment.get(key):
             server_env[key] = locale_value
+    replacing = herdr_key and herdr.recovering()
     if herdr_key:
         environment = environment | {herdr.HELPERS_ENV: executable}
+    if replacing:
+        environment[herdr.HOST_ADMISSION_ENV] = f"{agent}/{herdr_key}"
     write_session_environment(env_path, environment)
     launch_finished = False
     try:
@@ -4575,14 +4577,27 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                         if herdr.recovering():
                             raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
                         return rc
-                    on_started()
+                    if not replacing:
+                        on_started()
                     committed = True
                 finally:
                     if not committed and name in tmux_sessions(None, host_root=root):
                         subprocess.run(tmux_argv("kill-session", "-t", "=" + name, host_root=root),
                                        env=host_tmux_env(), capture_output=True)
-            rc = subprocess.call(tmux_argv("attach-session", "-t", "=" + name, host_root=root),
-                                 env=host_tmux_env())
+            attach = tmux_argv("attach-session", "-t", "=" + name, host_root=root)
+            if replacing:
+                kill = tmux_argv("kill-session", "-t", "=" + name, host_root=root)
+                try:
+                    process = subprocess.Popen(attach, env=host_tmux_env())
+                    herdr.admit_host_replacement(process, agent, herdr_key, workspace.cwd)
+                    on_started()
+                except BaseException:
+                    with suppress(OSError, subprocess.SubprocessError):
+                        subprocess.run(kill, env=host_tmux_env(), capture_output=True, timeout=5)
+                    raise
+                rc = process.wait()
+            else:
+                rc = subprocess.call(attach, env=host_tmux_env())
         else:
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         if herdr_key:

@@ -596,6 +596,28 @@ class HerdrTests(unittest.TestCase):
         settings.write_text('{"permissions":{"allow":[]},"sandbox":{"enabled":false}}')
         self.assertNotEqual(initial, herdr.provider_settings("claude", cwd, env))
 
+    def test_codex_recovery_binds_hook_policy_in_home_and_project_layers(self):
+        """Independent hook files can change recovery policy without changing any TOML setting."""
+        cwd = self.root / "checkout"
+        home = self.root / "codex"
+        managed = self.root / "managed"
+        for root in (home, cwd / ".codex", managed):
+            root.mkdir(parents=True)
+        self.enterContext(mock.patch.object(paths, "CODEX_MANAGED_DIR", managed))
+        env = {"CODEX_HOME": str(home)}
+        for path in (home / "hooks.json", cwd / ".codex/hooks.json", managed / "hooks.json"):
+            initial = herdr.provider_settings("codex", cwd, env)
+            path.write_text('{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true"}]}]}}')
+            admitted = herdr.provider_settings("codex", cwd, env)
+            self.assertNotEqual(initial, admitted)
+            data = json.loads(path.read_bytes())
+            data["description"] = "Formatting and documentation only"
+            path.write_text(json.dumps(data, indent=4))
+            self.assertEqual(admitted, herdr.provider_settings("codex", cwd, env))
+            data["hooks"]["SessionStart"][0]["hooks"][0]["command"] = "false"
+            path.write_text(json.dumps(data))
+            self.assertNotEqual(admitted, herdr.provider_settings("codex", cwd, env))
+
     def test_first_use_project_trust_is_bound_to_the_original_codex_thread(self):
         """A trust prompt on admission may initialize the worktree. A later trust change requires manual resume."""
         config = self.root / "config.toml"

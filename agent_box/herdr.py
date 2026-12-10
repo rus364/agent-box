@@ -98,7 +98,7 @@ def _programs():
             }
 
 
-def reconcile(enabled: bool, *, removing=False) -> list[str]:
+def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str]:
     try:
         path = paths.herdr_programs()
     except AgentBoxError:
@@ -122,7 +122,9 @@ def reconcile(enabled: bool, *, removing=False) -> list[str]:
         message = f"Herdr Desktop: preserved {path} ({exc})"
         if enabled:
             raise AgentBoxError(message) from exc
-        if removing or b"agent-box-" in original:
+        if cleanup_errors is not None:
+            cleanup_errors.append(message)
+        elif removing or b"agent-box-" in original:
             return [message + "; repair the file and run agent-box config apply to finish cleanup"]
         return []
     programs = data.setdefault("programs", {})
@@ -214,7 +216,8 @@ _replacing = ContextVar("herdr_replacing", default=None)
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
 ROOT_PID_ENV = "AGENT_BOX_HERDR_PROVIDER_PID"
 HELPERS_ENV = "AGENT_BOX_HERDR_HELPERS"
-PRIVATE_ENV = CORE_ENV | {RUN_ENV, ROOT_PID_ENV, HELPERS_ENV}
+HOST_ADMISSION_ENV = "AGENT_BOX_HERDR_HOST_ADMISSION"
+PRIVATE_ENV = CORE_ENV | {RUN_ENV, ROOT_PID_ENV, HELPERS_ENV, HOST_ADMISSION_ENV}
 TOKEN = "OSC7577_TOKEN"
 HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
@@ -266,12 +269,15 @@ def reconcile_identity_hooks(settings, enabled, path, report):
     return changed
 
 
-def reconcile_codex_hooks(enabled, codex_home):
+def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
     from .claude_settings import reconcile_hook_entries
     path = codex_home / "hooks.json"
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
-            return [f"Herdr Desktop: preserved non-regular hook file {path}"] if enabled else []
+            message = f"Herdr Desktop: preserved non-regular hook file {path}"
+            if cleanup_errors is not None:
+                cleanup_errors.append(message)
+            return [message] if enabled else []
     except FileNotFoundError:
         pass
     report = []
@@ -281,7 +287,11 @@ def reconcile_codex_hooks(enabled, codex_home):
     except ValueError as exc:
         if enabled:
             raise AgentBoxError(f"Herdr Desktop: preserved {path} ({exc})") from exc
-        report.append(f"Herdr Desktop: preserved {path} ({exc}); repair the file and retry to finish cleanup")
+        message = f"Herdr Desktop: preserved {path} ({exc})"
+        if cleanup_errors is None:
+            report.append(message + "; repair the file and retry to finish cleanup")
+        else:
+            cleanup_errors.append(message)
     return report
 
 
@@ -385,9 +395,10 @@ def identity_hook():
             fcntl.flock(fd, fcntl.LOCK_EX)
             previous = stream.read(256)
             if previous.partition(b"\n")[0] == session.encode():
-                if b"\n@" in previous:
+                stamp = process_stamp(os.getppid())
+                if not stamp or previous.endswith(stamp) or previous.count(b"\n@") >= 2:
                     return
-                value = previous + process_stamp(os.getppid())
+                value = previous + stamp
             elif previous:
                 value = b"!"
             else:
@@ -806,8 +817,10 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
     layers = [paths.CODEX_MANAGED_DIR if codex else paths.CLAUDE_MANAGED_DIR, home,
               *(directory / name for directory in [*reversed(cwd.parents), cwd])]
     files = [directory / filename for directory in layers for filename in
-             (("config.toml",) if codex else ("settings.json", "settings.local.json", "managed-settings.json"))]
-    if not codex:
+             (("config.toml", "hooks.json") if codex else ("settings.json", "settings.local.json", "managed-settings.json"))]
+    if codex:
+        files.append(layers[0] / "requirements.toml")
+    else:
         files.extend(sorted((layers[0] / "managed-settings.d").glob("*.json")))
     selection = [str(home.resolve()), native_account(codex, home, environment)]
     for path in dict.fromkeys(files):
@@ -818,10 +831,12 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
-            data = tomllib.load(stream) if codex else json.load(stream)
+            data = tomllib.load(stream) if path.suffix == ".toml" else parse_shared_json(stream.read())
         if not isinstance(data, dict):
             return None
-        if codex:
+        if path.name == "hooks.json":
+            data.pop("description", None)
+        if codex and path.name == "config.toml":
             providers = data.get("model_providers", {})
             if not isinstance(providers, dict):
                 return None
@@ -856,7 +871,7 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
         # Claude applies native permissions, sandboxing, hooks and provider settings
         # from these same files. Preserve their complete policy for cold recovery.
         if data:
-            selection.append(data)
+            selection.append([str(path), data])
     return hashlib.sha256(json.dumps(selection, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -1038,6 +1053,56 @@ def admit_box_replacement(collector, key, cwd):
         close_gate(collector)
 
 
+def prepare_host_provider(marker):
+    agent, key = marker.split("/", 1)
+    identity = identity_path(agent, key)
+    stamp = process_stamp(os.getpid())
+    if not stamp:
+        raise AgentBoxError("Herdr could not verify the host replacement process")
+    fd = os.open(identity, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "ab") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise AgentBoxError("Herdr replacement identity is unavailable")
+        stream.write(stamp)
+    grant = identity.with_suffix(".grant")
+    deadline = time.monotonic() + 15
+    while identity.is_file() and time.monotonic() < deadline:
+        try:
+            grant.unlink()
+        except FileNotFoundError:
+            time.sleep(0.05)
+        else:
+            return
+    raise AgentBoxError("Herdr replacement authorization was interrupted")
+
+
+def admit_host_replacement(process, agent, key, cwd):
+    identity = identity_path(agent, key)
+    deadline = time.monotonic() + 12
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            _, _, stamp = read_binding(agent, key)
+        except FileNotFoundError:
+            break
+        if stamp:
+            break
+        time.sleep(0.05)
+    else:
+        stamp = None
+    if not stamp:
+        raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
+    previous = _replacing.get()
+    try:
+        check_recovery_admission()
+        if not publish(key, cwd):
+            raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
+        identity.with_suffix(".grant").touch(mode=0o600, exist_ok=False)
+    except BaseException:
+        if (private_root() / previous["key"]).is_file():
+            publish(previous["key"], cwd)
+        raise
+
+
 def confirmed_start(agent, rollback):
     rollback.pop_all()
     if previous := _replacing.get():
@@ -1046,7 +1111,9 @@ def confirmed_start(agent, rollback):
 
 def retire(agent, key):
     (private_root() / key).unlink(missing_ok=True)
-    identity_path(agent, key).unlink(missing_ok=True)
+    identity = identity_path(agent, key)
+    identity.unlink(missing_ok=True)
+    identity.with_suffix(".grant").unlink(missing_ok=True)
     (private_root() / (key + ".terminal")).unlink(missing_ok=True)
 
 
