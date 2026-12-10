@@ -135,7 +135,7 @@ def read_hook_file(path):
     except OSError as exc:
         if linked:
             raise ValueError(f"cannot read linked hook file {path}: {exc.strerror}") from exc
-        raise
+        raise OSError(exc.errno, exc.strerror, str(path)) from exc
 
 
 def reconcile_hook_entries(

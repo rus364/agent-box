@@ -2887,7 +2887,7 @@ class TmuxSession:
                 warn(f"could not clean up session exit status: {exc}")
             return rc
 
-    def finish(self, container: str | None, rc: int, *, host_root: Path | None = None) -> int:
+    def finish(self, container: str | None, rc: int, *, host_root: Path | None = None, workspace_root: str = "") -> int:
         """Translate the tmux client's exit into the launch's own exit."""
         recorded = self.recorded_status(host=host_root is not None)
         if recorded is not None:
@@ -2911,7 +2911,7 @@ class TmuxSession:
         if exists:
             location = "on the host" if host_root is not None else "in this workspace's box"
             if desktop_session(self.name):
-                attach = herdr.launcher_hint(host_root is not None, "", "attach", self.name)
+                attach = herdr.launcher_hint(host_root is not None, workspace_root, "attach", self.name)
             else:
                 attach = "agent-box --host attach" if host_root is not None else "agent-box attach"
             print(
@@ -3806,7 +3806,7 @@ def _runtime_main(
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
                 herdr.confirmed_start(agent, herdr_rollback)
                 if not herdr.recovering():
-                    herdr.publish_initial(herdr_key, agent, workspace.cwd, options)
+                    herdr.publish_initial(herdr_key, agent, workspace, options)
             launch_args["on_started"] = box_started
         if shell_proxy is not None:
             launch_args["shell_proxy"] = shell_proxy
@@ -3831,7 +3831,7 @@ def _runtime_main(
                 current = inspect_workspace_container(spec.name)
                 crashed = (rc != 0 or not current or current.get("State", {}).get("Status") != "running"
                            or session.name not in tmux_sessions(spec.name, strict=True, desktop=True))
-            rc = session.finish(spec.name, rc)
+            rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root))
     except BaseException as exc:
         herdr_rollback.close()
         # The lock names this PID and would go stale the moment we exit, but
@@ -3922,7 +3922,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(name, session)
-        rc = TmuxSession(session, status).finish(name, rc)
+        rc = TmuxSession(session, status).finish(name, rc, workspace_root=str(workspace.host_root))
     try:
         with workspace_transition_lock(workspace):
             cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
@@ -4238,7 +4238,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
             done.append(f"removed the agent-box status line and hooks from {settings}")
-    except ValueError as exc:
+    except (AgentBoxError, OSError, ValueError) as exc:
         cleanup_errors.append(f"preserved {settings} ({exc})")
 
     from . import codex_settings
@@ -4636,7 +4636,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         crashed = herdr_key and herdr.recorded_exit(session.status_path)
         if herdr_key and crashed is None:
             crashed = rc != 0 or name not in tmux_sessions(None, host_root=root, strict=True)
-        rc = session.finish(None, rc, host_root=root)
+        rc = session.finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
         return herdr.recover_crash(herdr_key, rc) if crashed else rc
     except OSError:
         if not launch_finished:
@@ -4674,9 +4674,9 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         raise AgentBoxError("tmux not found on the host")
     if not stop and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise AgentBoxError("agent-box --host attach needs a terminal")
-    root = HOST_SESSIONS_ROOT / workspace_identity(resolved_workspace(workspace_root))
+    workspace = resolved_workspace(workspace_root)
+    root = HOST_SESSIONS_ROOT / workspace_identity(workspace)
     if stop:
-        workspace = resolved_workspace(workspace_root)
         def lock():
             return workspace_transition_lock(workspace)
 
@@ -4709,6 +4709,6 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     if desktop_session(name):
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(None, name, host_root=root)
-        rc = TmuxSession(name, status).finish(None, rc, host_root=root)
+        rc = TmuxSession(name, status).finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
         return herdr.recover_attachment(name, rc) if crashed else rc
     return TmuxSession(name, status).finish(None, rc, host_root=root)

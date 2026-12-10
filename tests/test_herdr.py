@@ -172,13 +172,14 @@ class HerdrTests(unittest.TestCase):
         from contextlib import redirect_stderr
         from io import StringIO
         from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
         key = "a" * 32
         with (mock.patch.dict(os.environ, {herdr.TOKEN: "b" * 32, "PATH": str(self.root)}),
               mock.patch("os.write") as write):
             for host in (True, False):
                 output = StringIO()
                 with redirect_stderr(output):
-                    herdr.publish_initial(key, "codex", self.root, LaunchOptions(host=host))
+                    herdr.publish_initial(key, "codex", Workspace(self.root, self.root), LaunchOptions(host=host))
                 args = f"{'--host ' if host else ''}attach codex-{key}"
                 self.assertIn(f"the same launcher followed by {args}", output.getvalue())
             write.assert_not_called()
@@ -1348,7 +1349,7 @@ class HerdrTests(unittest.TestCase):
         session.status_path.write_text("2")
         self.assertEqual(session.finish(None, 0, host_root=self.root), 2)
         self.assertFalse(receipt.exists())
-        receipt.touch()
+        receipt.write_text('{"cold":true}')
         herdr.identity_path("codex", key).write_bytes(
             herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64))
         session.status_path.write_text("137")
@@ -1365,6 +1366,44 @@ class HerdrTests(unittest.TestCase):
         session.status_path.write_text("0")
         self.assertEqual(session.finish(None, 0, host_root=self.root), 0)
         self.assertFalse(receipt.exists())
+
+    def test_detached_hint_includes_the_selected_workspace_in_both_modes(self):
+        """A client launched in a nested Git checkout still needs the outer workspace."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        root = str(self.root / "outer workspace")
+        name = "codex-" + "f" * 32
+        session = runtime.TmuxSession(name, self.root / "status")
+        with (mock.patch.object(runtime, "tmux_session_exists", return_value=True),
+              mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box"))):
+            for mode in (True, False):
+                output = StringIO()
+                with redirect_stderr(output):
+                    self.assertEqual(session.finish(None if mode else "box", 0,
+                                                    host_root=self.root if mode else None, workspace_root=root), 0)
+                self.assertIn(herdr.launcher_command(mode, root, "attach", name), output.getvalue())
+
+    def test_observer_retires_a_failed_session_even_with_a_known_manual_only_identity(self):
+        """An identity alone cannot keep a record whose launch permanently excludes cold recovery."""
+        key, workspace = "a" * 32, "1" * 16
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "HOST_SESSIONS_ROOT", self.root / "host"))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        directory = paths.HOST_SESSIONS_ROOT / workspace
+        directory.mkdir(parents=True)
+        status = directory / ("codex-" + key + ".status")
+        status.write_text("7")
+        herdr.private_root().mkdir()
+        receipt = herdr.private_root() / key
+        receipt.write_text(json.dumps(dict(agent="codex", host=True, workspace=workspace, cold=False)))
+        identity = herdr.identity_path("codex", key)
+        identity.write_bytes(herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64))
+        with (mock.patch("select.poll"),
+              mock.patch.object(herdr, "terminal_info", side_effect=AssertionError("kept polling Core"))):
+            herdr.watch_exit(key)
+        self.assertFalse(receipt.exists())
+        self.assertFalse(identity.exists())
+        self.assertEqual(status.read_text(), "7")
 
     def test_manual_attachment_only_transfers_ownership_after_tmux_acknowledges_the_client(self):
         """A failed connection must leave the previous terminal responsible for the session."""

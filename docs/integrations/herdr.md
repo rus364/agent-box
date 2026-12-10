@@ -47,7 +47,9 @@ questions, including when another pane shares the box. The host uses its
 installed tmux and bash. The workspace image provides both for box sessions.
 
 After detaching, use `agent-box attach` or `agent-box --host attach` in another
-Herdr Desktop terminal to move the session there. Once tmux confirms the
+Herdr Desktop terminal to move the session there. The detach message includes
+the workspace so an enclosing workspace remains selectable from a nested
+Git checkout. Once tmux confirms the
 attachment, the new terminal handles recovery and explicit close. You can close
 the previous terminal and continue in the new one.
 

@@ -282,15 +282,17 @@ Path(sys.argv[4]).write_text(str(root))
 
     def test_uninstall_detects_an_editor_save_after_identity_hooks_were_removed(self):
         """The remaining status line still shares its file with the editor."""
+        from contextlib import redirect_stdout
         from agent_box import atomicio
         settings = self._installed_state()
         write = atomicio.atomic_write_json
         def edit(staged, data, mode):
             write(staged, data, mode)
             settings.write_text('{"model":"personal"}')
-        with mock.patch.object(atomicio, "atomic_write_json", side_effect=edit):
-            with self.assertRaisesRegex(AgentBoxError, "changed during apply"):
-                self._uninstall()
+        with (mock.patch.object(atomicio, "atomic_write_json", side_effect=edit),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(self._uninstall(), 1)
+        self.assertIn("changed during apply", output.getvalue())
         self.assertEqual(json.loads(settings.read_text()), {"model": "personal"})
 
     def test_corrupt_claude_settings_do_not_prevent_cleaning_other_desktop_files(self):
@@ -333,6 +335,34 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertEqual(target.read_bytes(), saved)
         self.assertIn(str(settings), output.getvalue())
         self.assertIn("rerun agent-box uninstall", output.getvalue())
+        self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
+        self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
+
+    def test_unreadable_claude_settings_report_the_public_path_and_leave_other_cleanup_possible(self):
+        """A failed read through the pinned descriptor cannot abort independent integration removal."""
+        from contextlib import redirect_stdout
+        import errno
+        settings = self._installed_state()
+        original = settings.read_bytes()
+        herdr = runtime.herdr
+        read = Path.read_bytes
+
+        def read_bytes(path):
+            if path.parent == Path("/proc/self/fd") and path.samefile(settings):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return read(path)
+
+        with mock.patch.dict("os.environ", {"HERDR_APP_HOME": str(self.root / "desktop")}):
+            programs = herdr.paths.herdr_programs()
+            herdr.reconcile(True)
+            herdr.reconcile_codex_hooks(True, runtime.CODEX_HOME)
+            with mock.patch.object(Path, "read_bytes", read_bytes), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self._uninstall(), 1)
+        self.assertEqual(settings.read_bytes(), original)
+        message = output.getvalue()
+        self.assertIn(f"preserved {settings}", message)
+        self.assertIn("rerun agent-box uninstall", message)
+        self.assertNotIn("/proc/self/fd/", message)
         self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
         self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
 

@@ -161,8 +161,14 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
             programs[key] = entry
             changed = True
     if changed:
-        write_shared_json(path, data, original, mode)
-        report.append(f"updated Herdr Desktop launch entries in {path}")
+        try:
+            write_shared_json(path, data, original, mode)
+        except (AgentBoxError, OSError) as exc:
+            if cleanup_errors is None:
+                raise
+            cleanup_errors.append(f"Herdr Desktop: preserved {path} ({exc})")
+        else:
+            report.append(f"updated Herdr Desktop launch entries in {path}")
     return report
 
 
@@ -306,16 +312,16 @@ def codex_hook_block(codex_home):
 def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
     from .claude_settings import reconcile_hook_entries
     path = codex_home / "hooks.json"
-    if codex_hook_block(codex_home) is not None:
-        message = f"Herdr Desktop: preserved non-regular hook file {path}"
-        if cleanup_errors is not None:
-            cleanup_errors.append(message)
-        return [message] if enabled else []
     report = []
     try:
+        if codex_hook_block(codex_home) is not None:
+            message = f"Herdr Desktop: preserved non-regular hook file {path}"
+            if cleanup_errors is not None:
+                cleanup_errors.append(message)
+            return [message] if enabled else []
         if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
             report.append(f"updated Herdr session identity hooks in {path}")
-    except ValueError as exc:
+    except (AgentBoxError, OSError, ValueError) as exc:
         if enabled:
             raise AgentBoxError(f"Herdr Desktop: preserved {path} ({exc})") from exc
         message = f"Herdr Desktop: preserved {path} ({exc})"
@@ -1133,7 +1139,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 gate.stdin.flush()
         observe(key, record)
         if not previous and not container:
-            publish_initial(key, agent, workspace.cwd, options)
+            publish_initial(key, agent, workspace, options)
     except BaseException:
         if gate is not None:
             close_gate(gate)
@@ -1142,10 +1148,11 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     return gate
 
 
-def publish_initial(key, agent, cwd, options):
-    if publish(key, cwd):
+def publish_initial(key, agent, workspace, options):
+    if publish(key, workspace.cwd):
         return
-    attach = launcher_hint(options.host, options.workspace, "attach", f"{agent}-{key}")
+    root = str(workspace.host_root) if options.workspace else ""
+    attach = launcher_hint(options.host, root, "attach", f"{agent}-{key}")
     print(f"agent-box: Herdr cold recovery unavailable. Return to the live session using {attach}.", file=sys.stderr)
 
 
@@ -1262,22 +1269,30 @@ def retire(agent, key):
     (private_root() / (key + ".terminal")).unlink(missing_ok=True)
 
 
+def read_receipt(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {}
+        record = json.load(stream)
+    return record if isinstance(record, dict) else {}
+
+
 def retire_after_exit(agent, key, status, *, host=None):
     """A known exit can only be recovered if we have a conversation to resume."""
     if status:
         try:
-            identity, _, _ = read_binding(agent, key)
-        except OSError:
-            identity = None
-        if identity:
-            return False
-        if host is not None:
+            record = read_receipt(private_root() / key)
+        except (OSError, ValueError):
+            record = {}
+        if record.get("cold") is True:
             try:
-                record = json.loads((private_root() / key).read_bytes())
-            except (OSError, ValueError):
-                record = {}
-            if not isinstance(record, dict):
-                record = {}
+                identity, _, _ = read_binding(agent, key)
+            except OSError:
+                identity = None
+            if identity:
+                return False
+        if host is not None:
             workspace = record.get("root", "") if record.get("workspace_arg") else ""
             if api_provider := record.get("api_provider"):
                 command = launcher_hint(host, workspace, "ext", api_provider, agent)
@@ -1297,12 +1312,8 @@ def retire_records(workspace_id=None, *, host=None):
         if not re.fullmatch(r"[0-9a-f]{32}", path.name):
             continue
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    continue
-                record = json.load(stream)
-            if (isinstance(record, dict) and (workspace_id is None or record.get("workspace") == workspace_id)
+            record = read_receipt(path)
+            if ((workspace_id is None or record.get("workspace") == workspace_id)
                     and (host is None or record.get("host") is host) and record.get("agent") in {"claude", "codex"}):
                 retire(record["agent"], path.name)
         except (FileNotFoundError, ValueError):
