@@ -48,6 +48,19 @@ def pane_environment(agent, key):
             return environment
 
 
+def start_provider(agent, key, command):
+    """Keep this PID through exec so even a lost final grant leaves a verifiable owner."""
+    identity_path(agent, key)
+    with connection(key) as peer:
+        peer.sendall(b"start\n")
+        if peer.recv(1) != b"G":
+            raise AgentBoxError("Herdr replacement authorization was interrupted")
+        peer.sendall(b"A")
+        if peer.recv(1) != b"1":
+            raise AgentBoxError("Herdr replacement authorization was interrupted")
+    os.execvp(command[0], command)
+
+
 def report(key, session):
     with connection(key) as peer:
         peer.sendall(session.encode("ascii") + b"\n")
@@ -127,12 +140,21 @@ def collect(agent, key, initial, environment, *, await_pane=False):
                     peer.sendall(environment_frame(environment))
                     if peer.recv(1) != b"1":
                         return
-                    if await_pane:
-                        os.write(2, b"ready\n")
-                        if sys.stdin.buffer.read(1) != b"1":
-                            return
                     peer.sendall(b"G")
                     pane = pid
+                elif (value == "start" and await_pane and pane and (pid == pane or parent_pid(pid) == pane)
+                      and owned_command(pid, ["_herdr-start", agent, key])):
+                    stamp = process_stamp(pid)
+                    if not stamp:
+                        return
+                    peer.sendall(b"G")
+                    if peer.recv(1) != b"A":
+                        return
+                    os.write(2, b"ready " + stamp.removeprefix(b"\n@") + b"\n")
+                    if sys.stdin.buffer.read(1) != b"1":
+                        return
+                    peer.sendall(b"1")
+                    await_pane = False
                 elif conversation(value) and provider_report(pid, pane, agent):
                     if initial and value != initial:
                         os.write(1, b"!")

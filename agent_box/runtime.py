@@ -3764,6 +3764,7 @@ def _runtime_main(
                                                        route_env=route_env, telegram=bool(channel))
                     if recovery_gate is not None:
                         herdr_rollback.callback(herdr.close_gate, recovery_gate)
+                        command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
@@ -3861,7 +3862,7 @@ def choose_session(sessions: list[str], wanted: str | None, *, location: str = "
     raise AgentBoxError(f"{location} holds several sessions; name one:\n" + listing)
 
 
-def attach_main(args: list[str], workspace_root: str = "") -> int:
+def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=True) -> int:
     """``agent-box attach [session]``: take back a session from a dead terminal."""
     if len(args) > 1:
         raise AgentBoxError("usage: agent-box attach [session]")
@@ -3879,6 +3880,8 @@ def attach_main(args: list[str], workspace_root: str = "") -> int:
         raise
     available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name)
     session = choose_session(available, args[0] if args else None)
+    if observe_desktop:
+        herdr.observe_attachment(session, workspace_identity(workspace), host=False)
     # ``-d`` evicts whichever client still holds the session. After a closed
     # terminal that client is a ghost: conmon keeps its pty open, so it never
     # reads EOF and would otherwise keep the session to itself forever.
@@ -3980,7 +3983,7 @@ def desktop_launch(config, agent, rest):
         herdr.require_recovery_terminal()
         return False
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
-    if herdr.registration_ready(marker):
+    if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
         return True
     from . import upgrades
     with upgrades.apply_lock():
@@ -3988,7 +3991,7 @@ def desktop_launch(config, agent, rest):
         if not saved.host.herdr_desktop:
             herdr.require_recovery_terminal()
             return False
-        if not herdr.registration_ready(marker):
+        if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
             try:
                 report = apply_config(saved, desktop_first_use=True)
             except HerdrApplyError as exc:
@@ -4620,6 +4623,8 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         return 0
     names = tmux_sessions(None, host_root=root)
     name = choose_session(names, args[0] if args else None, location="this project's host server")
+    if not preserve_status:
+        herdr.observe_attachment(name, root.name, host=True)
     rc = subprocess.call(tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root),
                          env=host_tmux_env())
     if preserve_status:

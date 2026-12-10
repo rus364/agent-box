@@ -136,6 +136,35 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
         self.assertFalse(herdr.activation_marker(codex, claude).exists())
 
+    def test_profile_readiness_follows_the_shared_hook_files(self):
+        """A separate App profile can remove the same provider hooks during disable."""
+        from agent_box import upgrades
+        codex, claude = self.root / "codex", self.root / "claude"
+        cfg = Config()
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        for name, value in (("CODEX_HOME", codex), ("CLAUDE_HOME", claude)):
+            self.enterContext(mock.patch.object(runtime, name, value))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "lock"))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=cfg))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(herdr, "terminal", side_effect=bool))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
+        other = {"HERDR_APP_HOME": str(self.root / "other")}
+        with mock.patch.dict(os.environ, other):
+            self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
+        cfg.host.herdr_desktop = False
+        runtime.apply_desktop_settings(cfg)
+        cfg.host.herdr_desktop = True
+        runtime.apply_desktop_settings(cfg)
+        with mock.patch.dict(os.environ, other):
+            marker = herdr.activation_marker(codex, claude)
+            self.assertTrue(herdr.registration_ready(marker))
+            self.assertFalse(herdr.profile_ready(marker, codex, claude))
+            self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
+            self.assertTrue(herdr.profile_ready(marker, codex, claude))
+
     def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
         """An optional menu cannot make a first provider launch depend on valid App JSON."""
         from agent_box import upgrades
@@ -348,6 +377,34 @@ class HerdrTests(unittest.TestCase):
         publish.assert_called_once_with(old, self.root)
         self.assertTrue(gate.stdin.closed and gate.stderr.closed)
         self.assertTrue((herdr.private_root() / old).is_file())
+
+    def test_box_replacement_keeps_a_verifiable_owner_even_when_the_last_grant_is_lost(self):
+        """The prepared exec PID lets the next recovery distinguish a live provider from a failed handoff."""
+        from io import BytesIO
+        from types import SimpleNamespace
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        herdr.private_root().mkdir()
+        old, new = "1" * 32, "2" * 32
+        session = "12345678-abcd-1234-abcd-123456789012"
+        receipt = herdr.private_root() / old
+        receipt.touch()
+        identity = herdr.identity_path("claude", new)
+        identity.write_bytes(herdr.identity_bytes(session, None))
+        token = herdr._replacing.set({"key": old, "agent": "claude"})
+        self.addCleanup(herdr._replacing.reset, token)
+        with subprocess.Popen(["sleep", "10"]) as owner:
+            stamp = herdr.process_stamp(owner.pid).removeprefix(b"\n@")
+            gate = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO(b"ready " + stamp + b"\n"))
+            try:
+                with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
+                      mock.patch.object(herdr, "check_recovery_admission"), mock.patch.object(herdr, "publish", return_value=True)):
+                    herdr.admit_box_replacement(gate, new, self.root)
+                recovered, _, recorded = herdr.read_binding("claude", new)
+                self.assertEqual(recovered, session)
+                self.assertFalse(herdr.original_exited(recorded))
+            finally:
+                owner.terminate()
+        self.assertTrue(herdr.original_exited(recorded))
 
     def test_box_pane_acknowledges_its_environment_before_waiting_for_permission_to_exec(self):
         """A delivered environment alone cannot start a replacement whose host admission was lost."""

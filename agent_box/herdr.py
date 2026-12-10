@@ -452,6 +452,41 @@ def registration_ready(marker):
         return False
 
 
+def profile_ready(marker, codex_home, claude_home):
+    from .claude_settings import uses_command
+    if not registration_ready(marker):
+        return False
+    for path in (codex_home / "hooks.json", claude_home / "settings.json"):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return False
+                hooks = parse_shared_json(stream.read()).get("hooks", {})
+            if not all(any(isinstance(item, dict) and item.get("matcher") is None and uses_command(item, HOOK)
+                           for item in hooks.get(event, [])) for event in EVENTS):
+                return False
+        except (OSError, TypeError, ValueError, AttributeError, AgentBoxError):
+            return False
+    return True
+
+
+def observe_attachment(name, workspace_id, *, host):
+    from . import runtime
+    from .sessions import desktop_session
+    if not desktop_session(name) or runtime.inside_box() or not terminal(True):
+        return
+    agent, key = name.split("-", 1)
+    try:
+        record = json.loads((private_root() / key).read_bytes())
+        if (record["host"] == host and record["workspace"] == workspace_id and record["agent"] == agent
+                and record["terminal"] == core_env()["HC_TERMINAL_ID"] and record["socket"] == core_env()["HC_TERMINAL_SOCKET"]
+                and record["created_ms"] and record["created_ms"] == terminal_created()):
+            observe(key, record)
+    except (OSError, ValueError, KeyError):
+        return
+
+
 def request_pane_stop(directory, name):
     # Only create a marker for this launch. Never follow or overwrite a box-supplied file.
     try:
@@ -844,14 +879,25 @@ def close_gate(collector):
 
 
 def admit_box_replacement(collector, key, cwd):
-    # The authenticated pane has received its full environment and is waiting for permission to exec.
+    # The process that will exec the provider must acknowledge admission from inside the pane.
     import select
     previous = _replacing.get()
     try:
-        ready, _, _ = select.select([collector.stderr], [], [], 15)
-        if not ready or collector.stderr.read1(64) != b"ready\n":
+        deadline = time.monotonic() + 15
+        message = b""
+        while len(message) < 64 and not message.endswith(b"\n"):
+            ready, _, _ = select.select([collector.stderr], [], [], max(0, deadline - time.monotonic()))
+            if not ready or not (chunk := collector.stderr.read1(64 - len(message))):
+                break
+            message += chunk
+        stamp = re.fullmatch(rb"ready ([1-9][0-9]*/[0-9]+)\n", message)
+        if not stamp:
             raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
         check_recovery_admission()
+        # Even if the final Podman write succeeds just as the pane dies, the
+        # replacement now names the verified process that could have executed the provider.
+        with identity_path(previous["agent"], key).open("ab") as identity:
+            identity.write(b"\n@" + stamp[1])
         if not publish(key, cwd):
             raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
         collector.stdin.write(b"1")
@@ -925,12 +971,12 @@ def read_binding(agent, key):
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
-            binding, marked, stamp = stream.read(256).decode("ascii", errors="replace").partition("\n@")
-            if marked and not re.fullmatch(r"[1-9][0-9]*/[0-9]+", stamp):
+            binding, *stamps = stream.read(256).decode("ascii", errors="replace").split("\n@")
+            if len(stamps) > 2 or any(not re.fullmatch(r"[1-9][0-9]*/[0-9]+", stamp) for stamp in stamps):
                 return None, None, None
             value, _, policy = binding.partition("\n")
             if conversation(value) and (agent == "claude" and not policy or re.fullmatch(r"[0-9a-f]{64}", policy)):
-                return value, policy, stamp
+                return value, policy, stamps[-1] if stamps else None
     return None, None, None
 
 
@@ -1008,7 +1054,7 @@ def restore(key, *, allow_cold=True):
             while True:
                 try:
                     rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
-                          if options.host else runtime.attach_main([name], options.workspace))
+                          if options.host else runtime.attach_main([name], options.workspace, observe_desktop=False))
                 except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))
