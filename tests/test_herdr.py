@@ -204,6 +204,45 @@ class HerdrTests(unittest.TestCase):
         event(session)
         self.assertEqual(target.read_text(), "keep")
 
+    def test_paused_or_transitioning_box_keeps_its_live_panes(self):
+        """Losing an exec while Podman is paused cannot authorize cleanup or replacement."""
+        for state in ("paused", "stopping", "restarting", "unknown"):
+            box = {"State": {"Status": state}}
+            with self.subTest(state=state), mock.patch.object(runtime, "inspect_workspace_container", return_value=box), \
+                    mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove:
+                self.assertFalse(runtime.cleanup_workspace_container_if_idle("box", None))
+                with self.assertRaisesRegex(AgentBoxError, state):
+                    herdr.box_running(box)
+                remove.assert_not_called()
+
+    def test_native_login_rotation_preserves_account_but_switching_refuses_resume(self):
+        """A renewed token for the same account may resume. Another account needs manual selection."""
+        home = self.root / "codex"
+        home.mkdir()
+        def policy(account, token):
+            (home / "auth.json").write_text(json.dumps({"tokens": {"account_id": account, "access_token": token}}))
+            return herdr.provider_settings("codex", self.root, {"CODEX_HOME": str(home)})
+        original = policy("alice", "first")
+        self.assertEqual(original, policy("alice", "renewed"))
+        self.assertNotEqual(original, policy("bob", "renewed"))
+        (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+        self.assertIsNone(policy("bob", "renewed"))
+
+    def test_signalled_pane_clears_attention_and_returns_shell_signal_status(self):
+        """A provider killed during a permission request cannot leave a stale Desktop status."""
+        from agent_box import herdr_pane
+        os.environ["TMUX_PANE"] = "%1"
+        with mock.patch.object(runtime, "inside_box", return_value=True), \
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
+                mock.patch.object(herdr_pane, "TerminalProxy") as factory, mock.patch("os.write") as output:
+            proxy = factory.return_value
+            def killed():
+                factory.call_args.kwargs["output_filter"](herdr_pane.OPEN + b"state=blocked" + herdr_pane.END, bytearray())
+                return -9
+            proxy.wait.side_effect = killed
+            self.assertEqual(herdr_pane.run("codex", ["codex"]), 137)
+            self.assertIn(b"state=clear", output.call_args.args[1])
+
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "box identity uses Linux process ancestry")
     def test_box_identity_accepts_only_the_original_pane_process_tree(self):
         """A second pane under the same account has its own root conversation."""

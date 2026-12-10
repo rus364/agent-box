@@ -452,6 +452,39 @@ def route_identity(config, environment):
     return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
 
 
+def box_running(container):
+    """A paused or transitioning box may still own the original processes."""
+    if container is None:
+        return False
+    state = container.get("State", {}).get("Status")
+    if state in {"exited", "stopped"}:
+        return False
+    if state != "running":
+        raise AgentBoxError(f"Herdr: workspace box state is {state or 'unknown'}; return to the original box when running")
+    return True
+
+
+def native_account(codex, home, environment):
+    # Token renewal preserves the OAuth account. Without an account identifier,
+    # a credential change conservatively requires manual recovery.
+    name, filename = ("CODEX_AUTH_PATH", "auth.json") if codex else ("CLAUDE_CREDENTIALS_PATH", ".credentials.json")
+    try:
+        fd = os.open(paths.env_path(name, home / filename, environment), os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Invalid native credential store")
+            credentials = json.load(stream)
+    except FileNotFoundError:
+        return None
+    if not isinstance(credentials, dict):
+        raise ValueError("Invalid native credential store")
+    if codex:
+        tokens = credentials.get("tokens")
+        if isinstance(tokens, dict) and tokens.get("account_id"):
+            return [credentials.get("auth_mode"), tokens["account_id"], credentials.get("OPENAI_API_KEY")]
+    return credentials
+
+
 def provider_settings(agent, cwd, environment):
     """Fingerprint routing layers, ignoring native trust decisions made on first use."""
     import tomllib
@@ -466,7 +499,7 @@ def provider_settings(agent, cwd, environment):
              (("config.toml",) if codex else ("settings.json", "settings.local.json", "managed-settings.json"))]
     if not codex:
         files.extend(sorted((layers[0] / "managed-settings.d").glob("*.json")))
-    selection = []
+    selection = [native_account(codex, home, environment)]
     for path in dict.fromkeys(files):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -479,6 +512,8 @@ def provider_settings(agent, cwd, environment):
         if not isinstance(data, dict):
             return None
         if codex:
+            if data.get("cli_auth_credentials_store", "file") != "file":
+                return None  # A keyring or transient store has no verified local account identity.
             # Native project trust is written on first use, after the original launch.
             data.pop("projects", None)
             data.pop("notice", None)
@@ -495,7 +530,7 @@ def native_policy(agent, workspace, environment, container):
     try:
         if not container:
             return provider_settings(agent, workspace.cwd, environment)
-        names = {"CODEX_HOME", "CLAUDE_CONFIG_DIR"} & environment.keys()
+        names = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"} & environment.keys()
         cmd = ["podman", "exec", f"--workdir={workspace.container_cwd}", *("--env=" + name for name in sorted(names)),
                container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-policy", agent]
         result = subprocess.run(cmd, env=os.environ | {name: environment[name] for name in names},
@@ -609,6 +644,12 @@ def recorded_exit(status_file):
 
 def recover_crash(key, rc):
     """Core considers a returning launcher final. Recover once while its original PTY is attached."""
+    if sys.stdout.isatty():
+        from .herdr_pane import OPEN, END
+        from contextlib import suppress
+        # A killed server cannot flush its final pane output to the surviving Desktop shell.
+        with suppress(OSError):
+            os.write(1, OPEN + b"state=clear" + END)
     if not (private_root() / key).exists():
         return rc
     try:
@@ -686,7 +727,7 @@ def restore(key, *, allow_cold=True):
             runtime.host_podman.require()
             box = runtime.workspace_container_name(workspace)
             current = runtime.inspect_workspace_container(box)
-            live = current and current.get("State", {}).get("Status") == "running"
+            live = box_running(current)
             if live:
                 labels = current.get("Config", {}).get("Labels", {})
                 shape = [labels.get(runtime.WORKSPACE_CONTAINER_BASE_CONFIG_LABEL),
@@ -712,7 +753,7 @@ def restore(key, *, allow_cold=True):
             except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                 if box:
                     current = runtime.inspect_workspace_container(box)
-                    live = current and current.get("State", {}).get("Status") == "running"
+                    live = box_running(current)
                 if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
                     raise AgentBoxError(f"Herdr could not reattach; use agent-box "
                                         f"{'--host ' if options.host else ''}attach {name}: {exc}") from exc
@@ -725,7 +766,7 @@ def restore(key, *, allow_cold=True):
                     return rc
                 if box:
                     current = runtime.inspect_workspace_container(box)
-                    live = current and current.get("State", {}).get("Status") == "running"
+                    live = box_running(current)
                 if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
                     return rc
         # The recorder writes before tmux drops the pane. Recheck in that order

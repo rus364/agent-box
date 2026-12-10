@@ -15,19 +15,36 @@ def main():
         if admitted:
             os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
         return
-    if sys.argv[1] == "--capture":
-        path = Path(sys.argv[2])
-        # This exec owns the handoff until it starts tmux. Its environment includes
-        # the image defaults and this invocation's secret-by-name forwarding.
-        with path.open("r+") as stream:
-            environment = dict(os.environ) | json.load(stream)
-            stream.seek(0)
-            json.dump(environment, stream, ensure_ascii=True)
-            stream.truncate()
-        os.execvp(sys.argv[3], sys.argv[3:])
+    box = sys.argv[1] in ("--capture", "--box-pane")
     overlay = sys.argv[1] in ("--overlay", "--overlay-git")
-    source, *command = sys.argv[2:] if overlay or sys.argv[1] == "--box-pane" else sys.argv[1:]
-    if source == "--direct":
+    source, *command = sys.argv[2:] if overlay or box else sys.argv[1:]
+    if box:
+        import re
+        if not re.fullmatch("[0-9a-f]{32}", source):
+            raise SystemExit("Invalid Herdr pane reference")
+        # Container-local FIFO. No environment bytes are ever stored on disk,
+        # including when tmux fails while another pane keeps the box alive.
+        fifo = Path("/tmp") / ("agent-box-herdr-" + source + ".fifo")
+        if sys.argv[1] == "--capture":
+            import subprocess
+            import threading
+            def write_environment():
+                try:
+                    with fifo.open("w") as stream:
+                        json.dump(dict(os.environ), stream, ensure_ascii=True)
+                except (BrokenPipeError, FileNotFoundError):
+                    pass
+            os.mkfifo(fifo, 0o600)
+            try:
+                threading.Thread(target=write_environment, daemon=True).start()
+                rc = subprocess.call(command)
+                raise SystemExit(128 - rc if rc < 0 else rc)
+            finally:
+                fifo.unlink(missing_ok=True)
+        with fifo.open() as stream:
+            environment = json.load(stream)
+        fifo.unlink(missing_ok=True)
+    elif source == "--direct":
         environment = dict(os.environ)
     else:
         path = Path(source)

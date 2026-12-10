@@ -34,6 +34,11 @@ def status(body, agent):
     return b":".join(parts)
 
 
+def passthrough_frame(report):
+    frame = OPEN + report + END
+    return b"\x1bPtmux;" + frame.replace(b"\x1b", b"\x1b\x1b") + END
+
+
 class Reports:
     def __init__(self, agent, remember):
         self.agent = agent
@@ -88,8 +93,7 @@ class Reports:
                 if b":id=" not in report and report != self.root:
                     self.root = report
                     self.remember(report)
-                frame = OPEN + report + END
-                out.extend(b"\x1bPtmux;" + frame.replace(b"\x1b", b"\x1b\x1b") + END)
+                out.extend(passthrough_frame(report))
         return bytes(out)
 
 
@@ -125,6 +129,11 @@ def run(agent, command):
     env["TERM_PROGRAM"] = "ghostty"
     try:
         proxy.start(command, env=env)
-        return proxy.wait()
+        rc = proxy.wait()
+        return 128 - rc if rc < 0 else rc
     finally:
         proxy.close()
+        if reports.root and not reports.root.startswith(b"state=clear:"):
+            from contextlib import suppress
+            with suppress(OSError):
+                os.write(1, passthrough_frame(b"state=clear"))

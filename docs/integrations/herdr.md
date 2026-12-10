@@ -36,7 +36,7 @@ installed tmux and bash. The workspace image provides both for box sessions.
 
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
-launch settings, provider routing and root conversation ID, then uses `codex resume ID` or
+launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID` or
 `claude --resume ID` in the original mode. The first prompt is never resent.
 If the provider crashes while the launcher is attached, agent-box attempts
 one recovery. A second failure returns control. A normal provider exit,
@@ -59,7 +59,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   the original mode with `codex resume` or `claude --resume` and select the
   conversation. A moved worktree or changed launch policy requires manual
   selection. Restore the original API endpoint and proxy environment when
-  routing changed. An explicit quit or terminal kill ends the interaction.
+  routing changed. A paused box keeps its panes. Resume the box before
+  reattaching. A changed native account or unverifiable Codex keyring requires
+  manual selection. An explicit quit or terminal kill ends the interaction.
 - `--no-tmux` and host launches without tmux use a direct terminal. After
   process loss, select the conversation manually. An older provider may offer
   fewer terminal states. Codex gets `--no-daemon` only when the executable in
