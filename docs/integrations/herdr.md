@@ -78,8 +78,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   with `attach` to return to it. Automatic recovery requires the public command.
   For host sessions, use manual attachment if Core cannot represent the
   working directory. Podman needs a UTF-8 working directory. If a box can
-  write to the host launcher or its dependencies, use manual attachment and
-  `agent-box stop` to end the workspace session.
+  write to the host launcher or its dependencies, use manual attachment.
+  Explicit Desktop closure uses the protected observer when available. Use
+  `agent-box stop` if the workspace cannot run that observer safely.
 
 - To use a separate provider home, set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
   the host shell before launching agent-box. A provider-only override can select

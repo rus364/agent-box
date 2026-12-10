@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -532,16 +533,17 @@ def owns_terminal(pid):
         return False
 
 
-def box_resume_launcher(container):
-    """Only sign the isolated host package entry when the admitted box cannot write it."""
+def isolated_box_launcher(container, package=None, *, search=None):
+    """Use an isolated host package entry only when the admitted box cannot write it."""
     try:
         interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
         env_program = Path("/usr/bin/env").resolve()
-        entry = paths.HOST_LAUNCHER.resolve()
-        package = paths.PACKAGE_ROOT.resolve()
+        entry = (paths.HOST_LAUNCHER if package is None else package / "__main__.py").resolve()
+        package = (paths.PACKAGE_ROOT if package is None else package).resolve()
         if not env_program.is_file() or not interpreter.is_file() or not entry.is_file() or not entry.is_relative_to(package):
             return None
-        search = os.environ.get("PATH", os.defpath)
+        if search is None:
+            search = os.environ.get("PATH", os.defpath)
         directories = [Path(item) for item in search.split(os.pathsep)]
         if any(not path.is_absolute() for path in directories):
             return None
@@ -571,6 +573,28 @@ def box_resume_launcher(container):
     except (KeyError, OSError, TypeError, ValueError, RuntimeError):
         return None
     return [str(env_program), "PATH=" + search, str(interpreter), "-I", "-S", str(entry)]
+
+
+def box_observer_launcher(container):
+    # The admitted runtime bundle was published before exec and is read-only
+    # inside this box. Only use it for watching, never for Core's resume plan.
+    podman = shutil.which("podman")
+    if podman is None:
+        return None
+    search = str(Path(podman).parent) + os.pathsep + os.defpath
+    destination = str(paths.CONTAINER_LAUNCHER_ROOT / "agent_box")
+    root = (paths.STATE_ROOT / "runtime/launcher").resolve()
+    try:
+        for mount in container["Mounts"]:
+            if mount.get("Destination") != destination or mount.get("Type") != "bind" or mount.get("RW") is not False:
+                continue
+            source = Path(mount["Source"]).resolve(strict=True)
+            if (source.parent.parent == root and source.name == "agent_box"
+                    and re.fullmatch(r"[0-9a-f]{64}", source.parent.name)):
+                return isolated_box_launcher(container, source, search=search)
+    except (KeyError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
+        pass
+    return None
 
 
 def terminal_created(*, on_unavailable=None):
@@ -869,7 +893,7 @@ def observe(key, record):
     if not record.get("created_ms"):
         return
     if record.get("host") is False:
-        launcher = record.get("box_resume_launcher")
+        launcher = record.get("box_resume_launcher") or record.get("box_observer_launcher")
         if not launcher:
             return
     else:
@@ -1106,6 +1130,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         raise AgentBoxError("Herdr recovery: effective launch settings changed; resume manually")
     container = None
     box_launcher = None
+    observer_launcher = None
     home_var = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
     registered_home = runtime.CODEX_HOME if agent == "codex" else runtime.CLAUDE_HOME
     inherited_home = registered_home
@@ -1119,7 +1144,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError("Herdr launch: workspace container disappeared")
         if admitted.get("HostConfig", {}).get("IpcMode") not in {"private", "shareable"}:
             raise AgentBoxError("Herdr Desktop requires a private container IPC namespace")
-        box_launcher = box_resume_launcher(admitted)
+        box_launcher = isolated_box_launcher(admitted)
+        if box_launcher is None:
+            observer_launcher = box_observer_launcher(admitted)
     native = native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
@@ -1175,6 +1202,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
     if box_launcher is not None:
         record["box_resume_launcher"] = box_launcher
+    if observer_launcher is not None:
+        record["box_observer_launcher"] = observer_launcher
     identity.parent.mkdir(parents=True, exist_ok=True)
     with identity.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
@@ -1214,9 +1243,11 @@ def publish_initial(key, agent, workspace, options):
     notice = "Herdr cold recovery unavailable."
     if not options.host:
         with suppress(OSError, ValueError):
-            if not read_receipt(private_root() / key).get("box_resume_launcher"):
+            record = read_receipt(private_root() / key)
+            if not record.get("box_resume_launcher"):
                 notice = "Herdr could not isolate the host recovery launcher from the workspace box."
-                retire(agent, key)
+                if not record.get("box_observer_launcher"):
+                    retire(agent, key)
     root = str(workspace.host_root) if options.workspace else ""
     attach = launcher_hint(options.host, root, "attach", f"{agent}-{key}")
     print(f"agent-box: {notice} Return to the live session using {attach}.", file=sys.stderr)
@@ -1550,10 +1581,21 @@ def restore(key, *, allow_cold=True):
             retire(agent, key)
             raise AgentBoxError("Herdr: this agent already exited")
 
+        live = False
+
         def live_sessions(box):
+            nonlocal live
             try:
                 return tmux_sessions(box, host_root=host_root, strict=True, desktop=True)
             except AgentBoxError as exc:
+                if box:
+                    try:
+                        current = runtime.inspect_workspace_container(box)
+                        if current is None or (current.get("Id") == record["container"] and not box_running(current)):
+                            live = False
+                            return []
+                    except AgentBoxError:
+                        pass
                 raise AgentBoxError(f"Herdr could not verify the live pane; use {manual_attach}: {exc}") from exc
 
         box = None

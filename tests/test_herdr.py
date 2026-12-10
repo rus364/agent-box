@@ -708,15 +708,15 @@ class HerdrTests(unittest.TestCase):
         mounts = [{"Type": "bind", "RW": True, "Source": str(writable)},
                   {"Type": "bind", "RW": False, "Source": str(src.parent)}]
         container = {"Mounts": mounts}
-        launch = herdr.box_resume_launcher(container)
+        launch = herdr.isolated_box_launcher(container)
         self.assertEqual(launch[1], f"PATH={bin_directory}")
         self.assertEqual(launch[-3:], ["-I", "-S", str(entry)])
         mounts[1]["RW"] = True
-        self.assertIsNone(herdr.box_resume_launcher(container))
+        self.assertIsNone(herdr.isolated_box_launcher(container))
         mounts[1]["RW"] = False
         alias = bin_directory / "podman"
         alias.symlink_to(candidate)
-        self.assertIsNone(herdr.box_resume_launcher(container))
+        self.assertIsNone(herdr.isolated_box_launcher(container))
         alias.unlink()
 
         key = "a" * 32
@@ -739,6 +739,24 @@ class HerdrTests(unittest.TestCase):
             write.assert_not_called()
             spawn.assert_not_called()
         self.assertFalse(receipt.exists())
+
+        bundle = paths.STATE_ROOT / "runtime/launcher" / ("d" * 64) / "agent_box"
+        bundle.mkdir(parents=True)
+        (bundle / "__main__.py").touch()
+        mounts[1]["RW"] = True
+        mounts.append({"Type": "bind", "Source": str(bundle), "RW": False,
+                       "Destination": str(paths.CONTAINER_LAUNCHER_ROOT / "agent_box")})
+        with mock.patch.object(herdr.shutil, "which", return_value=str(bin_directory / "podman")):
+            observer = herdr.box_observer_launcher(container)
+        self.assertEqual(observer[-1], str(bundle / "__main__.py"))
+        record["box_observer_launcher"] = observer
+        receipt.write_text(json.dumps(record))
+        with mock.patch("os.write") as write, mock.patch.object(herdr.subprocess, "Popen") as spawn:
+            herdr.observe(key, record)
+            herdr.publish_initial(key, "codex", Workspace(writable, writable), LaunchOptions())
+            self.assertEqual(spawn.call_args.args[0], [*observer, "_herdr-watch", key])
+            write.assert_not_called()
+        self.assertTrue(receipt.exists())
 
     def test_identity_update_does_not_retry_a_missing_collector(self):
         """Once admitted, a provider must keep turning even after its identity collector exits."""
@@ -1308,6 +1326,54 @@ class HerdrTests(unittest.TestCase):
                 tmux_sessions("box", strict=True)
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "error connecting: No such file or directory")):
             self.assertEqual(tmux_sessions("box", strict=True), [])
+
+    def test_box_disappearing_during_tmux_discovery_allows_cold_recovery_after_recheck(self):
+        """A missed exec can prove loss only after Podman independently confirms absence."""
+        from agent_box import sessions, upgrades
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        workspace_id = runtime.workspace_identity(workspace)
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=cfg))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(upgrades, "before_launch"))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        for stream in ("stdin", "stdout"):
+            self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
+        running = {"Id": "original", "State": {"Status": "running"}, "Config": {"Labels": {
+            runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: workspace_id, runtime.WORKSPACE_CONTAINER_LABEL: "true",
+        }}}
+        key = "a" * 32
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir()
+        location = self.root.stat()
+        receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace_arg=False, workspace=workspace_id,
+                                           cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
+                                           location=[location.st_dev, location.st_ino], box_shape=[None, None],
+                                           terminal="t1", socket="/core/socket", created_ms=123, container="original",
+                                           policy=herdr.policy(cfg), cold=True)))
+        receipt.chmod(0o600)
+        conversation = "12345678-abcd-1234-abcd-123456789012"
+        herdr.identity_path("codex", key).write_bytes(herdr.identity_bytes(conversation, "1" * 64))
+        for current in (None, running, AgentBoxError("Podman is unavailable")):
+            with (mock.patch.object(runtime, "inspect_workspace_container", side_effect=[running, current, None]),
+                  mock.patch.object(sessions, "tmux_sessions", side_effect=AgentBoxError("Podman exec failed")),
+                  mock.patch.object(runtime, "runtime_main", side_effect=SystemExit(0)) as launch):
+                if current is None:
+                    with self.assertRaises(SystemExit) as result:
+                        herdr.restore(key)
+                    self.assertEqual(result.exception.code, 0)
+                    self.assertEqual(launch.call_args.args[0], ["codex", "resume", conversation])
+                else:
+                    with self.assertRaisesRegex(AgentBoxError, "could not verify the live pane"):
+                        herdr.restore(key)
+                    launch.assert_not_called()
 
     def test_hot_reattachment_returns_the_provider_exit_even_after_retiring_the_plan(self):
         """Without an identity hook a nonzero exit is final, even when tmux returns zero."""
