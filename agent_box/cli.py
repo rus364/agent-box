@@ -976,10 +976,9 @@ def main() -> None:
                 return
             if sys.argv[1] == "_herdr-record" and len(sys.argv) >= 4:
                 raise SystemExit(herdr_pane.record(sys.argv[2], sys.argv[3:]))
-            if (sys.argv[1] == "_herdr-collect" and runtime.inside_box()
-                    and (len(sys.argv) == 5 or sys.argv[5:] == ["--await-pane"])):
+            if sys.argv[1] == "_herdr-collect" and len(sys.argv) == 5 and runtime.inside_box():
                 from .herdr_identity import collect
-                collect(*sys.argv[2:5], os.environ | herdr.read_environment(sys.stdin.buffer), await_pane=len(sys.argv) == 6)
+                collect(*sys.argv[2:5], os.environ | herdr.read_environment(sys.stdin.buffer))
                 return
             if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
                 print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ | herdr.read_environment(sys.stdin.buffer), confirmed=len(sys.argv) == 4) or "")

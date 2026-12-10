@@ -3718,10 +3718,10 @@ def _runtime_main(
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
-        recovery_gate = None
+        provider_gate = None
 
         def invocation_for(roots, command=command):
-            nonlocal recovery_gate
+            nonlocal provider_gate
             pane_env = None
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
@@ -3765,13 +3765,12 @@ def _runtime_main(
                         key, sep, val = item.partition("=")
                         if sep or key in process_env:
                             route_env[key] = val if sep else process_env[key]
-                    recovery_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
+                    provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        spec=spec, workflow_dirs=roots if not codex_remote else (),
                                                        route_env=route_env, telegram=bool(channel))
-                    if recovery_gate is not None:
-                        herdr_rollback.callback(herdr.close_gate, recovery_gate)
-                        command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
+                    herdr_rollback.callback(herdr.close_gate, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
+                    command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
                     command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
                     # server starts with the box defaults even if this is its first client.
@@ -3798,10 +3797,11 @@ def _runtime_main(
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
         if herdr_key:
-            def box_started(process):
-                if recovery_gate is not None:
-                    herdr.admit_box_replacement(recovery_gate, herdr_key, workspace.cwd)
+            def box_started(_process):
+                herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
                 herdr.confirmed_start(agent, herdr_rollback)
+                if not herdr.recovering():
+                    herdr.publish_initial(herdr_key, agent, workspace.cwd, options)
             launch_args["on_started"] = box_started
         if shell_proxy is not None:
             launch_args["shell_proxy"] = shell_proxy
@@ -3999,8 +3999,13 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
 
 def desktop_launch(config, agent, rest):
     """The first interactive launch from a real Core terminal owns initial registration."""
+    def unavailable():
+        if not herdr.recovering():
+            warn("Herdr could not verify this terminal. Reopen the live session with 'agent-box attach' or "
+                 "'agent-box --host attach', or select the original conversation manually after exit.")
+
     if (inside_box() or not remote_control_invocation(agent, rest) or not herdr.terminal(config.host.herdr_desktop)
-            or not herdr.terminal_created()):
+            or not herdr.terminal_created(on_unavailable=unavailable)):
         herdr.require_recovery_terminal()
         return False
     if herdr.registration_deferred():

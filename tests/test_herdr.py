@@ -136,6 +136,28 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
         self.assertFalse(herdr.activation_marker(codex, claude).exists())
 
+    def test_desktop_fallback_warns_for_unavailable_core_without_claiming_another_terminal(self):
+        """A missing Core response needs a recovery hint. Inherited coordinates in a different PTY are ordinary."""
+        config = Config()
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        owns = self.enterContext(mock.patch.object(herdr, "owns_terminal", return_value=False))
+        info = self.enterContext(mock.patch.object(herdr, "terminal_info"))
+        warn = self.enterContext(mock.patch.object(runtime, "warn"))
+        for reply in ({}, {"state": "live", "pid": 42}):
+            info.return_value = reply
+            owns.return_value = bool(reply)
+            self.assertFalse(runtime.desktop_launch(config, "claude", []))
+            warn.assert_called_once()
+            self.assertIn("agent-box --host attach", warn.call_args.args[0])
+            warn.reset_mock()
+        info.return_value = {"state": "live", "pid": 42, "created_ms": 123}
+        owns.return_value = False
+        self.assertFalse(runtime.desktop_launch(config, "claude", []))
+        warn.assert_not_called()
+
     def test_conflicting_desktop_refresh_leaves_registration_for_the_next_command(self):
         """A save detected during package refresh must survive the rest of the same launch."""
         from agent_box import upgrades
@@ -491,7 +513,7 @@ class HerdrTests(unittest.TestCase):
         gate = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO())
         with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
               mock.patch.object(herdr, "publish", return_value=True) as publish, self.assertRaisesRegex(AgentBoxError, "did not start")):
-            herdr.admit_box_replacement(gate, new, self.root)
+            herdr.admit_box_provider(gate, new, self.root)
         publish.assert_called_once_with(old, self.root)
         self.assertTrue(gate.stdin.closed and gate.stderr.closed)
         self.assertTrue((herdr.private_root() / old).is_file())
@@ -508,6 +530,7 @@ class HerdrTests(unittest.TestCase):
         receipt.touch()
         identity = herdr.identity_path("claude", new)
         identity.write_bytes(herdr.identity_bytes(session, None))
+        (herdr.private_root() / new).touch()
         token = herdr._replacing.set({"key": old, "agent": "claude"})
         self.addCleanup(herdr._replacing.reset, token)
         with subprocess.Popen(["sleep", "10"]) as owner:
@@ -516,13 +539,55 @@ class HerdrTests(unittest.TestCase):
             try:
                 with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
                       mock.patch.object(herdr, "check_recovery_admission"), mock.patch.object(herdr, "publish", return_value=True)):
-                    herdr.admit_box_replacement(gate, new, self.root)
+                    herdr.admit_box_provider(gate, new, self.root)
                 recovered, _, recorded = herdr.read_binding("claude", new)
                 self.assertEqual(recovered, session)
                 self.assertFalse(herdr.original_exited(recorded))
             finally:
                 owner.terminate()
         self.assertTrue(herdr.original_exited(recorded))
+
+    def test_initial_box_admission_preserves_requested_policy_and_waits_to_publish(self):
+        """A new box can inherit active policy and fail before the authenticated pane exists."""
+        from io import BytesIO
+        from types import SimpleNamespace
+        from agent_box.launch_options import LaunchOptions
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
+        self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch.object(herdr, "shared_policy", return_value="policy"))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+            "Id": "original", "HostConfig": {"IpcMode": "private"},
+        }))
+        workspace = SimpleNamespace(cwd=self.root, host_root=self.root, container_cwd="/work")
+        spec = SimpleNamespace(name="box", admitted_id=None, policy_id="policy", base_config_hash="shape",
+                               extra_mounts_hash=runtime.explicit_mounts_hash([]))
+        admitted, requested = Config(), Config()
+        requested.box.k3s.enabled = True
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=requested))
+        publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
+        for key, message in (("a" * 32, b""), ("b" * 32, b"ready 42/123\n")):
+            stream = mock.Mock()
+            gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
+            with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
+                self.assertIs(herdr.start_record(key, "codex", workspace, admitted, LaunchOptions(), [], "", spec=spec), gate)
+            data = json.loads((herdr.private_root() / key).read_bytes())
+            self.assertEqual(data["policy"], herdr.policy(requested))
+            self.assertEqual(data["effective_policy"], herdr.policy(admitted))
+            publish.assert_not_called()
+            with mock.patch("select.select", return_value=([gate.stderr], [], [])):
+                if message:
+                    herdr.admit_box_provider(gate, key, self.root)
+                    self.assertEqual(stream.write.call_args_list[-1], mock.call(b"1"))
+                else:
+                    with self.assertRaisesRegex(AgentBoxError, "retry the launch"):
+                        herdr.admit_box_provider(gate, key, self.root)
+                    self.assertEqual(stream.write.call_args_list, [mock.call(b"{}\n")])
+                stream.close.assert_called_once()
+                self.assertTrue(gate.stderr.closed)
+            self.assertEqual(herdr.identity_path("codex", key).read_bytes(), b"")
 
     def test_box_pane_acknowledges_its_environment_before_waiting_for_permission_to_exec(self):
         """A delivered environment alone cannot start a replacement whose host admission was lost."""
@@ -847,7 +912,7 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(herdr.restore(key), 7)
             attach.assert_called_once_with(["codex-" + key], workspace_root="", preserve_status=True)
         with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
-              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live"}),
+              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live", "pid": 42}),
               mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", side_effect=[137, 137, 0]) as attach):
             self.assertEqual(herdr.restore(key), 0)
             self.assertEqual(attach.call_count, 3)

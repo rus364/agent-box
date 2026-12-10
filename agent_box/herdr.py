@@ -499,13 +499,21 @@ def owns_terminal(pid):
         return False
 
 
-def terminal_created():
+def terminal_created(*, on_unavailable=None):
     environment = core_env()
+    unrelated = False
     for _ in range(2):
         info = terminal_info(environment["HC_TERMINAL_SOCKET"], environment["HC_TERMINAL_ID"])
-        created = info.get("created_ms")
-        if type(created) is int and created > 0 and info.get("state") == "live" and owns_terminal(info.get("pid")):
-            return created
+        pid, created = info.get("pid"), info.get("created_ms")
+        if type(pid) is int and pid > 0 and info.get("state") == "live":
+            if not owns_terminal(pid):
+                unrelated = True
+            elif type(created) is int and created > 0:
+                return created
+        if info.get("reason"):
+            unrelated = True
+    if not unrelated and on_unavailable is not None:
+        on_unavailable()
     return None
 
 
@@ -998,7 +1006,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
-              "policy": policy(runtime.launch_config(options) if options.host or spec and spec.admitted_id else config),
+              "policy": policy(runtime.launch_config(options)),
               "effective_policy": effective_policy, "box_policy": spec.policy_id if spec else None, "container": container,
               "admitted_access": admitted_access(config), "shared_policy": shared_policy(spec) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
@@ -1018,27 +1026,30 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             with identity.open("ab") as output:
                 command = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
                            container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-collect",
-                           agent, key, initial, *(["--await-pane"] if previous else [])]
-                collector = subprocess.Popen(command, stdin=subprocess.PIPE,
-                                             stdout=output, stderr=subprocess.PIPE if previous else subprocess.DEVNULL,
-                                             start_new_session=True)
-                gate = collector if previous else None
-                try:
-                    collector.stdin.write(environment_frame(route_env or {}))
-                    collector.stdin.flush()
-                finally:
-                    if not previous:
-                        collector.stdin.close()
+                           agent, key, initial]
+                gate = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                        stdout=output, stderr=subprocess.PIPE, start_new_session=True)
+                gate.stdin.write(environment_frame(route_env or {}))
+                gate.stdin.flush()
         observe(key, record)
-        if not previous and not publish(key, workspace.cwd):
-            attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
-            print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
+        if not previous and not container:
+            publish_initial(key, agent, workspace.cwd, options)
     except BaseException:
         if gate is not None:
             close_gate(gate)
         retire(agent, key)
         raise
     return gate
+
+
+def publish_initial(key, agent, cwd, options):
+    try:
+        if publish(key, cwd):
+            return
+    except OSError:
+        pass
+    attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
+    print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
 
 
 def close_gate(collector):
@@ -1050,7 +1061,7 @@ def close_gate(collector):
         collector.stderr.close()
 
 
-def admit_box_replacement(collector, key, cwd):
+def admit_box_provider(collector, key, cwd):
     # The process that will exec the provider must acknowledge admission from inside the pane.
     import select
     previous = _replacing.get()
@@ -1064,18 +1075,22 @@ def admit_box_replacement(collector, key, cwd):
             message += chunk
         stamp = re.fullmatch(rb"ready ([1-9][0-9]*/[0-9]+)\n", message)
         if not stamp:
-            raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
-        check_recovery_admission()
-        # Even if the final Podman write succeeds just as the pane dies, the
-        # replacement now names the verified process that could have executed the provider.
-        with identity_path(previous["agent"], key).open("ab") as identity:
-            identity.write(b"\n@" + stamp[1])
-        if not publish(key, cwd):
-            raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
+            hint = "retry the original recovery" if previous else "retry the launch"
+            raise AgentBoxError(f"Herdr workspace pane did not start; {hint}")
+        if not (private_root() / key).is_file():
+            raise AgentBoxError("Herdr workspace launch was stopped before the provider started")
+        if previous:
+            check_recovery_admission()
+            # A lost final grant can still leave a replacement running. Bind
+            # it to the verified exec PID before making its plan visible.
+            with identity_path(previous["agent"], key).open("ab") as identity:
+                identity.write(b"\n@" + stamp[1])
+            if not publish(key, cwd):
+                raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
         collector.stdin.write(b"1")
         collector.stdin.flush()
     except BaseException:
-        if (private_root() / previous["key"]).exists():
+        if previous and (private_root() / previous["key"]).exists():
             publish(previous["key"], cwd)
         raise
     finally:

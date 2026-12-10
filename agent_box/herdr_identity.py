@@ -54,10 +54,10 @@ def start_provider(agent, key, command):
     with connection(key) as peer:
         peer.sendall(b"start\n")
         if peer.recv(1) != b"G":
-            raise AgentBoxError("Herdr replacement authorization was interrupted")
+            raise AgentBoxError("Herdr provider authorization was interrupted")
         peer.sendall(b"A")
         if peer.recv(1) != b"1":
-            raise AgentBoxError("Herdr replacement authorization was interrupted")
+            raise AgentBoxError("Herdr provider authorization was interrupted")
     os.execvp(command[0], command)
 
 
@@ -93,7 +93,7 @@ def provider_report(pid, pane, agent):
     return root_hook(agent, expected, parent)
 
 
-def collect(agent, key, initial, environment, *, await_pane=False):
+def collect(agent, key, initial, environment):
     """An unmounted stream and kernel peer identity bind each update to the named pane."""
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
     if initial and not conversation(initial):
@@ -121,6 +121,7 @@ def collect(agent, key, initial, environment, *, await_pane=False):
         cleanup.callback(os.close, life)
         pane = None
         stamped = False
+        awaiting_start = True
         lifetimes = [life]
         while True:
             ready = select.select([server, *lifetimes], [], [])[0]
@@ -144,7 +145,7 @@ def collect(agent, key, initial, environment, *, await_pane=False):
                         return
                     peer.sendall(b"G")
                     pane = pid
-                elif (value == "start" and await_pane and pane and (pid == pane or parent_pid(pid) == pane)
+                elif (value == "start" and awaiting_start and pane and (pid == pane or parent_pid(pid) == pane)
                       and owned_command(pid, ["_herdr-start", agent, key])):
                     stamp = process_stamp(pid)
                     if not stamp:
@@ -156,8 +157,8 @@ def collect(agent, key, initial, environment, *, await_pane=False):
                     if sys.stdin.buffer.read(1) != b"1":
                         return
                     peer.sendall(b"1")
-                    await_pane = False
-                elif conversation(value) and provider_report(pid, pane, agent):
+                    awaiting_start = False
+                elif not awaiting_start and conversation(value) and provider_report(pid, pane, agent):
                     if initial and value != initial:
                         os.write(1, b"!")
                         return

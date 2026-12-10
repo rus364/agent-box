@@ -63,8 +63,9 @@ In-flight commands and unsubmitted input belong to the lost process.
 
 **Troubleshooting.**
 
-- If Core cannot confirm the terminal at startup, retry or add `--no-tmux`
-  to the same launch command for a direct session with manual recovery.
+- If Core cannot confirm the terminal at startup, agent-box warns and launches
+  as it would in a regular terminal. Use the manual attach or resume commands
+  below. Add `--no-tmux` to bypass tmux for a direct session.
 
 - To use a separate provider home, set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
   the host shell before launching agent-box. A provider-only override can select
