@@ -151,32 +151,38 @@ def render(items: list[Entry]) -> str:
 def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> list[str] | None:
     """Delete everything agent-box keeps for one workspace; what could not be deleted.
 
-    All under the workspace's lifecycle lock, and the box looked up again
-    there: a launch while the user was confirming may have created one. The
+    Destructive operations hold the workspace lifecycle lock. A launch while
+    the user was confirming may have created a box, so look it up here. The
     lock file itself stays: a launch already waiting holds that inode, and a
     recreated one would let the next launch run beside it. With
     ``only_vanished`` (prune) the directory is checked again there and
     ``None`` returned when it has come back since the user confirmed.
     """
     root = runtime.workspace_state_root(item.id)
+    sessions = runtime.HOST_SESSIONS_ROOT / item.id
     left = []
-    with runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE):
+    def lock():
+        return runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE)
+
+    def removable():
         if only_vanished and not item.vanished:
-            return None
+            return False
         runtime.host_k3s.refuse_owners(root)
+        return True
+
+    with runtime.herdr.host_recorders_stopped(lock, sessions, preflight=removable) as stopped:
+        if stopped is None:
+            return None
         if podman:
             for box in _podman_json("ps", "--all",
                                     f"--filter=label={runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL}={item.id}"):
                 runtime.remove_workspace_container_then_confirm_absent((box.get("Names") or [""])[0])
         runtime.herdr.retire_records(item.id, host=False)
-        sessions = runtime.HOST_SESSIONS_ROOT / item.id
         # A live session's directory is usually empty: ask its server, not the files.
         if sessions.is_dir():
-            runtime.stop_host_sessions(sessions)
+            runtime.stop_host_sessions(sessions, previously_stopped=stopped)
             if not shutil.which("tmux"):
                 left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")
-        else:
-            runtime.herdr.retire_records(item.id, host=True)
         links.stop(item.id)
         if podman:
             k3s.remove(item.id, root / "k3s", data=True)

@@ -174,7 +174,7 @@ class RemovalTests(WorkspacesTestCase):
         sessions = runtime.HOST_SESSIONS_ROOT / UNKNOWN
         sessions.mkdir(parents=True)
         workspaces.main(["rm", UNKNOWN, "--yes"])
-        self.removed.host_sessions.assert_called_once_with(sessions)
+        self.removed.host_sessions.assert_called_once_with(sessions, previously_stopped=[])
 
     def test_host_sessions_that_cannot_be_stopped_make_removal_incomplete(self):
         sessions = runtime.HOST_SESSIONS_ROOT / UNKNOWN

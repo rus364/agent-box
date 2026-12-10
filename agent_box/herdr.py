@@ -280,17 +280,25 @@ def reconcile_identity_hooks(settings, enabled, path, report):
     return changed
 
 
+def codex_hook_block(codex_home):
+    """Identify a preserved entry without reading a symlink target or special file."""
+    try:
+        entry = (codex_home / "hooks.json").lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(entry.st_mode):
+        return None
+    return [entry.st_dev, entry.st_ino, entry.st_mode, entry.st_mtime_ns, entry.st_ctime_ns]
+
+
 def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
     from .claude_settings import reconcile_hook_entries
     path = codex_home / "hooks.json"
-    try:
-        if not stat.S_ISREG(path.lstat().st_mode):
-            message = f"Herdr Desktop: preserved non-regular hook file {path}"
-            if cleanup_errors is not None:
-                cleanup_errors.append(message)
-            return [message] if enabled else []
-    except FileNotFoundError:
-        pass
+    if codex_hook_block(codex_home) is not None:
+        message = f"Herdr Desktop: preserved non-regular hook file {path}"
+        if cleanup_errors is not None:
+            cleanup_errors.append(message)
+        return [message] if enabled else []
     report = []
     try:
         if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
@@ -530,18 +538,26 @@ def activation_marker(codex_home, claude_home):
     return private_root() / (".registration-" + hashlib.sha256(profile.encode()).hexdigest())
 
 
-def registration_ready(marker):
+def registration_state(marker):
     try:
-        return json.loads(marker.read_bytes()) == "ready"
+        return json.loads(marker.read_bytes())
     except FileNotFoundError:
-        return False
+        return None
 
 
 def profile_ready(marker, codex_home, claude_home):
     from .claude_settings import uses_command
-    if not registration_ready(marker):
-        return False
-    for path in (codex_home / "hooks.json", claude_home / "settings.json"):
+    state = registration_state(marker)
+    files = (codex_home / "hooks.json", claude_home / "settings.json")
+    if state != "ready":
+        try:
+            blocked = codex_hook_block(codex_home)
+        except OSError:
+            return False
+        if blocked is None or state != {"codex_hooks": blocked}:
+            return False
+        files = (claude_home / "settings.json",)
+    for path in files:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
@@ -639,25 +655,33 @@ def request_pane_stop(directory, name):
         os.close(parent)
 
 
-def stop_host_recorders(directory):
-    """Revoke recovery and stop the recorded panes even when tmux is unreachable."""
-    retire_records(directory.name, host=True)
-    def recording(path):
-        try:
-            with exit_status(path):
-                return False
-        except BlockingIOError:
-            return True
-        except (OSError, ValueError) as exc:
-            raise AgentBoxError(f"Could not verify host pane {path.stem}: {exc}") from exc
+def host_recording(path):
+    try:
+        with exit_status(path):
+            return False
+    except BlockingIOError:
+        return True
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Could not verify host pane {path.stem}: {exc}") from exc
 
-    pending = {path for path in directory.glob("*.status") if desktop_session(path.stem) and recording(path)}
-    for path in pending:
-        request_pane_stop(directory, path.stem)
-    names = sorted(path.stem for path in pending)
-    deadline = time.monotonic() + 8
+
+def request_host_recorder_stops(directory):
+    """Revoke recovery before signaling any named pane."""
+    retire_records(directory.name, host=True)
+    names = sorted(path.stem for path in directory.glob("*.status")
+                   if desktop_session(path.stem) and host_recording(path))
+    for name in names:
+        request_pane_stop(directory, name)
+    return names
+
+
+def wait_host_recorder_stops(directory, names, *, deadline=None):
+    # The recorders supervise host runners that acquire the workspace lock to
+    # release their reservations on exit. Wait with that lock available.
+    deadline = time.monotonic() + 8 if deadline is None else deadline
+    pending = {directory / (name + ".status") for name in names}
     while pending:
-        pending = {path for path in pending if recording(path)}
+        pending = {path for path in pending if host_recording(path)}
         if not pending:
             break
         if time.monotonic() >= deadline:
@@ -665,7 +689,24 @@ def stop_host_recorders(directory):
         time.sleep(0.05)
     for name in names:
         (directory / (name + ".stop")).unlink(missing_ok=True)
-    return names
+
+
+@contextmanager
+def host_recorders_stopped(lock, directory, *, preflight=None):
+    """Give the caller its workspace lock after recorders have acknowledged stop."""
+    stopped = []
+    deadline = time.monotonic() + 8
+    while True:
+        with lock():
+            if preflight is not None and not preflight():
+                yield None
+                return
+            pending = request_host_recorder_stops(directory)
+            if not pending:
+                yield stopped
+                return
+        wait_host_recorder_stops(directory, pending, deadline=deadline)
+        stopped.extend(pending)
 
 
 def watch_exit(key):

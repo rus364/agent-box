@@ -4119,13 +4119,16 @@ def apply_desktop_settings(config, *, first_use=False):
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
+            blocked_hooks = herdr.codex_hook_block(CODEX_HOME) if enabled else None
             hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
             report.extend(herdr.reconcile(enabled, removing=registered or bool(hooks), cleanup_errors=cleanup_errors))
             report.extend(hooks)
             if cleanup_errors:
                 raise AgentBoxError("; ".join(cleanup_errors))
-            if enabled and not herdr.registration_ready(marker):
-                atomic_write_json(marker, "ready", 0o600)
+            if enabled:
+                state = {"codex_hooks": blocked_hooks} if blocked_hooks is not None else "ready"
+                if herdr.registration_state(marker) != state:
+                    atomic_write_json(marker, state, 0o600)
             if not enabled:
                 marker.unlink(missing_ok=True)
     except (AgentBoxError, OSError, ValueError) as exc:
@@ -4638,8 +4641,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
 
 
 def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
-    """End the workspace's host sessions before allowing its state to be removed."""
-    recorded = herdr.stop_host_recorders(root)
+    """Stop the workspace tmux server once its Desktop recorders have exited."""
     names = tmux_sessions(None, host_root=root) if shutil.which("tmux") else []
     if (root / "browser").exists():
         browser.stop(root.name, "host")
@@ -4648,7 +4650,7 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
                                 env=host_tmux_env())
         if result.returncode:
             raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
-    names = list(dict.fromkeys([*names, *previously_stopped, *recorded]))
+    names = list(dict.fromkeys([*names, *previously_stopped]))
     for name in names:
         if re.fullmatch(r"(?:claude|codex)-(?:[0-9a-f]{12}|[0-9a-f]{32})", name):
             (root / f"{name}.status").unlink(missing_ok=True)
@@ -4668,12 +4670,16 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     root = HOST_SESSIONS_ROOT / workspace_identity(resolved_workspace(workspace_root))
     if stop:
         workspace = resolved_workspace(workspace_root)
+        def lock():
+            return workspace_transition_lock(workspace)
+
         # Revoke recovery and deliver stop markers before shared owner shutdown.
-        with workspace_transition_lock(workspace):
-            recorded = herdr.stop_host_recorders(root)
+        with lock():
+            recorded = herdr.request_host_recorder_stops(root)
+        herdr.wait_host_recorder_stops(root, recorded)
         owned = host_k3s.stop(workspace_runtime_state(workspace).root)
-        with workspace_transition_lock(workspace):
-            names = stop_host_sessions(root, previously_stopped=recorded)
+        with herdr.host_recorders_stopped(lock, root) as remaining:
+            names = stop_host_sessions(root, previously_stopped=[*recorded, *remaining])
         names = list(dict.fromkeys([*names, *owned]))
         if not names:
             print("agent-box: no host sessions for this project", file=sys.stderr)

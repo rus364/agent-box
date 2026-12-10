@@ -82,6 +82,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   Ordinary box sessions use their own tmux server and receive the usual launch environment.
   Nested CLI sessions keep their own conversation IDs. Codex also confirms worktree trust after its first-use prompt. Missing, disabled or
   conflicting identity hooks make automatic cold recovery unavailable.
+  A symlinked Codex `hooks.json` is preserved. After replacing it with a
+  regular file, the next verified Desktop launch checks it again.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use
   the original mode with `codex resume` or `claude --resume` and select the

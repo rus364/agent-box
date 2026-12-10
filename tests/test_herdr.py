@@ -265,10 +265,48 @@ class HerdrTests(unittest.TestCase):
         runtime.apply_desktop_settings(cfg)
         with mock.patch.dict(os.environ, other):
             marker = herdr.activation_marker(codex, claude)
-            self.assertTrue(herdr.registration_ready(marker))
+            self.assertEqual(herdr.registration_state(marker), "ready")
             self.assertFalse(herdr.profile_ready(marker, codex, claude))
             self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
+
+    def test_unchanged_codex_symlink_skips_automatic_settings_writes_until_repair(self):
+        """A preserved hook file needs a single warning and automatic recheck after replacement."""
+        from agent_box import upgrades
+        codex, claude = self.root / "codex", self.root / "claude"
+        cfg = Config()
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", codex))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", claude))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "lock"))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=cfg))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        warn = self.enterContext(mock.patch.object(runtime, "warn"))
+        codex.mkdir()
+        path, target = codex / "hooks.json", self.root / "user-hooks.json"
+        target.write_text("{}\n")
+        path.symlink_to(target)
+        self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
+        marker = herdr.activation_marker(codex, claude)
+        self.assertEqual(herdr.registration_state(marker), {"codex_hooks": herdr.codex_hook_block(codex)})
+        initial = marker.stat().st_ino
+        warn.assert_called_once()
+        for agent in ("codex", "claude"):
+            self.assertTrue(runtime.desktop_launch(cfg, agent, []))
+        warn.assert_called_once()
+        self.assertEqual(marker.stat().st_ino, initial)
+        self.assertIn(f"preserved non-regular hook file {path}", "\n".join(runtime.apply_desktop_settings(cfg)))
+        self.assertEqual(marker.stat().st_ino, initial)
+        path.unlink()
+        path.write_text("{}\n")
+        self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
+        self.assertEqual(herdr.registration_state(marker), "ready")
+        hooks = json.loads(path.read_bytes())["hooks"]
+        self.assertEqual(hooks["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
+        self.assertEqual(target.read_text(), "{}\n")
 
     def test_disabling_registered_profile_reports_symlinks_and_keeps_cleanup_retryable(self):
         """Disabling preserves user links and retains ownership until a repair can be applied."""
@@ -344,7 +382,7 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(runtime.desktop_launch(config, "claude", []))
             self.assertIn(str(self.path), warning.call_args.args[0])
         self.assertEqual(self.path.read_text(), "broken")
-        self.assertFalse(herdr.registration_ready(herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)))
+        self.assertNotEqual(herdr.registration_state(herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)), "ready")
         self.path.write_text("{}")
         self.assertTrue(runtime.desktop_launch(config, "claude", []))
         self.assertIn("agent-box-claude-box", self.path.read_text())
@@ -1161,8 +1199,8 @@ class HerdrTests(unittest.TestCase):
         with mock.patch.object(runtime, "stop_host_sessions", side_effect=stopping):
             runtime.host_session_main([], stop=True)
 
-    def test_host_stop_waits_for_its_recorder_when_tmux_cannot_find_the_pane(self):
-        """Revocation alone leaves a running provider behind on loss of its tmux socket."""
+    def test_host_stop_releases_the_workspace_lock_for_the_runner_before_waiting(self):
+        """After socket loss the supervised runner must release its reservation before recorder exit."""
         import select
         import sys
         from agent_box.workspace import Workspace
@@ -1175,7 +1213,6 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
         self.enterContext(mock.patch.object(runtime, "tmux_sessions", return_value=[]))
-        self.enterContext(mock.patch.object(runtime.host_k3s, "stop", return_value=[]))
         self.enterContext(mock.patch("shutil.which", return_value="/usr/bin/true"))
         herdr.private_root().mkdir()
         receipt = herdr.private_root() / key
@@ -1183,13 +1220,24 @@ class HerdrTests(unittest.TestCase):
         directory = runtime.HOST_SESSIONS_ROOT / workspace_id
         directory.mkdir(parents=True)
         status = directory / (name + ".status")
+        state = runtime.workspace_runtime_state(workspace).root
+        token = "b" * 32
+        runtime.host_k3s.save(state, {"box": {"k3s": {"enabled": False}}, "runtime": "test", "project": str(self.root),
+                                      "owners": {token: {"process": runtime.host_k3s.identity(), "pending": True}}})
+        env = os.environ | {runtime.host_k3s.ENV: json.dumps([str(state), token])}
         with subprocess.Popen([sys.executable, "-c", "from agent_box.herdr_pane import record; import sys; "
                                "record(sys.argv[1], sys.argv[2:])", str(status), sys.executable, "-c",
-                               "from time import sleep; print('ready', flush=True); sleep(10)"], stdout=subprocess.PIPE) as recorder:
+                               "from agent_box.host_k3s import run; import os, sys; raise SystemExit(run(sys.argv[1:], dict(os.environ)))",
+                               sys.executable, "-c", "import signal, sys, time; "
+                               "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); time.sleep(10)"],
+                              env=env, stdout=subprocess.PIPE) as recorder:
             self.assertTrue(select.select([recorder.stdout], [], [], 5)[0])
             self.assertEqual(recorder.stdout.readline(), b"ready\n")
-            self.assertEqual(runtime.host_session_main([], stop=True), 0)
-            self.assertEqual(recorder.wait(timeout=2), 0)
+            with status.open("rb") as result:
+                self.assertEqual(runtime.host_session_main([], stop=True), 0)
+                self.assertEqual(recorder.wait(timeout=2), 0)
+                self.assertEqual(result.read(), b"0")
+        self.assertEqual(runtime.host_k3s.load(state)["owners"], {})
         self.assertFalse(receipt.exists())
         self.assertFalse(status.exists())
         self.assertFalse(status.with_suffix(".stop").exists())
