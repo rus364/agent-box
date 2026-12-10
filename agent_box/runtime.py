@@ -3897,6 +3897,11 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             # there is no idle window here for the keeper to shut down.
             process = start(exec_argv(name, workspace, command, []))
         rc = process.wait()
+    if observe_desktop and desktop_session(session) and not inside_box():
+        # Automatic recovery consumes the provider status itself. A manual
+        # client must revoke a clean exit before the idle keeper removes the box.
+        status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
+        rc = TmuxSession(session, status).finish(name, rc)
     try:
         with workspace_transition_lock(workspace):
             cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
