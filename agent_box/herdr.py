@@ -1310,9 +1310,17 @@ def restore(key, *, allow_cold=True):
         if recorded_exit(status_file) == 0:
             retire(agent, key)
             raise AgentBoxError("Herdr: this agent already exited")
+        manual_attach = launcher_command(options.host, str(workspace.host_root), "attach", name)
+
+        def live_sessions(box):
+            try:
+                return tmux_sessions(box, host_root=host_root, strict=True, desktop=True)
+            except AgentBoxError as exc:
+                raise AgentBoxError(f"Herdr could not verify the live pane; use {manual_attach}: {exc}") from exc
+
         box = None
         if options.host:
-            names = tmux_sessions(None, host_root=host_root, strict=True)
+            names = live_sessions(None)
         else:
             runtime.host_podman.require()
             box = runtime.workspace_container_name(workspace)
@@ -1326,7 +1334,7 @@ def restore(key, *, allow_cold=True):
                         or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != runtime.workspace_identity(workspace)
                         or shape != record["box_shape"]):
                     raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
-            names = tmux_sessions(box, strict=True, desktop=True) if live else []
+            names = live_sessions(box) if live else []
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
@@ -1337,7 +1345,7 @@ def restore(key, *, allow_cold=True):
                 except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))
-                    if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True, desktop=True):
+                    if (not box or live) and name in live_sessions(box):
                         raise AgentBoxError(f"Herdr could not reattach; use {attach} {name}: {exc}") from exc
                     rc = 1
                 ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
@@ -1349,7 +1357,7 @@ def restore(key, *, allow_cold=True):
                     break
                 if box:
                     live = box_running(runtime.inspect_workspace_container(box))
-                if (box and not live) or name not in tmux_sessions(box, host_root=host_root, strict=True, desktop=True):
+                if (box and not live) or name not in live_sessions(box):
                     break
                 # A normal detach returns zero. A lost exec can recur, even after
                 # a successful reattach, while the same Core terminal and pane survive.
@@ -1361,7 +1369,6 @@ def restore(key, *, allow_cold=True):
                 if retry < 3:
                     time.sleep(0.1 * (2 ** retry))
             else:
-                manual_attach = launcher_command(options.host, str(workspace.host_root), "attach", name)
                 raise AgentBoxError(f"Herdr could not reattach after repeated client failures; use {manual_attach}")
         # The recorder writes before tmux drops the pane. Recheck in that order
         # so a clean quit during session discovery cannot turn into a new launch.

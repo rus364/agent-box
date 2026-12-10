@@ -58,9 +58,11 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
     try:
         result = subprocess.run(
             ["podman", "exec", container, *command] if container is not None else command,
-            text=True, capture_output=True,
+            text=True, capture_output=True, timeout=5,
             **({"env": host_tmux_env()} if host_root is not None else {}),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise AgentBoxError("could not list workspace sessions: tmux did not answer in 5 seconds") from exc
     except OSError as exc:
         raise AgentBoxError(f"could not list workspace sessions: {exc}") from exc
     if result.returncode:

@@ -46,8 +46,6 @@ class Reports:
         self.agent = agent
         self.replay_requested = False
         self.children = {}
-        self.cleared = {}
-        self.clear_all = False
         self.pending = b""
         self.root = None
         self.skipping = False
@@ -59,11 +57,10 @@ class Reports:
         if not self.replay_requested:
             return b""
         self.replay_requested = False
-        clears = [b"state=clear"] if self.clear_all else self.cleared.values()
-        replay = b"".join(passthrough_frame(report) for report in (*clears, self.root, *self.children.values()) if report)
-        self.clear_all = False
-        self.cleared.clear()
-        return replay
+        # A previous attachment may have replayed into a non-Desktop terminal.
+        # Each client starts with a clear before receiving the current reports.
+        return b"".join(passthrough_frame(report) for report in
+                        (b"state=clear", self.root, *self.children.values()) if report)
 
     def feed(self, chunk, incoming):
         data = self.pending + chunk
@@ -110,18 +107,13 @@ class Reports:
             if report:
                 child = report.partition(b":id=")[2]
                 if not child:
-                    self.root = report
                     if report.startswith(b"state=clear:"):
+                        self.root = None
                         self.children.clear()
-                        self.cleared.clear()
-                        self.clear_all = True
+                    else:
+                        self.root = report
                 elif report.startswith(b"state=clear:"):
                     self.children = {k: v for k, v in self.children.items() if k != child and not k.startswith(child + b"/")}
-                    if len(self.cleared) >= 255:
-                        self.clear_all = True
-                        self.cleared.clear()
-                    elif not self.clear_all:
-                        self.cleared[child] = report
                 else:
                     if child not in self.children and len(self.children) >= 255:
                         del self.children[min(self.children)]
@@ -217,7 +209,7 @@ def run(agent, command):
         return 128 - rc if rc < 0 else rc
     finally:
         proxy.close()
-        if reports.root and not reports.root.startswith(b"state=clear:"):
+        if reports.root or reports.children:
             from contextlib import suppress
             with suppress(OSError):
                 os.write(1, passthrough_frame(b"state=clear"))

@@ -414,18 +414,20 @@ class HerdrTests(unittest.TestCase):
             self.assertNotIn(b"made-up", output)
             self.assertNotIn(b"bad", output)
 
-    def test_replay_clears_a_finished_child_without_ending_the_root_turn(self):
-        """Core may still display a blocked child whose clear occurred while the client was detached."""
-        from agent_box.herdr_pane import END, OPEN, Reports
+    def test_replay_clears_a_finished_child_for_every_new_client(self):
+        """An ordinary attachment can precede the Desktop terminal that still shows an old child."""
+        from agent_box.herdr_pane import END, OPEN, Reports, passthrough_frame
         reports = Reports("codex")
-        for body in (b"state=working", b"state=blocked:id=a", b"state=clear:id=a"):
+        for body in (b"state=working", b"state=blocked:id=a", b"state=blocked:id=b", b"state=clear:id=a"):
             reports.feed(OPEN + body + END, bytearray())
-        reports.request_replay()
-        replay = reports.replay()
-        self.assertIn(b"state=clear:app=codex:id=a", replay)
-        self.assertIn(b"state=working:app=codex", replay)
-        self.assertNotIn(b"state=blocked", replay)
-        self.assertNotIn(b"state=clear" + END, replay)
+        for _ in range(2):
+            reports.request_replay()
+            replay = reports.replay()
+            self.assertTrue(replay.startswith(passthrough_frame(b"state=clear")))
+            self.assertIn(b"state=working:app=codex", replay)
+            self.assertIn(b"state=blocked:app=codex:id=b", replay)
+            self.assertNotIn(b":id=a", replay)
+            self.assertEqual(reports.replay(), b"")
 
     def test_box_exec_failure_keeps_the_original_resume_plan_and_closes_provider_admission(self):
         """A failed Podman exec cannot consume the old plan or start a late orphaned replacement."""
@@ -734,6 +736,7 @@ class HerdrTests(unittest.TestCase):
         import hashlib
         from types import SimpleNamespace
         from agent_box.launch_options import LaunchOptions
+        from agent_box.sessions import tmux_sessions
         key = "c" * 32
         session = "12345678-abcd-1234-abcd-123456789012"
         workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
@@ -807,6 +810,11 @@ class HerdrTests(unittest.TestCase):
         import fcntl
         with (herdr.private_root() / key).open("rb") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (mock.patch("agent_box.sessions.tmux_sessions", side_effect=tmux_sessions),
+              mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("tmux list-sessions", 5)),
+              self.assertRaisesRegex(AgentBoxError, "tmux did not answer in 5 seconds") as stalled):
+            herdr.restore(key)
+        self.assertIn(herdr.launcher_command(True, str(self.root), "attach", "codex-" + key), str(stalled.exception))
         binding = herdr.confirmed_identity("codex", session, self.root)
         herdr.identity_path("codex", key).write_bytes(binding + herdr.process_stamp(os.getpid()))
         with self.assertRaisesRegex(AgentBoxError, "confirm the original provider exited"):
