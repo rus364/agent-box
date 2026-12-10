@@ -179,17 +179,30 @@ def reconcile(enabled: bool, *, removing=False) -> list[str]:
     programs = data.setdefault("programs", {})
     changed = False
     report = []
-    for key, entry in _programs():
-        if key not in programs:
-            if enabled:
-                programs[key] = entry
-                changed = True
-        elif programs[key] == entry:
-            if not enabled:
-                del programs[key]
-                changed = True
-        elif enabled or isinstance(programs[key], dict) and programs[key].get("agent-box-owned") is True:
-            report.append(f"Herdr Desktop: preserved customized or conflicting entry {key} in {path}")
+    for base, entry in _programs():
+        # A user may own any key or customize the icon of a working launch.
+        keys = [key for key in programs if key == base or re.fullmatch(re.escape(base) + r"-[1-9][0-9]*", key)]
+        available = False
+        for key in keys:
+            value = programs[key]
+            if value == entry:
+                available = True
+                if not enabled:
+                    del programs[key]
+                    changed = True
+            else:
+                if isinstance(value, dict) and value.get("run") == entry["run"]:
+                    available = True
+                if enabled or isinstance(value, dict) and value.get("agent-box-owned") is True:
+                    report.append(f"Herdr Desktop: preserved customized or conflicting entry {key} in {path}")
+        if enabled and not available:
+            key = base
+            suffix = 1
+            while key in programs:
+                suffix += 1
+                key = f"{base}-{suffix}"
+            programs[key] = entry
+            changed = True
     if changed:
         write_registry(path, data, original, mode)
         report.append(f"updated Herdr Desktop launch entries in {path}")
@@ -380,22 +393,20 @@ def watch_exit(key):
         time.sleep(0.1)
     else:
         return
-    workspace = runtime.resolved_workspace(record["root"] if record["workspace_arg"] else "")
-    if str(workspace.host_root) != record["root"] or str(workspace.cwd) != record["cwd"]:
-        return
     agent = record["agent"]
     identity_path(agent, key)
-    host_root = paths.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if record["host"] else None
+    if not re.fullmatch(r"[0-9a-f]{16}", record["workspace"]):
+        return
+    host_root = paths.HOST_SESSIONS_ROOT / record["workspace"] if record["host"] else None
     cmd = tmux_argv("kill-session", "-t", "=" + agent + "-" + key, host_root=host_root)
     retire(agent, key)
     if record["host"]:
         subprocess.run(cmd, env=host_tmux_env(), timeout=8)
         return
-    box = runtime.workspace_container_name(workspace)
     original = record["container"]
     while True:
         try:
-            current = runtime.inspect_workspace_container(box)
+            current = runtime.inspect_workspace_container(original)
             if current is None or current.get("Id") != original:
                 return
             state = current.get("State", {}).get("Status")
@@ -421,7 +432,7 @@ def observe(key, record):
     try:
         subprocess.Popen([sys.executable, str(paths.HOST_LAUNCHER), "_herdr-watch", key],
                          stdin=reader, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         cwd=record["cwd"], start_new_session=True,
+                         cwd=private_root(), start_new_session=True,
                          env={k: v for k, v in os.environ.items() if k not in CORE_ENV})
     except BaseException:
         os.close(writer)
@@ -761,28 +772,38 @@ def restore(key, *, allow_cold=True):
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
-            try:
-                rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
-                      if options.host else runtime.attach_main([name], options.workspace))
-            except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
-                if box:
-                    current = runtime.inspect_workspace_container(box)
-                    live = box_running(current)
-                if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
-                    raise AgentBoxError(f"Herdr could not reattach; use agent-box "
-                                        f"{'--host ' if options.host else ''}attach {name}: {exc}") from exc
-                rc = 1
-            ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
-            if ended == 0:
-                return 0
-            if ended is None:
+            delay = 0.1
+            while True:
+                try:
+                    rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
+                          if options.host else runtime.attach_main([name], options.workspace))
+                except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+                    if box:
+                        live = box_running(runtime.inspect_workspace_container(box))
+                    if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
+                        raise AgentBoxError(f"Herdr could not reattach; use agent-box "
+                                            f"{'--host ' if options.host else ''}attach {name}: {exc}") from exc
+                    rc = 1
+                ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
+                if ended == 0:
+                    return 0
                 if not path.exists():
                     return rc
+                if ended is not None:
+                    break
                 if box:
-                    current = runtime.inspect_workspace_container(box)
-                    live = box_running(current)
-                if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
+                    live = box_running(runtime.inspect_workspace_container(box))
+                if (box and not live) or name not in tmux_sessions(box, host_root=host_root, strict=True):
+                    break
+                # A normal detach returns zero. A lost exec can recur, even after
+                # a successful reattach, while the same Core terminal and pane survive.
+                if not rc:
                     return rc
+                info = terminal_info(record["socket"], record["terminal"])
+                if info.get("state") != "live" or info.get("created_ms") != record["created_ms"]:
+                    return rc
+                time.sleep(delay)
+                delay = min(delay * 2, 2)
         # The recorder writes before tmux drops the pane. Recheck in that order
         # so a clean quit during session discovery cannot turn into a new launch.
         if recorded_exit(status_file) == 0:

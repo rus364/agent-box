@@ -44,7 +44,7 @@ from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, 
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import AgentBoxError, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, WorkspaceAppeared
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -3976,9 +3976,6 @@ def apply_config(config: Config, *, session=False) -> list[str]:
 
     ensure_state_dirs()
     if not session:
-        hooks = herdr.reconcile_identity_hooks(config.host.herdr_desktop, CODEX_HOME, CLAUDE_HOME)
-        report.extend(herdr.reconcile(config.host.herdr_desktop, removing=bool(hooks)))
-        report.extend(hooks)
         notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
         from . import codex_settings
         report.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", config.host.notifications.enabled))
@@ -4006,6 +4003,12 @@ def apply_config(config: Config, *, session=False) -> list[str]:
         report.append(
             f"reconciled {settings}"
             + ("" if statusline is not None else " (status line left untouched)"))
+        try:
+            hooks = herdr.reconcile_identity_hooks(config.host.herdr_desktop, CODEX_HOME, CLAUDE_HOME)
+            report.extend(herdr.reconcile(config.host.herdr_desktop, removing=bool(hooks)))
+            report.extend(hooks)
+        except (AgentBoxError, OSError, ValueError) as exc:
+            raise HerdrApplyError(f"{exc}; repair the Desktop integration and run agent-box config apply") from exc
     return report
 
 

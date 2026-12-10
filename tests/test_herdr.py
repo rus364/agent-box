@@ -30,6 +30,7 @@ class HerdrTests(unittest.TestCase):
         data = json.loads(self.path.read_text())
         self.assertEqual(data["programs"]["agent-box-codex-host"]["run"],
                          ["agent-box", "--host", "codex"])
+        self.assertEqual(data["programs"]["agent-box-claude-host-2"]["run"], ["agent-box", "--host", "claude"])
         self.assertEqual(data["programs"]["agent-box-claude-box"]["run"], ["agent-box", "claude"])
         data["programs"]["agent-box-codex-box"]["icon"] = "custom.svg"
         self.path.write_text(json.dumps(data))
@@ -319,6 +320,11 @@ class HerdrTests(unittest.TestCase):
               mock.patch("agent_box.runtime.host_session_main", return_value=7) as attach):
             self.assertEqual(herdr.restore(key), 7)
             attach.assert_called_once_with(["codex-" + key], workspace_root="", preserve_status=True)
+        with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
+              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live"}),
+              mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", side_effect=[137, 137, 0]) as attach):
+            self.assertEqual(herdr.restore(key), 0)
+            self.assertEqual(attach.call_count, 3)
         herdr.identity_path("codex", key).write_text(session)
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
@@ -476,7 +482,7 @@ class HerdrTests(unittest.TestCase):
         herdr.private_root().mkdir()
         path = herdr.private_root() / key
         record = dict(agent="codex", host=True, cwd=str(self.root), root=str(self.root),
-                      workspace_arg=False, created_ms=10, socket="/unused", terminal="t1")
+                      workspace="1" * 16, workspace_arg=False, created_ms=10, socket="/unused", terminal="t1")
         path.write_text(json.dumps(record))
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=SimpleNamespace(
             cwd=self.root, host_root=self.root)))
@@ -498,7 +504,7 @@ class HerdrTests(unittest.TestCase):
             herdr.private_root().mkdir()
             receipt = herdr.private_root() / key
             record = dict(agent="codex", host=False, root=str(self.root), cwd=str(self.root),
-                          workspace_arg=False, socket="/unused", terminal="t1", created_ms=1, container="original")
+                          workspace="1" * 16, workspace_arg=False, socket="/unused", terminal="t1", created_ms=1, container="original")
             receipt.write_text(json.dumps(record))
             workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
             def unpause(_):

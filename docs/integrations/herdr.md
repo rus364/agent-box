@@ -79,7 +79,9 @@ In-flight commands and unsubmitted input belong to the lost process.
 - To remove the integration, turn the setting off and save, or run
   `agent-box uninstall` before removing the package. Agent-box updates its
   four entries in Herdr App's `programs.json` and its provider hooks. Conflicting
-  or edited menu entries are preserved and reported. Fix malformed JSON in the
+  or edited menu entries are preserved and reported. If another command owns
+  a menu key, agent-box adds its launch choice under a free key. Ordinary
+  launches can continue while a damaged Desktop registry awaits repair. Fix malformed JSON in the
   reported file and retry with `agent-box config apply`.
 
 The lowest versions verified together on Linux are Herdr App 0.1.21,

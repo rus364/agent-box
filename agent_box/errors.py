@@ -4,3 +4,7 @@ class AgentBoxError(RuntimeError):
 
 class WorkspaceAppeared(AgentBoxError):
     """Another launcher created the box before this invocation admitted its provider."""
+
+
+class HerdrApplyError(AgentBoxError):
+    """Only the optional Desktop integration still needs a successful apply."""

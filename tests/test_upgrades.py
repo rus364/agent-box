@@ -65,6 +65,19 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertTrue(upgrades.reconcile())
         self.assertNotEqual(self.marker.read_bytes(), original)
 
+    def test_optional_desktop_failure_preserves_standalone_launch_and_retries_refresh(self):
+        """A malformed programs registry cannot prevent an ordinary launch or acknowledge a partial update."""
+        from agent_box.errors import HerdrApplyError
+        self.apply.side_effect = HerdrApplyError("preserved broken programs.json")
+        with patch("sys.stderr"):
+            upgrades.before_launch()
+        self.assertFalse(self.marker.exists())
+        with self.assertRaises(HerdrApplyError):
+            upgrades.reconcile(force=True)
+        self.apply.side_effect = None
+        upgrades.before_launch()
+        self.assertTrue(self.marker.exists())
+
     def test_explicit_apply_rejects_an_unlisted_final_reviewer_before_writing_integrations(self):
         """Hand-editing the current schema cannot bypass the final reviewer picker."""
         settings = config.Config()
