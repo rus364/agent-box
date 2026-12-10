@@ -47,6 +47,7 @@ HOST_HOME = passwd_home()
 CODEX_MANAGED_DIR = Path("/etc/codex")
 CLAUDE_MANAGED_DIR = Path("/etc/claude-code")
 CONTAINER_HERDR_IPC = Path("/dev/shm/agent-box-herdr")
+CONTAINER_HERDR_TMUX = CONTAINER_HERDR_IPC.with_suffix(".tmux")
 # A home workspace can expose installer-owned symlinks and virtual environments.
 # Keep the container's executable and library outside that mount.
 CONTAINER_LAUNCHER_ROOT = Path("/usr/local/lib/agent-box")
@@ -88,6 +89,10 @@ XDG_CONFIG_HOME = env_path("XDG_CONFIG_HOME", HOST_HOME / ".config")
 XDG_DATA_HOME = env_path("XDG_DATA_HOME", HOST_HOME / ".local/share")
 XDG_CACHE_HOME = env_path("XDG_CACHE_HOME", HOST_HOME / ".cache")
 XDG_STATE_HOME = env_path("XDG_STATE_HOME", HOST_HOME / ".local/state")
+
+
+def herdr_state_root() -> Path:
+    return STATE_ROOT / "herdr-desktop"
 
 
 def herdr_programs() -> Path:

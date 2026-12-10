@@ -74,7 +74,7 @@ def collect(agent, key, initial):
         target = "=" + agent + "-" + key + ":"
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            query = subprocess.run(tmux_argv("display-message", "-p", "-t", target, "#{session_name} #{pane_pid}"),
+            query = subprocess.run(tmux_argv("display-message", "-p", "-t", target, "#{session_name} #{pane_pid}", desktop=True),
                                    capture_output=True, timeout=2)
             fields = query.stdout.split()
             if len(fields) == 2 and fields[0].decode() == agent + "-" + key and fields[1].isdigit():

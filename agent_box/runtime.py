@@ -84,7 +84,7 @@ from .paths import (
     WORKFLOW_STATE,
     XDG_CACHE_HOME,
 )
-from .sessions import host_tmux_env, tmux_argv, tmux_session_exists, tmux_sessions
+from .sessions import desktop_session, host_tmux_env, tmux_argv, tmux_session_exists, tmux_sessions
 from .workspace import Workspace, resolve_workspace
 
 IMAGE = os.environ.get("AGENT_BOX_IMAGE", "localhost/agent-box:latest")
@@ -2860,7 +2860,7 @@ class TmuxSession:
             "new-session", "-s", self.name, *(arg for value in environment for arg in ("-e", value)),
             *(["-c", str(cwd)] if cwd is not None else []), "--",
             shell, "-c", recorder, "agent-box-session", str(self.status_path), *command,
-            host_root=host_root,
+            host_root=host_root, desktop=desktop_session(self.name),
         )
 
     def recorded_status(self, *, host=False) -> int | None:
@@ -3788,7 +3788,7 @@ def _runtime_main(
                 # A lost exec or a destroyed box cannot leave a provider exit code.
                 current = inspect_workspace_container(spec.name)
                 crashed = (rc != 0 or not current or current.get("State", {}).get("Status") != "running"
-                           or session.name not in tmux_sessions(spec.name, strict=True))
+                           or session.name not in tmux_sessions(spec.name, strict=True, desktop=True))
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
         herdr_rollback.close()
@@ -3851,11 +3851,12 @@ def attach_main(args: list[str], workspace_root: str = "") -> int:
             release_k3s(workspace)
             release_nested_podman(workspace)
         raise
-    session = choose_session(tmux_sessions(name), args[0] if args else None)
+    available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name)
+    session = choose_session(available, args[0] if args else None)
     # ``-d`` evicts whichever client still holds the session. After a closed
     # terminal that client is a ghost: conmon keeps its pty open, so it never
     # reads EOF and would otherwise keep the session to itself forever.
-    command = tmux_argv("attach-session", "-d", "-t", session)
+    command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
     bridge = not inside_box() and session.startswith(("claude-", "codex-"))
     with clipboard.launcher(name if bridge else "") as start:
         with workspace_transition_lock(workspace):

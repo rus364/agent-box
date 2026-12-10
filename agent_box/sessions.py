@@ -8,8 +8,10 @@ from __future__ import annotations
 import subprocess
 import hashlib
 import os
+import re
 from pathlib import Path
 
+from . import paths
 from .errors import AgentBoxError
 from .paths import CONTAINER_LAUNCHER_ROOT, HOST_TMUX_CONFIG
 
@@ -28,14 +30,20 @@ def host_tmux_env(environment: dict[str, str] | None = None) -> dict[str, str]:
     return {key: value for key, value in source.items() if key not in {"TMUX_TMPDIR", "TMUX"}}
 
 
-def tmux_argv(*args: str, host_root: Path | None = None) -> list[str]:
+def desktop_session(name: str) -> bool:
+    return re.fullmatch(r"(?:claude|codex)-[0-9a-f]{32}", name) is not None
+
+
+def tmux_argv(*args: str, host_root: Path | None = None, desktop: bool = False) -> list[str]:
     if host_root is not None:
         socket = "agent-box-host-" + hashlib.sha256(os.fsencode(host_root.resolve())).hexdigest()[:24]
         return ["tmux", "-f", str(HOST_TMUX_CONFIG), "-L", socket, *args]
-    return ["tmux", "-f", str(TMUX_CONFIG_PATH), "-L", TMUX_SOCKET, *args]
+    socket = ["-S", str(paths.CONTAINER_HERDR_TMUX)] if desktop else ["-L", TMUX_SOCKET]
+    return ["tmux", "-f", str(TMUX_CONFIG_PATH), *socket, *args]
 
 
-def tmux_sessions(container: str | None, *, host_root: Path | None = None, strict: bool = False) -> list[str]:
+def tmux_sessions(container: str | None, *, host_root: Path | None = None, strict: bool = False,
+                  desktop: bool | None = None) -> list[str]:
     """Every live session in a running box.
 
     Deliberately just names.  tmux still counts the client a closed terminal
@@ -43,7 +51,10 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
     learns that nobody is there -- which makes "attached" exactly wrong for
     the sessions this is used to find.
     """
-    command = tmux_argv("list-sessions", "-F", "#{session_name}", host_root=host_root)
+    if desktop is None and container and paths.herdr_state_root().is_dir():
+        return (tmux_sessions(container, strict=strict, desktop=False)
+                + tmux_sessions(container, strict=strict, desktop=True))
+    command = tmux_argv("list-sessions", "-F", "#{session_name}", host_root=host_root, desktop=bool(desktop))
     try:
         result = subprocess.run(
             ["podman", "exec", container, *command] if container is not None else command,
@@ -78,7 +89,7 @@ def tmux_session_exists(container: str | None, name: str, *, host_root: Path | N
     can never be confirmed dead holding a resource forever.
     """
     try:
-        return name in (tmux_sessions(container) if host_root is None else
+        return name in (tmux_sessions(container, desktop=desktop_session(name)) if host_root is None else
                         tmux_sessions(container, host_root=host_root))
     except AgentBoxError:
         return False

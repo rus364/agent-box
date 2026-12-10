@@ -64,7 +64,8 @@ def protect_mounts(binds):
                  (paths.XDG_STATE_HOME / "herdr-core").resolve(), paths.herdr_programs().parent.resolve())
     for destination, (source, _) in binds.items():
         target = Path(destination)
-        if paths.CONTAINER_HERDR_IPC.is_relative_to(target) or target.is_relative_to(paths.CONTAINER_HERDR_IPC):
+        if any(p.is_relative_to(target) or target.is_relative_to(p)
+               for p in (paths.CONTAINER_HERDR_IPC, paths.CONTAINER_HERDR_TMUX)):
             raise AgentBoxError(f"Herdr Desktop: mount {target} overlaps private container IPC")
         if source is None:
             continue
@@ -274,7 +275,8 @@ def exec_codex(args):
 _replacing = ContextVar("herdr_replacing", default=None)
 
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
-PRIVATE_ENV = CORE_ENV | {RUN_ENV}
+ROOT_PID_ENV = "AGENT_BOX_HERDR_PROVIDER_PID"
+PRIVATE_ENV = CORE_ENV | {RUN_ENV, ROOT_PID_ENV}
 TOKEN = "OSC7577_TOKEN"
 HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
@@ -329,6 +331,27 @@ def confirmed_identity(agent, session, cwd):
     return identity_bytes(session, policy) if policy else b"!"
 
 
+def root_hook(agent):
+    # Native hooks exec our command directly. In the npm distribution the
+    # Codex JS launcher waits for a native child that owns the actual hooks.
+    expected = int(os.environ.get(ROOT_PID_ENV, "0"))
+    if expected <= 1:
+        return False
+    parent = os.getppid()
+    if parent == expected:
+        return True
+    if agent != "codex" or not sys.platform.startswith("linux"):
+        return False
+    native = Path(f"/proc/{parent}")
+    if ((native / "comm").read_text().strip() != "codex"
+            or int((native / "stat").read_bytes().rsplit(b")", 1)[1].split()[1]) != expected):
+        return False
+    launcher = Path(f"/proc/{expected}")
+    argv = (launcher / "cmdline").read_bytes().split(b"\0")
+    return ((launcher / "exe").resolve().name == "node" and len(argv) > 1
+            and Path(os.fsdecode(argv[1])).resolve().name == "codex.js")
+
+
 def identity_hook():
     marker = os.environ.get(RUN_ENV, "").split("/")
     if len(marker) != 2:
@@ -336,6 +359,8 @@ def identity_hook():
     try:
         from . import runtime
         path = identity_path(*marker)
+        if not root_hook(marker[0]):
+            return
         # An identity hook is silent, including in unrelated or untrusted sessions.
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
@@ -396,8 +421,7 @@ def validate_shape(spec):
         raise AgentBoxError("Herdr recovery: original box settings differ; use agent-box to resume manually")
 
 
-def private_root():
-    return paths.STATE_ROOT / "herdr-desktop"
+private_root = paths.herdr_state_root
 
 
 def policy(config):
@@ -451,7 +475,7 @@ def watch_exit(key):
     if not re.fullmatch(r"[0-9a-f]{16}", record["workspace"]):
         return
     host_root = paths.HOST_SESSIONS_ROOT / record["workspace"] if record["host"] else None
-    cmd = tmux_argv("kill-session", "-t", "=" + agent + "-" + key, host_root=host_root)
+    cmd = tmux_argv("kill-session", "-t", "=" + agent + "-" + key, host_root=host_root, desktop=True)
     retire(agent, key)
     if record["host"]:
         subprocess.run(cmd, env=host_tmux_env(), timeout=8)
@@ -467,7 +491,7 @@ def watch_exit(key):
                 return
             if state == "running":
                 result = subprocess.run(["podman", "exec", original, *cmd], env=host_tmux_env(), timeout=8)
-                if not result.returncode or agent + "-" + key not in runtime.tmux_sessions(original, strict=True):
+                if not result.returncode or agent + "-" + key not in runtime.tmux_sessions(original, strict=True, desktop=True):
                     return
         except (AgentBoxError, OSError, subprocess.SubprocessError):
             pass
@@ -840,7 +864,7 @@ def restore(key, *, allow_cold=True):
                         or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != runtime.workspace_identity(workspace)
                         or shape != record["box_shape"]):
                     raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
-            names = tmux_sessions(box, strict=True) if live else []
+            names = tmux_sessions(box, strict=True, desktop=True) if live else []
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
@@ -852,7 +876,7 @@ def restore(key, *, allow_cold=True):
                 except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))
-                    if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
+                    if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True, desktop=True):
                         raise AgentBoxError(f"Herdr could not reattach; use {attach} {name}: {exc}") from exc
                     rc = 1
                 ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
@@ -864,7 +888,7 @@ def restore(key, *, allow_cold=True):
                     break
                 if box:
                     live = box_running(runtime.inspect_workspace_container(box))
-                if (box and not live) or name not in tmux_sessions(box, host_root=host_root, strict=True):
+                if (box and not live) or name not in tmux_sessions(box, host_root=host_root, strict=True, desktop=True):
                     break
                 # A normal detach returns zero. A lost exec can recur, even after
                 # a successful reattach, while the same Core terminal and pane survive.

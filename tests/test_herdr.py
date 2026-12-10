@@ -150,7 +150,7 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(herdr.CORE_ENV.isdisjoint(os.environ))
             self.assertEqual(herdr.core_env()[herdr.TOKEN], "a" * 32)
             herdr.protect_mounts({"/src": (self.root.parent / "project", False)})
-            for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC)):
+            for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC), str(paths.CONTAINER_HERDR_TMUX)):
                 with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
                     herdr.protect_mounts({target: (self.root.parent / "project", False)})
             for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
@@ -182,6 +182,7 @@ class HerdrTests(unittest.TestCase):
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
         from io import BytesIO
+        self.enterContext(mock.patch.dict(os.environ, {herdr.ROOT_PID_ENV: str(os.getppid())}))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         key = "f" * 32
@@ -198,6 +199,9 @@ class HerdrTests(unittest.TestCase):
             with mock.patch("sys.stdin", buffer=BytesIO(body)):
                 herdr.identity_hook()
 
+        with mock.patch.dict(os.environ, {herdr.ROOT_PID_ENV: str(os.getpid())}):
+            event("a" + session[1:])
+        self.assertEqual(identity.read_bytes(), b"")
         event(session, agent_id="child")
         event("../bad")
         self.assertIsNone(herdr.read_binding("codex", key)[0])

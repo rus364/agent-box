@@ -25,7 +25,7 @@ terminal capabilities per launch. The signing token, Core socket and host
 recovery commands stay on the host. A workspace mount that would include the
 Core state, socket or private recovery directory needs a narrower path. Box
 recovery uses the box’s own IPC namespace and reserves
-`/dev/shm/agent-box-herdr` for its per-launch channels.
+`/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.
 Noninteractive commands, other terminals and workflow delegates use their
 ordinary launch paths.
 
@@ -55,8 +55,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   session hooks to record only the root conversation ID. In a box, a private
   Podman exec stream accepts IDs from the original pane and stores them on
   the host. The same private channel delivers that pane’s launch environment.
-  A later shell can use the shared tmux server without inheriting agent-only
-  proxy credentials. Codex also confirms worktree trust after its first-use prompt. Missing, disabled or
+  Ordinary box sessions use their own tmux server and receive the usual launch environment.
+  Nested CLI sessions keep their own conversation IDs. Codex also confirms worktree trust after its first-use prompt. Missing, disabled or
   conflicting identity hooks make automatic cold recovery unavailable.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use

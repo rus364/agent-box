@@ -118,6 +118,24 @@ class TmuxSessionListingTests(unittest.TestCase):
         with self._run(stdout="claude-11\ncodex-22\n"):
             self.assertEqual(sessions.tmux_sessions("box"), ["claude-11", "codex-22"])
 
+    def test_desktop_and_ordinary_sessions_use_distinct_servers_and_list_together(self):
+        """An ordinary pane keeps its launch environment even after a Desktop pane started first."""
+        desktop = "claude-" + "a" * 32
+        normal = "claude-123"
+        def listing(command, **kwargs):
+            name = desktop if "-S" in command else normal
+            return mock.Mock(returncode=0, stdout=name, stderr="")
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(sessions.paths, "STATE_ROOT", Path(directory)), \
+                mock.patch.object(sessions.subprocess, "run", side_effect=listing) as run:
+            self.assertEqual(sessions.tmux_sessions("box"), [normal])
+            self.assertEqual(run.call_count, 1)
+            sessions.paths.herdr_state_root().mkdir()
+            self.assertEqual(sessions.tmux_sessions("box"), [normal, desktop])
+            for name in (normal, desktop):
+                self.assertTrue(sessions.tmux_session_exists("box", name))
+                argv = runtime.TmuxSession(name, Path(directory) / name).wrap(["claude"])
+                self.assertEqual(argv[:5], run.call_args.args[0][3:8])
+
     def test_box_without_a_server_has_no_sessions(self):
         with self._run(returncode=1, stderr="no server running on /tmp/tmux-1000/agent-box"):
             self.assertEqual(sessions.tmux_sessions("box"), [])
