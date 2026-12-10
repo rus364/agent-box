@@ -10,7 +10,7 @@ import sys
 import time
 
 from .errors import AgentBoxError
-from .herdr import confirmed_identity, conversation, environment_frame, identity_path, process_stamp, read_environment, root_hook
+from .herdr import confirmed_identity, conversation, environment_frame, identity_path, process_stamp, read_environment, root_hook, route_identity
 from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
 
@@ -93,11 +93,12 @@ def provider_report(pid, pane, agent):
     return root_hook(agent, expected, parent)
 
 
-def collect(agent, key, initial, environment):
+def collect(agent, key, initial, environment, route_names):
     """An unmounted stream and kernel peer identity bind each update to the named pane."""
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
     if initial and not conversation(initial):
         return
+    route = route_identity(environment, route_names).encode("ascii")
     CONTAINER_HERDR_IPC.mkdir(mode=0o700, exist_ok=True)
     address = endpoint(key)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server, contextlib.ExitStack() as cleanup:
@@ -153,7 +154,7 @@ def collect(agent, key, initial, environment):
                     peer.sendall(b"G")
                     if peer.recv(1) != b"A":
                         return
-                    os.write(2, b"ready " + stamp.removeprefix(b"\n@") + b"\n")
+                    os.write(2, b"ready " + stamp.removeprefix(b"\n@") + b" " + route + b"\n")
                     if sys.stdin.buffer.read(1) != b"1":
                         return
                     peer.sendall(b"1")

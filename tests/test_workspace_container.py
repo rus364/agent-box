@@ -150,6 +150,22 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "different agent-box runtime.*agent-box stop"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions())
 
+    def test_join_retains_nested_podman_with_rootless_device_binding(self):
+        """The owned box's policy must survive a rootless inspection that omits its device."""
+        config = runtime.Config()
+        config.box.tools.groups["podman"] = True
+        with (mock.patch.object(runtime, "image_tool_groups", return_value=["podman"]),
+              mock.patch.object(runtime, "nested_podman_args", return_value=["--device=/dev/net/tun"])):
+            container, creation_policy = self._live_box(config)
+            self.assertEqual(container["HostConfig"]["Devices"], [])
+            with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
+                spec = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+                self.assertTrue(spec.creation_config.box.tools.groups["podman"])
+                self.assertEqual(spec.creation_config._box_policy, creation_policy)
+                container["Config"]["CreateCommand"] = []
+                without_device = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+                self.assertFalse(without_device.creation_config.box.tools.groups["podman"])
+
     def test_temporary_host_network_requires_explicit_authorization_on_every_join(self):
         """An ordinary invocation must not inherit a previous session's wider localhost access."""
         config = runtime.Config()

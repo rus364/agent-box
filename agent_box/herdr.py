@@ -245,12 +245,18 @@ def exec_codex(args):
 _replacing = ContextVar("herdr_replacing", default=None)
 
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
+BOX_HOOK_ENV = "AGENT_BOX_HERDR_BOX_HOOK"
 ROOT_PID_ENV = "AGENT_BOX_HERDR_PROVIDER_PID"
 HELPERS_ENV = "AGENT_BOX_HERDR_HELPERS"
 HOST_ADMISSION_ENV = "AGENT_BOX_HERDR_HOST_ADMISSION"
-PRIVATE_ENV = CORE_ENV | {RUN_ENV, ROOT_PID_ENV, HELPERS_ENV, HOST_ADMISSION_ENV}
+PRIVATE_ENV = CORE_ENV | {RUN_ENV, BOX_HOOK_ENV, ROOT_PID_ENV, HELPERS_ENV, HOST_ADMISSION_ENV}
 TOKEN = "OSC7577_TOKEN"
-HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
+HOOK = (
+    'test -z "${AGENT_BOX_HERDR_RUN:-}" || '
+    'if test "${AGENT_BOX_HERDR_BOX_HOOK:-}" = 1; then '
+    f'exec /usr/bin/python3 -I -S {shlex.quote(str(paths.CONTAINER_LAUNCHER))} _herdr-identity; '
+    'else exec agent-box _herdr-identity; fi'
+)
 EVENTS = ("SessionStart", "UserPromptSubmit")
 
 
@@ -962,11 +968,11 @@ def codex_storage_args(args):
     return [] if previous and previous["workflow_dirs"] else args
 
 
-def route_identity(config, environment):
+def route_identity(environment, configured_names):
     """Compare effective endpoint, account and transport choices without persisting their values."""
     from . import runtime
     from .external_launch import auth_name
-    names = set(config.box.env.forward) | set(config.box.env.set) | set(runtime.PROVIDER_TRANSPORT_ENV)
+    names = set(configured_names) | set(runtime.PROVIDER_TRANSPORT_ENV)
     names.update(("PATH", "KUBECONFIG", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "ALL_PROXY", "all_proxy",
                   *runtime.AGENT_PROXY_VARIABLES))
     prefixes = ("OPENAI_", "AZURE_", "GOOGLE_", "AWS_", "CLOUD_ML_", "CLAUDE_CODE_USE_", "VERTEX_")
@@ -1157,8 +1163,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     bot = telegram_binding(telegram, route_env or {})
     if previous and bot != previous["telegram"]:
         raise AgentBoxError("Herdr recovery: the original Telegram channel is unavailable or changed; resume manually")
-    route = route_identity(config, route_env or {})
-    if previous and route != previous["route"]:
+    route_names = set(config.box.env.forward) | set(config.box.env.set)
+    # Only the collector knows the box defaults that Podman adds to the provider environment.
+    route = None if container else route_identity(route_env or {}, route_names)
+    if previous and not container and route != previous["route"]:
         raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
     workflow_dirs = [str(directory) for directory in workflow_dirs]
     if previous and previous["workflow_dirs"] != workflow_dirs:
@@ -1217,18 +1225,20 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             initial = args[1] if previous and exact else ""
             with identity.open("ab") as output:
                 command = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
-                           container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-collect",
+                           container, "/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER), "_herdr-collect",
                            agent, key, initial]
                 gate = subprocess.Popen(command, stdin=subprocess.PIPE,
                                         stdout=output, stderr=subprocess.PIPE, start_new_session=True)
                 try:
                     gate.stdin.write(environment_frame(route_env or {}))
+                    gate.stdin.write(environment_frame(dict.fromkeys(sorted(route_names), "")))
                     gate.stdin.flush()
                 except BrokenPipeError as exc:
                     raise box_admission_error(previous) from exc
-        observe(key, record)
-        if not previous and not container:
-            publish_initial(key, agent, workspace, options)
+        else:
+            observe(key, record)
+            if not previous:
+                publish_initial(key, agent, workspace, options)
     except BaseException:
         if gate is not None:
             close_gate(gate)
@@ -1276,25 +1286,34 @@ def admit_box_provider(collector, key, cwd):
     try:
         deadline = time.monotonic() + 15
         message = b""
-        stamp = None
+        admission = None
         # Podman can emit its own diagnostics before starting the collector.
         # A bounded read still requires a complete readiness line from the exec.
-        while len(message) < 8192 and stamp is None:
+        while len(message) < 8192 and admission is None:
             ready, _, _ = select.select([collector.stderr], [], [], max(0, deadline - time.monotonic()))
             if not ready or not (chunk := collector.stderr.read1(8192 - len(message))):
                 break
             message += chunk
-            stamp = re.search(rb"^ready ([1-9][0-9]*/[0-9]+)\n", message, re.MULTILINE)
-        if not stamp:
+            admission = re.search(rb"^ready ([1-9][0-9]*/[0-9]+) ([0-9a-f]{64})\n", message, re.MULTILINE)
+        if not admission:
             raise box_admission_error(previous)
-        if not (private_root() / key).is_file():
+        receipt = private_root() / key
+        try:
+            record = read_receipt(receipt)
+        except FileNotFoundError:
             raise AgentBoxError("Herdr workspace launch was stopped before the provider started")
+        route = admission[2].decode("ascii")
+        if previous and route != previous["route"]:
+            raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
+        record["route"] = route
+        atomic_write_json(receipt, record, 0o600)
+        observe(key, record)
         if previous:
             check_recovery_admission()
             # A lost final grant can still leave a replacement running. Bind
             # it to the verified exec PID before making its plan visible.
             with identity_path(previous["agent"], key).open("ab") as identity:
-                identity.write(b"\n@" + stamp[1])
+                identity.write(b"\n@" + admission[1])
             if not publish(key, cwd):
                 raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
         collector.stdin.write(b"1")

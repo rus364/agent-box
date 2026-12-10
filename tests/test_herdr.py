@@ -215,10 +215,28 @@ class HerdrTests(unittest.TestCase):
         """A working TUI must not emit hook failures for an unavailable command."""
         from agent_box import herdr_pane
         with (mock.patch.dict(os.environ, {herdr.RUN_ENV: "codex/" + "a" * 32, "PATH": str(self.root)}),
+              mock.patch.object(runtime, "inside_box", return_value=False),
               mock.patch("os.execvp") as execute):
             herdr_pane.exec_provider(["codex"])
             self.assertNotIn(herdr.RUN_ENV, os.environ)
             execute.assert_called_once_with("codex", ["codex"])
+
+    def test_boxed_identity_hook_uses_the_collectors_interpreter(self):
+        """A workspace Python or launcher on PATH must not break or intercept the private hook."""
+        from agent_box import herdr_pane
+        system_python = self.root / "system-python"
+        system_python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        system_python.chmod(0o700)
+        hook = herdr.HOOK.replace("/usr/bin/python3", str(system_python))
+        for name in ("agent-box", "python3"):
+            command = self.root / name
+            command.write_text("#!/bin/sh\nexit 99\n")
+            command.chmod(0o700)
+        with (mock.patch.dict(os.environ, {herdr.RUN_ENV: "codex/" + "a" * 32, "PATH": str(self.root)}),
+              mock.patch.object(runtime, "inside_box", return_value=True), mock.patch("os.execvp")):
+            herdr_pane.exec_provider(["codex"])
+            result = subprocess.check_output(["/bin/sh", "-c", hook], text=True)
+            self.assertEqual(result.splitlines(), ["-I", "-S", str(paths.CONTAINER_LAUNCHER), "_herdr-identity"])
 
     def test_conflicting_desktop_refresh_leaves_registration_for_the_next_command(self):
         """A save detected during package refresh must survive the rest of the same launch."""
@@ -782,12 +800,13 @@ class HerdrTests(unittest.TestCase):
         receipt.touch()
         identity = herdr.identity_path("claude", new)
         identity.write_bytes(herdr.identity_bytes(session, None))
-        (herdr.private_root() / new).touch()
-        token = herdr._replacing.set({"key": old, "agent": "claude"})
+        (herdr.private_root() / new).write_text("{}")
+        route = herdr.route_identity({}, ())
+        token = herdr._replacing.set({"key": old, "agent": "claude", "route": route})
         self.addCleanup(herdr._replacing.reset, token)
         with subprocess.Popen(["sleep", "10"]) as owner:
             stamp = herdr.process_stamp(owner.pid).removeprefix(b"\n@")
-            gate = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO(b"ready " + stamp + b"\n"))
+            gate = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO(b"ready " + stamp + b" " + route.encode() + b"\n"))
             try:
                 with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
                       mock.patch.object(herdr, "check_recovery_admission"), mock.patch.object(herdr, "publish", return_value=True)):
@@ -799,6 +818,36 @@ class HerdrTests(unittest.TestCase):
                 owner.terminate()
         self.assertTrue(herdr.original_exited(recorded))
 
+    def test_boxed_recovery_rejects_the_collectors_changed_effective_route(self):
+        """A lower-case proxy inherited by the collector must block the grant and preserve the old plan."""
+        from io import BytesIO
+        from types import SimpleNamespace
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        directory = herdr.private_root()
+        directory.mkdir()
+        old, new = "1" * 32, "2" * 32
+        (directory / old).touch()
+        (directory / new).write_text('{"route":null}')
+        overlay = {"PATH": "/work/bin:/usr/bin", "MY_ENDPOINT": "original"}
+        environment = {"https_proxy": "http://original.invalid:8080"} | overlay
+        route = herdr.route_identity(environment, {"MY_ENDPOINT"})
+        changed_route = herdr.route_identity(environment | {"https_proxy": "http://different.invalid:8080"},
+                                            {"MY_ENDPOINT"})
+        self.assertNotEqual(route, herdr.route_identity(environment | {"MY_ENDPOINT": "different"}, {"MY_ENDPOINT"}))
+        token = herdr._replacing.set({"key": old, "agent": "codex", "route": route})
+        self.addCleanup(herdr._replacing.reset, token)
+        gate = SimpleNamespace(stdin=mock.Mock(), stderr=BytesIO(f"ready 42/123 {changed_route}\n".encode()))
+        with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
+              mock.patch.object(herdr, "publish", return_value=True) as publish,
+              mock.patch.object(herdr, "observe") as observe,
+              self.assertRaisesRegex(AgentBoxError, "provider routing changed")):
+            herdr.admit_box_provider(gate, new, self.root)
+        publish.assert_called_once_with(old, self.root)
+        observe.assert_not_called()
+        gate.stdin.write.assert_not_called()
+        gate.stdin.close.assert_called_once()
+        self.assertIsNone(herdr.read_receipt(directory / new)["route"])
+
     def test_initial_box_admission_preserves_requested_policy_and_waits_to_publish(self):
         """A new box can inherit active policy and fail before the authenticated pane exists."""
         from io import BytesIO
@@ -808,7 +857,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
-        self.enterContext(mock.patch.object(herdr, "observe"))
+        observe = self.enterContext(mock.patch.object(herdr, "observe"))
         self.enterContext(mock.patch.object(herdr, "shared_policy", return_value="policy"))
         self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
             "Id": "original", "HostConfig": {"IpcMode": "private"},
@@ -820,8 +869,9 @@ class HerdrTests(unittest.TestCase):
         requested.box.k3s.enabled = True
         self.enterContext(mock.patch.object(runtime, "launch_config", return_value=requested))
         publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
+        route = herdr.route_identity({}, ())
         for key, message, ready in (("a" * 32, b"podman: refused exec\n", False),
-                                    ("b" * 32, b"podman: warning\nready 42/123\n", True)):
+                                    ("b" * 32, f"podman: warning\nready 42/123 {route}\n".encode(), True)):
             stream = mock.Mock()
             gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
             with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
@@ -830,15 +880,20 @@ class HerdrTests(unittest.TestCase):
             data = json.loads((herdr.private_root() / key).read_bytes())
             self.assertEqual(data["policy"], herdr.policy(requested))
             self.assertEqual(data["effective_policy"], herdr.policy(admitted))
+            self.assertIsNone(data["route"])
+            observe.assert_not_called()
             publish.assert_not_called()
             with mock.patch("select.select", return_value=([gate.stderr], [], [])):
                 if ready:
                     herdr.admit_box_provider(gate, key, self.root)
                     self.assertEqual(stream.write.call_args_list[-1], mock.call(b"1"))
+                    finalized = herdr.read_receipt(herdr.private_root() / key)
+                    self.assertEqual(finalized["route"], route)
+                    observe.assert_called_once_with(key, finalized)
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "with --no-tmux as its first option"):
                         herdr.admit_box_provider(gate, key, self.root)
-                    self.assertEqual(stream.write.call_args_list, [mock.call(b"{}\n")])
+                    self.assertEqual(stream.write.call_args_list, [mock.call(b"{}\n"), mock.call(b"{}\n")])
                 stream.close.assert_called_once()
                 self.assertTrue(gate.stderr.closed)
             self.assertEqual(herdr.identity_path("codex", key).read_bytes(), b"")

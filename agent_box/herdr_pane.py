@@ -156,13 +156,16 @@ def record(path, command):
 def exec_provider(command):
     # Preserve the PID across the Codex probe without a shell startup file
     # changing the environment or directory agent-box already admitted.
-    from . import herdr
+    from . import herdr, runtime
     if marker := os.environ.pop(herdr.HOST_ADMISSION_ENV, ""):
         herdr.prepare_host_provider(marker)
-    # The native hooks call the public launcher by name. A module or absolute
-    # launch still has a live pane when the provider cannot find that helper.
-    if herdr.RUN_ENV in os.environ and shutil.which("agent-box") is None:
-        del os.environ[herdr.RUN_ENV]
+    os.environ.pop(herdr.BOX_HOOK_ENV, None)
+    if herdr.RUN_ENV in os.environ:
+        if runtime.inside_box():
+            # The collector verifies the interpreter as well as hook ancestry.
+            os.environ[herdr.BOX_HOOK_ENV] = "1"
+        elif shutil.which("agent-box") is None:
+            del os.environ[herdr.RUN_ENV]
     os.environ[herdr.ROOT_PID_ENV] = str(os.getpid())
     os.execvp(command[0], command)
 

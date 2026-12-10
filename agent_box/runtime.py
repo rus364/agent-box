@@ -2485,10 +2485,14 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         groups = image_tool_groups(current["Image"])
         if groups is not None:
             policy["box"]["tools"] = {name: name in groups for name in shared.box.tools.groups}
-            policy["box"]["tools"]["podman"] = "podman" in groups and any(
+            # Rootless Podman may omit --device bindings from HostConfig.Devices.
+            # Its recorded creation command still identifies the device agent-box requested.
+            create_command = current.get("Config", {}).get("CreateCommand") or ()
+            tun_configured = "--device=/dev/net/tun" in create_command or any(
                 device.get("PathOnHost") == "/dev/net/tun"
                 for device in current.get("HostConfig", {}).get("Devices", []) or []
             )
+            policy["box"]["tools"]["podman"] = "podman" in groups and tun_configured
             apply_box_policy(shared, policy)
         if not any(item.get("Source") == source and item.get("Destination") == destination
                    for item in current.get("Mounts", [])):
@@ -3776,7 +3780,7 @@ def _runtime_main(
                     herdr_rollback.callback(herdr.close_gate, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
-                    command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
+                    command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
                     # server starts with the box defaults even if this is its first client.
                     invocation = [item for item in invocation if item.startswith("TERM=")]
