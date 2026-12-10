@@ -41,6 +41,7 @@ class ProviderRunnerTests(unittest.TestCase):
                 for role in ("sync", "worker"):
                     report = "No corrections.\nSync: UNCHANGED\n"
                     def popen(command, **kwargs):
+                        self.assertNotIn("AGENT_BOX_HERDR_RUN", kwargs["env"])
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
                         self.assertNotIn(marker, os.environ)
                         if provider == "codex":
@@ -50,9 +51,11 @@ class ProviderRunnerTests(unittest.TestCase):
                             kwargs["stdout"].flush()
                         return unittest.mock.Mock(returncode=0)
                     def prepare(command, name, cli, cfg, directory, env, **kwargs):
-                        return command, {key: value for key, value in env.items() if key != marker}
+                        return command, {**{key: value for key, value in env.items() if key != marker},
+                                         "AGENT_BOX_HERDR_RUN": "coordinator"}
                     with self.subTest(provider=provider, api=api, role=role), tempfile.TemporaryDirectory() as directory, \
-                            patch.dict(os.environ, {key: value for key, value in os.environ.items() if key != marker}, clear=True), \
+                            patch.dict(os.environ, {**{key: value for key, value in os.environ.items() if key != marker},
+                                                    "AGENT_BOX_HERDR_RUN": "coordinator"}, clear=True), \
                             patch.object(r.subprocess, "Popen", side_effect=popen), \
                             patch.object(config, "effective_config", return_value=config.Config()), \
                             patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"), \

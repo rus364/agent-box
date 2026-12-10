@@ -2873,6 +2873,8 @@ class TmuxSession:
         """Translate the tmux client's exit into the launch's own exit."""
         recorded = self.recorded_status()
         if recorded is not None:
+            if recorded == 0 and (pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name)):
+                herdr.retire(*pane.groups(), host=host_root is not None)
             if recorded:
                 # The pane dies with its session and the terminal is restored,
                 # so a command that fails before anyone can read it -- an
@@ -3704,7 +3706,7 @@ def _runtime_main(
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
             if agent in {"codex", "claude"}:
-                invocation = [item for item in invocation if item.partition("=")[0] not in herdr.CORE_ENV]
+                invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
                 invocation.append("TERM_PROGRAM=ghostty")
             if claude_safe_mode_invocation(agent, rest):
@@ -3764,11 +3766,10 @@ def _runtime_main(
                 launch_args["pane_env"] = pane_env
             rc = launch_in_workspace_container(spec, workspace, command, invocation, process_env, **launch_args)
         if session is not None:
-            if herdr_key and session.status_path.is_file():
-                herdr.retire(agent, herdr_key)
-            elif herdr_key and rc and session.name in tmux_sessions(spec.name):
+            if herdr_key and rc and not session.status_path.exists() and session.name in tmux_sessions(spec.name):
                 warn("Herdr terminal connection lost; reconnecting to the same running session")
                 rc = attach_main([session.name], options.workspace)
+            crashed = herdr_key and herdr.recorded_exit(session.status_path)
             rc = session.finish(spec.name, rc)
     except BaseException as exc:
         herdr_rollback.close()
@@ -3782,6 +3783,8 @@ def _runtime_main(
             raise AgentBoxError(str(exc)) from exc
         raise
     channel_module.release_channel()
+    if session is not None and crashed:
+        rc = herdr.recover_crash(herdr_key, rc)
     raise SystemExit(rc)
 
 
@@ -4267,7 +4270,7 @@ def _host_main(
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
-        for name in herdr.CORE_ENV:
+        for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex":
             command = herdr.codex_args(command)
@@ -4284,9 +4287,9 @@ def _host_main(
                     env[herdr.RUN_ENV] = f"{agent}/{key}"
                     command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
                     with ExitStack() as rollback:
-                        rollback.callback(herdr.retire, agent, key)
+                        rollback.callback(herdr.retire, agent, key, host=True)
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
-                                                on_started=lambda: herdr.confirmed_start(agent, rollback))
+                                                on_started=lambda: herdr.confirmed_start(agent, rollback, host=True))
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
         if herdr_terminal:
@@ -4409,9 +4412,9 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         else:
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         launch_finished = True
-        if herdr_key and session.status_path.is_file():
-            herdr.retire(agent, herdr_key)
-        return session.finish(None, rc, host_root=root)
+        crashed = herdr_key and herdr.recorded_exit(session.status_path)
+        rc = session.finish(None, rc, host_root=root)
+        return herdr.recover_crash(herdr_key, rc) if crashed else rc
     except OSError:
         if not launch_finished:
             env_path.unlink(missing_ok=True)
@@ -4443,7 +4446,7 @@ def stop_host_sessions(root: Path) -> list[str]:
     return names
 
 
-def host_session_main(args: list[str], *, stop: bool = False, workspace_root: str = "") -> int:
+def host_session_main(args: list[str], *, stop: bool = False, workspace_root: str = "", preserve_status=False) -> int:
     command = "stop" if stop else "attach"
     if (stop and args) or len(args) > 1:
         raise AgentBoxError(f"usage: agent-box --host {command}" + ("" if stop else " [session]"))
@@ -4470,4 +4473,6 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     name = choose_session(names, args[0] if args else None, location="this project's host server")
     rc = subprocess.call(tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root),
                          env=host_tmux_env())
+    if preserve_status:
+        return rc
     return TmuxSession(name, root / f"{name}.status").finish(None, rc, host_root=root)

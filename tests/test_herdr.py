@@ -124,6 +124,7 @@ class HerdrTests(unittest.TestCase):
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
         from io import BytesIO
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=True))
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         key = "f" * 32
         os.environ[herdr.RUN_ENV] = "codex/" + key
@@ -183,6 +184,8 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(mac, hashlib.sha256((body + ":" + os.environ[herdr.TOKEN]).encode()).hexdigest())
         argv = body.split(":argv=")[1].split(":cwd=")[0].split(",")
         self.assertEqual([base64.b64decode(x).decode() for x in argv], ["/bin/agent-box", "_herdr-restore", key])
+        herdr.identity_path("codex", key).write_text(session)
+        self.assertNotEqual(herdr.identity_path("codex", key, host=True).parent, runtime.CODEX_HOME)
         with self.assertRaisesRegex(AgentBoxError, "select the original conversation"):
             herdr.restore(key)
         with mock.patch.object(config.host, "herdr_desktop", False), self.assertRaisesRegex(AgentBoxError, "disabled"):
@@ -199,15 +202,15 @@ class HerdrTests(unittest.TestCase):
               mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"state=working", b"")),
               mock.patch("agent_box.runtime.host_session_main", return_value=7) as attach):
             self.assertEqual(herdr.restore(key), 7)
-            attach.assert_called_once_with(["codex-" + key], workspace_root="")
-        herdr.identity_path("codex", key).write_text(session)
+            attach.assert_called_once_with(["codex-" + key], workspace_root="", preserve_status=True)
+        herdr.identity_path("codex", key, host=True).write_text(session)
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
         def launch(*args):
             from contextlib import ExitStack
             with ExitStack() as rollback:
                 herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")
-                herdr.confirmed_start("codex", rollback)
+                herdr.confirmed_start("codex", rollback, host=True)
         with mock.patch("agent_box.runtime.host_main", side_effect=launch) as execute:
             herdr.restore(key)
         self.assertEqual(execute.call_args.args, ("codex", ["resume", session], LaunchOptions(host=True)))
@@ -248,12 +251,35 @@ class HerdrTests(unittest.TestCase):
         herdr.private_root().mkdir()
         keys = ["a" * 32, "b" * 32, "c" * 32]
         for key, workspace, host in zip(keys, ("one", "one", "two"), (False, True, False)):
-            herdr.identity_path("codex", key).touch()
+            herdr.identity_path("codex", key, host=host).touch()
             (herdr.private_root() / key).write_text(json.dumps(dict(agent="codex", workspace=workspace, host=host)))
         herdr.retire_workspace("one", host=False)
         for key in keys:
             self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
-            self.assertEqual(herdr.identity_path("codex", key).exists(), key != keys[0])
+            self.assertEqual(herdr.identity_path("codex", key, host=key == keys[1]).exists(), key != keys[0])
+
+    def test_clean_quit_retires_recovery_while_crash_keeps_the_conversation(self):
+        """A provider failure in a surviving wrapper allows one recovery without a crash loop."""
+        key = "f" * 32
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        herdr.private_root().mkdir()
+        receipt = herdr.private_root() / key
+        receipt.touch()
+        session = runtime.TmuxSession("codex-" + key, self.root / "status")
+        session.status_path.write_text("137")
+        self.assertEqual(session.finish(None, 0, host_root=self.root), 137)
+        self.assertTrue(receipt.exists())
+        with mock.patch.object(herdr, "restore", return_value=3) as restore:
+            self.assertEqual(herdr.recover_crash(key, 137), 3)
+            token = herdr._replacing.set((key, None))
+            try:
+                self.assertEqual(herdr.recover_crash(key, 137), 137)
+            finally:
+                herdr._replacing.reset(token)
+            restore.assert_called_once_with(key)
+        session.status_path.write_text("0")
+        self.assertEqual(session.finish(None, 0, host_root=self.root), 0)
+        self.assertFalse(receipt.exists())
 
     def test_watch_retries_transient_loss_and_kills_only_the_confirmed_pane(self):
         """A lost socket is not a terminal kill; the same Core terminal must confirm the reason."""
@@ -298,7 +324,7 @@ class HerdrTests(unittest.TestCase):
         config = Config()
         config.host.herdr_desktop = True
         config.box.env.set = {"HC_TERMINAL_SOCKET": "/other"}
-        self.enterContext(mock.patch.dict(os.environ, {key: "test" for key in herdr.CORE_ENV}))
+        self.enterContext(mock.patch.dict(os.environ, {key: "test" for key in herdr.PRIVATE_ENV}))
         self.enterContext(mock.patch("sys.stdin.isatty", return_value=False))
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(self.root, self.root)))
         self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
@@ -308,7 +334,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "codex_workflow_storage", return_value=[]))
         with mock.patch("subprocess.call", return_value=3) as call:
             self.assertEqual(runtime.host_main("codex", ["exec", "ok"], LaunchOptions(host=True)), 3)
-            self.assertTrue(herdr.CORE_ENV.isdisjoint(call.call_args.kwargs["env"]))
+            self.assertTrue(herdr.PRIVATE_ENV.isdisjoint(call.call_args.kwargs["env"]))
 
     def test_standalone_interactive_launcher_needs_no_desktop_for_either_setting(self):
         """Enabling the menu must not make ordinary interactive host launches depend on a Core."""

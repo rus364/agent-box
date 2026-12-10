@@ -494,6 +494,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, effective_config
     from .external_launch import builtin_environment, prepare
     from .runtime import agent_proxy_environment
+    from .herdr import PRIVATE_ENV
     env = builtin_environment(os.environ)
     api_config = effective_config(include_project=bool(route.get("api_provider")))
     proxy = agent_proxy_environment(api_config, env)
@@ -581,6 +582,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 with contextlib.suppress(OSError):
                     output_directory.rmdir()
             raise
+        for name in PRIVATE_ENV:
+            env.pop(name, None)
         if role == "sync":
             env[SYNC_EXECUTOR_ENV] = "1"
             # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.

@@ -177,6 +177,7 @@ def codex_args(command, *, container=None):
 _replacing = ContextVar("herdr_replacing", default=None)
 
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
+PRIVATE_ENV = CORE_ENV | {RUN_ENV}
 TOKEN = "OSC7577_TOKEN"
 HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || exec agent-box _herdr-identity'
 EVENTS = ("SessionStart", "UserPromptSubmit")
@@ -209,9 +210,11 @@ def reconcile_identity_hooks(enabled, codex_home, claude_home):
     return report
 
 
-def identity_path(agent, key):
+def identity_path(agent, key, *, host=False):
     if agent not in ("claude", "codex") or not re.fullmatch(r"[0-9a-f]{32}", key):
         raise AgentBoxError("Invalid Herdr session reference")
+    if host:
+        return private_root() / (key + ".identity")
     from . import runtime
     home = runtime.CLAUDE_HOME if agent == "claude" else runtime.CODEX_HOME
     return home / f".agent-box-herdr-{key}"
@@ -227,7 +230,8 @@ def identity_hook():
     if len(marker) != 2:
         return
     try:
-        path = identity_path(*marker)
+        from . import runtime
+        path = identity_path(*marker, host=not runtime.inside_box())
         # An identity hook is silent, including in unrelated or untrusted sessions.
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
@@ -322,8 +326,8 @@ def watch_exit(key):
         if current.get("Config", {}).get("Labels", {}).get(runtime.WORKSPACE_CONTAINER_POLICY_LABEL) != record["box_policy"]:
             return
         cmd = ["podman", "exec", current["Id"], *cmd]
-    if subprocess.run(cmd, env=host_tmux_env(), timeout=8).returncode == 0:
-        retire(agent, key)
+    retire(agent, key, host=record["host"])
+    subprocess.run(cmd, env=host_tmux_env(), timeout=8)
 
 
 def observe(key, record):
@@ -363,7 +367,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError("Herdr recovery was stopped before the launch")
     directory = private_root()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    identity = identity_path(agent, key)
+    identity = identity_path(agent, key, host=options.host)
     plain = not args or (len(args) == 1 and not args[0].startswith("-")
                          and args[0] not in {"resume", "fork", "continue"})
     exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
@@ -383,6 +387,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     identity.parent.mkdir(parents=True, exist_ok=True)
     with identity.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
+        # Codex can restore a transcript before firing its next prompt hook.
+        if previous and exact:
+            handle.write(args[1].encode("ascii"))
     record["created_ms"] = terminal_info(record["socket"], record["terminal"]).get("created_ms")
     try:
         atomic_write_json(directory / key, record, 0o600)
@@ -391,20 +398,20 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             print("agent-box: Herdr cold recovery unavailable; return to the live session with "
                   f"agent-box {'--host ' if options.host else ''}attach {agent}-{key}", file=sys.stderr)
     except BaseException:
-        retire(agent, key)
+        retire(agent, key, host=options.host)
         raise
     return key
 
 
-def confirmed_start(agent, rollback):
+def confirmed_start(agent, rollback, *, host=False):
     rollback.pop_all()
     if previous := _replacing.get():
-        retire(agent, previous[0])
+        retire(agent, previous[0], host=host)
 
 
-def retire(agent, key):
+def retire(agent, key, *, host=False):
     (private_root() / key).unlink(missing_ok=True)
-    identity_path(agent, key).unlink(missing_ok=True)
+    identity_path(agent, key, host=host).unlink(missing_ok=True)
 
 
 def retire_workspace(workspace_id, *, host):
@@ -420,7 +427,7 @@ def retire_workspace(workspace_id, *, host):
                 record = json.load(stream)
             if (isinstance(record, dict) and record.get("workspace") == workspace_id
                     and record.get("host") is host and record.get("agent") in {"claude", "codex"}):
-                retire(record["agent"], path.name)
+                retire(record["agent"], path.name, host=host)
         except (FileNotFoundError, ValueError):
             continue
         except OSError as exc:
@@ -428,8 +435,25 @@ def retire_workspace(workspace_id, *, host):
                 raise AgentBoxError(f"Could not revoke Herdr recovery record {path}: {exc}") from exc
 
 
-def read_identity(agent, key):
-    fd = os.open(identity_path(agent, key), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+def recorded_exit(status_file):
+    try:
+        return int(status_file.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def recover_crash(key, rc):
+    """Core considers a returning launcher final. Recover once while its original PTY is attached."""
+    if _replacing.get() is None:
+        try:
+            return restore(key)
+        except (AgentBoxError, OSError, ValueError) as exc:
+            print(f"agent-box: {exc}", file=sys.stderr)
+    return rc
+
+
+def read_identity(agent, key, *, host=False):
+    fd = os.open(identity_path(agent, key, host=host), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
@@ -482,8 +506,9 @@ def restore(key):
         name = f"{agent}-{key}"
         host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
         status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
-        if (status_dir / f"{name}.status").is_file():
-            retire(agent, key)
+        status_file = status_dir / f"{name}.status"
+        if recorded_exit(status_file) == 0:
+            retire(agent, key, host=options.host)
             raise AgentBoxError("Herdr: this agent already exited")
         box = None
         if options.host:
@@ -512,18 +537,25 @@ def restore(key):
             root_status = status(saved.stdout.strip(), agent) if saved.returncode == 0 else None
             if root_status:
                 os.write(1, OPEN + root_status + END)
-            rc = (runtime.host_session_main([name], workspace_root=options.workspace) if options.host
+            rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True) if options.host
                   else runtime.attach_main([name], options.workspace))
-            if not options.host and not runtime.inspect_workspace_container(box):
-                retire(agent, key)
-            elif name not in tmux_sessions(box, host_root=host_root, strict=True):
-                retire(agent, key)
-            return rc
+            ended = runtime.TmuxSession(name, status_file).recorded_status()
+            if ended == 0:
+                retire(agent, key, host=options.host)
+                return 0
+            if ended is None:
+                if not path.exists():
+                    return rc
+                if box:
+                    current = runtime.inspect_workspace_container(box)
+                    live = current and current.get("State", {}).get("Status") == "running"
+                if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
+                    return rc
         if policy(config) != record["policy"]:
             raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
         manual = f"agent-box {'--host ' if options.host else ''}{agent} " + ("resume" if agent == "codex" else "--resume")
         try:
-            identity = read_identity(agent, key)
+            identity = read_identity(agent, key, host=options.host)
         except OSError:
             identity = None
         if record["api_provider"]:

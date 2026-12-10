@@ -38,6 +38,9 @@ When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
 launch settings and root conversation ID, then uses `codex resume ID` or
 `claude --resume ID` in the original mode. The first prompt is never resent.
+If the provider crashes while the launcher is attached, agent-box attempts
+one recovery. A second failure returns control. A normal provider exit,
+explicit stop or workspace removal ends recovery.
 Saved conversation history survives subject to the provider's own storage.
 In-flight commands and unsubmitted input belong to the lost process.
 

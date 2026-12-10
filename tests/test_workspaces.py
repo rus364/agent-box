@@ -120,6 +120,7 @@ class RemovalTests(WorkspacesTestCase):
             mock.patch.object(k3s, "remove", self.removed.cluster),
             mock.patch.object(runtime, "remove_nested_podman_volume", self.removed.podman),
             mock.patch.object(runtime, "stop_host_sessions", self.removed.host_sessions),
+            mock.patch.object(runtime.herdr, "retire_workspace", self.removed.herdr),
             mock.patch.object(workspaces.shutil, "which", return_value="/usr/bin/tmux"),
         ):
             patch.start()
@@ -128,6 +129,7 @@ class RemovalTests(WorkspacesTestCase):
 
     def test_rm_by_path_deletes_the_box_cluster_podman_data_and_every_state_directory(self):
         self.assertEqual(workspaces.main(["rm", str(self.live), "--yes"]), 0)
+        self.removed.herdr.assert_any_call(self.box, host=False)
         self.removed.box.assert_called_once_with("agent-box-live-" + self.box)
         self.removed.cluster.assert_called_once_with(self.box, runtime.workspace_state_root(self.box) / "k3s", data=True)
         self.removed.podman.assert_called_once_with(self.box)
