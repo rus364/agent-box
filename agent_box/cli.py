@@ -967,15 +967,19 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 @herdr.host_publisher
 def main() -> None:
     if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"], ["_herdr-codex"],
-                         ["_herdr-collect"], ["_herdr-policy"], ["_herdr-process"]):
+                         ["_herdr-collect"], ["_herdr-policy"], ["_herdr-process"], ["_herdr-record"]):
         from . import herdr_pane, runtime
         try:
             if sys.argv[1] == "_herdr-process" and len(sys.argv) == 3 and runtime.inside_box():
                 print("gone" if herdr.process_gone(sys.argv[2]) else "unconfirmed")
                 return
-            if sys.argv[1] == "_herdr-collect" and len(sys.argv) == 5 and runtime.inside_box():
+            if sys.argv[1] == "_herdr-record" and len(sys.argv) >= 4:
+                raise SystemExit(herdr_pane.record(sys.argv[2], sys.argv[3:]))
+            if (sys.argv[1] == "_herdr-collect" and runtime.inside_box()
+                    and (len(sys.argv) == 5 or sys.argv[5:] == ["--await-pane"])):
                 from .herdr_identity import collect
-                collect(*sys.argv[2:])
+                if len(sys.argv) == 5 or sys.stdin.buffer.read(1) == b"1":
+                    collect(*sys.argv[2:5])
                 return
             if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
                 print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ, confirmed=len(sys.argv) == 4) or "")

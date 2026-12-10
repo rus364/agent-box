@@ -1,6 +1,7 @@
 """Carry native program-status reports through a detachable agent-box tmux pane."""
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import signal
@@ -44,6 +45,8 @@ class Reports:
         self.agent = agent
         self.replay_requested = False
         self.children = {}
+        self.cleared = {}
+        self.clear_all = False
         self.pending = b""
         self.root = None
         self.skipping = False
@@ -55,7 +58,11 @@ class Reports:
         if not self.replay_requested:
             return b""
         self.replay_requested = False
-        return b"".join(passthrough_frame(report) for report in (self.root, *self.children.values()) if report)
+        clears = [b"state=clear"] if self.clear_all else self.cleared.values()
+        replay = b"".join(passthrough_frame(report) for report in (*clears, self.root, *self.children.values()) if report)
+        self.clear_all = False
+        self.cleared.clear()
+        return replay
 
     def feed(self, chunk, incoming):
         data = self.pending + chunk
@@ -105,14 +112,31 @@ class Reports:
                     self.root = report
                     if report.startswith(b"state=clear:"):
                         self.children.clear()
+                        self.cleared.clear()
+                        self.clear_all = True
                 elif report.startswith(b"state=clear:"):
                     self.children = {k: v for k, v in self.children.items() if k != child and not k.startswith(child + b"/")}
+                    if len(self.cleared) >= 255:
+                        self.clear_all = True
+                        self.cleared.clear()
+                    elif not self.clear_all:
+                        self.cleared[child] = report
                 else:
                     if child not in self.children and len(self.children) >= 255:
                         del self.children[min(self.children)]
                     self.children[child] = report
                 out.extend(passthrough_frame(report))
         return bytes(out)
+
+
+def record(path, command):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb", buffering=0) as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        rc = subprocess.call(command)
+        status = 128 - rc if rc < 0 else rc
+        stream.write(str(status).encode("ascii"))
+        return status
 
 
 def run(agent, command):

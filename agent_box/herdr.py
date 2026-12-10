@@ -171,7 +171,9 @@ def direct_notice(agent, host, api_provider="", workspace=""):
 
 def codex_args(command, *, env=None, cwd=None):
     """Probe the actual executable; a running box may have different tools from the host."""
-    if "--no-daemon" in command or any(arg.partition("=")[0] == "--remote" for arg in command):
+    from .remote_control import options
+    flags, _ = options(command)
+    if "--no-daemon" in flags or any(arg.partition("=")[0] == "--remote" for arg in flags):
         return command
     try:
         result = subprocess.run([command[0], "--help"], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -667,25 +669,53 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         # Codex can restore a transcript before firing its next prompt hook.
         if previous and exact:
             handle.write(identity_bytes(args[1], previous["binding_policy"]))
+    gate = None
     try:
         atomic_write_json(directory / key, record, 0o600)
         if container:
             initial = args[1] if previous and exact else ""
             with identity.open("ab") as output:
                 environment = route_env or {}
-                command = ["podman", "exec", f"--workdir={workspace.container_cwd}",
+                command = ["podman", "exec", *(["--interactive"] if previous else []), f"--workdir={workspace.container_cwd}",
                            *("--env=" + name for name in environment), container, "/usr/bin/python3",
-                           str(paths.CONTAINER_LAUNCHER), "_herdr-collect", agent, key, initial]
-                subprocess.Popen(command, env=os.environ | environment, stdin=subprocess.DEVNULL,
-                                 stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
+                           str(paths.CONTAINER_LAUNCHER), "_herdr-collect", agent, key, initial, *(["--await-pane"] if previous else [])]
+                collector = subprocess.Popen(command, env=os.environ | environment,
+                                             stdin=subprocess.PIPE if previous else subprocess.DEVNULL,
+                                             stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
+                gate = collector.stdin
         observe(key, record)
-        if not publish(key, workspace.cwd):
+        if gate is None and not publish(key, workspace.cwd):
             attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
             print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
     except BaseException:
+        if gate is not None:
+            gate.close()
         retire(agent, key)
         raise
-    return key
+    return gate
+
+
+def admit_box_replacement(gate, key, status_path, process, cwd):
+    # A spawned Podman client can fail before tmux ever sees its command.
+    # The unique recorder appears before the pane requests its environment.
+    previous = _replacing.get()
+    try:
+        deadline = time.monotonic() + 15
+        while not status_path.exists():
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
+            time.sleep(0.02)
+        check_recovery_admission()
+        if not publish(key, cwd):
+            raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
+        gate.write(b"1")
+        gate.flush()
+    except BaseException:
+        if (private_root() / previous["key"]).exists():
+            publish(previous["key"], cwd)
+        raise
+    finally:
+        gate.close()
 
 
 def confirmed_start(agent, rollback):
@@ -884,6 +914,19 @@ def restore(key, *, allow_cold=True):
                 exited = False
             if not exited:
                 raise AgentBoxError(f"Herdr cannot confirm the original provider exited; inspect {attach} before using {manual}")
+        # The process may have exited while we were verifying it. An active
+        # recorder owns this lock until its final status is on disk.
+        try:
+            with status_file.open("rb") as recorder:
+                fcntl.flock(recorder, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                clean = recorder.read(16).strip() == b"0"
+        except FileNotFoundError:
+            clean = False
+        except BlockingIOError:
+            raise AgentBoxError(f"Herdr is waiting for the original exit status; inspect {attach} before retrying") from None
+        if clean:
+            retire(agent, key)
+            raise AgentBoxError("Herdr: this agent already exited")
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
         resume_args = ["resume" if agent == "codex" else "--resume", identity]

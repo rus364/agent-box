@@ -110,6 +110,8 @@ class HerdrTests(unittest.TestCase):
             remote = ["codex", "--remote=unix:///tmp/sock"]
             self.assertEqual(herdr.codex_args(remote), remote)
             self.assertEqual(probe.call_count, 1)
+            for literal in ("--remote", "--no-daemon"):
+                self.assertEqual(herdr.codex_args(["codex", "--", literal]), ["codex", "--no-daemon", "--", literal])
             with self.assertRaises(remote_control.Unavailable):
                 remote_control.codex_commands(isolated)
             server, client, _ = remote_control.codex_commands(command)
@@ -180,6 +182,35 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(output.startswith(b"hello") and output.endswith(b"bye"))
             self.assertNotIn(b"made-up", output)
             self.assertNotIn(b"bad", output)
+
+    def test_replay_clears_a_finished_child_without_ending_the_root_turn(self):
+        """Core may still display a blocked child whose clear occurred while the client was detached."""
+        from agent_box.herdr_pane import END, OPEN, Reports
+        reports = Reports("codex")
+        for body in (b"state=working", b"state=blocked:id=a", b"state=clear:id=a"):
+            reports.feed(OPEN + body + END, bytearray())
+        reports.request_replay()
+        replay = reports.replay()
+        self.assertIn(b"state=clear:app=codex:id=a", replay)
+        self.assertIn(b"state=working:app=codex", replay)
+        self.assertNotIn(b"state=blocked", replay)
+        self.assertNotIn(b"state=clear" + END, replay)
+
+    def test_box_exec_failure_keeps_the_original_resume_plan_and_closes_provider_admission(self):
+        """A failed Podman exec cannot consume the old plan or start a late orphaned replacement."""
+        from io import BytesIO
+        old, new = "1" * 32, "2" * 32
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        herdr.private_root().mkdir()
+        (herdr.private_root() / old).touch()
+        token = herdr._replacing.set({"key": old})
+        self.addCleanup(herdr._replacing.reset, token)
+        gate = BytesIO()
+        with mock.patch.object(herdr, "publish", return_value=True) as publish, self.assertRaisesRegex(AgentBoxError, "did not start"):
+            herdr.admit_box_replacement(gate, new, self.root / "missing.status", mock.Mock(**{"poll.return_value": 125}), self.root)
+        publish.assert_called_once_with(old, self.root)
+        self.assertTrue(gate.closed)
+        self.assertTrue((herdr.private_root() / old).is_file())
 
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
@@ -439,6 +470,14 @@ class HerdrTests(unittest.TestCase):
             herdr.restore(key)
         status_dir = self.root / "host-sessions" / runtime.workspace_identity(workspace)
         status_dir.mkdir(parents=True)
+        import fcntl
+        status_file = status_dir / f"codex-{key}.status"
+        with (status_file.open("wb") as active_recorder, mock.patch.object(runtime, "HOST_SESSIONS_ROOT", status_dir.parent),
+              mock.patch.object(herdr, "original_exited", return_value=True)):
+            fcntl.flock(active_recorder, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(AgentBoxError, "waiting for the original exit status"):
+                herdr.restore(key)
+        status_file.unlink()
         def quit_before_list(*args, **kwargs):
             (status_dir / f"codex-{key}.status").write_text("0")
             return []

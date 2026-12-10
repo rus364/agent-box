@@ -2857,11 +2857,15 @@ class TmuxSession:
         # launcher that is still alive can exit with it. Its absence is how
         # `finish` tells a detached session from a finished one.
         recorder = 'status=$1; shift; "$@"; printf %s "$?" >"$status"'
+        if desktop_session(self.name):
+            prefix = ([sys.executable, str(HOST_LAUNCHER)] if host_root else ["/usr/bin/python3", str(CONTAINER_LAUNCHER)])
+            run = [*prefix, "_herdr-record", str(self.status_path), *command]
+        else:
+            run = [shell, "-c", recorder, "agent-box-session", str(self.status_path), *command]
         return tmux_argv(
             "new-session", "-s", self.name, *(arg for value in environment for arg in ("-e", value)),
             *(["-c", str(cwd)] if cwd is not None else []), "--",
-            shell, "-c", recorder, "agent-box-session", str(self.status_path), *command,
-            host_root=host_root, desktop=desktop_session(self.name),
+            *run, host_root=host_root, desktop=desktop_session(self.name),
         )
 
     def recorded_status(self, *, host=False) -> int | None:
@@ -2869,7 +2873,9 @@ class TmuxSession:
             recorded = self.status_path.read_text().strip()
         except OSError:
             return None
-        rc = int(recorded) if recorded.isdigit() else None
+        if not recorded.isdigit():
+            return None
+        rc = int(recorded)
         if rc == 0 and (pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name)):
             # Keep zero visible until the restore record has been revoked.
             herdr.retire(*pane.groups())
@@ -3151,7 +3157,7 @@ def launch_in_workspace_container(
                     written.append(path)
                 process = start(argv, env=process_env)
                 if on_started:
-                    on_started()
+                    on_started(process)
             except (OSError, subprocess.SubprocessError):
                 for written_path in written:
                     written_path.unlink(missing_ok=True)
@@ -3704,7 +3710,10 @@ def _runtime_main(
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
+        recovery_gate = None
+
         def invocation_for(roots, command=command):
+            nonlocal recovery_gate
             pane_env = None
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
@@ -3748,8 +3757,10 @@ def _runtime_main(
                         key, sep, val = item.partition("=")
                         if sep or key in process_env:
                             route_env[key] = val if sep else process_env[key]
-                    herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec,
-                                       workflow_dirs=roots if not codex_remote else (), route_env=route_env)
+                    recovery_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
+                                                       spec=spec, workflow_dirs=roots if not codex_remote else (), route_env=route_env)
+                    if recovery_gate is not None:
+                        herdr_rollback.callback(recovery_gate.close)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
@@ -3777,7 +3788,11 @@ def _runtime_main(
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
         if herdr_key:
-            launch_args["on_started"] = lambda: herdr.confirmed_start(agent, herdr_rollback)
+            def box_started(process):
+                if recovery_gate is not None:
+                    herdr.admit_box_replacement(recovery_gate, herdr_key, session.status_path, process, workspace.cwd)
+                herdr.confirmed_start(agent, herdr_rollback)
+            launch_args["on_started"] = box_started
         if shell_proxy is not None:
             launch_args["shell_proxy"] = shell_proxy
         if fresh_codex and not scoped_git:

@@ -13,6 +13,12 @@ typed in a Desktop shell.
 | Codex · agent-box (box) | `agent-box codex` |
 | Codex · agent-box (host) | `agent-box --host codex` |
 
+Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
+Claude’s `settings.json` before saving the integration, running `agent-box config apply`,
+launching after a package update, or uninstalling. If a file changes during
+reconciliation and agent-box detects the conflict, it stops and reports the
+file. Reopen the current file before editing it again.
+
 Install Herdr Desktop separately and make the public `agent-box` launcher
 available on the desktop login shell's PATH. Host entries use the installed
 provider CLI. Box entries use the workspace image and normal rootless Podman
