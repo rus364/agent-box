@@ -165,6 +165,27 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(settings.read_bytes(), b'{"personal": true}')
         self.assertFalse(self.path.exists())
 
+    def test_prefirst_apply_in_an_ordinary_terminal_preserves_a_concurrent_save(self):
+        """An ordinary settings refresh can write Claude status before a Desktop profile exists."""
+        from agent_box.errors import HerdrApplyError
+        settings = self.root / "claude/settings.json"
+        settings.parent.mkdir()
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", settings.parent))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=False))
+        changed = b'{"model":"concurrent edit"}'
+        exchange = atomicio._exchange_files
+        def save_before_exchange(staged, destination):
+            destination.write_bytes(changed)
+            exchange(staged, destination)
+        settings.write_text("{}")
+        with (mock.patch("agent_box.claude_settings.statusline_intent", return_value=True),
+              mock.patch.object(atomicio, "_exchange_files", side_effect=save_before_exchange),
+              self.assertRaisesRegex(HerdrApplyError, "changed during apply")):
+            runtime.apply_desktop_settings(Config())
+        self.assertEqual(settings.read_bytes(), changed)
+        self.assertFalse(self.path.exists())
+
     def test_profile_readiness_follows_the_shared_hook_files(self):
         """A separate App profile can remove the same provider hooks during disable."""
         from agent_box import upgrades
@@ -221,6 +242,34 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
         self.assertEqual(json.loads(files[1].read_bytes()), {})
+
+    def test_disabling_with_linked_claude_settings_still_cleans_menu_and_codex(self):
+        """One user-owned symlink cannot block cleanup of the other valid profile files."""
+        from agent_box.errors import HerdrApplyError
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        runtime.apply_desktop_settings(cfg, first_use=True)
+        settings = runtime.CLAUDE_HOME / "settings.json"
+        owned = settings.read_bytes()
+        current = settings.with_suffix(".saved")
+        settings.rename(current)
+        settings.symlink_to(current)
+        cfg.host.herdr_desktop = False
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        with self.assertRaisesRegex(HerdrApplyError, "preserved .*settings.json"):
+            runtime.apply_desktop_settings(cfg)
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(current.read_bytes(), owned)
+        self.assertTrue(marker.exists())
+        self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
+        self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
+        settings.unlink()
+        current.rename(settings)
+        runtime.apply_desktop_settings(cfg)
+        self.assertFalse(marker.exists())
+        self.assertNotIn(herdr.HOOK, settings.read_text())
 
     def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
         """An optional menu cannot make a first provider launch depend on valid App JSON."""

@@ -1,5 +1,6 @@
 """External invocations must preserve the parent API and Remote Control session."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import tomllib
@@ -15,6 +16,33 @@ from test_runtime import IsolatedRuntimeTest
 
 
 class ExternalProcessTests(unittest.TestCase):
+    def test_desktop_external_codex_probes_the_provider_executable_after_path_override(self):
+        """The provider's PATH may pick an older binary than the caller's PATH."""
+        config = external_config()
+        endpoint = config.agents.external_apis["deepseek"].codex
+        for supports in (False, True):
+            with self.subTest(supports=supports), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                before, after = root / "before", root / "after"
+                for directory in (before, after):
+                    directory.mkdir()
+                probe = before / "codex"
+                probe.write_text("#!/bin/sh\nprintf '  --no-daemon\\n'\n")
+                probe.chmod(0o700)
+                launched = root / "args.json"
+                provider = after / "codex"
+                provider.write_text(
+                    "#!/usr/bin/python3\nimport json, sys\nfrom pathlib import Path\n"
+                    f"if sys.argv[1:] == ['--help']: print({'  --no-daemon' if supports else 'Usage: codex'!r})\n"
+                    f"else: Path({str(launched)!r}).write_text(json.dumps(sys.argv[1:]))\n")
+                provider.chmod(0o700)
+                endpoint.env["PATH"] = str(after)
+                command = runtime.external_command(["codex"], "codex", "deepseek", container=True, herdr_desktop=True)
+                with (patch("agent_box.config.effective_config", return_value=config),
+                      patch.dict(os.environ, {"PATH": str(before)})):
+                    self.assertEqual(ext.main(command[command.index("_external") + 1:]), 0)
+                self.assertEqual("--no-daemon" in json.loads(launched.read_bytes()), supports)
+
     def test_shared_proxy_takes_precedence_over_external_model_and_endpoint_env(self):
         """An external provider cannot split the shared uppercase and lowercase settings."""
         proxy = AgentProxyConfig(True, 'http://proxy.example:8082').environment()

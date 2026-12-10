@@ -3727,11 +3727,11 @@ def _runtime_main(
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
             prefix = []
             if api_provider:
-                prefix = external_command([], agent, api_provider, container=True)
+                prefix = external_command([], agent, api_provider, container=True, herdr_desktop=herdr_terminal)
             elif remote:
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
                                                 herdr_desktop=herdr_terminal)
-            if herdr_terminal and agent == "codex" and not codex_remote:
+            if herdr_terminal and agent == "codex" and not codex_remote and not api_provider:
                 command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-codex", *prefix, "--", *command]
             else:
                 command = [*prefix, *command]
@@ -4087,10 +4087,11 @@ def apply_desktop_settings(config, *, first_use=False):
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     registered = marker.is_file()
     manage = first_use or registered or not enabled
-    # Package refresh runs before first-use registration in a Desktop terminal.
-    shared = manage or herdr.terminal(enabled)
+    # The notification and status-line writers share this file with the editor
+    # even when the current terminal has never used Desktop.
     settings = CLAUDE_HOME / "settings.json"
     report = []
+    cleanup_errors = [] if registered and not enabled else None
     if first_use:
         # Keep failed partial setup retryable through either a launch or config apply.
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4100,13 +4101,18 @@ def apply_desktop_settings(config, *, first_use=False):
             claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
         else:
             statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
-            claude_settings.reconcile_claude_settings(
-                settings, notifications=config.host.notifications.enabled, statusline=statusline,
-                herdr_desktop=enabled if manage else None, report=report, shared=shared)
-            report.append(f"reconciled {settings}"
-                          + ("" if statusline is not None else " (status line left untouched)"))
+            try:
+                claude_settings.reconcile_claude_settings(
+                    settings, notifications=config.host.notifications.enabled, statusline=statusline,
+                    herdr_desktop=enabled if manage else None, report=report, shared=True)
+            except ValueError as exc:
+                if cleanup_errors is None:
+                    raise
+                cleanup_errors.append(f"preserved {settings} ({exc})")
+            else:
+                report.append(f"reconciled {settings}"
+                              + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
-            cleanup_errors = [] if registered and not enabled else None
             hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
             report.extend(herdr.reconcile(enabled, removing=registered or bool(hooks), cleanup_errors=cleanup_errors))
             report.extend(hooks)
@@ -4117,9 +4123,7 @@ def apply_desktop_settings(config, *, first_use=False):
             if not enabled:
                 marker.unlink(missing_ok=True)
     except (AgentBoxError, OSError, ValueError) as exc:
-        if not shared:
-            raise
-        raise HerdrApplyError(f"{exc}; repair the Desktop integration and run agent-box config apply") from exc
+        raise HerdrApplyError(f"{exc}; repair the shared settings and run agent-box config apply") from exc
     return report
 
 
@@ -4418,10 +4422,10 @@ def _host_main(
         herdr_terminal = desktop_launch(config, agent, rest)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
-        if herdr_terminal and agent == "codex" and not (remote and config.agents.codex.remote_control):
+        if herdr_terminal and agent == "codex" and not api_provider and not (remote and config.agents.codex.remote_control):
             command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
         if api_provider:
-            command = external_command(command, agent, api_provider, container=False)
+            command = external_command(command, agent, api_provider, container=False, herdr_desktop=herdr_terminal)
         elif remote:
             command = remote_control_command(command, agent, config, container=False, fallback_roots=roots,
                                              herdr_desktop=herdr_terminal)
@@ -4462,9 +4466,10 @@ def _host_main(
             host_k3s.release(*reservation, pending=True)
 
 
-def external_command(command: list[str], agent: str, name: str, *, container: bool) -> list[str]:
+def external_command(command: list[str], agent: str, name: str, *, container: bool, herdr_desktop=False) -> list[str]:
     launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
-    return [*launcher, "_external", name, agent, *command]
+    probe = ["--herdr-desktop"] if herdr_desktop and agent == "codex" else []
+    return [*launcher, "_external", *probe, name, agent, *command]
 
 
 def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool, fallback_roots=(),
