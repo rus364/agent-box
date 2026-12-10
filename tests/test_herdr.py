@@ -64,7 +64,7 @@ class HerdrTests(unittest.TestCase):
 
     def test_registry_damage_and_symlinks_never_replace_user_data(self):
         """A duplicate key cannot safely survive a parsed JSON edit."""
-        for raw in ('{"custom":NaN}', '{"custom":Infinity}', '{"custom":-Infinity}', '{', '[]', '{"programs":[]}', '{"programs":{},"programs":{}}'):
+        for raw in ('{"custom":1e400}', '{"custom":1e-400}', '{"custom":1.000000000000000000001}', '{"custom":NaN}', '{"custom":Infinity}', '{"custom":-Infinity}', '{', '[]', '{"programs":[]}', '{"programs":{},"programs":{}}'):
             with self.subTest(raw=raw):
                 self.path.write_text(raw)
                 with self.assertRaises(AgentBoxError):
@@ -240,6 +240,41 @@ class HerdrTests(unittest.TestCase):
         self.assertNotEqual(original, policy("bob", "renewed"))
         (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
         self.assertIsNone(policy("bob", "renewed"))
+
+    def test_recovery_checks_box_creation_grants_before_runtime_or_credential_seeding(self):
+        """A session that joined a box without GitLab access must never recreate it with host credentials."""
+        from types import SimpleNamespace
+        original = Config()
+        proposed = Config()
+        proposed.credentials.gitlab.config = True
+        spec = SimpleNamespace(admitted_id="id", base_config_hash="same", extra_mounts_hash="same",
+                               creation_config=SimpleNamespace(_box_policy={"credentials": {"gitlab": {"config": False}}}))
+        token = herdr._replacing.set({"box_access": herdr.box_access(original), "shared_policy": herdr.shared_policy(spec),
+                                      "box_shape": ["same", "same"]})
+        try:
+            herdr.check_box_access(original)
+            herdr.validate_shape(spec)
+            with self.assertRaisesRegex(AgentBoxError, "credential access"):
+                herdr.check_box_access(proposed)
+            spec.creation_config._box_policy["credentials"]["gitlab"]["config"] = True
+            with self.assertRaisesRegex(AgentBoxError, "box settings differ"):
+                herdr.validate_shape(spec)
+        finally:
+            herdr._replacing.reset(token)
+
+    def test_claude_permission_and_sandbox_changes_require_manual_recovery(self):
+        """An unchanged API endpoint cannot authorize an expanded native permission or sandbox policy."""
+        cwd = self.root / "project"
+        layer = cwd / ".claude"
+        layer.mkdir(parents=True)
+        env = {"CLAUDE_CONFIG_DIR": str(self.root / "home")}
+        settings = layer / "settings.local.json"
+        settings.write_text('{"permissions":{"allow":[]},"sandbox":{"enabled":true}}')
+        initial = herdr.provider_settings("claude", cwd, env)
+        settings.write_text('{"permissions":{"allow":["Bash(pwd)"]},"sandbox":{"enabled":true}}')
+        self.assertNotEqual(initial, herdr.provider_settings("claude", cwd, env))
+        settings.write_text('{"permissions":{"allow":[]},"sandbox":{"enabled":false}}')
+        self.assertNotEqual(initial, herdr.provider_settings("claude", cwd, env))
 
     def test_first_use_project_trust_is_bound_to_the_original_codex_thread(self):
         """A trust prompt on admission may initialize the worktree. A later trust change requires manual resume."""

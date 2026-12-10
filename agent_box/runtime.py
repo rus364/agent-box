@@ -3564,6 +3564,7 @@ def _runtime_main(
     options, requested = nested_launch_options(options)
     existing = existing_workspace_spec(workspace, options, script_dir)
     config = launch_config(options, box_policy=existing.creation_config._box_policy if existing else None)
+    herdr.check_box_access(config)
     agent, rest = config.agents.default, args
     if args and args[0] in {"claude", "codex", "shell", "doctor"}:
         agent, rest = args[0], args[1:]

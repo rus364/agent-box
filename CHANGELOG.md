@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Enable **Host → Herdr Desktop** in `agent-box config` to launch and recover
+  Claude Code or Codex on the host or in a rootless workspace from Desktop.
+  After updating, start a new host session or stop and relaunch the workspace
+  box to use the new runtime. [Herdr Desktop](docs/integrations/herdr.md)
+
 - Native delegates receive their full role instructions once. The sync agent can read
   the tracker journal to recover an uncertain write.
 - Local landing hints show the command that checks whether a task can merge.

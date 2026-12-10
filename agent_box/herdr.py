@@ -89,6 +89,14 @@ def _invalid_json_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
+def _registry_float(raw):
+    from decimal import Decimal
+    number = float(raw)
+    if not Decimal.from_float(number).is_finite() or Decimal(str(number)) != Decimal(raw):
+        raise ValueError("numeric value cannot be rewritten losslessly")
+    return number
+
+
 def _unique(pairs):
     result = {}
     for key, value in pairs:
@@ -166,7 +174,7 @@ def reconcile(enabled: bool, *, removing=False) -> list[str]:
         if not stat.S_ISREG(mode):
             raise ValueError("expected a regular file")
         original = path.read_bytes()
-        data = json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant)
+        data = json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant, parse_float=_registry_float)
         if not isinstance(data, dict) or not isinstance(data.get("programs", {}), dict):
             raise ValueError("expected a JSON object with a programs object")
     except FileNotFoundError:
@@ -357,9 +365,29 @@ def identity_hook():
         return
 
 
+def box_access(config):
+    # Inherited creation flags decide what a new box will expose, including
+    # snapshots whose paths are identical whether credentials are present or not.
+    values = [config.credentials.to_dict(), config.box.k3s.to_dict(), config.box.network.to_dict(), config.box.podman.to_dict()]
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def check_box_access(config):
+    previous = _replacing.get()
+    if previous and box_access(config) != previous["box_access"]:
+        raise AgentBoxError("Herdr recovery: workspace credential access or sidecar settings changed; resume manually")
+
+
+def shared_policy(spec):
+    from . import runtime
+    selected = spec.creation_config._box_policy if spec.admitted_id else runtime.workspace_box_policy(spec)
+    return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+
+
 def validate_shape(spec):
     previous = _replacing.get()
-    if previous and previous["box_shape"] != [spec.base_config_hash, spec.extra_mounts_hash]:
+    if previous and (previous["box_shape"] != [spec.base_config_hash, spec.extra_mounts_hash]
+                     or previous["shared_policy"] != shared_policy(spec)):
         raise AgentBoxError("Herdr recovery: original box settings differ; use agent-box to resume manually")
 
 
@@ -576,9 +604,8 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
                     data.pop("hooks")
             data.pop("notice", None)
             data.pop("tui", None)
-        else:
-            data = {k: v for k, v in data.items() if k in {"env", "model", "modelOverrides", "apiKeyHelper",
-                    "awsAuthRefresh", "awsCredentialExport", "forceLoginOrgUUID", "forceLoginMethod", "availableModels"}}
+        # Claude applies native permissions, sandboxing, hooks and provider settings
+        # from these same files. Preserve their complete policy for cold recovery.
         if data:
             selection.append(data)
     return hashlib.sha256(json.dumps(selection, sort_keys=True, default=str).encode()).hexdigest()
@@ -640,6 +667,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
               "policy": policy(runtime.launch_config(options) if spec and spec.admitted_id else config),
               "box_policy": spec.policy_id if spec else None, "container": container,
+              "box_access": box_access(config) if spec else None, "shared_policy": shared_policy(spec) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
