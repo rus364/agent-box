@@ -119,6 +119,10 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "terminal", side_effect=lambda enabled: enabled))
         with mock.patch.object(herdr, "terminal_created", return_value=None):
             self.assertFalse(runtime.desktop_launch(config, "codex", []))
+        with (mock.patch.object(herdr, "terminal_created", return_value=None),
+              mock.patch.object(herdr, "recovering", return_value=True),
+              self.assertRaisesRegex(AgentBoxError, "retry the original recovery")):
+            runtime.desktop_launch(config, "codex", ["resume", "thread"])
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.assertTrue(runtime.desktop_launch(config, "codex", []))
         settings = (self.path, codex / "hooks.json", claude / "settings.json")

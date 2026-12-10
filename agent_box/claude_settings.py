@@ -234,7 +234,7 @@ def reconcile_statusline(settings_path: Path, enabled: bool) -> bool:
 
 
 def reconcile_claude_settings(
-    settings_path: Path, *, notifications: bool, statusline: bool | None, herdr_desktop: bool | None = False,
+    settings_path: Path, *, notifications: bool, statusline: bool | None, herdr_desktop: bool | None = None,
 ) -> bool:
     """Everything agent-box owns in ``settings.json``, in one read and write.
 
@@ -251,7 +251,7 @@ def reconcile_claude_settings(
     remove, add = identity_hook_plan(herdr_desktop) if herdr_desktop is not None else ({}, [])
     owned.update(remove)
     try:
-        return reconcile_hook_entries(settings_path, owned, entries + add, statusline=statusline, shared=herdr_desktop,
+        return reconcile_hook_entries(settings_path, owned, entries + add, statusline=statusline, shared=herdr_desktop is not None,
                                       protecting=b"agent-box _herdr-identity")
     except (AgentBoxError, OSError, ValueError) as exc:
         if not herdr_desktop:

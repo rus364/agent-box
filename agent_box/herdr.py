@@ -508,6 +508,11 @@ def recovering():
     return _replacing.get() is not None
 
 
+def require_recovery_terminal():
+    if recovering():
+        raise AgentBoxError("Herdr recovery requires its original Desktop terminal and tmux; retry the original recovery")
+
+
 def check_recovery_admission():
     previous = _replacing.get()
     if previous and not (private_root() / previous["key"]).is_file():
@@ -682,7 +687,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     identity = identity_path(agent, key)
     plain = not args or (len(args) == 1 and not args[0].startswith("-")
                          and args[0] not in {"resume", "fork", "continue"})
-    if agent == "codex" and len(args) == 2 and args[0] == "--":
+    if len(args) == 2 and args[0] == "--":
         plain = True
     exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
              and conversation(args[1]))
@@ -720,7 +725,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                              stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
                 gate = collector.stdin
         observe(key, record)
-        if gate is None and not publish(key, workspace.cwd):
+        if not previous and not publish(key, workspace.cwd):
             attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
             print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
     except BaseException:

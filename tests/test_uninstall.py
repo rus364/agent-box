@@ -22,12 +22,14 @@ from unittest import mock
 
 from agent_box import claude_settings, cloud, host_k3s, kubeconfigs, registries, runtime, upgrades
 from agent_box.config import Config
+from agent_box.errors import AgentBoxError
 
 
 class UninstallTestCase(unittest.TestCase):
     """Shared sandbox: nothing here may touch the developer's real home."""
 
     def setUp(self):
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -233,6 +235,28 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertEqual(self._uninstall(), 0)
         self.assertEqual(path.read_text(), original)
 
+    def test_rendered_session_refuses_uninstall_before_touching_shared_homes(self):
+        """A boxed provider home is host-backed even if the box has no desktop state."""
+        settings = self._installed_state()
+        original = settings.read_bytes()
+        with mock.patch.dict("os.environ", {"AGENT_BOX_RUNTIME_CONFIG": "/session/config.json"}):
+            with self.assertRaisesRegex(AgentBoxError, "host terminal"):
+                self._uninstall("--purge", "--yes")
+        self.assertEqual(settings.read_bytes(), original)
+
+    def test_uninstall_detects_an_editor_save_after_identity_hooks_were_removed(self):
+        """The remaining status line still shares its file with the editor."""
+        from agent_box import atomicio
+        settings = self._installed_state()
+        write = atomicio.atomic_write_json
+        def edit(staged, data, mode):
+            write(staged, data, mode)
+            settings.write_text('{"model":"personal"}')
+        with mock.patch.object(atomicio, "atomic_write_json", side_effect=edit):
+            with self.assertRaisesRegex(AgentBoxError, "changed during apply"):
+                self._uninstall()
+        self.assertEqual(json.loads(settings.read_text()), {"model": "personal"})
+
     def test_the_status_line_is_removed(self):
         settings = self._installed_state()
         self._uninstall()
@@ -308,7 +332,6 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertEqual(self._uninstall(), 0)
 
     def test_an_unknown_argument_is_rejected(self):
-        from agent_box.errors import AgentBoxError
         with self.assertRaises(AgentBoxError):
             self._uninstall("--everything")
 

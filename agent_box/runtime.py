@@ -3615,6 +3615,8 @@ def _runtime_main(
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if herdr_terminal and options.tmux else None
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, options.tmux) else None
+    if session is None:
+        herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
     browser_dir = browser_session(config, workspace, runtime_state, agent)
     if browser_dir is not None:
@@ -3974,6 +3976,7 @@ def desktop_launch(config, agent, rest):
     """The first interactive launch from a real Core terminal owns initial registration."""
     if (inside_box() or not remote_control_invocation(agent, rest) or not herdr.terminal(config.host.herdr_desktop)
             or not herdr.terminal_created()):
+        herdr.require_recovery_terminal()
         return False
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     if herdr.registration_ready(marker):
@@ -3982,6 +3985,7 @@ def desktop_launch(config, agent, rest):
     with upgrades.apply_lock():
         saved = load_config()
         if not saved.host.herdr_desktop:
+            herdr.require_recovery_terminal()
             return False
         if not herdr.registration_ready(marker):
             for line in apply_config(saved, desktop_first_use=True):
@@ -4127,6 +4131,8 @@ def uninstall_main(args: list[str]) -> int:
         else:
             raise AgentBoxError(f"unexpected argument '{arg}'; expected --purge and/or --yes")
 
+    if inside_box() or os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        raise AgentBoxError("Run agent-box uninstall from a host terminal outside an agent-box session")
     with host_k3s.admission_lock(exclusive=True):
         return _uninstall(purge, assume_yes)
 
@@ -4170,7 +4176,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     settings = CLAUDE_HOME / "settings.json"
     if claude_settings.reconcile_claude_settings(
-            settings, notifications=False, statusline=False):
+            settings, notifications=False, statusline=False, herdr_desktop=False):
         done.append(f"removed the agent-box status line and notification hooks from {settings}")
 
 
@@ -4388,11 +4394,16 @@ def _host_main(
                                                route_env=env)
                             rollback.callback(herdr.retire, agent, key)
 
+                        def commit_recovery():
+                            if herdr.recovering() and not herdr.publish(key, workspace.cwd):
+                                raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
+                            herdr.confirmed_start(agent, rollback)
+
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
-                                                before_start=prepare_recovery,
-                                                on_started=lambda: herdr.confirmed_start(agent, rollback))
+                                                before_start=prepare_recovery, on_started=commit_recovery)
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
+        herdr.require_recovery_terminal()
         if herdr_terminal:
             warn(herdr.direct_notice(agent, True, api_provider, options.workspace))
         if reservation:
@@ -4516,13 +4527,19 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             wrapped.extend([";", "set-hook", "-t", "=" + name + ":", "client-attached", "wait-for -S " + channel])
             with host_k3s.admission_lock(), workspace_transition_lock(workspace):
                 before_start()
-                rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
-                if rc:
-                    if name in tmux_sessions(None, host_root=root):
+                committed = False
+                try:
+                    rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
+                    if rc:
+                        if herdr.recovering():
+                            raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
+                        return rc
+                    on_started()
+                    committed = True
+                finally:
+                    if not committed and name in tmux_sessions(None, host_root=root):
                         subprocess.run(tmux_argv("kill-session", "-t", "=" + name, host_root=root),
                                        env=host_tmux_env(), capture_output=True)
-                    return rc
-                on_started()
             rc = subprocess.call(tmux_argv("attach-session", "-t", "=" + name, host_root=root),
                                  env=host_tmux_env())
         else:
