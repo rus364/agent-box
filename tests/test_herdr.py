@@ -399,6 +399,38 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertNotIn(herdr.HOOK, settings.read_text())
 
+    def test_disable_keeps_unreadable_settings_and_cleans_independent_entries(self):
+        """A transient read failure in Claude must not leave the App and Codex registrations installed."""
+        import errno
+        from agent_box.errors import HerdrApplyError
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        runtime.apply_desktop_settings(cfg, first_use=True)
+        settings = runtime.CLAUDE_HOME / "settings.json"
+        original = settings.read_bytes()
+        read = Path.read_bytes
+
+        def read_bytes(path):
+            if path.parent == Path("/proc/self/fd") and path.samefile(settings):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return read(path)
+
+        cfg.host.herdr_desktop = False
+        with (mock.patch.object(Path, "read_bytes", read_bytes),
+              self.assertRaisesRegex(HerdrApplyError, "Permission denied") as err):
+            runtime.apply_desktop_settings(cfg)
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        self.assertTrue(marker.is_file())
+        self.assertIn(str(settings), str(err.exception))
+        self.assertNotIn("/proc/self/fd/", str(err.exception))
+        self.assertEqual(settings.read_bytes(), original)
+        self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
+        self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
+        runtime.apply_desktop_settings(cfg)
+        self.assertFalse(marker.exists())
+
     def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
         """An optional menu cannot make a first provider launch depend on valid App JSON."""
         from agent_box import upgrades
@@ -623,6 +655,71 @@ class HerdrTests(unittest.TestCase):
         publish.assert_called_once_with(old, self.root)
         self.assertTrue(gate.stdin.closed and gate.stderr.closed)
         self.assertTrue((herdr.private_root() / old).is_file())
+
+    def test_box_resume_checks_writable_code_and_signs_an_isolated_host_entry(self):
+        """Neither a writable editable checkout nor a writable PATH target can become a Core host command."""
+        import base64
+        src = self.root / "source" / "agent_box"
+        src.mkdir(parents=True)
+        entry = src / "__main__.py"
+        entry.touch()
+        bin_directory = self.root / "host-bin"
+        bin_directory.mkdir()
+        writable = self.root / "workspace"
+        writable.mkdir()
+        candidate = writable / "agent-box"
+        candidate.touch()
+        self.enterContext(mock.patch.object(paths, "PACKAGE_ROOT", src))
+        self.enterContext(mock.patch.object(paths, "HOST_LAUNCHER", entry))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=candidate))
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": str(bin_directory), herdr.TOKEN: "b" * 32}))
+        mounts = [{"Type": "bind", "RW": True, "Source": str(writable)},
+                  {"Type": "bind", "RW": False, "Source": str(src.parent)}]
+        container = {"Mounts": mounts}
+        launch = herdr.box_resume_launcher(container)
+        self.assertEqual(launch[1], f"PATH={bin_directory}")
+        self.assertEqual(launch[-3:], ["-I", "-S", str(entry)])
+        mounts[1]["RW"] = True
+        self.assertIsNone(herdr.box_resume_launcher(container))
+        mounts[1]["RW"] = False
+        alias = bin_directory / "podman"
+        alias.symlink_to(candidate)
+        self.assertIsNone(herdr.box_resume_launcher(container))
+        alias.unlink()
+
+        key = "a" * 32
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({"host": False, "box_resume_launcher": launch}))
+        with mock.patch("os.write", side_effect=lambda fd, content: len(content)) as write:
+            self.assertTrue(herdr.publish(key, writable))
+            wire = write.call_args.args[1]
+            payload = wire.split(b":argv=", 1)[1].split(b":cwd=", 1)[0]
+            self.assertEqual([base64.b64decode(arg).decode() for arg in payload.split(b",")],
+                             [*launch, "_herdr-restore", key])
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        record = {"host": False, "created_ms": 123}
+        receipt.write_text(json.dumps(record))
+        with mock.patch("os.write") as write, mock.patch.object(herdr.subprocess, "Popen") as spawn:
+            herdr.observe(key, record)
+            herdr.publish_initial(key, "codex", Workspace(writable, writable), LaunchOptions())
+            write.assert_not_called()
+            spawn.assert_not_called()
+        self.assertFalse(receipt.exists())
+
+    def test_identity_update_does_not_retry_a_missing_collector(self):
+        """Once admitted, a provider must keep turning even after its identity collector exits."""
+        from agent_box import herdr_identity
+        with mock.patch.object(herdr_identity.socket, "socket") as make, mock.patch.object(herdr_identity.time, "sleep") as sleep:
+            client = make.return_value.__enter__.return_value
+            client.connect.side_effect = FileNotFoundError()
+            with self.assertRaises(FileNotFoundError):
+                herdr_identity.report("a" * 32, "12345678-abcd-1234-abcd-123456789012")
+            client.connect.assert_called_once()
+            client.settimeout.assert_called_once_with(1)
+            sleep.assert_not_called()
 
     def test_box_replacement_keeps_a_verifiable_owner_even_when_the_last_grant_is_lost(self):
         """The prepared exec PID lets the next recovery distinguish a live provider from a failed handoff."""

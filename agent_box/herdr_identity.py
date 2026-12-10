@@ -21,16 +21,16 @@ def endpoint(key):
 
 
 @contextlib.contextmanager
-def connection(key):
+def connection(key, *, startup=True):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(15)
+        client.settimeout(15 if startup else 1)
         deadline = time.monotonic() + 15
         while True:
             try:
                 client.connect(endpoint(key))
                 break
             except (FileNotFoundError, ConnectionRefusedError):
-                if time.monotonic() >= deadline:
+                if not startup or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
         yield client
@@ -62,7 +62,7 @@ def start_provider(agent, key, command):
 
 
 def report(key, session):
-    with connection(key) as peer:
+    with connection(key, startup=False) as peer:
         peer.sendall(session.encode("ascii") + b"\n")
         peer.recv(1)  # Keep the sender alive until its ancestry has been checked.
 

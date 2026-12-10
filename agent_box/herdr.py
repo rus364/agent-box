@@ -532,6 +532,47 @@ def owns_terminal(pid):
         return False
 
 
+def box_resume_launcher(container):
+    """Only sign the isolated host package entry when the admitted box cannot write it."""
+    try:
+        interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
+        env_program = Path("/usr/bin/env").resolve()
+        entry = paths.HOST_LAUNCHER.resolve()
+        package = paths.PACKAGE_ROOT.resolve()
+        if not env_program.is_file() or not interpreter.is_file() or not entry.is_file() or not entry.is_relative_to(package):
+            return None
+        search = os.environ.get("PATH", os.defpath)
+        directories = [Path(item) for item in search.split(os.pathsep)]
+        if any(not path.is_absolute() for path in directories):
+            return None
+        if any(os.environ.get(name) for name in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH")):
+            return None
+        writable = []
+        for mount in container["Mounts"]:
+            if mount["Type"] == "tmpfs" or mount["RW"] is False:
+                continue
+            source = Path(mount["Source"])
+            if not source.is_absolute():
+                return None
+            writable.append(source.resolve())
+        def exposed(path):
+            return any(source.is_relative_to(path) or path.is_relative_to(source) for source in writable)
+
+        command_dirs = {path.resolve() for path in directories}
+        code = {package, interpreter, env_program, Path(sys.base_prefix).resolve(), Path(sys.base_exec_prefix).resolve(),
+                Path("/lib").resolve(), Path("/lib64").resolve(), Path("/etc"), *directories, *command_dirs}
+        if any(exposed(path) for path in code):
+            return None
+        if any(path.is_symlink() and exposed(path.resolve()) for path in package.rglob("*")):
+            return None
+        for directory in command_dirs:
+            if directory.is_dir() and any(path.is_symlink() and exposed(path.resolve()) for path in directory.iterdir()):
+                return None
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+    return [str(env_program), "PATH=" + search, str(interpreter), "-I", "-S", str(entry)]
+
+
 def terminal_created(*, on_unavailable=None):
     environment = core_env()
     unrelated = False
@@ -827,10 +868,16 @@ def _stop_killed_pane(key, record):
 def observe(key, record):
     if not record.get("created_ms"):
         return
+    if record.get("host") is False:
+        launcher = record.get("box_resume_launcher")
+        if not launcher:
+            return
+    else:
+        launcher = [sys.executable, str(paths.HOST_LAUNCHER)]
     # The launch owns the write end until its process exits, even on SIGHUP or SIGKILL.
     reader, writer = os.pipe()
     try:
-        subprocess.Popen([sys.executable, str(paths.HOST_LAUNCHER), "_herdr-watch", key],
+        subprocess.Popen([*launcher, "_herdr-watch", key],
                          stdin=reader, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          cwd=private_root(), start_new_session=True,
                          env={k: v for k, v in os.environ.items() if k not in CORE_ENV})
@@ -852,9 +899,14 @@ def publish(key, cwd):
             raise ValueError("Core resume argument contains a control character")
         return base64.b64encode(arg.encode("utf-8")).decode("ascii")
     try:
-        argv = ",".join(map(encode, (paths.public_launcher(), "_herdr-restore", key)))
+        public = paths.public_launcher()
+        record = read_receipt(private_root() / key)
+        launch = [public] if record.get("host") is True else record.get("box_resume_launcher")
+        if not launch:
+            return False
+        argv = ",".join(map(encode, (*launch, "_herdr-restore", key)))
         directory = encode(cwd)
-    except (AgentBoxError, ValueError):
+    except (AgentBoxError, OSError, TypeError, ValueError):
         return False
     body = f"pid={os.getpid()}:time={int(time.time())}:argv={argv}:cwd={directory}"
     mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
@@ -1053,6 +1105,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     if previous and effective_policy != previous["effective_policy"]:
         raise AgentBoxError("Herdr recovery: effective launch settings changed; resume manually")
     container = None
+    box_launcher = None
     home_var = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
     registered_home = runtime.CODEX_HOME if agent == "codex" else runtime.CLAUDE_HOME
     inherited_home = registered_home
@@ -1066,6 +1119,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError("Herdr launch: workspace container disappeared")
         if admitted.get("HostConfig", {}).get("IpcMode") not in {"private", "shareable"}:
             raise AgentBoxError("Herdr Desktop requires a private container IPC namespace")
+        box_launcher = box_resume_launcher(admitted)
     native = native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
@@ -1102,7 +1156,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError(f"Herdr recovery: {home_var} differs from the registered provider home; resume manually")
         print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
               f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
-    cold = (same_home and native is not None and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
+    cold = (same_home and native is not None and (not container or box_launcher is not None)
+            and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
     if same_home and native is None:
         print("agent-box: Herdr live reattachment only: the native provider settings or account could not be verified",
@@ -1118,6 +1173,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+    if box_launcher is not None:
+        record["box_resume_launcher"] = box_launcher
     identity.parent.mkdir(parents=True, exist_ok=True)
     with identity.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
@@ -1151,9 +1208,15 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
 def publish_initial(key, agent, workspace, options):
     if publish(key, workspace.cwd):
         return
+    notice = "Herdr cold recovery unavailable."
+    if not options.host:
+        with suppress(OSError, ValueError):
+            if not read_receipt(private_root() / key).get("box_resume_launcher"):
+                notice = "Herdr could not isolate the host recovery launcher from the workspace box."
+                retire(agent, key)
     root = str(workspace.host_root) if options.workspace else ""
     attach = launcher_hint(options.host, root, "attach", f"{agent}-{key}")
-    print(f"agent-box: Herdr cold recovery unavailable. Return to the live session using {attach}.", file=sys.stderr)
+    print(f"agent-box: {notice} Return to the live session using {attach}.", file=sys.stderr)
 
 
 def close_gate(collector):

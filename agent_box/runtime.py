@@ -4116,7 +4116,7 @@ def apply_desktop_settings(config, *, first_use=False):
                 claude_settings.reconcile_claude_settings(
                     settings, notifications=config.host.notifications.enabled, statusline=statusline,
                     herdr_desktop=enabled if manage else None, report=report, shared=True)
-            except ValueError as exc:
+            except (AgentBoxError, OSError, ValueError) as exc:
                 if cleanup_errors is None:
                     raise
                 cleanup_errors.append(f"preserved {settings} ({exc})")
