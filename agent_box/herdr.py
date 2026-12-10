@@ -184,16 +184,27 @@ def terminal(enabled, *, on_unavailable=None):
     return False
 
 
+def launcher_arguments(host, workspace, args):
+    return [*(["--host"] if host else []), *(["--workspace", workspace] if workspace else []), *args]
+
+
 def launcher_command(host, workspace, *args):
-    return shlex.join(["agent-box", *(["--host"] if host else []), *(["--workspace", workspace] if workspace else []), *args])
+    return shlex.join(["agent-box", *launcher_arguments(host, workspace, args)])
+
+
+def launcher_hint(host, workspace, *args):
+    try:
+        paths.public_launcher()
+    except AgentBoxError:
+        return "the same launcher followed by " + shlex.join(launcher_arguments(host, workspace, args))
+    return launcher_command(host, workspace, *args)
 
 
 def direct_notice(agent, host, api_provider="", workspace=""):
     if api_provider:
         return "Herdr direct terminal: this external provider does not support cold recovery"
-    route = launcher_command(host, workspace, agent)
-    return f"Herdr direct terminal: after process loss, select the original conversation with {route} " + (
-        "resume" if agent == "codex" else "--resume")
+    route = launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
+    return f"Herdr direct terminal: after process loss, select the original conversation with {route}"
 
 
 def codex_args(command, *, env=None, cwd=None):
@@ -547,9 +558,10 @@ def registration_state(marker):
 
 
 def profile_ready(marker, codex_home, claude_home):
-    from .claude_settings import uses_command
+    from .claude_settings import read_hook_file, uses_command
     state = registration_state(marker)
-    files = (codex_home / "hooks.json", claude_home / "settings.json")
+    codex_file = codex_home / "hooks.json"
+    files = (codex_file, claude_home / "settings.json")
     if state != "ready":
         try:
             blocked = codex_hook_block(codex_home)
@@ -560,11 +572,10 @@ def profile_ready(marker, codex_home, claude_home):
         files = (claude_home / "settings.json",)
     for path in files:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    return False
-                hooks = parse_shared_json(stream.read()).get("hooks", {})
+            contents, mode = read_hook_file(path)
+            if contents is None or (path == codex_file and not stat.S_ISREG(mode)):
+                return False
+            hooks = parse_shared_json(contents).get("hooks", {})
             if not all(any(uses_command(item, HOOK) for item in hooks.get(event, [])) for event in EVENTS):
                 return False
         except (OSError, TypeError, ValueError, AttributeError, AgentBoxError):
@@ -1134,8 +1145,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
 def publish_initial(key, agent, cwd, options):
     if publish(key, cwd):
         return
-    attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
-    print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
+    attach = launcher_hint(options.host, options.workspace, "attach", f"{agent}-{key}")
+    print(f"agent-box: Herdr cold recovery unavailable. Return to the live session using {attach}.", file=sys.stderr)
 
 
 def close_gate(collector):

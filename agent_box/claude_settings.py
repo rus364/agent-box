@@ -116,6 +116,28 @@ def _remove_hook_commands(settings: dict[str, Any], owned: dict[str, tuple[str, 
     return changed
 
 
+def read_hook_file(path):
+    """Read a pinned regular file, including a user's symlink, without opening a device or FIFO."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None, 0o600
+    linked = stat.S_ISLNK(mode)
+    flags = os.O_PATH if linked else os.O_PATH | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"non-regular hook file {path}")
+            return Path(f"/proc/self/fd/{fd}").read_bytes(), mode
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if linked:
+            raise ValueError(f"cannot read linked hook file {path}: {exc.strerror}") from exc
+        raise
+
+
 def reconcile_hook_entries(
     settings_path: Path,
     owned: dict[str, tuple[str, ...]],
@@ -136,18 +158,10 @@ def reconcile_hook_entries(
     alone entirely, which is what a caller that only owns hooks wants.
     """
     creates_file = bool(entries) or statusline is True or herdr_desktop is True
-    try:
-        mode = settings_path.lstat().st_mode
-        if shared and not stat.S_ISREG(mode):
-            raise ValueError(f"non-regular hook file {settings_path}")
-        original = settings_path.read_bytes()
-    except FileNotFoundError:
-        if not creates_file:
-            return False
-        original, mode = None, 0o600
+    original, mode = read_hook_file(settings_path)
+    if original is None and not creates_file:
+        return False
     shared = shared or bool(protecting and original and protecting in original)
-    if shared and original is not None and not stat.S_ISREG(mode):
-        raise ValueError(f"non-regular hook file {settings_path}")
     settings = (parse_shared_json(original) if shared else json.loads(original)) if original is not None else {}
     if not isinstance(settings, dict):
         if shared:
@@ -165,6 +179,8 @@ def reconcile_hook_entries(
         changed = _apply_statusline(settings, statusline) or changed
     if changed:
         if shared:
+            if original is not None and not stat.S_ISREG(mode):
+                raise ValueError(f"non-regular hook file {settings_path}")
             write_shared_json(settings_path, settings, original, mode)
         else:
             atomic_write_json(settings_path, settings)

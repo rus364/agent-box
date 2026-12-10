@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import claude_settings, codex_settings, cli, config as config_module, runtime, upgrades
+from agent_box import claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -122,6 +122,30 @@ class ApplyConfigTests(unittest.TestCase):
             upgrades.reconcile()
             self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
             self.assertTrue(path.read_text().startswith(codex_settings.NOTIFY_BLOCK))
+
+    def test_ordinary_package_refresh_completes_with_an_unchanged_claude_settings_link(self):
+        """A user-owned link requires no write when its target already matches the host settings."""
+        saved = Config()
+        config_module.save_config(saved)
+        self.claude.mkdir(parents=True)
+        target = self.root / "owned-settings.json"
+        target.write_bytes(b'{"statusLine":{"type":"command","command":"my-statusline"}}\n')
+        original = target.read_bytes()
+        stat = target.stat()
+        link = self.claude / "settings.json"
+        link.symlink_to(target)
+        link_stat = link.lstat()
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(paths, "STATE_ROOT", self.state)):
+            self.assertIn("applied updated agent-box package", upgrades.reconcile())
+            self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+            with mock.patch.object(runtime, "apply_config", side_effect=AssertionError("reapplied unchanged package")):
+                self.assertEqual(upgrades.reconcile(), [])
+            self.assertTrue(upgrades.reconcile(force=True))
+        self.assertEqual(link.lstat().st_ino, link_stat.st_ino)
+        self.assertEqual(link.readlink(), target)
+        self.assertEqual(target.stat().st_ino, stat.st_ino)
+        self.assertEqual(target.read_bytes(), original)
 
     def test_it_links_the_shared_tree_for_claude(self):
         runtime.apply_config(self._enabled())

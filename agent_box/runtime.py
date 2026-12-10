@@ -4003,8 +4003,8 @@ def desktop_launch(config, agent, rest) -> int | None:
     """The first interactive launch from a real Core terminal owns initial registration."""
     def unavailable():
         if not herdr.recovering():
-            warn("Herdr could not verify this terminal. Reopen the live session with 'agent-box attach' or "
-                 "'agent-box --host attach', or select the original conversation manually after exit.")
+            warn("Herdr could not verify this terminal. To reopen a live session, use attach with the same launcher "
+                 "and mode. To resume after exit, select the original conversation manually.")
 
     if (inside_box() or not remote_control_invocation(agent, rest)
             or not herdr.terminal(config.host.herdr_desktop, on_unavailable=unavailable)

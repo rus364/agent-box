@@ -17,6 +17,22 @@ from agent_box.errors import AgentBoxError
 
 
 class MixedEntryRemovalTests(unittest.TestCase):
+    def test_shared_reconcile_never_writes_through_a_link(self):
+        """The no-op check may read a regular target, while the shared writer still owns neither name."""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "user-settings.json"
+            path = Path(tmp) / "settings.json"
+            target.write_text("{}\n")
+            path.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "non-regular hook file"):
+                claude_settings.reconcile_claude_settings(path, notifications=False, statusline=True, shared=True)
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(target.read_text(), "{}\n")
+            target.unlink()
+            os.mkfifo(target)
+            with self.assertRaisesRegex(ValueError, "non-regular hook file"):
+                claude_settings.reconcile_claude_settings(path, notifications=False, statusline=None, shared=True)
+
     def test_apply_retires_only_the_exact_owned_push_handler(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "settings.json"

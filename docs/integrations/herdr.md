@@ -20,6 +20,8 @@ reconciliation and agent-box detects the conflict, it stops and reports the
 file. These checks compare the displaced and installed files. An editor that
 still holds the old inode can write after the final check, even while agent-box
 finishes other files. Reopen the current file before editing it again.
+A linked Claude `settings.json` is preserved when it already matches the
+configured settings. Use a regular file if agent-box needs to write changes.
 
 Install Herdr Desktop separately and make the public `agent-box` launcher
 available on the desktop login shell's PATH. Host entries use the installed

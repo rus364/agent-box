@@ -160,7 +160,7 @@ class HerdrTests(unittest.TestCase):
                 info.return_value = reply
                 self.assertFalse(runtime.desktop_launch(config, "claude", []))
                 warn.assert_called_once()
-                self.assertIn("agent-box --host attach", warn.call_args.args[0])
+                self.assertIn("attach with the same launcher", warn.call_args.args[0])
                 warn.reset_mock()
             info.return_value = {"state": "live", "pid": 42, "created_ms": 123}
             owns.return_value = False
@@ -179,7 +179,8 @@ class HerdrTests(unittest.TestCase):
                 output = StringIO()
                 with redirect_stderr(output):
                     herdr.publish_initial(key, "codex", self.root, LaunchOptions(host=host))
-                self.assertIn(herdr.launcher_command(host, "", "attach", "codex-" + key), output.getvalue())
+                args = f"{'--host ' if host else ''}attach codex-{key}"
+                self.assertIn(f"the same launcher followed by {args}", output.getvalue())
             write.assert_not_called()
 
     def test_working_directory_with_raw_bytes_keeps_the_exact_live_receipt(self):
@@ -296,6 +297,12 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(herdr.profile_ready(marker, codex, claude))
             self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
+            path = claude / "settings.json"
+            target = path.with_suffix(".target")
+            path.rename(target)
+            path.symlink_to(target)
+            with mock.patch.object(runtime, "apply_config", side_effect=AssertionError("reapplied ready profile")):
+                self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
 
     def test_unchanged_codex_symlink_skips_automatic_settings_writes_until_repair(self):
         """A preserved hook file needs a single warning and automatic recheck after replacement."""
