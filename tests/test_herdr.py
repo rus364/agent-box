@@ -136,6 +136,26 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
         self.assertFalse(herdr.activation_marker(codex, claude).exists())
 
+    def test_first_desktop_refresh_detects_an_edit_before_installing_identity_hooks(self):
+        """Package refresh can update the Claude status line before first-use registration."""
+        from agent_box.errors import HerdrApplyError
+        settings = self.root / "settings.json"
+        settings.write_text("{}")
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        config = Config()
+        with mock.patch("agent_box.claude_settings.statusline_intent", return_value=True):
+            original_exchange = atomicio._exchange_files
+            def entering_exchange(staged, target):
+                target.write_bytes(b'{"personal": true}')
+                original_exchange(staged, target)
+            with mock.patch.object(atomicio, "_exchange_files", side_effect=entering_exchange):
+                with self.assertRaises(HerdrApplyError):
+                    runtime.apply_desktop_settings(config)
+        self.assertEqual(settings.read_bytes(), b'{"personal": true}')
+        self.assertFalse(self.path.exists())
+
     def test_profile_readiness_follows_the_shared_hook_files(self):
         """A separate App profile can remove the same provider hooks during disable."""
         from agent_box import upgrades
@@ -871,6 +891,8 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=20))
+        config = Config()
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
         owner = {"terminal": "t2", "socket": "/core/socket", "created_ms": 20}
         self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t2", "HC_TERMINAL_SOCKET": "/core/socket"}))
         observe = self.enterContext(mock.patch.object(herdr, "observe"))
@@ -883,6 +905,14 @@ class HerdrTests(unittest.TestCase):
         receipt.chmod(0o600)
         process = mock.Mock()
         start = mock.Mock(return_value=process)
+        config.host.herdr_desktop = False
+        with mock.patch("subprocess.run", side_effect=AssertionError("started Desktop admission")):
+            self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
+        start.assert_called_once_with(["tmux", "attach"])
+        self.assertEqual(herdr.attachment_owner(key, record)["terminal"], "t1")
+        observe.assert_not_called()
+        publish.assert_not_called()
+        config.host.herdr_desktop = True
         with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("tmux wait-for", 1)):
             self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
         self.assertEqual(herdr.attachment_owner(key, record)["terminal"], "t1")

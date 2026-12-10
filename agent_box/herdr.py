@@ -1,7 +1,7 @@
 """Host-owned Herdr Desktop program entries and per-terminal launch policy."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import chdir, contextmanager
 from contextvars import ContextVar
 import base64
 import errno
@@ -526,7 +526,7 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
     if runtime.inside_box() or not terminal(True):
         return start(command, **kwargs)
     created = terminal_created()
-    if not created:
+    if not created or not runtime.load_config().host.herdr_desktop:
         return start(command, **kwargs)
     agent, key = name.split("-", 1)
     path = private_root() / key
@@ -1084,7 +1084,10 @@ def recover_attachment(name, rc):
         record = json.loads((private_root() / key).read_bytes())
         owner = attachment_owner(key, record)
         if owner["socket"] == core_env()["HC_TERMINAL_SOCKET"] and owner["terminal"] == core_env()["HC_TERMINAL_ID"]:
-            return recover_crash(key, rc)
+            # A manual client may be in a different folder of the same
+            # worktree. Restore must check and use the original launch cwd.
+            with chdir(record["cwd"]):
+                return recover_crash(key, rc)
     except (OSError, ValueError):
         pass
     return rc

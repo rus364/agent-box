@@ -240,7 +240,7 @@ def reconcile_statusline(settings_path: Path, enabled: bool) -> bool:
 
 def reconcile_claude_settings(
     settings_path: Path, *, notifications: bool, statusline: bool | None, herdr_desktop: bool | None = None,
-    report: list[str] | None = None,
+    report: list[str] | None = None, shared: bool = False,
 ) -> bool:
     """Everything agent-box owns in ``settings.json``, in one read and write.
 
@@ -254,7 +254,7 @@ def reconcile_claude_settings(
     # Applying the current integration also removes its retired owned handler.
     owned["Stop"] = (*owned.get("Stop", ()), "agent-box flow-next stop")
     try:
-        return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=herdr_desktop is not None,
+        return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=shared or herdr_desktop is not None,
                                       herdr_desktop=herdr_desktop, report=report, protecting=b"agent-box _herdr-identity")
     except (AgentBoxError, OSError, ValueError) as exc:
         if not herdr_desktop:

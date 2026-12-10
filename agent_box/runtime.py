@@ -4072,6 +4072,8 @@ def apply_desktop_settings(config, *, first_use=False):
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     registered = marker.is_file()
     manage = first_use or registered or not enabled
+    # Package refresh runs before first-use registration in a Desktop terminal.
+    shared = manage or herdr.terminal(enabled)
     settings = CLAUDE_HOME / "settings.json"
     report = []
     if first_use:
@@ -4085,7 +4087,7 @@ def apply_desktop_settings(config, *, first_use=False):
             statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
             claude_settings.reconcile_claude_settings(
                 settings, notifications=config.host.notifications.enabled, statusline=statusline,
-                herdr_desktop=enabled if manage else None, report=report)
+                herdr_desktop=enabled if manage else None, report=report, shared=shared)
             report.append(f"reconciled {settings}"
                           + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
@@ -4097,7 +4099,7 @@ def apply_desktop_settings(config, *, first_use=False):
             if not enabled:
                 marker.unlink(missing_ok=True)
     except (AgentBoxError, OSError, ValueError) as exc:
-        if not manage:
+        if not shared:
             raise
         raise HerdrApplyError(f"{exc}; repair the Desktop integration and run agent-box config apply") from exc
     return report
