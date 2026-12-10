@@ -417,11 +417,24 @@ def terminal_info(endpoint, address):
         return {}
 
 
+def owns_terminal(pid):
+    """One POSIX session owns a controlling terminal; inherited Core variables can cross PTYs."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        source, target = sys.stdin.fileno(), sys.stdout.fileno()
+        return (os.getsid(pid) == os.getsid(0) and os.tcgetpgrp(source) > 0
+                and os.fstat(source).st_rdev == os.fstat(target).st_rdev)
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
 def terminal_created():
     environment = core_env()
     for _ in range(2):
-        created = terminal_info(environment["HC_TERMINAL_SOCKET"], environment["HC_TERMINAL_ID"]).get("created_ms")
-        if type(created) is int and created > 0:
+        info = terminal_info(environment["HC_TERMINAL_SOCKET"], environment["HC_TERMINAL_ID"])
+        created = info.get("created_ms")
+        if type(created) is int and created > 0 and info.get("state") == "live" and owns_terminal(info.get("pid")):
             return created
     return None
 
@@ -508,9 +521,12 @@ def watch_exit(key):
             if state in ("stopped", "exited"):
                 return
             if state == "running":
-                result = subprocess.run(["podman", "exec", original, *cmd], env=host_tmux_env(), timeout=8)
-                if result.returncode:
-                    request_pane_stop(runtime.workspace_state_root(record["workspace"]) / "sessions", name)
+                try:
+                    if not subprocess.run(["podman", "exec", original, *cmd], env=host_tmux_env(), timeout=8).returncode:
+                        return
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                request_pane_stop(runtime.workspace_state_root(record["workspace"]) / "sessions", name)
                 return
         except (AgentBoxError, OSError, subprocess.SubprocessError):
             pass
@@ -702,8 +718,14 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     check_recovery_admission()
     check_admitted_access(config)
     container = None
+    home_var = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
+    registered_home = runtime.CODEX_HOME if agent == "codex" else runtime.CLAUDE_HOME
+    inherited_home = registered_home
     if spec:
         admitted = runtime.inspect_workspace_container(spec.name) or {}
+        native_default = paths.DEFAULT_CODEX_HOME if agent == "codex" else paths.DEFAULT_CLAUDE_HOME
+        inherited_home = paths.env_path(home_var, native_default, dict(
+            item.split("=", 1) for item in admitted.get("Config", {}).get("Env", []) if item.startswith(home_var + "=")))
         container = admitted.get("Id")
         if not container:
             raise AgentBoxError("Herdr launch: workspace container disappeared")
@@ -740,7 +762,13 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         plain = True
     exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
              and conversation(args[1]))
-    cold = (not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
+    same_home = paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
+    if not same_home:
+        if previous:
+            raise AgentBoxError(f"Herdr recovery: {home_var} differs from the registered provider home; resume manually")
+        print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
+              f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
+    cold = (same_home and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
     location = workspace.cwd.stat()
     record = {"terminal": terminal_id, "socket": socket_path, "created_ms": created,
@@ -908,7 +936,7 @@ def restore(key, *, allow_cold=True):
         record = json.load(handle)
         if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
                 or type(record.get("created_ms")) is not int or record["created_ms"] <= 0
-                or record["created_ms"] != terminal_info(record["socket"], record["terminal"]).get("created_ms")):
+                or record["created_ms"] != terminal_created()):
             raise AgentBoxError("Herdr recovery belongs to a different terminal")
         agent = record["agent"]
         identity_path(agent, key)

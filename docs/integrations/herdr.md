@@ -1,7 +1,7 @@
 # Herdr Desktop
 
 Open a terminal in Herdr Desktop and run your usual command in the project folder.
-The first interactive launch recognizes the Core terminal and sets up status and
+The first interactive launch verifies the current terminal against the Core process and sets up status and
 conversation recovery automatically. It also adds these optional shortcuts to the
 new-terminal menu. In an ordinary terminal, agent-box starts as usual, including
 on machines without Herdr installed.
@@ -61,6 +61,10 @@ In-flight commands and unsubmitted input belong to the lost process.
 - If Core cannot confirm the terminal at startup, retry or add `--no-tmux`
   to the same launch command for a direct session with manual recovery.
 
+- To use a separate provider home, set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
+  the host shell before launching agent-box. A provider-only override can select
+  a different home from the one containing the registered hooks. Agent-box
+  reports this at launch and offers live reattachment and manual resume.
 - On first launch Codex may ask you to review the `agent-box _herdr-identity`
   hooks. Review them through Codex's normal trust prompt. Both providers use
   session hooks to record only the root conversation ID. In a box, a private

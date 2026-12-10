@@ -227,7 +227,8 @@ CHANNEL_LOCK = STATE_ROOT / "runtime/telegram-channel.json"
 DEFAULT_CLAUDE_HOME = HOST_HOME / ".claude"
 DEFAULT_CLAUDE_SIDECAR = HOST_HOME / ".claude.json"
 CLAUDE_HOME = env_path("CLAUDE_CONFIG_DIR", DEFAULT_CLAUDE_HOME)
-CODEX_HOME = env_path("CODEX_HOME", HOST_HOME / ".codex")
+DEFAULT_CODEX_HOME = HOST_HOME / ".codex"
+CODEX_HOME = env_path("CODEX_HOME", DEFAULT_CODEX_HOME)
 # Shared with host and other boxes that mount this same provider home.
 CODEX_REMOTE_LOCK = CODEX_HOME / ".agent-box-remote-control.lock"
 CODEX_PLUGIN_CACHE = CODEX_HOME / "plugins/cache"

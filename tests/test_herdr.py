@@ -218,6 +218,22 @@ class HerdrTests(unittest.TestCase):
         for name in ("MY_ACCOUNT", "MY_TENANT"):
             self.assertNotEqual(original, herdr.provider_settings("codex", self.root, env | {name: "other"}))
 
+    def test_pty_session_owner_distinguishes_copied_core_coordinates(self):
+        """A new PTY can inherit every Core variable from a parent on another terminal."""
+        import pty
+        pid, master = pty.fork()
+        if not pid:
+            try:
+                correct = herdr.owns_terminal(os.getpid()) and not herdr.owns_terminal(os.getppid())
+                os._exit(0 if correct else 1)
+            except BaseException:
+                os._exit(2)
+        try:
+            _, status = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        finally:
+            os.close(master)
+
     def test_no_daemon_checks_the_admitted_executable_and_preserves_remote_clients(self):
         """A box can run another CLI version and Remote Control has its own private server."""
         command = ["codex", "--", "two words"]
@@ -526,7 +542,8 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
         os.environ.update(OSC7577_TOKEN="d" * 32, HC_TERMINAL_SOCKET=str(self.root / "socket"), HC_TERMINAL_ID="t10")
         write = self.enterContext(mock.patch("os.write"))
-        self.enterContext(mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123}))
+        self.enterContext(mock.patch.object(herdr, "owns_terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live", "pid": 42}))
         self.enterContext(mock.patch.object(herdr, "observe"))
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
         self.enterContext(mock.patch("agent_box.runtime.inside_box", return_value=False))
@@ -569,6 +586,7 @@ class HerdrTests(unittest.TestCase):
                 cwd=elsewhere, host_root=self.root)), self.assertRaisesRegex(AgentBoxError, "worktree unavailable"):
             herdr.restore(key)
         with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
+              mock.patch.object(herdr, "terminal_info", side_effect=[{"created_ms": 123, "state": "live", "pid": 42}, {}]),
               mock.patch.object(config.host, "claude_skill_links", False),
               mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"state=working", b"")),
               mock.patch("agent_box.runtime.host_session_main", return_value=7) as attach):
@@ -789,6 +807,25 @@ class HerdrTests(unittest.TestCase):
                 herdr.watch_exit(key)
                 self.assertEqual(kill.call_args.args[0][:3], ["podman", "exec", "original"])
                 self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
+
+    def test_unresponsive_box_tmux_uses_the_existing_pane_stop_marker(self):
+        """A stuck tmux server cannot prevent its recorder from stopping the provider."""
+        key, workspace = "a" * 32, "1" * 16
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        directory = runtime.workspace_state_root(workspace) / "sessions"
+        directory.mkdir(parents=True)
+        herdr.private_root().mkdir()
+        receipt = herdr.private_root() / key
+        receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace=workspace, terminal="t1",
+                                           created_ms=1, socket="/unused", container="original")))
+        with (mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
+              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": "original", "State": {"Status": "running"}}),
+              mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("tmux", 8))):
+            herdr.watch_exit(key)
+        self.assertFalse(receipt.exists())
+        self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
 
     def test_oversized_unterminated_record_is_dropped_through_split_terminator(self):
         """Untrusted status bytes cannot turn into terminal text or consume the next valid report."""
