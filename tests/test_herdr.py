@@ -799,6 +799,14 @@ class HerdrTests(unittest.TestCase):
               mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", side_effect=[137, 137, 0]) as attach):
             self.assertEqual(herdr.restore(key), 0)
             self.assertEqual(attach.call_count, 3)
+        with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
+              mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", return_value=137) as attach,
+              self.assertRaisesRegex(AgentBoxError, herdr.launcher_command(True, str(self.root), "attach", "codex-" + key))):
+            herdr.restore(key)
+        self.assertEqual(attach.call_count, 4)
+        import fcntl
+        with (herdr.private_root() / key).open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         binding = herdr.confirmed_identity("codex", session, self.root)
         herdr.identity_path("codex", key).write_bytes(binding + herdr.process_stamp(os.getpid()))
         with self.assertRaisesRegex(AgentBoxError, "confirm the original provider exited"):

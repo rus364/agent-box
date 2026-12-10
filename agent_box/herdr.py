@@ -1330,8 +1330,7 @@ def restore(key, *, allow_cold=True):
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
-            delay = 0.1
-            while True:
+            for retry in range(4):
                 try:
                     rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
                           if options.host else runtime.attach_main([name], options.workspace, observe_desktop=False))
@@ -1359,8 +1358,11 @@ def restore(key, *, allow_cold=True):
                 info = terminal_info(record["socket"], record["terminal"])
                 if info.get("state") != "live" or info.get("created_ms") != record["created_ms"]:
                     return rc
-                time.sleep(delay)
-                delay = min(delay * 2, 2)
+                if retry < 3:
+                    time.sleep(0.1 * (2 ** retry))
+            else:
+                manual_attach = launcher_command(options.host, str(workspace.host_root), "attach", name)
+                raise AgentBoxError(f"Herdr could not reattach after repeated client failures; use {manual_attach}")
         # The recorder writes before tmux drops the pane. Recheck in that order
         # so a clean quit during session discovery cannot turn into a new launch.
         if recorded_exit(status_file) == 0:
