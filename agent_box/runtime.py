@@ -2910,10 +2910,13 @@ class TmuxSession:
                   tmux_session_exists(container, self.name, host_root=host_root))
         if exists:
             location = "on the host" if host_root is not None else "in this workspace's box"
-            attach = "agent-box --host attach" if host_root is not None else "agent-box attach"
+            if desktop_session(self.name):
+                attach = herdr.launcher_hint(host_root is not None, "", "attach", self.name)
+            else:
+                attach = "agent-box --host attach" if host_root is not None else "agent-box attach"
             print(
-                f"agent-box: session '{self.name}' is still running {location}; "
-                f"return to it with '{attach}'",
+                f"agent-box: session '{self.name}' is still running {location}. "
+                f"Return to it using {attach}.",
                 file=sys.stderr,
             )
         return rc

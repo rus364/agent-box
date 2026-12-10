@@ -1180,6 +1180,65 @@ class HerdrTests(unittest.TestCase):
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", "error connecting: No such file or directory")):
             self.assertEqual(tmux_sessions("box", strict=True), [])
 
+    def test_hot_reattachment_returns_the_provider_exit_even_after_retiring_the_plan(self):
+        """Without an identity hook a nonzero exit is final, even when tmux returns zero."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from agent_box import sessions, upgrades
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        workspace_id = runtime.workspace_identity(workspace)
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=Config()))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(upgrades, "before_launch"))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch.object(paths, "public_launcher", side_effect=AgentBoxError("missing launcher")))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        for stream in ("stdin", "stdout"):
+            self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+            "State": {"Status": "running"}, "Config": {"Labels": {
+                runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: workspace_id,
+                runtime.WORKSPACE_CONTAINER_LABEL: "true",
+            }},
+        }))
+        herdr.private_root().mkdir()
+        for mode, result, key in ((True, 7, "a" * 32), (False, 7, "b" * 32), (False, 0, "c" * 32)):
+            with self.subTest(host=mode, result=result):
+                name = "codex-" + key
+                directory = (runtime.HOST_SESSIONS_ROOT / workspace_id if mode else
+                             runtime.workspace_runtime_state(workspace).root / "sessions")
+                directory.mkdir(parents=True, exist_ok=True)
+                status = directory / (name + ".status")
+                location = self.root.stat()
+                receipt = herdr.private_root() / key
+                receipt.write_text(json.dumps(dict(agent="codex", host=mode, workspace_arg=False,
+                                                   workspace=workspace_id, cwd=str(self.root), root=str(self.root),
+                                                   location=[location.st_dev, location.st_ino], box_shape=[None, None],
+                                                   terminal="t1", socket="/core/socket", created_ms=123)))
+                receipt.chmod(0o600)
+
+                def attached(*args, **kwargs):
+                    status.write_text(str(result))
+                    return 0
+
+                method = "host_session_main" if mode else "attach_main"
+                with (mock.patch.object(sessions, "tmux_sessions", return_value=[name]),
+                      mock.patch.object(runtime, method, side_effect=attached), redirect_stderr(StringIO()) as output):
+                    self.assertEqual(herdr.restore(key), result)
+                self.assertFalse(receipt.exists())
+                self.assertFalse(status.exists())
+                if result:
+                    args = f"{'--host ' if mode else ''}codex resume"
+                    self.assertIn(f"the same launcher followed by {args}", output.getvalue())
+
     def test_explicit_stop_revokes_only_the_selected_workspace_and_mode(self):
         """Even a parked provider whose server disappeared must not come back after an explicit stop."""
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))

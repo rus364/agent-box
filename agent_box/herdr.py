@@ -1280,11 +1280,11 @@ def retire_after_exit(agent, key, status, *, host=None):
                 record = {}
             workspace = record.get("root", "") if record.get("workspace_arg") else ""
             if api_provider := record.get("api_provider"):
-                command = launcher_command(host, workspace, "ext", api_provider, agent)
+                command = launcher_hint(host, workspace, "ext", api_provider, agent)
                 print(f"agent-box: Herdr could not confirm the conversation; start a new session with {command}",
                       file=sys.stderr)
             else:
-                command = launcher_command(host, workspace, agent, "resume" if agent == "codex" else "--resume")
+                command = launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
                 print(f"agent-box: Herdr could not confirm the conversation; use {command} "
                       "and select the original conversation", file=sys.stderr)
     retire(agent, key)
@@ -1359,7 +1359,7 @@ def recover_attachment(name, rc):
         except OSError:
             agent = record["agent"]
             workspace = record["root"] if record["workspace_arg"] else ""
-            manual = launcher_command(record["host"], workspace, agent, "resume" if agent == "codex" else "--resume")
+            manual = launcher_hint(record["host"], workspace, agent, "resume" if agent == "codex" else "--resume")
             print(f"agent-box: Herdr recovery: original launch folder {record['cwd']} unavailable; "
                   f"use {manual} and select the original conversation", file=sys.stderr)
     return rc
@@ -1391,7 +1391,8 @@ def restore(key, *, allow_cold=True):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        raise AgentBoxError("Herdr recovery record expired; use agent-box attach or select the original conversation") from None
+        raise AgentBoxError("Herdr recovery record expired. Use attach with the original launcher and mode "
+                            "or select the original conversation.") from None
     with os.fdopen(fd, "rb") as handle, ExitStack() as recorder:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1410,7 +1411,7 @@ def restore(key, *, allow_cold=True):
         agent = record["agent"]
         identity_path(agent, key)
         options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "")
-        attach = launcher_command(options.host, options.workspace, "attach")
+        attach = launcher_hint(options.host, options.workspace, "attach")
         workspace = runtime.resolved_workspace(options.workspace)
         location = workspace.cwd.stat()
         if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)
@@ -1427,7 +1428,7 @@ def restore(key, *, allow_cold=True):
         host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
         status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
         status_file = status_dir / f"{name}.status"
-        manual_attach = launcher_command(options.host, str(workspace.host_root), "attach", name)
+        manual_attach = launcher_hint(options.host, str(workspace.host_root), "attach", name)
         invalid_status = False
 
         def checked_exit(*, cold=False, finish=False):
@@ -1504,7 +1505,10 @@ def restore(key, *, allow_cold=True):
                 if ended == 0:
                     return 0
                 if not path.exists():
-                    return rc
+                    # A detached observer can retire the plan after the first status read.
+                    if ended is None:
+                        ended = checked_exit(finish=True)
+                    return rc if ended is None else ended
                 if ended is not None:
                     break
                 if box:
@@ -1529,13 +1533,13 @@ def restore(key, *, allow_cold=True):
             raise AgentBoxError("Herdr: this agent already exited")
         if policy(config) != record["policy"]:
             raise AgentBoxError(f"Herdr recovery: launch settings changed; inspect {attach} or resume manually")
-        manual = launcher_command(options.host, options.workspace, agent, "resume" if agent == "codex" else "--resume")
+        manual = launcher_hint(options.host, options.workspace, agent, "resume" if agent == "codex" else "--resume")
         try:
             identity, binding_policy, stamp = read_binding(agent, key)
         except OSError:
             identity, binding_policy, stamp = None, None, None
         if record["api_provider"]:
-            external = launcher_command(options.host, options.workspace, "ext", record["api_provider"], agent)
+            external = launcher_hint(options.host, options.workspace, "ext", record["api_provider"], agent)
             raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; start a new session with {external}")
         if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
             raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically; use {manual} "
