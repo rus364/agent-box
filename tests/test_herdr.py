@@ -568,7 +568,8 @@ class HerdrTests(unittest.TestCase):
         requested.box.k3s.enabled = True
         self.enterContext(mock.patch.object(runtime, "launch_config", return_value=requested))
         publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
-        for key, message in (("a" * 32, b""), ("b" * 32, b"ready 42/123\n")):
+        for key, message, ready in (("a" * 32, b"podman: refused exec\n", False),
+                                    ("b" * 32, b"podman: warning\nready 42/123\n", True)):
             stream = mock.Mock()
             gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
             with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
@@ -578,7 +579,7 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(data["effective_policy"], herdr.policy(admitted))
             publish.assert_not_called()
             with mock.patch("select.select", return_value=([gate.stderr], [], [])):
-                if message:
+                if ready:
                     herdr.admit_box_provider(gate, key, self.root)
                     self.assertEqual(stream.write.call_args_list[-1], mock.call(b"1"))
                 else:

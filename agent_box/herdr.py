@@ -1068,12 +1068,15 @@ def admit_box_provider(collector, key, cwd):
     try:
         deadline = time.monotonic() + 15
         message = b""
-        while len(message) < 64 and not message.endswith(b"\n"):
+        stamp = None
+        # Podman can emit its own diagnostics before starting the collector.
+        # A bounded read still requires a complete readiness line from the exec.
+        while len(message) < 8192 and stamp is None:
             ready, _, _ = select.select([collector.stderr], [], [], max(0, deadline - time.monotonic()))
-            if not ready or not (chunk := collector.stderr.read1(64 - len(message))):
+            if not ready or not (chunk := collector.stderr.read1(8192 - len(message))):
                 break
             message += chunk
-        stamp = re.fullmatch(rb"ready ([1-9][0-9]*/[0-9]+)\n", message)
+            stamp = re.search(rb"^ready ([1-9][0-9]*/[0-9]+)\n", message, re.MULTILINE)
         if not stamp:
             hint = "retry the original recovery" if previous else "retry the launch"
             raise AgentBoxError(f"Herdr workspace pane did not start; {hint}")
