@@ -3726,44 +3726,39 @@ def _runtime_main(
                 else:
                     # The shared tmux server keeps its first client's environment.
                     command = ["env", marker, *command]
-            if herdr_key:
-                route_env = {}
-                for item in invocation:
-                    key, sep, val = item.partition("=")
-                    if sep or key in process_env:
-                        route_env[key] = val if sep else process_env[key]
-                route_env.update(proxy)
-                herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec,
-                                   workflow_dirs=roots if not codex_remote else (), route_env=route_env)
-                herdr_rollback.callback(herdr.retire, agent, herdr_key)
-                invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
-                command = ["python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, *command]
             if session is not None:
                 announce_existing_sessions(spec.name)
-                if agent == "shell":
-                    # The path is safe in argv and must come from this launch,
-                    # even if tmux inherited a pointer from an earlier client.
+                if pane_git:
+                    selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
+                    process_env = {**process_env, **selected_git}
+                    invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
+                if herdr_key:
+                    invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
+                    route_env = {}
+                    for item in invocation:
+                        key, sep, val = item.partition("=")
+                        if sep or key in process_env:
+                            route_env[key] = val if sep else process_env[key]
+                    herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec,
+                                       workflow_dirs=roots if not codex_remote else (), route_env=route_env)
+                    herdr_rollback.callback(herdr.retire, agent, herdr_key)
+                    command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
+                    # Only the pane-bound collector receives provider credentials. The shared tmux
+                    # server starts with the box defaults even if this is its first client.
+                    invocation = [item for item in invocation if item.startswith("TERM=")]
+                elif agent == "shell":
                     command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
                                *(f"{name}={value}" for name, value in proxy.items()), *command]
-                elif proxy or pane_git or herdr_key:
+                elif proxy or pane_git:
                     overlay = dict(proxy)
                     if pane_git:
-                        selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
                         overlay.update(selected_git)
-                        process_env = {**process_env, **selected_git}
-                        invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
+                    path = session_environment_path(session, runtime_state.root / "launch-env")
+                    pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                    if herdr_key:
-                        command = ["/usr/bin/python3", str(runner), "--box-pane", herdr_key, *command]
-                    else:
-                        path = session_environment_path(session, runtime_state.root / "launch-env")
-                        pane_env = (path, session, overlay)
-                        mode = "--overlay-git" if pane_git else "--overlay"
-                        command = ["python3", str(runner), mode, str(path), *command]
-                # The tmux server may have started with another invocation's snapshot.
-                command = session.wrap(command, environment=pane_workflow)
-                if herdr_key:
-                    command = ["/usr/bin/python3", str(runner), "--capture", herdr_key, *command]
+                    mode = "--overlay-git" if pane_git else "--overlay"
+                    command = ["python3", str(runner), mode, str(path), *command]
+                command = session.wrap(command, environment=() if herdr_key else pane_workflow)
             return command, invocation, process_env, pane_env
 
         def box_invocation():

@@ -64,7 +64,7 @@ class HerdrTests(unittest.TestCase):
 
     def test_registry_damage_and_symlinks_never_replace_user_data(self):
         """A duplicate key cannot safely survive a parsed JSON edit."""
-        for raw in ('{', '[]', '{"programs":[]}', '{"programs":{},"programs":{}}'):
+        for raw in ('{"custom":NaN}', '{"custom":Infinity}', '{"custom":-Infinity}', '{', '[]', '{"programs":[]}', '{"programs":{},"programs":{}}'):
             with self.subTest(raw=raw):
                 self.path.write_text(raw)
                 with self.assertRaises(AgentBoxError):
@@ -190,6 +190,7 @@ class HerdrTests(unittest.TestCase):
         identity = herdr.identity_path("codex", key)
         identity.parent.mkdir()
         identity.touch(mode=0o600)
+        (herdr.private_root() / key).write_text(json.dumps({"cwd": str(self.root)}))
         session = "12345678-abcd-1234-abcd-123456789012"
 
         def event(value, **extra):
@@ -199,12 +200,12 @@ class HerdrTests(unittest.TestCase):
 
         event(session, agent_id="child")
         event("../bad")
-        self.assertIsNone(herdr.read_identity("codex", key))
+        self.assertIsNone(herdr.read_binding("codex", key)[0])
         event(session)
         event(session)
-        self.assertEqual(herdr.read_identity("codex", key), session)
+        self.assertEqual(herdr.read_binding("codex", key)[0], session)
         event("a" + session[1:])
-        self.assertIsNone(herdr.read_identity("codex", key))
+        self.assertIsNone(herdr.read_binding("codex", key)[0])
         identity.unlink()
         target = self.root / "user"
         target.write_text("keep")
@@ -240,19 +241,34 @@ class HerdrTests(unittest.TestCase):
         (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
         self.assertIsNone(policy("bob", "renewed"))
 
+    def test_first_use_project_trust_is_bound_to_the_original_codex_thread(self):
+        """A trust prompt on admission may initialize the worktree. A later trust change requires manual resume."""
+        config = self.root / "config.toml"
+        home = {"CODEX_HOME": str(self.root)}
+        pre = herdr.provider_settings("codex", self.root, home)
+        def trust(current, other):
+            config.write_text(f'[projects."{self.root}"]\ntrust_level="{current}"\n'
+                              f'[projects."/unrelated"]\ntrust_level="{other}"\n')
+            self.assertEqual(pre, herdr.provider_settings("codex", self.root, home))
+            return herdr.provider_settings("codex", self.root, home, confirmed=True)
+        initial = trust("trusted", "untrusted")
+        self.assertEqual(initial, trust("trusted", "trusted"))
+        self.assertNotEqual(initial, trust("untrusted", "trusted"))
+
     def test_signalled_pane_clears_attention_and_returns_shell_signal_status(self):
         """A provider killed during a permission request cannot leave a stale Desktop status."""
         from agent_box import herdr_pane
         os.environ["TMUX_PANE"] = "%1"
         with mock.patch.object(runtime, "inside_box", return_value=True), \
                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
+                mock.patch("agent_box.herdr_identity.pane_environment", return_value={}), \
                 mock.patch.object(herdr_pane, "TerminalProxy") as factory, mock.patch("signal.signal"), mock.patch("os.write") as output:
             proxy = factory.return_value
             def killed():
                 factory.call_args.kwargs["output_filter"](herdr_pane.OPEN + b"state=blocked" + herdr_pane.END, bytearray())
                 return -9
             proxy.wait.side_effect = killed
-            self.assertEqual(herdr_pane.run("codex", ["codex"]), 137)
+            self.assertEqual(herdr_pane.run("codex", ["f" * 32, "codex"]), 137)
             self.assertIn(b"state=clear", output.call_args.args[1])
 
     @unittest.skipUnless(Path("/proc/self/stat").exists(), "box identity uses Linux process ancestry")
@@ -325,7 +341,7 @@ class HerdrTests(unittest.TestCase):
               mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", side_effect=[137, 137, 0]) as attach):
             self.assertEqual(herdr.restore(key), 0)
             self.assertEqual(attach.call_count, 3)
-        herdr.identity_path("codex", key).write_text(session)
+        herdr.identity_path("codex", key).write_bytes(herdr.confirmed_identity("codex", session, self.root))
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
         status_dir = self.root / "host-sessions" / runtime.workspace_identity(workspace)

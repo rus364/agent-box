@@ -122,7 +122,13 @@ def run(agent, command):
     if not re.fullmatch(r"%\d+", pane):
         raise AgentBoxError("Herdr pane needs an agent-box tmux pane")
     from . import herdr, runtime
-    if not runtime.inside_box():
+    if runtime.inside_box():
+        from .herdr_identity import pane_environment
+        key, *command = command
+        env = pane_environment(agent, key)
+        env["TERM"] = os.environ.get("TERM", "xterm-256color")
+    else:
+        env = dict(os.environ)
         marker = os.environ.get(herdr.RUN_ENV, "")
         if not re.fullmatch(agent + "/[0-9a-f]{32}", marker):
             raise AgentBoxError("Herdr host pane needs its registered session")
@@ -137,7 +143,7 @@ def run(agent, command):
     if passthrough.returncode:
         print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
               file=sys.stderr, flush=True)
-        os.execvp(command[0], command)
+        os.execvpe(command[0], command, env)
     reports = Reports(agent)
     # Newly attached clients receive the current state from the same ordered PTY
     # stream as native events, including events emitted while tmux was attaching.
@@ -145,7 +151,7 @@ def run(agent, command):
     hook = ["tmux", "set-hook", "-t", pane, "client-attached", f"run-shell 'kill -USR1 {os.getpid()}'"]
     subprocess.run(hook, check=True)
     proxy = TerminalProxy("", output_filter=reports.feed, replay_output=reports.replay)
-    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    env = {k: v for k, v in env.items() if k not in ("TMUX", "TMUX_PANE")}
     env["TERM_PROGRAM"] = "ghostty"
     try:
         proxy.start(command, env=env)

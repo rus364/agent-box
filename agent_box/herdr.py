@@ -85,6 +85,10 @@ def _programs():
             }
 
 
+def _invalid_json_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
 def _unique(pairs):
     result = {}
     for key, value in pairs:
@@ -162,7 +166,7 @@ def reconcile(enabled: bool, *, removing=False) -> list[str]:
         if not stat.S_ISREG(mode):
             raise ValueError("expected a regular file")
         original = path.read_bytes()
-        data = json.loads(original, object_pairs_hook=_unique)
+        data = json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant)
         if not isinstance(data, dict) or not isinstance(data.get("programs", {}), dict):
             raise ValueError("expected a JSON object with a programs object")
     except FileNotFoundError:
@@ -301,6 +305,17 @@ def conversation(value):
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is not None
 
 
+def identity_bytes(session, policy):
+    return (session + ("\n" + policy if policy else "")).encode("ascii")
+
+
+def confirmed_identity(agent, session, cwd):
+    if agent == "claude":
+        return identity_bytes(session, None)
+    policy = provider_settings(agent, cwd, os.environ, confirmed=True)
+    return identity_bytes(session, policy) if policy else b"!"
+
+
 def identity_hook():
     marker = os.environ.get(RUN_ENV, "").split("/")
     if len(marker) != 2:
@@ -326,9 +341,14 @@ def identity_hook():
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
                 return
             fcntl.flock(fd, fcntl.LOCK_EX)
-            previous = stream.read(64)
-            # A pane which changed threads must never silently resume the wrong one.
-            value = session.encode() if previous in (b"", session.encode()) else b"ambiguous"
+            previous = stream.read(128)
+            if previous.partition(b"\n")[0] == session.encode():
+                return
+            if previous:
+                value = b"!"
+            else:
+                record = json.loads((private_root() / marker[1]).read_bytes())
+                value = confirmed_identity(marker[0], session, Path(record["cwd"]))
             if value != previous:
                 stream.seek(0)
                 stream.write(value)
@@ -515,8 +535,8 @@ def native_account(codex, home, environment):
     return credentials
 
 
-def provider_settings(agent, cwd, environment):
-    """Fingerprint routing layers, ignoring native trust decisions made on first use."""
+def provider_settings(agent, cwd, environment, *, confirmed=False):
+    """The root hook confirms first-use trust after Codex has admitted the worktree."""
     import tomllib
     from . import runtime
     codex = agent == "codex"
@@ -545,7 +565,15 @@ def provider_settings(agent, cwd, environment):
             if data.get("cli_auth_credentials_store", "file") != "file":
                 return None  # A keyring or transient store has no verified local account identity.
             # Native project trust is written on first use, after the original launch.
-            data.pop("projects", None)
+            projects = data.pop("projects", {})
+            if confirmed:
+                current = {k: v for k, v in projects.items() if Path(k).is_absolute() and cwd.is_relative_to(Path(k))}
+                if current:
+                    data["projects"] = current
+            elif isinstance(data.get("hooks"), dict):
+                data["hooks"].pop("state", None)
+                if not data["hooks"]:
+                    data.pop("hooks")
             data.pop("notice", None)
             data.pop("tui", None)
         else:
@@ -556,13 +584,13 @@ def provider_settings(agent, cwd, environment):
     return hashlib.sha256(json.dumps(selection, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def native_policy(agent, workspace, environment, container):
+def native_policy(agent, workspace, environment, container, *, confirmed=False):
     try:
         if not container:
-            return provider_settings(agent, workspace.cwd, environment)
+            return provider_settings(agent, workspace.cwd, environment, confirmed=confirmed)
         names = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"} & environment.keys()
         cmd = ["podman", "exec", f"--workdir={workspace.container_cwd}", *("--env=" + name for name in sorted(names)),
-               container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-policy", agent]
+               container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-policy", agent, *(["confirmed"] if confirmed else [])]
         result = subprocess.run(cmd, env=os.environ | {name: environment[name] for name in names},
                                 capture_output=True, timeout=10)
         value = result.stdout.strip().decode("ascii")
@@ -586,6 +614,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     native = native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
+    if previous and agent == "codex":
+        actual = native_policy(agent, workspace, route_env or {}, container, confirmed=True)
+        if not actual or actual != previous["binding_policy"]:
+            raise AgentBoxError("Herdr recovery: confirmed Codex project trust or settings changed; resume manually")
     route = route_identity(config, route_env or {})
     if previous and route != previous["route"]:
         raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
@@ -616,15 +648,18 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         os.fchmod(handle.fileno(), 0o600)
         # Codex can restore a transcript before firing its next prompt hook.
         if previous and exact:
-            handle.write(args[1].encode("ascii"))
+            handle.write(identity_bytes(args[1], previous["binding_policy"]))
     record["created_ms"] = terminal_info(record["socket"], record["terminal"]).get("created_ms")
     try:
         atomic_write_json(directory / key, record, 0o600)
         if container:
             initial = args[1] if previous and exact else ""
             with identity.open("ab") as output:
-                subprocess.Popen(["podman", "exec", container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER),
-                                  "_herdr-collect", agent, key, initial], stdin=subprocess.DEVNULL,
+                environment = route_env or {}
+                command = ["podman", "exec", f"--workdir={workspace.container_cwd}",
+                           *("--env=" + name for name in environment), container, "/usr/bin/python3",
+                           str(paths.CONTAINER_LAUNCHER), "_herdr-collect", agent, key, initial]
+                subprocess.Popen(command, env=os.environ | environment, stdin=subprocess.DEVNULL,
                                  stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
         observe(key, record)
         if not publish(key, workspace.cwd):
@@ -692,15 +727,15 @@ def recover_crash(key, rc):
     return rc
 
 
-def read_identity(agent, key):
+def read_binding(agent, key):
     fd = os.open(identity_path(agent, key), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
-            value = stream.read(64).decode("ascii", errors="replace")
-            if conversation(value):
-                return value
-    return None
+            value, _, policy = stream.read(128).decode("ascii", errors="replace").partition("\n")
+            if conversation(value) and (agent == "claude" and not policy or re.fullmatch(r"[0-9a-f]{64}", policy)):
+                return value, policy
+    return None, None
 
 
 def restore(key, *, allow_cold=True):
@@ -813,9 +848,9 @@ def restore(key, *, allow_cold=True):
             raise AgentBoxError("Herdr recovery: launch settings changed; inspect agent-box attach or resume manually")
         manual = f"agent-box {'--host ' if options.host else ''}{agent} " + ("resume" if agent == "codex" else "--resume")
         try:
-            identity = read_identity(agent, key)
+            identity, binding_policy = read_binding(agent, key)
         except OSError:
-            identity = None
+            identity, binding_policy = None, None
         if record["api_provider"]:
             raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; "
                                 f"start a new session with agent-box {'--host ' if options.host else ''}"
@@ -826,7 +861,7 @@ def restore(key, *, allow_cold=True):
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
         resume_args = ["resume" if agent == "codex" else "--resume", identity]
-        previous = _replacing.set({**record, "key": key})
+        previous = _replacing.set({**record, "key": key, "binding_policy": binding_policy})
         try:
             if options.host:
                 return runtime.host_main(agent, resume_args, options)

@@ -105,6 +105,33 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 self.assertEqual(env.get('HTTPS_PROXY'), self.proxy.environment().get('HTTPS_PROXY'))
                 self.assertEqual(env.get(AGENT_PROXY_ACTIVE), '1' if enabled else None)
 
+    def test_herdr_pane_gets_its_proxy_without_seeding_the_shared_tmux_server(self):
+        """An ordinary shell may join this box after the first Herdr provider creates tmux."""
+        def launch(spec, workspace, *, prepare_invocation, **kwargs):
+            command, forwarded, _, handoff = prepare_invocation()
+            self.assertTrue(all(item.startswith("TERM=") for item in forwarded))
+            self.assertIsNone(handoff)
+            self.assertNotIn(self.proxy.environment()["HTTPS_PROXY"], command)
+            self.assertEqual(registration.call_args.kwargs["route_env"]["HTTPS_PROXY"], self.proxy.environment()["HTTPS_PROXY"])
+            return 0
+
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=self.config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=self.existing),
+              mock.patch.object(runtime.herdr, "terminal", return_value=True),
+              mock.patch.object(runtime.herdr, "protect_mounts"),
+              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime, "tmux_enabled", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.herdr, "start_record") as registration,
+              mock.patch.object(runtime.herdr, "recorded_exit", return_value=0),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+              mock.patch.object(runtime, "launch_in_workspace_container", side_effect=launch),
+              self.assertRaises(SystemExit) as result):
+            runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT)
+        self.assertEqual(result.exception.code, 0)
+
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})

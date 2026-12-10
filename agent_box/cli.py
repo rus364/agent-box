@@ -974,8 +974,8 @@ def main() -> None:
                 from .herdr_identity import collect
                 collect(*sys.argv[2:])
                 return
-            if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"]):
-                print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ) or "")
+            if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
+                print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ, confirmed=len(sys.argv) == 4) or "")
                 return
             if sys.argv[1] == "_herdr-codex":
                 herdr.exec_codex(sys.argv[2:])

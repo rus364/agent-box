@@ -1,5 +1,6 @@
 """Receive root conversation IDs from one admitted Linux tmux pane."""
 import contextlib
+import json
 import os
 from pathlib import Path
 import select
@@ -8,7 +9,7 @@ import struct
 import subprocess
 import time
 
-from .herdr import conversation, identity_path
+from .herdr import confirmed_identity, conversation, identity_path
 from .paths import CONTAINER_HERDR_IPC
 from .sessions import tmux_argv
 
@@ -18,20 +19,34 @@ def endpoint(key):
     return str(CONTAINER_HERDR_IPC / (key + ".sock"))
 
 
-def report(key, session):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-        client.settimeout(2)
-        deadline = time.monotonic() + 2
+@contextlib.contextmanager
+def connection(key):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(15)
+        deadline = time.monotonic() + 15
         while True:
             try:
                 client.connect(endpoint(key))
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 if time.monotonic() >= deadline:
-                    return
+                    raise
                 time.sleep(0.05)
-        client.sendall(session.encode("ascii"))
-        client.recv(1)  # Keep the sending PID alive through the ancestry check.
+        yield client
+
+
+def pane_environment(agent, key):
+    identity_path(agent, key)
+    with connection(key) as peer:
+        peer.sendall(b"env\n")
+        with peer.makefile("rb") as stream:
+            return json.load(stream)
+
+
+def report(key, session):
+    with connection(key) as peer:
+        peer.sendall(session.encode("ascii") + b"\n")
+        peer.recv(1)  # Keep the sender alive until its ancestry has been checked.
 
 
 def descendant(pid, root):
@@ -51,7 +66,7 @@ def collect(agent, key, initial):
         return
     CONTAINER_HERDR_IPC.mkdir(mode=0o700, exist_ok=True)
     address = endpoint(key)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, contextlib.ExitStack() as cleanup:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server, contextlib.ExitStack() as cleanup:
         server.bind(address)
         cleanup.callback(Path(address).unlink, missing_ok=True)
         os.chmod(address, 0o600)
@@ -70,6 +85,7 @@ def collect(agent, key, initial):
         root = int(fields[1])
         life = os.pidfd_open(root)
         cleanup.callback(os.close, life)
+        delivered = False
         while True:
             ready = select.select([server, life], [], [])[0]
             if life in ready:
@@ -78,10 +94,16 @@ def collect(agent, key, initial):
             with peer, contextlib.suppress(OSError, ValueError, IndexError):
                 peer.settimeout(1)
                 pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                value = peer.recv(64).decode("ascii")
-                if uid == os.getuid() and descendant(pid, root) and conversation(value):
+                if uid != os.getuid() or not descendant(pid, root):
+                    continue
+                with peer.makefile("rb") as stream:
+                    value = stream.readline(64).rstrip(b"\n").decode("ascii")
+                if value == "env" and not delivered:
+                    peer.sendall(json.dumps(dict(os.environ), ensure_ascii=True).encode("ascii"))
+                    delivered = True
+                elif conversation(value):
                     if not initial:
-                        os.write(1, value.encode("ascii"))
+                        os.write(1, confirmed_identity(agent, value, Path.cwd()))
                         initial = value
                     elif value != initial:
                         os.write(1, b"!")
