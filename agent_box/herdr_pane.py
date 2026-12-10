@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
 
@@ -15,7 +16,6 @@ END = b"\x1b\\"
 CAPABILITIES = OPEN + b"?:states=idle,working,done,blocked,error:kinds=permission,question,auth" + END
 STATES = {b"idle", b"working", b"done", b"blocked", b"error", b"clear"}
 KINDS = {b"permission", b"question", b"auth"}
-OPTION = "@agent-box-herdr-status"
 
 
 def status(body, agent):
@@ -40,12 +40,22 @@ def passthrough_frame(report):
 
 
 class Reports:
-    def __init__(self, agent, remember):
+    def __init__(self, agent):
         self.agent = agent
-        self.remember = remember
+        self.replay_requested = False
+        self.children = {}
         self.pending = b""
         self.root = None
         self.skipping = False
+
+    def request_replay(self, *_):
+        self.replay_requested = True
+
+    def replay(self):
+        if not self.replay_requested:
+            return b""
+        self.replay_requested = False
+        return b"".join(passthrough_frame(report) for report in (self.root, *self.children.values()) if report)
 
     def feed(self, chunk, incoming):
         data = self.pending + chunk
@@ -90,9 +100,17 @@ class Reports:
                 continue
             report = status(body, self.agent)
             if report:
-                if b":id=" not in report and report != self.root:
+                child = report.partition(b":id=")[2]
+                if not child:
                     self.root = report
-                    self.remember(report)
+                    if report.startswith(b"state=clear:"):
+                        self.children.clear()
+                elif report.startswith(b"state=clear:"):
+                    self.children = {k: v for k, v in self.children.items() if k != child and not k.startswith(child + b"/")}
+                else:
+                    if child not in self.children and len(self.children) >= 255:
+                        del self.children[min(self.children)]
+                    self.children[child] = report
                 out.extend(passthrough_frame(report))
         return bytes(out)
 
@@ -120,11 +138,13 @@ def run(agent, command):
         print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
               file=sys.stderr, flush=True)
         os.execvp(command[0], command)
-    def remember(value):
-        subprocess.run([*option, OPTION, value.decode("ascii")], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    reports = Reports(agent, remember)
-    proxy = TerminalProxy("", output_filter=reports.feed)
+    reports = Reports(agent)
+    # Newly attached clients receive the current state from the same ordered PTY
+    # stream as native events, including events emitted while tmux was attaching.
+    signal.signal(signal.SIGUSR1, reports.request_replay)
+    hook = ["tmux", "set-hook", "-t", pane, "client-attached", f"run-shell 'kill -USR1 {os.getpid()}'"]
+    subprocess.run(hook, check=True)
+    proxy = TerminalProxy("", output_filter=reports.feed, replay_output=reports.replay)
     env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
     env["TERM_PROGRAM"] = "ghostty"
     try:

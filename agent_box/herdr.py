@@ -61,7 +61,10 @@ def protect_mounts(binds):
     endpoint = Path(core_env()["HC_TERMINAL_SOCKET"]).resolve()
     protected = (endpoint, endpoint.with_suffix(".holder.sock"), private_root().resolve(),
                  (paths.XDG_STATE_HOME / "herdr-core").resolve(), paths.herdr_programs().parent.resolve())
-    for source, _ in binds.values():
+    for destination, (source, _) in binds.items():
+        target = Path(destination)
+        if paths.CONTAINER_HERDR_IPC.is_relative_to(target) or target.is_relative_to(paths.CONTAINER_HERDR_IPC):
+            raise AgentBoxError(f"Herdr Desktop: mount {target} overlaps private container IPC")
         if source is None:
             continue
         source = Path(source).resolve()
@@ -384,14 +387,30 @@ def watch_exit(key):
     identity_path(agent, key)
     host_root = paths.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if record["host"] else None
     cmd = tmux_argv("kill-session", "-t", "=" + agent + "-" + key, host_root=host_root)
-    if not record["host"]:
-        box = runtime.workspace_container_name(workspace)
-        current = runtime.inspect_workspace_container(box) or {}
-        if current.get("Config", {}).get("Labels", {}).get(runtime.WORKSPACE_CONTAINER_POLICY_LABEL) != record["box_policy"]:
-            return
-        cmd = ["podman", "exec", current["Id"], *cmd]
     retire(agent, key)
-    subprocess.run(cmd, env=host_tmux_env(), timeout=8)
+    if record["host"]:
+        subprocess.run(cmd, env=host_tmux_env(), timeout=8)
+        return
+    box = runtime.workspace_container_name(workspace)
+    original = record["container"]
+    while True:
+        try:
+            current = runtime.inspect_workspace_container(box)
+            if current is None or current.get("Id") != original:
+                return
+            state = current.get("State", {}).get("Status")
+            if state in ("stopped", "exited"):
+                return
+            if state == "running":
+                result = subprocess.run(["podman", "exec", original, *cmd], env=host_tmux_env(), timeout=8)
+                if not result.returncode or agent + "-" + key not in runtime.tmux_sessions(original, strict=True):
+                    return
+        except (AgentBoxError, OSError, subprocess.SubprocessError):
+            pass
+        # Podman refuses exec while paused. The receipt is already revoked;
+        # retry only against the exact admitted container and unique pane.
+        time.sleep(1)
+
 
 
 def observe(key, record):
@@ -499,7 +518,7 @@ def provider_settings(agent, cwd, environment):
              (("config.toml",) if codex else ("settings.json", "settings.local.json", "managed-settings.json"))]
     if not codex:
         files.extend(sorted((layers[0] / "managed-settings.d").glob("*.json")))
-    selection = [native_account(codex, home, environment)]
+    selection = [str(home.resolve()), native_account(codex, home, environment)]
     for path in dict.fromkeys(files):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -547,9 +566,12 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     check_recovery_admission()
     container = None
     if spec:
-        container = (runtime.inspect_workspace_container(spec.name) or {}).get("Id")
+        admitted = runtime.inspect_workspace_container(spec.name) or {}
+        container = admitted.get("Id")
         if not container:
             raise AgentBoxError("Herdr launch: workspace container disappeared")
+        if admitted.get("HostConfig", {}).get("IpcMode") not in {"private", "shareable"}:
+            raise AgentBoxError("Herdr Desktop requires a private container IPC namespace")
     native = native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
@@ -574,7 +596,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
               "policy": policy(runtime.launch_config(options) if spec and spec.admitted_id else config),
-              "box_policy": spec.policy_id if spec else None,
+              "box_policy": spec.policy_id if spec else None, "container": container,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
@@ -673,8 +695,7 @@ def read_identity(agent, key):
 def restore(key, *, allow_cold=True):
     from . import runtime, upgrades
     from .launch_options import LaunchOptions
-    from .sessions import host_tmux_env, tmux_argv, tmux_sessions
-    from .herdr_pane import OPEN, END, OPTION, status
+    from .sessions import tmux_sessions
 
     if (not re.fullmatch(r"[0-9a-f]{32}", key) or not sys.stdin.isatty() or not sys.stdout.isatty()
             or runtime.inside_box() or not terminal(True)):
@@ -740,14 +761,7 @@ def restore(key, *, allow_cold=True):
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
-            # Restore the last reported root status even if the provider is waiting silently.
-            read = tmux_argv("show-options", "-p", "-v", "-t", "=" + name + ":", OPTION, host_root=host_root)
-            cmd = ["podman", "exec", box, *read] if box else read
             try:
-                saved = subprocess.run(cmd, env=host_tmux_env(), capture_output=True, timeout=5)
-                root_status = status(saved.stdout.strip(), agent) if saved.returncode == 0 else None
-                if root_status:
-                    os.write(1, OPEN + root_status + END)
                 rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
                       if options.host else runtime.attach_main([name], options.workspace))
             except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:

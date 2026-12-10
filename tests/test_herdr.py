@@ -149,6 +149,9 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(herdr.CORE_ENV.isdisjoint(os.environ))
             self.assertEqual(herdr.core_env()[herdr.TOKEN], "a" * 32)
             herdr.protect_mounts({"/src": (self.root.parent / "project", False)})
+            for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC)):
+                with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
+                    herdr.protect_mounts({target: (self.root.parent / "project", False)})
             for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
                 with self.subTest(path=path), self.assertRaises(AgentBoxError):
                     herdr.protect_mounts({"/src": (path, True)})
@@ -161,11 +164,15 @@ class HerdrTests(unittest.TestCase):
                OPEN + b"state=blocked:kind=question:id=child" + END +
                OPEN + b"state=made-up\x07" + OPEN + b"state=done:id=bad\x1b[31m\x07bye")
         for width in range(1, len(raw) + 1):
-            remembered, incoming = [], bytearray()
-            reports = Reports("claude", remembered.append)
+            incoming = bytearray()
+            reports = Reports("claude")
             output = b"".join(reports.feed(raw[n:n + width], incoming) for n in range(0, len(raw), width))
             self.assertEqual(incoming, CAPABILITIES)
-            self.assertEqual(remembered, [b"state=working:app=claude-code"])
+            reports.request_replay()
+            replay = reports.replay()
+            self.assertIn(b"state=working:app=claude-code", replay)
+            self.assertIn(b"state=blocked:app=claude-code:kind=question:id=child", replay)
+            self.assertEqual(reports.replay(), b"")
             self.assertIn(b"state=blocked:app=claude-code:kind=question:id=child", output)
             self.assertTrue(output.startswith(b"hello") and output.endswith(b"bye"))
             self.assertNotIn(b"made-up", output)
@@ -224,6 +231,10 @@ class HerdrTests(unittest.TestCase):
             return herdr.provider_settings("codex", self.root, {"CODEX_HOME": str(home)})
         original = policy("alice", "first")
         self.assertEqual(original, policy("alice", "renewed"))
+        other = self.root / "other"
+        other.mkdir()
+        (other / "auth.json").write_bytes((home / "auth.json").read_bytes())
+        self.assertNotEqual(original, herdr.provider_settings("codex", self.root, {"CODEX_HOME": str(other)}))
         self.assertNotEqual(original, policy("bob", "renewed"))
         (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
         self.assertIsNone(policy("bob", "renewed"))
@@ -234,7 +245,7 @@ class HerdrTests(unittest.TestCase):
         os.environ["TMUX_PANE"] = "%1"
         with mock.patch.object(runtime, "inside_box", return_value=True), \
                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)), \
-                mock.patch.object(herdr_pane, "TerminalProxy") as factory, mock.patch("os.write") as output:
+                mock.patch.object(herdr_pane, "TerminalProxy") as factory, mock.patch("signal.signal"), mock.patch("os.write") as output:
             proxy = factory.return_value
             def killed():
                 factory.call_args.kwargs["output_filter"](herdr_pane.OPEN + b"state=blocked" + herdr_pane.END, bytearray())
@@ -479,10 +490,35 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
             self.assertFalse(path.exists())
 
+    def test_kill_waits_for_the_original_paused_container_to_resume(self):
+        """Cancel the parked plan immediately, then terminate only its still-live pane on unpause."""
+        from types import SimpleNamespace
+        key = "a" * 32
+        with mock.patch.object(paths, "STATE_ROOT", self.root):
+            herdr.private_root().mkdir()
+            receipt = herdr.private_root() / key
+            record = dict(agent="codex", host=False, root=str(self.root), cwd=str(self.root),
+                          workspace_arg=False, socket="/unused", terminal="t1", created_ms=1, container="original")
+            receipt.write_text(json.dumps(record))
+            workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
+            def unpause(_):
+                self.assertFalse(receipt.exists())
+            with mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"), \
+                    mock.patch.object(runtime, "resolved_workspace", return_value=workspace), \
+                    mock.patch.object(runtime, "workspace_container_name", return_value="box"), \
+                    mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}), \
+                    mock.patch("time.sleep", side_effect=unpause), \
+                    mock.patch.object(runtime, "inspect_workspace_container", side_effect=[
+                        {"Id": "original", "State": {"Status": status}} for status in ("paused", "running")]), \
+                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as kill:
+                herdr.watch_exit(key)
+                self.assertEqual(kill.call_args.args[0][:3], ["podman", "exec", "original"])
+                self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
+
     def test_oversized_unterminated_record_is_dropped_through_split_terminator(self):
         """Untrusted status bytes cannot turn into terminal text or consume the next valid report."""
         from agent_box.herdr_pane import Reports, END, OPEN
-        reports = Reports("codex", lambda _: None)
+        reports = Reports("codex")
         incoming = bytearray()
         self.assertEqual(reports.feed(b"before" + OPEN + b"x" * 9000, incoming), b"before")
         self.assertEqual(reports.feed(b"tail\x1b", incoming), b"")

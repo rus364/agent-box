@@ -24,7 +24,10 @@ def main():
             raise SystemExit("Invalid Herdr pane reference")
         # Container-local FIFO. No environment bytes are ever stored on disk,
         # including when tmux fails while another pane keeps the box alive.
-        fifo = Path("/tmp") / ("agent-box-herdr-" + source + ".fifo")
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from agent_box.paths import CONTAINER_HERDR_IPC
+        CONTAINER_HERDR_IPC.mkdir(mode=0o700, exist_ok=True)
+        fifo = CONTAINER_HERDR_IPC / (source + ".fifo")
         if sys.argv[1] == "--capture":
             import subprocess
             import threading

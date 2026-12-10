@@ -239,9 +239,10 @@ def _child_terminal():
 class TerminalProxy:
     """Own only the exec client and its PTY; a detached tmux server stays alive."""
 
-    def __init__(self, container, *, output_filter=None):
+    def __init__(self, container, *, output_filter=None, replay_output=None):
         self.container = container
         self.output_filter = output_filter
+        self.replay_output = replay_output
         self.master = None
         self.process = None
         self.restore = []
@@ -303,6 +304,8 @@ class TerminalProxy:
         last_input = time.monotonic()
         try:
             while not self.stopped:
+                if self.replay_output:
+                    outgoing.extend(self.replay_output())
                 if self.process.poll() is not None:
                     ended = ended or time.monotonic()
                     if time.monotonic() - ended > 0.5:

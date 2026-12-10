@@ -46,6 +46,7 @@ def passwd_home(uid: int | None = None) -> Path:
 HOST_HOME = passwd_home()
 CODEX_MANAGED_DIR = Path("/etc/codex")
 CLAUDE_MANAGED_DIR = Path("/etc/claude-code")
+CONTAINER_HERDR_IPC = Path("/dev/shm/agent-box-herdr")
 # A home workspace can expose installer-owned symlinks and virtual environments.
 # Keep the container's executable and library outside that mount.
 CONTAINER_LAUNCHER_ROOT = Path("/usr/local/lib/agent-box")

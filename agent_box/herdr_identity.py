@@ -9,12 +9,13 @@ import subprocess
 import time
 
 from .herdr import conversation, identity_path
+from .paths import CONTAINER_HERDR_IPC
 from .sessions import tmux_argv
 
 
 def endpoint(key):
     # Created inside the box. The host sees only stdout of its own podman exec.
-    return f"/tmp/agent-box-herdr-{key}.sock"
+    return str(CONTAINER_HERDR_IPC / (key + ".sock"))
 
 
 def report(key, session):
@@ -48,6 +49,7 @@ def collect(agent, key, initial):
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
     if initial and not conversation(initial):
         return
+    CONTAINER_HERDR_IPC.mkdir(mode=0o700, exist_ok=True)
     address = endpoint(key)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, contextlib.ExitStack() as cleanup:
         server.bind(address)

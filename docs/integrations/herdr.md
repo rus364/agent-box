@@ -23,7 +23,9 @@ integration is off by default. Standalone Herdr TUI uses a different runtime.
 and done or ready for input. Child reports have separate IDs. The box receives
 terminal capabilities per launch. The signing token, Core socket and host
 recovery commands stay on the host. A workspace mount that would include the
-Core state, socket or private recovery directory needs a narrower path.
+Core state, socket or private recovery directory needs a narrower path. Box
+recovery uses the box’s own IPC namespace and reserves
+`/dev/shm/agent-box-herdr` for its per-launch channels.
 Noninteractive commands, other terminals and workflow delegates use their
 ordinary launch paths.
 
@@ -60,7 +62,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   conversation. A moved worktree or changed launch policy requires manual
   selection. Restore the original API endpoint and proxy environment when
   routing changed. A paused box keeps its panes. Resume the box before
-  reattaching. A changed native account or unverifiable Codex keyring requires
+  reattaching. Closing a paused pane cancels recovery immediately and ends
+  its agent on unpause. A changed history directory, native account or unverifiable Codex keyring requires
   manual selection. An explicit quit or terminal kill ends the interaction.
 - `--no-tmux` and host launches without tmux use a direct terminal. After
   process loss, select the conversation manually. An older provider may offer
