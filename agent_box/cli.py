@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import NoReturn
@@ -965,9 +966,17 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 
 @herdr.host_publisher
 def main() -> None:
-    if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"], ["_herdr-codex"]):
-        from . import herdr_pane
+    if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"], ["_herdr-codex"],
+                         ["_herdr-collect"], ["_herdr-policy"]):
+        from . import herdr_pane, runtime
         try:
+            if sys.argv[1] == "_herdr-collect" and len(sys.argv) == 5 and runtime.inside_box():
+                from .herdr_identity import collect
+                collect(*sys.argv[2:])
+                return
+            if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"]):
+                print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ) or "")
+                return
             if sys.argv[1] == "_herdr-codex":
                 herdr.exec_codex(sys.argv[2:])
                 return

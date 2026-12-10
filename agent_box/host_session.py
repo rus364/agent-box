@@ -15,8 +15,18 @@ def main():
         if admitted:
             os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
         return
+    if sys.argv[1] == "--capture":
+        path = Path(sys.argv[2])
+        # This exec owns the handoff until it starts tmux. Its environment includes
+        # the image defaults and this invocation's secret-by-name forwarding.
+        with path.open("r+") as stream:
+            environment = dict(os.environ) | json.load(stream)
+            stream.seek(0)
+            json.dump(environment, stream, ensure_ascii=True)
+            stream.truncate()
+        os.execvp(sys.argv[3], sys.argv[3:])
     overlay = sys.argv[1] in ("--overlay", "--overlay-git")
-    source, *command = sys.argv[2:] if overlay else sys.argv[1:]
+    source, *command = sys.argv[2:] if overlay or sys.argv[1] == "--box-pane" else sys.argv[1:]
     if source == "--direct":
         environment = dict(os.environ)
     else:
@@ -34,7 +44,7 @@ def main():
     for name in ("TERM", "TMUX", "TMUX_PANE"):
         if name in os.environ:
             environment[name] = os.environ[name]
-    if not overlay and "AGENT_BOX_HOST_CLUSTER" in environment:
+    if not overlay and sys.argv[1] != "--box-pane" and "AGENT_BOX_HOST_CLUSTER" in environment:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from agent_box import host_k3s
         raise SystemExit(host_k3s.run(command, environment))

@@ -2869,7 +2869,7 @@ class TmuxSession:
         rc = int(recorded) if recorded.isdigit() else None
         if rc == 0 and (pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name)):
             # Keep zero visible until the restore record has been revoked.
-            herdr.retire(*pane.groups(), host=host)
+            herdr.retire(*pane.groups())
         self.status_path.unlink(missing_ok=True)
         return rc
 
@@ -3742,8 +3742,10 @@ def _runtime_main(
                     # even if tmux inherited a pointer from an earlier client.
                     command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
                                *(f"{name}={value}" for name, value in proxy.items()), *command]
-                elif proxy or pane_git:
+                elif proxy or pane_git or herdr_key:
                     overlay = dict(proxy)
+                    if herdr_key:
+                        overlay[herdr.RUN_ENV] = f"{agent}/{herdr_key}"
                     if pane_git:
                         selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
                         overlay.update(selected_git)
@@ -3753,10 +3755,12 @@ def _runtime_main(
                     path = session_environment_path(session, runtime_state.root / "launch-env")
                     pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                    mode = "--overlay-git" if pane_git else "--overlay"
-                    command = ["python3", str(runner), mode, str(path), *command]
+                    mode = "--box-pane" if herdr_key else ("--overlay-git" if pane_git else "--overlay")
+                    command = ["/usr/bin/python3" if herdr_key else "python3", str(runner), mode, str(path), *command]
                 # The tmux server may have started with another invocation's snapshot.
                 command = session.wrap(command, environment=pane_workflow)
+                if herdr_key:
+                    command = ["/usr/bin/python3", str(runner), "--capture", str(path), *command]
             return command, invocation, process_env, pane_env
 
         def box_invocation():
@@ -4307,11 +4311,11 @@ def _host_main(
                             herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
                                                workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else (),
                                                route_env=env)
-                            rollback.callback(herdr.retire, agent, key, host=True)
+                            rollback.callback(herdr.retire, agent, key)
 
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
                                                 before_start=prepare_recovery,
-                                                on_started=lambda: herdr.confirmed_start(agent, rollback, host=True))
+                                                on_started=lambda: herdr.confirmed_start(agent, rollback))
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
         if herdr_terminal:

@@ -50,7 +50,9 @@ In-flight commands and unsubmitted input belong to the lost process.
 
 - On first launch Codex may ask you to review the `agent-box _herdr-identity`
   hooks. Review them through Codex's normal trust prompt. Both providers use
-  session hooks to record only the root conversation ID. Missing, disabled or
+  session hooks to record only the root conversation ID. In a box, a private
+  Podman exec stream accepts IDs from the original pane and stores them on
+  the host. Each pane receives its own launch environment. Missing, disabled or
   conflicting identity hooks make automatic cold recovery unavailable.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use

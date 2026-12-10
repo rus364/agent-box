@@ -174,11 +174,13 @@ class HerdrTests(unittest.TestCase):
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
         from io import BytesIO
-        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         key = "f" * 32
         os.environ[herdr.RUN_ENV] = "codex/" + key
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         identity = herdr.identity_path("codex", key)
+        identity.parent.mkdir()
         identity.touch(mode=0o600)
         session = "12345678-abcd-1234-abcd-123456789012"
 
@@ -201,6 +203,19 @@ class HerdrTests(unittest.TestCase):
         identity.symlink_to(target)
         event(session)
         self.assertEqual(target.read_text(), "keep")
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "box identity uses Linux process ancestry")
+    def test_box_identity_accepts_only_the_original_pane_process_tree(self):
+        """A second pane under the same account has its own root conversation."""
+        import sys
+        from agent_box.herdr_identity import descendant
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE) as other:
+            try:
+                self.assertTrue(descendant(other.pid, os.getpid()))
+                self.assertFalse(descendant(os.getpid(), other.pid))
+            finally:
+                other.stdin.close()
 
     def test_recovery_signs_only_wrapper_and_resumes_exact_thread_through_original_mode(self):
         """A lost process may resume its own conversation, without replaying even a shell-shaped first prompt."""
@@ -235,8 +250,8 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(mac, hashlib.sha256((body + ":" + os.environ[herdr.TOKEN]).encode()).hexdigest())
         argv = body.split(":argv=")[1].split(":cwd=")[0].split(",")
         self.assertEqual([base64.b64decode(x).decode() for x in argv], ["/bin/agent-box", "_herdr-restore", key])
-        herdr.identity_path("codex", key).write_text(session)
-        self.assertNotEqual(herdr.identity_path("codex", key, host=True).parent, runtime.CODEX_HOME)
+        (runtime.CODEX_HOME / f".agent-box-herdr-{key}").write_text(session)
+        self.assertNotEqual(herdr.identity_path("codex", key).parent, runtime.CODEX_HOME)
         with self.assertRaisesRegex(AgentBoxError, "select the original conversation"):
             herdr.restore(key)
         with mock.patch.object(config.host, "herdr_desktop", False), self.assertRaisesRegex(AgentBoxError, "disabled"):
@@ -254,7 +269,7 @@ class HerdrTests(unittest.TestCase):
               mock.patch("agent_box.runtime.host_session_main", return_value=7) as attach):
             self.assertEqual(herdr.restore(key), 7)
             attach.assert_called_once_with(["codex-" + key], workspace_root="", preserve_status=True)
-        herdr.identity_path("codex", key, host=True).write_text(session)
+        herdr.identity_path("codex", key).write_text(session)
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
         status_dir = self.root / "host-sessions" / runtime.workspace_identity(workspace)
@@ -267,12 +282,17 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(herdr, "retire") as retire,
               self.assertRaisesRegex(AgentBoxError, "already exited")):
             herdr.restore(key)
-        retire.assert_called_once_with("codex", key, host=True)
+        retire.assert_called_once_with("codex", key)
         def launch(*args):
             from contextlib import ExitStack
             with ExitStack() as rollback:
                 herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")
-                herdr.confirmed_start("codex", rollback, host=True)
+                herdr.confirmed_start("codex", rollback)
+        native = runtime.CODEX_HOME / "config.toml"
+        native.write_text('model_provider = "alternate"\n')
+        with mock.patch.object(runtime, "host_main", side_effect=launch), self.assertRaisesRegex(AgentBoxError, "native provider settings changed"):
+            herdr.restore(key)
+        native.unlink()
         def changed_route(*args):
             herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session],
                                "", route_env={"OPENAI_BASE_URL": "https://changed.invalid"})
@@ -324,12 +344,12 @@ class HerdrTests(unittest.TestCase):
         herdr.private_root().mkdir()
         keys = ["a" * 32, "b" * 32, "c" * 32]
         for key, workspace, host in zip(keys, ("one", "one", "two"), (False, True, False)):
-            herdr.identity_path("codex", key, host=host).touch()
+            herdr.identity_path("codex", key).touch()
             (herdr.private_root() / key).write_text(json.dumps(dict(agent="codex", workspace=workspace, host=host)))
         herdr.retire_records("one", host=False)
         for key in keys:
             self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
-            self.assertEqual(herdr.identity_path("codex", key, host=key == keys[1]).exists(), key != keys[0])
+            self.assertEqual(herdr.identity_path("codex", key).exists(), key != keys[0])
 
     def test_host_creation_and_stop_share_admission_until_tmux_acknowledges_the_pane(self):
         """Stop must observe an admitted pane, including before the original client attaches."""
