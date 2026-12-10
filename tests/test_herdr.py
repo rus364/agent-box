@@ -586,6 +586,36 @@ class HerdrTests(unittest.TestCase):
         args = shlex.split(herdr.launcher_command(True, "/root with spaces", "codex", "resume"))
         self.assertEqual(args, ["agent-box", "--host", "--workspace", "/root with spaces", "codex", "resume"])
 
+    def test_claude_cold_recovery_refuses_authentication_selected_outside_the_launch(self):
+        """A cloud account or helper output can change without any local profile name changing."""
+        home = self.root / "claude"
+        home.mkdir()
+        cfg = home / "settings.json"
+        env = {"CLAUDE_CONFIG_DIR": str(home), "AWS_PROFILE": "same-name"}
+        self.assertIsNotNone(herdr.provider_settings("claude", self.root, env))
+        for variable in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                         "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"):
+            self.assertIsNone(herdr.provider_settings("claude", self.root, env | {variable: "1"}))
+            cfg.write_text(json.dumps({"env": {variable: "1"}}))
+            self.assertIsNone(herdr.provider_settings("claude", self.root, env))
+            cfg.unlink()
+        cfg.write_text('{"apiKeyHelper":"configured-credential-helper"}')
+        self.assertIsNone(herdr.provider_settings("claude", self.root, env))
+
+    def test_shared_hook_structure_is_validated_before_notification_installation(self):
+        """A notification apply must preserve malformed hook data a first-use registration would reject."""
+        from agent_box import claude_settings
+        from agent_box.errors import HerdrApplyError
+        settings = self.root / "settings.json"
+        contents = b'{"hooks":null,"model":"preset"}'
+        settings.write_bytes(contents)
+        for managed in (None, True):
+            error = HerdrApplyError if managed else ValueError
+            with self.assertRaisesRegex(error, "hooks must be a JSON object"):
+                claude_settings.reconcile_claude_settings(
+                    settings, notifications=True, statusline=True, herdr_desktop=managed, shared=True)
+            self.assertEqual(settings.read_bytes(), contents)
+
     def test_claude_permission_and_sandbox_changes_require_manual_recovery(self):
         """An unchanged API endpoint cannot authorize an expanded native permission or sandbox policy."""
         cwd = self.root / "project"

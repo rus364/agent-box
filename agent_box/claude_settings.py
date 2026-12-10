@@ -139,7 +139,7 @@ def reconcile_hook_entries(
     try:
         mode = settings_path.lstat().st_mode
         if shared and not stat.S_ISREG(mode):
-            raise AgentBoxError(f"preserved non-regular hook file {settings_path}")
+            raise ValueError(f"non-regular hook file {settings_path}")
         original = settings_path.read_bytes()
     except FileNotFoundError:
         if not creates_file:
@@ -147,17 +147,20 @@ def reconcile_hook_entries(
         original, mode = None, 0o600
     shared = shared or bool(protecting and original and protecting in original)
     if shared and original is not None and not stat.S_ISREG(mode):
-        raise AgentBoxError(f"preserved non-regular hook file {settings_path}")
+        raise ValueError(f"non-regular hook file {settings_path}")
     settings = (parse_shared_json(original) if shared else json.loads(original)) if original is not None else {}
     if not isinstance(settings, dict):
         if shared:
             raise ValueError(f"{settings_path} must contain a JSON object")
         raise AgentBoxError(f"{settings_path} must contain a JSON object")
-    changed = _remove_hook_commands(settings, owned)
-    changed = _install_hook_entries(settings, entries) or changed
+    if shared and not isinstance(settings.get("hooks", {}), dict):
+        raise ValueError("hooks must be a JSON object")
+    changed = False
     if herdr_desktop is not None:
         from .herdr import reconcile_identity_hooks
-        changed = reconcile_identity_hooks(settings, herdr_desktop, settings_path, report) or changed
+        changed = reconcile_identity_hooks(settings, herdr_desktop, settings_path, report)
+    changed = _remove_hook_commands(settings, owned) or changed
+    changed = _install_hook_entries(settings, entries) or changed
     if statusline is not None:
         changed = _apply_statusline(settings, statusline) or changed
     if changed:

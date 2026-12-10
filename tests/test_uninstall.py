@@ -277,6 +277,29 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
         self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
 
+    def test_uninstall_preserves_a_claude_settings_symlink_and_removes_independent_entries(self):
+        """The target of a user-managed link is outside the cleanup's write authority."""
+        import contextlib
+        import io
+        settings = self._installed_state()
+        target = self.root / "shared-settings.json"
+        settings.rename(target)
+        settings.symlink_to(target)
+        saved = target.read_bytes()
+        herdr = runtime.herdr
+        with (mock.patch.dict("os.environ", {"HERDR_APP_HOME": str(self.root / "desktop")}),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            programs = herdr.paths.herdr_programs()
+            herdr.reconcile(True)
+            herdr.reconcile_codex_hooks(True, runtime.CODEX_HOME)
+            self.assertEqual(self._uninstall(), 1)
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(target.read_bytes(), saved)
+        self.assertIn(str(settings), output.getvalue())
+        self.assertIn("rerun agent-box uninstall", output.getvalue())
+        self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
+        self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
+
     def test_uninstall_reports_incomplete_menu_and_codex_cleanup_and_retries_after_repair(self):
         """The saved integration can remain enabled while the owner repairs files and retries removal."""
         import contextlib

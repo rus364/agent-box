@@ -96,6 +96,9 @@ In-flight commands and unsubmitted input belong to the lost process.
 - A boxed Claude session started without the Telegram channel stays local on
   recovery. A session that owned the channel needs the same bot and an available
   channel to resume automatically.
+- Claude launches using Bedrock, Vertex AI, Foundry or a credential helper can
+  reattach to a live pane. Resume the conversation manually after process loss
+  when agent-box cannot verify the account from the launch and saved settings.
 - Session-only flags, Remote Control and `ext` can reattach to the live pane.
   Automatic cold recovery is limited to ordinary launches whose settings
   agent-box can reproduce. Start a new `agent-box [--host] ext NAME PROVIDER`

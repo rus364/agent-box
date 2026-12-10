@@ -816,11 +816,21 @@ def native_account(codex, home, environment):
     return credentials
 
 
+def claude_unverified_auth(environment):
+    # The account may be selected by external credentials even when the
+    # profile name, launch environment and Claude's own files are unchanged.
+    return any(environment.get(name) is not None and str(environment[name]).casefold() not in ("", "0", "false")
+               for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                            "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"))
+
+
 def provider_settings(agent, cwd, environment, *, confirmed=False):
     """The root hook confirms first-use trust after Codex has admitted the worktree."""
     import tomllib
     from . import runtime
     codex = agent == "codex"
+    if not codex and claude_unverified_auth(environment):
+        return None
     home = paths.env_path("CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR",
                           runtime.CODEX_HOME if codex else runtime.CLAUDE_HOME, environment)
     name = ".codex" if codex else ".claude"
@@ -844,6 +854,11 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
             data = tomllib.load(stream) if path.suffix == ".toml" else parse_shared_json(stream.read())
         if not isinstance(data, dict):
             return None
+        if not codex:
+            variables = data.get("env", {})
+            if (not isinstance(variables, dict) or claude_unverified_auth(variables)
+                    or any(data.get(name) for name in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"))):
+                return None
         if path.name == "hooks.json":
             data.pop("description", None)
         if codex and path.name == "config.toml":
@@ -972,8 +987,11 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError(f"Herdr recovery: {home_var} differs from the registered provider home; resume manually")
         print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
               f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
-    cold = (same_home and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
+    cold = (same_home and native is not None and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
+    if same_home and native is None:
+        print("agent-box: Herdr live reattachment only: the native provider settings or account could not be verified",
+              file=sys.stderr)
     location = workspace.cwd.stat()
     record = {"terminal": terminal_id, "socket": socket_path, "created_ms": created,
               "api_provider": api_provider, "host": options.host, "agent": agent, "cwd": str(workspace.cwd),
