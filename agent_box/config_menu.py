@@ -106,7 +106,7 @@ HELP = {
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
-    "host.herdr_desktop": "Install Codex and Claude Code launch choices for host and box sessions in Herdr Desktop. Reconnect to a live pane or resume its saved conversation.",
+    "host.herdr_desktop": "Automatically recognize interactive launches from Herdr Desktop. The first one sets up recovery and optional menu shortcuts for host and box sessions.",
     "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
     "host.personal_browser.enabled": "Requires Playwright Extension in the chosen profile. At launch, missing registration opens its store page; install it and start a new session. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",

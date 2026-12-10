@@ -1,10 +1,10 @@
 # Herdr Desktop
 
-Ordinary agent-box launches work without Herdr installed or running.
-To enable the integration, select **Host → Herdr Desktop** in `agent-box config` and save. Open a project
-in Herdr Desktop, open the new-terminal menu and choose a provider and mode.
-Herdr runs the following commands in the selected folder. They also work when
-typed in a Desktop shell.
+Open a terminal in Herdr Desktop and run your usual command in the project folder.
+The first interactive launch recognizes the Core terminal and sets up status and
+conversation recovery automatically. It also adds these optional shortcuts to the
+new-terminal menu. In an ordinary terminal, agent-box starts as usual, including
+on machines without Herdr installed.
 
 | Menu choice | Command |
 | --- | --- |
@@ -14,7 +14,7 @@ typed in a Desktop shell.
 | Codex · agent-box (host) | `agent-box --host codex` |
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
-Claude’s `settings.json` before saving the integration, running `agent-box config apply`,
+Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
 launching after a package update, or uninstalling. If a file changes during
 reconciliation and agent-box detects the conflict, it stops and reports the
 file. Reopen the current file before editing it again.
@@ -22,8 +22,8 @@ file. Reopen the current file before editing it again.
 Install Herdr Desktop separately and make the public `agent-box` launcher
 available on the desktop login shell's PATH. Host entries use the installed
 provider CLI. Box entries use the workspace image and normal rootless Podman
-admission, including the project's mount and network policy. The App/Core
-integration is off by default. Standalone Herdr TUI uses a different runtime.
+admission, including the project's mount and network policy. To turn off automatic detection, disable **Host → Herdr Desktop** in
+`agent-box config` and save. Standalone Herdr TUI uses a different runtime.
 
 **Status.** The provider reports working, waiting for permission or an answer,
 and done or ready for input. Child reports have separate IDs. The box receives

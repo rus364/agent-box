@@ -221,8 +221,8 @@ local Podman and runs in a separate container; disabled host browsing needs no
 Podman. The [k3s cluster](integrations/k3s.md) uses the same enabled setting and managed
 kubeconfig in both modes; host use requires local rootless Podman and kubectl.
 
-For Desktop launch entries, live status and conversation recovery in either mode,
-see [Herdr Desktop](integrations/herdr.md).
+Run the same command in a Herdr Desktop terminal for automatic live status
+and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr.md).
 
 Host clipboard input stays native to each CLI; the automatic image bridge
 serves container terminals.

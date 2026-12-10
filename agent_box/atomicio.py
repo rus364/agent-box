@@ -150,6 +150,8 @@ def write_shared_json(path, data, original, mode):
                 os.link(staged, path)
             except FileExistsError:
                 raise AgentBoxError(conflict) from None
+            if not os.path.samestat(path.lstat(), candidate) or path.read_bytes() != proposed:
+                raise AgentBoxError(conflict)
             return
         _exchange_files(staged, path)
         disposable = False
@@ -158,6 +160,8 @@ def write_shared_json(path, data, original, mode):
         previous = staged.lstat()
         if previous.st_mode == mode and staged.read_bytes() == original:
             disposable = True
+            if not os.path.samestat(path.lstat(), candidate) or path.read_bytes() != proposed:
+                raise AgentBoxError(conflict)
             return
         if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
             _exchange_files(staged, path)

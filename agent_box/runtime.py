@@ -3610,7 +3610,7 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
-    herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
+    herdr_terminal = desktop_launch(config, agent, rest)
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if herdr_terminal and options.tmux else None
@@ -3970,7 +3970,27 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     return 0
 
 
-def apply_config(config: Config, *, session=False) -> list[str]:
+def desktop_launch(config, agent, rest):
+    """The first interactive launch from a real Core terminal owns initial registration."""
+    if (inside_box() or not remote_control_invocation(agent, rest) or not herdr.terminal(config.host.herdr_desktop)
+            or not herdr.terminal_created()):
+        return False
+    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
+    if herdr.registration_ready(marker):
+        return True
+    from . import upgrades
+    with upgrades.apply_lock():
+        saved = load_config()
+        if not saved.host.herdr_desktop:
+            return False
+        if not herdr.registration_ready(marker):
+            for line in apply_config(saved, desktop_first_use=True):
+                if "preserved" in line:
+                    warn(line)
+    return True
+
+
+def apply_config(config: Config, *, session=False, desktop_first_use=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -3994,6 +4014,8 @@ def apply_config(config: Config, *, session=False) -> list[str]:
     renders the same report instead of each narrating its own.
     """
     report: list[str] = []
+    if desktop_first_use:
+        return apply_desktop_settings(config, first_use=True)
 
     ensure_state_dirs()
     if not session:
@@ -4017,20 +4039,43 @@ def apply_config(config: Config, *, session=False) -> list[str]:
             f"shared skills linked into {CLAUDE_HOME / 'skills'}: "
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
-        settings = CLAUDE_HOME / "settings.json"
-        statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
-        claude_settings.reconcile_claude_settings(
-            settings, notifications=config.host.notifications.enabled, statusline=statusline,
-            herdr_desktop=config.host.herdr_desktop)
-        report.append(
-            f"reconciled {settings}"
-            + ("" if statusline is not None else " (status line left untouched)"))
-        try:
-            hooks = herdr.reconcile_codex_hooks(config.host.herdr_desktop, CODEX_HOME)
-            report.extend(herdr.reconcile(config.host.herdr_desktop, removing=bool(hooks)))
+        report.extend(apply_desktop_settings(config))
+    return report
+
+
+def apply_desktop_settings(config, *, first_use=False):
+    enabled = config.host.herdr_desktop
+    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
+    registered = marker.is_file()
+    manage = first_use or registered or not enabled
+    settings = CLAUDE_HOME / "settings.json"
+    report = []
+    if first_use:
+        # Keep failed partial setup retryable through either a launch or config apply.
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(marker, "pending", 0o600)
+    try:
+        if first_use:
+            claude_settings.reconcile_hook_entries(settings, *herdr.identity_hook_plan(True), shared=True)
+        else:
+            statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
+            claude_settings.reconcile_claude_settings(
+                settings, notifications=config.host.notifications.enabled, statusline=statusline,
+                herdr_desktop=enabled if manage else None)
+            report.append(f"reconciled {settings}"
+                          + ("" if statusline is not None else " (status line left untouched)"))
+        if manage:
+            hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME)
+            report.extend(herdr.reconcile(enabled, removing=bool(hooks)))
             report.extend(hooks)
-        except (AgentBoxError, OSError, ValueError) as exc:
-            raise HerdrApplyError(f"{exc}; repair the Desktop integration and run agent-box config apply") from exc
+            if enabled and not herdr.registration_ready(marker):
+                atomic_write_json(marker, "ready", 0o600)
+            if not enabled:
+                marker.unlink(missing_ok=True)
+    except (AgentBoxError, OSError, ValueError) as exc:
+        if not manage:
+            raise
+        raise HerdrApplyError(f"{exc}; repair the Desktop integration and run agent-box config apply") from exc
     return report
 
 
@@ -4132,6 +4177,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     from . import codex_settings
     done.extend(herdr.reconcile(False, removing=True))
     done.extend(herdr.reconcile_codex_hooks(False, CODEX_HOME))
+    herdr.activation_marker(CODEX_HOME, CLAUDE_HOME).unlink(missing_ok=True)
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -4318,7 +4364,7 @@ def _host_main(
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
-        herdr_terminal = herdr.terminal(config.host.herdr_desktop) and not inside_box() and remote_control_invocation(agent, rest)
+        herdr_terminal = desktop_launch(config, agent, rest)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex" and not (remote and config.agents.codex.remote_control):

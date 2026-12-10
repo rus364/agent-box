@@ -119,7 +119,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "launch_config", return_value=self.config),
               mock.patch.object(runtime.host_podman, "require"),
               mock.patch.object(runtime, "existing_workspace_spec", return_value=self.existing),
-              mock.patch.object(runtime.herdr, "terminal", return_value=True),
+              mock.patch.object(runtime, "desktop_launch", return_value=True),
               mock.patch.object(runtime.herdr, "protect_mounts"),
               mock.patch.object(runtime, "remote_control_invocation", return_value=True),
               mock.patch.object(runtime, "tmux_enabled", return_value=True),

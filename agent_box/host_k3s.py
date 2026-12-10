@@ -363,8 +363,12 @@ def run(command, environment):
     # Only agent-box's own supervisors receive the child-registration token.
     # Ordinary agents and their tools must not adopt that internal capability.
     environment.pop(CHILD_ENV, None)
-    if (len(command) > 2 and command[1] == str(runtime.HOST_LAUNCHER)
-            and command[2] in {"_external", "_session"}):
+    supervisor = command
+    if (len(command) > 4 and command[1:3] == [str(runtime.HOST_LAUNCHER), "_herdr-pane"]
+            and command[3] in {"claude", "codex"}):
+        supervisor = command[4:]
+    if (len(supervisor) > 2 and supervisor[1] == str(runtime.HOST_LAUNCHER)
+            and supervisor[2] in {"_external", "_session"}):
         environment[CHILD_ENV] = json.dumps([root_text, token])
 
     def forward(signum, frame):

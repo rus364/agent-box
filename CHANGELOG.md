@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Enable **Host → Herdr Desktop** in `agent-box config` to launch and recover
-  Claude Code or Codex on the host or in a rootless workspace from Desktop.
+- Run your usual Claude Code or Codex command in Herdr Desktop to get live
+  status and session recovery automatically, on the host or in a rootless workspace.
   After updating, start a new host session or stop and relaunch the workspace
   box to use the new runtime. [Herdr Desktop](docs/integrations/herdr.md)
 

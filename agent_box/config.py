@@ -1528,7 +1528,8 @@ class HostConfig:
     #: Link the shared skills into Claude's skill directory, so host Claude
     #: sessions see them as well.
     claude_skill_links: bool = True
-    herdr_desktop: bool = False
+    #: Allow first-use setup only from a verified, interactive Herdr Desktop terminal.
+    herdr_desktop: bool = True
     personal_browser: PersonalBrowserConfig = field(default_factory=PersonalBrowserConfig)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1541,7 +1542,7 @@ class HostConfig:
     def from_dict(cls, data: Any) -> "HostConfig":
         data = _mapping(data)
         return cls(notifications=NotificationsConfig.from_dict(data.get("notifications")),
-                   herdr_desktop=_bool(data, "herdr_desktop", False),
+                   herdr_desktop=_bool(data, "herdr_desktop", True),
                    personal_browser=PersonalBrowserConfig.from_dict(data.get("personal_browser")),
                    claude_skill_links=_bool(data, "claude_skill_links", True))
 

@@ -95,8 +95,12 @@ def herdr_state_root() -> Path:
     return STATE_ROOT / "herdr-desktop"
 
 
+def herdr_app_dir() -> Path:
+    return env_path("HERDR_APP_HOME", env_path("XDG_CONFIG_HOME", HOST_HOME / ".config") / "herdr-app")
+
+
 def herdr_programs() -> Path:
-    directory = env_path("HERDR_APP_HOME", env_path("XDG_CONFIG_HOME", HOST_HOME / ".config") / "herdr-app")
+    directory = herdr_app_dir()
     if not directory.is_absolute():
         from .errors import AgentBoxError
         raise AgentBoxError("Herdr Desktop needs an absolute configuration directory")

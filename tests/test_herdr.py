@@ -81,9 +81,9 @@ class HerdrTests(unittest.TestCase):
             herdr.reconcile(True)
         self.assertTrue(self.path.is_symlink())
 
-    def test_only_opted_in_top_level_core_terminals_enable_the_integration(self):
+    def test_only_top_level_core_terminals_enable_automatic_integration(self):
         """Ghostty, providers' children and stale terminal variables are common outside Desktop."""
-        self.assertFalse(Config().host.herdr_desktop)
+        self.assertTrue(Config().host.herdr_desktop)
         self.assertEqual(herdr.reconcile(False), [])
         self.assertFalse(self.path.exists())
         os.environ["TERM_PROGRAM"] = "ghostty"
@@ -98,6 +98,66 @@ class HerdrTests(unittest.TestCase):
             for key in ("AGENT_BOX_RUNTIME_CONFIG", "CLAUDECODE", "CODEX_THREAD_ID", "TMUX"):
                 with mock.patch.dict(os.environ, {key: "nested"}):
                     self.assertFalse(herdr.terminal(True))
+
+    def test_first_desktop_launch_registers_once_and_respects_disable(self):
+        """Typing the usual command is sufficient, and other terminals never claim first use."""
+        from agent_box import upgrades
+        config = Config()
+        claude, codex = self.root / "claude", self.root / "codex"
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", claude))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", codex))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        runtime.apply_desktop_settings(config)
+        self.assertFalse(self.path.exists())
+        self.assertFalse((codex / "hooks.json").exists())
+        self.assertNotIn(herdr.HOOK, (claude / "settings.json").read_text())
+        self.assertFalse(runtime.desktop_launch(config, "codex", []))
+        self.enterContext(mock.patch.object(herdr, "terminal", side_effect=lambda enabled: enabled))
+        with mock.patch.object(herdr, "terminal_created", return_value=None):
+            self.assertFalse(runtime.desktop_launch(config, "codex", []))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.assertTrue(runtime.desktop_launch(config, "codex", []))
+        settings = (self.path, codex / "hooks.json", claude / "settings.json")
+        inodes = [path.stat().st_ino for path in settings]
+        self.assertTrue(runtime.desktop_launch(config, "claude", []))
+        self.assertEqual(inodes, [path.stat().st_ino for path in settings])
+        self.assertIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
+        config.host.herdr_desktop = False
+        runtime.apply_desktop_settings(config)
+        self.assertFalse(runtime.desktop_launch(config, "codex", []))
+        self.assertNotIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
+        self.assertFalse(herdr.activation_marker(codex, claude).exists())
+
+    def test_registry_replaced_after_exchange_aborts_apply(self):
+        """A successful refresh must still own the installed settings at verification."""
+        self.path.write_text("{}")
+        exchange = atomicio._exchange_files
+
+        def save(staged, path):
+            exchange(staged, path)
+            edit = self.root / "editor-save"
+            edit.write_text('{"personal": true}')
+            os.replace(edit, path)
+
+        with mock.patch.object(atomicio, "_exchange_files", side_effect=save):
+            with self.assertRaisesRegex(AgentBoxError, "changed during apply"):
+                herdr.reconcile(True)
+        self.assertEqual(json.loads(self.path.read_bytes()), {"personal": True})
+
+    def test_native_provider_environment_selects_account_and_tenant_at_recovery(self):
+        """An unchanged native config can route to a different account after a shell restart."""
+        (self.root / "config.toml").write_text(
+            '[model_providers.test]\nenv_key = "MY_ACCOUNT"\n'
+            '[model_providers.test.env_http_headers]\nTenant = "MY_TENANT"\n')
+        env = {"CODEX_HOME": str(self.root), "MY_ACCOUNT": "first", "MY_TENANT": "first"}
+        original = herdr.provider_settings("codex", self.root, env)
+        self.assertTrue(original)
+        for name in ("MY_ACCOUNT", "MY_TENANT"):
+            self.assertNotEqual(original, herdr.provider_settings("codex", self.root, env | {name: "other"}))
 
     def test_no_daemon_checks_the_admitted_executable_and_preserves_remote_clients(self):
         """A box can run another CLI version and Remote Control has its own private server."""
@@ -420,7 +480,7 @@ class HerdrTests(unittest.TestCase):
             herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), [], "")
         write.assert_not_called()
         self.assertFalse(herdr.identity_path("codex", key).exists())
-        herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), ["first $(literal)"], "")
+        herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), ["--", "first $(literal)"], "")
         wire = write.call_args.args[1].decode()
         body, mac = wire.removeprefix("\x1b]7577;").removesuffix("\x1b\\").rsplit(":mac=", 1)
         self.assertEqual(mac, hashlib.sha256((body + ":" + os.environ[herdr.TOKEN]).encode()).hexdigest())

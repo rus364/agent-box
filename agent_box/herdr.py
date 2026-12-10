@@ -394,6 +394,28 @@ def terminal_info(endpoint, address):
         return {}
 
 
+def terminal_created():
+    environment = core_env()
+    for _ in range(2):
+        created = terminal_info(environment["HC_TERMINAL_SOCKET"], environment["HC_TERMINAL_ID"]).get("created_ms")
+        if type(created) is int and created > 0:
+            return created
+    return None
+
+
+def activation_marker(codex_home, claude_home):
+    # Switching App profiles or provider homes needs a fresh set of registrations.
+    profile = json.dumps(list(map(str, (paths.herdr_app_dir(), codex_home, claude_home))))
+    return private_root() / (".registration-" + hashlib.sha256(profile.encode()).hexdigest())
+
+
+def registration_ready(marker):
+    try:
+        return json.loads(marker.read_bytes()) == "ready"
+    except FileNotFoundError:
+        return False
+
+
 def watch_exit(key):
     """An explicit Core kill also ends its private tmux pane. A lost client leaves it alive."""
     import select
@@ -570,6 +592,21 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
         if not isinstance(data, dict):
             return None
         if codex:
+            providers = data.get("model_providers", {})
+            if not isinstance(providers, dict):
+                return None
+            for provider in providers.values():
+                if not isinstance(provider, dict):
+                    return None
+                headers = provider.get("env_http_headers", {})
+                if not isinstance(headers, dict):
+                    return None
+                names = [*headers.values()]
+                if "env_key" in provider:
+                    names.append(provider["env_key"])
+                if not all(isinstance(key, str) and key for key in names):
+                    return None
+                selection.append({key: environment.get(key) for key in names})
             if data.get("cli_auth_credentials_store", "file") != "file":
                 return None  # A keyring or transient store has no verified local account identity.
             # Native project trust is written on first use, after the original launch.
@@ -597,7 +634,7 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False):
     try:
         if not container:
             return provider_settings(agent, workspace.cwd, environment, confirmed=confirmed)
-        names = {"CODEX_HOME", "CLAUDE_CONFIG_DIR", "CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"} & environment.keys()
+        names = environment.keys()
         cmd = ["podman", "exec", f"--workdir={workspace.container_cwd}", *("--env=" + name for name in sorted(names)),
                container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-policy", agent, *(["confirmed"] if confirmed else [])]
         result = subprocess.run(cmd, env=os.environ | {name: environment[name] for name in names},
@@ -635,11 +672,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     if previous and previous["workflow_dirs"] != workflow_dirs:
         raise AgentBoxError("Herdr recovery: checkout workflow permissions changed; resume manually")
     socket_path, terminal_id = core_env()["HC_TERMINAL_SOCKET"], core_env()["HC_TERMINAL_ID"]
-    for _ in range(2):
-        created = terminal_info(socket_path, terminal_id).get("created_ms")
-        if type(created) is int and created > 0:
-            break
-    else:
+    created = terminal_created()
+    if not created:
         raise AgentBoxError("Herdr could not verify this terminal; retry or add --no-tmux for a direct launch")
     if previous and created != previous["created_ms"]:
         raise AgentBoxError("Herdr terminal changed during recovery; select the original conversation manually")
@@ -648,6 +682,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     identity = identity_path(agent, key)
     plain = not args or (len(args) == 1 and not args[0].startswith("-")
                          and args[0] not in {"resume", "fork", "continue"})
+    if agent == "codex" and len(args) == 2 and args[0] == "--":
+        plain = True
     exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
              and conversation(args[1]))
     cold = (not api_provider and (plain or exact) and not getattr(config.agents, agent).remote_control

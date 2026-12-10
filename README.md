@@ -34,6 +34,7 @@ while keeping the workflow close to local development:
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
 - **Persistent agent state** — logins, settings and history stay in your host's `~/.claude` and `~/.codex`.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
+- **Herdr Desktop** — Run your usual command in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when Claude Code or Codex needs input and reconnect to the session, on the host or in Podman. [Desktop guide](docs/integrations/herdr.md).
 - **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
 
 > [!IMPORTANT]

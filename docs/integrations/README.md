@@ -19,6 +19,7 @@ only after an explicit Ctrl+V.
 | [Host audio](audio.md) | off | The host microphone and speakers in the box, e.g. for Claude Code `/voice` |
 | [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into container Codex and Claude terminals |
 | [Telegram](telegram.md) | off | Anthropic's official channel for control, plus one-way notifications |
+| [Herdr Desktop](herdr.md) | automatic in Desktop | Launch Claude Code or Codex on the host or in Podman and see when a session needs input |
 | [Remote Control](remote-control.md) | off | Native Claude/Codex remote access for new interactive sessions |
 | [Git and GitHub](git.md) | identity on, credentials off | What of your Git and GitHub setup reaches a session |
 | [Container registries](registries.md) | off | Chosen podman, skopeo and Helm logins from the host |
