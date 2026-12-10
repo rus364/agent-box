@@ -61,8 +61,10 @@ def parent_pid(pid):
 def owned_command(pid, args):
     process = Path(f"/proc/{pid}")
     argv = (process / "cmdline").read_bytes().split(b"\0")
-    expected = [os.fsencode(CONTAINER_LAUNCHER), *map(os.fsencode, args)]
-    return (argv[1:1 + len(expected)] == expected and (process / "exe").samefile(sys.executable))
+    if len(argv) < 2 or argv[2:2 + len(args)] != list(map(os.fsencode, args)):
+        return False
+    script = process / "cwd" / os.fsdecode(argv[1])
+    return script.samefile(CONTAINER_LAUNCHER) and (process / "exe").samefile(sys.executable)
 
 
 def provider_report(pid, pane, agent):
