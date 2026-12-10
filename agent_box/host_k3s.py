@@ -203,6 +203,7 @@ def _reserve(config, options, workspace):
     state = runtime.workspace_runtime_state(workspace)
     root = state.root
     with runtime.workspace_transition_lock(workspace):
+        runtime.herdr.check_recovery_admission()
         data = inherit(config, options, root)
         policy = box_policy(root, workspace)
         if policy is not None:

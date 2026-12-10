@@ -146,13 +146,14 @@ def write_registry(path, data, original, mode):
             directory.rmdir()
 
 
-def reconcile(enabled: bool) -> list[str]:
+def reconcile(enabled: bool, *, removing=False) -> list[str]:
     try:
         path = paths.herdr_programs()
     except AgentBoxError:
         if enabled:
             raise
         return []
+    original = b""
     try:
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode):
@@ -169,6 +170,8 @@ def reconcile(enabled: bool) -> list[str]:
         message = f"Herdr Desktop: preserved {path} ({exc})"
         if enabled:
             raise AgentBoxError(message) from exc
+        if removing or b"agent-box-" in original:
+            return [message + "; repair the file and run agent-box config apply to finish cleanup"]
         return []
     programs = data.setdefault("programs", {})
     changed = False
@@ -209,19 +212,30 @@ def direct_notice(agent, host, api_provider=""):
         "resume" if agent == "codex" else "--resume")
 
 
-def codex_args(command, *, container=None):
+def codex_args(command, *, env=None, cwd=None):
     """Probe the actual executable; a running box may have different tools from the host."""
     if "--no-daemon" in command or any(arg.partition("=")[0] == "--remote" for arg in command):
         return command
-    probe = ["podman", "exec", container, command[0]] if container else [command[0]]
     try:
-        result = subprocess.run([*probe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        result = subprocess.run([command[0], "--help"], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return command
     if result.returncode == 0 and re.search(rb"(?m)^\s+--no-daemon(?:\s|$)", result.stdout):
         return [command[0], "--no-daemon", *command[1:]]
     return command
+
+
+def exec_codex(args):
+    """Probe inside the admitted provider environment, then execute its original wrapper."""
+    if "--" not in args:
+        raise AgentBoxError("Missing Herdr Codex command")
+    index = args.index("--")
+    native = args[index + 1:]
+    if not native or native[0] != "codex":
+        raise AgentBoxError("Expected a boxed Codex command")
+    command = args[:index] + codex_args(native)
+    os.execvp(command[0], command)
 
 
 _replacing = ContextVar("herdr_replacing", default=None)
@@ -410,6 +424,10 @@ def publish(key, cwd):
     return True
 
 
+def recovering():
+    return _replacing.get() is not None
+
+
 def check_recovery_admission():
     previous = _replacing.get()
     if previous and not (private_root() / previous["key"]).is_file():
@@ -422,10 +440,25 @@ def codex_storage_args(args):
     return [] if previous and previous["workflow_dirs"] else args
 
 
-def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None, workflow_dirs=()):
+def route_identity(config, environment):
+    """Compare effective endpoint, account and transport choices without persisting their values."""
+    from . import runtime
+    from .external_launch import auth_name
+    names = set(config.box.env.forward) | set(config.box.env.set) | set(runtime.PROVIDER_TRANSPORT_ENV)
+    names.update(("PATH", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "ALL_PROXY", "all_proxy",
+                  *runtime.AGENT_PROXY_VARIABLES))
+    prefixes = ("OPENAI_", "AZURE_", "GOOGLE_", "AWS_", "CLOUD_ML_", "CLAUDE_CODE_USE_", "VERTEX_")
+    selected = {k: v for k, v in environment.items() if k in names or auth_name(k) or k.startswith(prefixes)}
+    return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+
+
+def start_record(key, agent, workspace, config, options, args, api_provider, *, spec=None, workflow_dirs=(), route_env=None):
     from . import runtime
     previous = _replacing.get()
     check_recovery_admission()
+    route = route_identity(config, route_env or {})
+    if previous and route != previous["route"]:
+        raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
     workflow_dirs = [str(directory) for directory in workflow_dirs]
     if previous and previous["workflow_dirs"] != workflow_dirs:
         raise AgentBoxError("Herdr recovery: checkout workflow permissions changed; resume manually")
@@ -447,7 +480,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "box_policy": spec.policy_id if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
-              "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+              "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
     identity.parent.mkdir(parents=True, exist_ok=True)
     with identity.open("xb") as handle:
         os.fchmod(handle.fileno(), 0o600)
@@ -601,12 +634,21 @@ def restore(key, *, allow_cold=True):
             # Restore the last reported root status even if the provider is waiting silently.
             read = tmux_argv("show-options", "-p", "-v", "-t", "=" + name + ":", OPTION, host_root=host_root)
             cmd = ["podman", "exec", box, *read] if box else read
-            saved = subprocess.run(cmd, env=host_tmux_env(), capture_output=True, timeout=5)
-            root_status = status(saved.stdout.strip(), agent) if saved.returncode == 0 else None
-            if root_status:
-                os.write(1, OPEN + root_status + END)
-            rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True) if options.host
-                  else runtime.attach_main([name], options.workspace))
+            try:
+                saved = subprocess.run(cmd, env=host_tmux_env(), capture_output=True, timeout=5)
+                root_status = status(saved.stdout.strip(), agent) if saved.returncode == 0 else None
+                if root_status:
+                    os.write(1, OPEN + root_status + END)
+                rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
+                      if options.host else runtime.attach_main([name], options.workspace))
+            except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+                if box:
+                    current = runtime.inspect_workspace_container(box)
+                    live = current and current.get("State", {}).get("Status") == "running"
+                if (not box or live) and name in tmux_sessions(box, host_root=host_root, strict=True):
+                    raise AgentBoxError(f"Herdr could not reattach; use agent-box "
+                                        f"{'--host ' if options.host else ''}attach {name}: {exc}") from exc
+                rc = 1
             ended = runtime.TmuxSession(name, status_file).recorded_status(host=options.host)
             if ended == 0:
                 return 0

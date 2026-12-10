@@ -1988,7 +1988,8 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
     do not create the sidecar twice.
     """
     kubeconfigs.validate(config)
-    with workspace_transition_lock(workspace):
+    with (host_k3s.admission_lock() if herdr.recovering() else nullcontext()), workspace_transition_lock(workspace):
+        herdr.check_recovery_admission()
         host_k3s.verify(config, runtime_state.root)
         if config.box.k3s.enabled:
             workspace_id, state_dir = workspace_identity(workspace), k3s_state_dir(runtime_state)
@@ -3693,15 +3694,18 @@ def _runtime_main(
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         def invocation_for(roots, command=command):
-            if herdr_terminal and agent == "codex":
-                command = herdr.codex_args(command, container=spec.name)
             pane_env = None
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
+            prefix = []
             if api_provider:
-                command = external_command(command, agent, api_provider, container=True)
+                prefix = external_command([], agent, api_provider, container=True)
             elif remote:
-                command = remote_control_command(command, agent, config, container=True, fallback_roots=roots)
+                prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots)
+            if herdr_terminal and agent == "codex":
+                command = ["/usr/bin/python3", str(CONTAINER_LAUNCHER), "_herdr-codex", *prefix, "--", *command]
+            else:
+                command = [*prefix, *command]
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None,
@@ -3720,8 +3724,14 @@ def _runtime_main(
                     # The shared tmux server keeps its first client's environment.
                     command = ["env", marker, *command]
             if herdr_key:
+                route_env = {}
+                for item in invocation:
+                    key, sep, val = item.partition("=")
+                    if sep or key in process_env:
+                        route_env[key] = val if sep else process_env[key]
+                route_env.update(proxy)
                 herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider, spec=spec,
-                                   workflow_dirs=roots if not codex_remote else ())
+                                   workflow_dirs=roots if not codex_remote else (), route_env=route_env)
                 herdr_rollback.callback(herdr.retire, agent, herdr_key)
                 pane_workflow.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
                 command = ["python3", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, *command]
@@ -3959,8 +3969,9 @@ def apply_config(config: Config, *, session=False) -> list[str]:
 
     ensure_state_dirs()
     if not session:
-        report.extend(herdr.reconcile(config.host.herdr_desktop))
-        report.extend(herdr.reconcile_identity_hooks(config.host.herdr_desktop, CODEX_HOME, CLAUDE_HOME))
+        hooks = herdr.reconcile_identity_hooks(config.host.herdr_desktop, CODEX_HOME, CLAUDE_HOME)
+        report.extend(herdr.reconcile(config.host.herdr_desktop, removing=bool(hooks)))
+        report.extend(hooks)
         notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
         from . import codex_settings
         report.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", config.host.notifications.enabled))
@@ -4087,7 +4098,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
 
     from . import codex_settings
-    done.extend(herdr.reconcile(False))
+    done.extend(herdr.reconcile(False, removing=True))
     done.extend(herdr.reconcile_identity_hooks(False, CODEX_HOME, CLAUDE_HOME))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
@@ -4279,7 +4290,7 @@ def _host_main(
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex":
-            command = herdr.codex_args(command)
+            command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
         if api_provider:
             command = external_command(command, agent, api_provider, container=False)
         elif remote:
@@ -4294,7 +4305,8 @@ def _host_main(
                     with ExitStack() as rollback:
                         def prepare_recovery():
                             herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
-                                               workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else ())
+                                               workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else (),
+                                               route_env=env)
                             rollback.callback(herdr.retire, agent, key, host=True)
 
                         return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,

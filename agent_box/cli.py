@@ -965,9 +965,12 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 
 @herdr.host_publisher
 def main() -> None:
-    if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"]):
+    if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"], ["_herdr-codex"]):
         from . import herdr_pane
         try:
+            if sys.argv[1] == "_herdr-codex":
+                herdr.exec_codex(sys.argv[2:])
+                return
             if sys.argv[1] == "_herdr-watch" and len(sys.argv) == 3:
                 key = sys.argv[2]
                 herdr.watch_exit(key)

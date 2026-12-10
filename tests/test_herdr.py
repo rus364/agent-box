@@ -70,6 +70,10 @@ class HerdrTests(unittest.TestCase):
                     herdr.reconcile(True)
                 herdr.reconcile(False)
                 self.assertEqual(self.path.read_text(), raw)
+        self.path.write_text('{"agent-box-owned":')
+        self.assertIn(str(self.path), " ".join(herdr.reconcile(False)))
+        self.path.write_text("{")
+        self.assertIn(str(self.path), " ".join(herdr.reconcile(False, removing=True)))
         self.path.rename(self.root / "shared")
         self.path.symlink_to(self.root / "shared")
         with self.assertRaises(AgentBoxError):
@@ -98,8 +102,8 @@ class HerdrTests(unittest.TestCase):
         """A box can run another CLI version and Remote Control has its own private server."""
         command = ["codex", "--", "two words"]
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"  --no-daemon\n")) as probe:
-            isolated = herdr.codex_args(command, container="workspace")
-            self.assertEqual(probe.call_args.args[0], ["podman", "exec", "workspace", "codex", "--help"])
+            isolated = herdr.codex_args(command)
+            self.assertEqual(probe.call_args.args[0], ["codex", "--help"])
             self.assertEqual(isolated, ["codex", "--no-daemon", "--", "two words"])
             self.assertEqual(herdr.codex_args(isolated), isolated)
             remote = ["codex", "--remote=unix:///tmp/sock"]
@@ -111,6 +115,31 @@ class HerdrTests(unittest.TestCase):
             self.assertNotIn("--no-daemon", client)
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"older CLI")):
             self.assertEqual(herdr.codex_args(command), command)
+
+    def test_box_exec_probes_after_path_and_workdir_are_applied(self):
+        """The PATH that selects an older Codex must also select its help probe."""
+        binary = self.root / "codex"
+        binary.write_text("#!/bin/sh\n[ \"$1\" = --help ] && echo 'older CLI'\nexit 0\n")
+        binary.chmod(0o700)
+        with mock.patch.dict(os.environ, {"PATH": str(self.root)}), mock.patch("os.execvp") as execute:
+            herdr.exec_codex(["wrapper", "argument", "--", "codex", "resume", "id"])
+        execute.assert_called_once_with("wrapper", ["wrapper", "argument", "codex", "resume", "id"])
+
+    def test_revoked_recovery_cannot_start_a_cluster_during_preparation(self):
+        """Even a recovery already inside the normal launch path must honor an explicit stop."""
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        config = Config()
+        config.box.k3s.enabled = True
+        token = herdr._replacing.set({"key": "f" * 32})
+        try:
+            with mock.patch.object(runtime.k3s, "ensure") as start, self.assertRaisesRegex(AgentBoxError, "stopped"):
+                runtime.prepare_k3s(config, workspace, runtime.workspace_runtime_state(workspace))
+            start.assert_not_called()
+        finally:
+            herdr._replacing.reset(token)
 
     def test_private_core_environment_is_unavailable_to_helpers_and_wide_mounts(self):
         """Only the host publisher needs the token, including during box admission and helper startup."""
@@ -244,7 +273,17 @@ class HerdrTests(unittest.TestCase):
             with ExitStack() as rollback:
                 herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session], "")
                 herdr.confirmed_start("codex", rollback, host=True)
-        with mock.patch("agent_box.runtime.host_main", side_effect=launch) as execute:
+        def changed_route(*args):
+            herdr.start_record("d" * 32, "codex", workspace, config, LaunchOptions(host=True), ["resume", session],
+                               "", route_env={"OPENAI_BASE_URL": "https://changed.invalid"})
+        with mock.patch.object(runtime, "host_main", side_effect=changed_route), \
+                self.assertRaisesRegex(AgentBoxError, "provider routing changed"):
+            herdr.restore(key)
+        self.assertFalse((herdr.private_root() / ("d" * 32)).exists())
+        with (mock.patch("agent_box.sessions.tmux_sessions", side_effect=[["codex-" + key], [], []]),
+              mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, b"", b"")),
+              mock.patch.object(runtime, "host_session_main", side_effect=AgentBoxError("pane gone")),
+              mock.patch("agent_box.runtime.host_main", side_effect=launch) as execute):
             herdr.restore(key)
         self.assertEqual(execute.call_args.args, ("codex", ["resume", session], LaunchOptions(host=True)))
         with mock.patch("agent_box.upgrades.before_launch") as apply, self.assertRaisesRegex(AgentBoxError, "expired"):
