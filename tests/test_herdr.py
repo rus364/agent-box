@@ -116,7 +116,7 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse((codex / "hooks.json").exists())
         self.assertNotIn(herdr.HOOK, (claude / "settings.json").read_text())
         self.assertFalse(runtime.desktop_launch(config, "codex", []))
-        self.enterContext(mock.patch.object(herdr, "terminal", side_effect=lambda enabled: enabled))
+        self.enterContext(mock.patch.object(herdr, "terminal", side_effect=lambda enabled, **_: enabled))
         with mock.patch.object(herdr, "terminal_created", return_value=None):
             self.assertFalse(runtime.desktop_launch(config, "codex", []))
         with (mock.patch.object(herdr, "terminal_created", return_value=None),
@@ -141,22 +141,55 @@ class HerdrTests(unittest.TestCase):
         config = Config()
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
-        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
-        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        endpoint = self.root / "core.sock"
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": str(endpoint)}))
         owns = self.enterContext(mock.patch.object(herdr, "owns_terminal", return_value=False))
         info = self.enterContext(mock.patch.object(herdr, "terminal_info"))
         warn = self.enterContext(mock.patch.object(runtime, "warn"))
-        for reply in ({}, {"state": "live", "pid": 42}):
-            info.return_value = reply
-            owns.return_value = bool(reply)
-            self.assertFalse(runtime.desktop_launch(config, "claude", []))
-            warn.assert_called_once()
-            self.assertIn("agent-box --host attach", warn.call_args.args[0])
-            warn.reset_mock()
-        info.return_value = {"state": "live", "pid": 42, "created_ms": 123}
-        owns.return_value = False
+        owns.return_value = True
         self.assertFalse(runtime.desktop_launch(config, "claude", []))
-        warn.assert_not_called()
+        warn.assert_called_once()
+        info.assert_not_called()
+        warn.reset_mock()
+        with mock.patch.dict(os.environ, {"TMUX": "nested"}):
+            self.assertFalse(runtime.desktop_launch(config, "claude", []))
+            warn.assert_not_called()
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint))
+            for reply in ({}, {"state": "live", "pid": 42}):
+                info.return_value = reply
+                self.assertFalse(runtime.desktop_launch(config, "claude", []))
+                warn.assert_called_once()
+                self.assertIn("agent-box --host attach", warn.call_args.args[0])
+                warn.reset_mock()
+            info.return_value = {"state": "live", "pid": 42, "created_ms": 123}
+            owns.return_value = False
+            self.assertFalse(runtime.desktop_launch(config, "claude", []))
+            warn.assert_not_called()
+
+    def test_missing_public_launcher_keeps_initial_sessions_available_for_attachment(self):
+        """An absolute or module invocation can run even without an installed command on PATH."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from agent_box.launch_options import LaunchOptions
+        key = "a" * 32
+        with (mock.patch.dict(os.environ, {herdr.TOKEN: "b" * 32, "PATH": str(self.root)}),
+              mock.patch("os.write") as write):
+            for host in (True, False):
+                output = StringIO()
+                with redirect_stderr(output):
+                    herdr.publish_initial(key, "codex", self.root, LaunchOptions(host=host))
+                self.assertIn(herdr.launcher_command(host, "", "attach", "codex-" + key), output.getvalue())
+            write.assert_not_called()
+
+    def test_provider_without_public_launcher_skips_its_identity_hook(self):
+        """A working TUI must not emit hook failures for an unavailable command."""
+        from agent_box import herdr_pane
+        with (mock.patch.dict(os.environ, {herdr.RUN_ENV: "codex/" + "a" * 32, "PATH": str(self.root)}),
+              mock.patch("os.execvp") as execute):
+            herdr_pane.exec_provider(["codex"])
+            self.assertNotIn(herdr.RUN_ENV, os.environ)
+            execute.assert_called_once_with("codex", ["codex"])
 
     def test_conflicting_desktop_refresh_leaves_registration_for_the_next_command(self):
         """A save detected during package refresh must survive the rest of the same launch."""
@@ -220,7 +253,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "lock"))
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=cfg))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(herdr, "terminal", side_effect=bool))
+        self.enterContext(mock.patch.object(herdr, "terminal", side_effect=lambda enabled, **_: bool(enabled)))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
         other = {"HERDR_APP_HOME": str(self.root / "other")}
@@ -861,7 +894,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
         os.environ.update(OSC7577_TOKEN="d" * 32, HC_TERMINAL_SOCKET=str(self.root / "socket"), HC_TERMINAL_ID="t10")
-        write = self.enterContext(mock.patch("os.write"))
+        write = self.enterContext(mock.patch("os.write", side_effect=lambda fd, data: len(data)))
         self.enterContext(mock.patch.object(herdr, "owns_terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live", "pid": 42}))
         self.enterContext(mock.patch.object(herdr, "observe"))
@@ -1121,11 +1154,45 @@ class HerdrTests(unittest.TestCase):
             runtime.host_tmux_launch(workspace, "codex", ["codex"], {}, "/usr/bin/true",
                                      herdr_key="a" * 32, before_start=lambda: self.assertTrue(locked()),
                                      on_started=lambda: self.assertTrue(locked()))
-        def stopping(root):
+        def stopping(root, *, previously_stopped):
             self.assertTrue(locked())
+            self.assertEqual(previously_stopped, [])
             return []
         with mock.patch.object(runtime, "stop_host_sessions", side_effect=stopping):
             runtime.host_session_main([], stop=True)
+
+    def test_host_stop_waits_for_its_recorder_when_tmux_cannot_find_the_pane(self):
+        """Revocation alone leaves a running provider behind on loss of its tmux socket."""
+        import select
+        import sys
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        workspace_id = runtime.workspace_identity(workspace)
+        key = "a" * 32
+        name = "codex-" + key
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "tmux_sessions", return_value=[]))
+        self.enterContext(mock.patch.object(runtime.host_k3s, "stop", return_value=[]))
+        self.enterContext(mock.patch("shutil.which", return_value="/usr/bin/true"))
+        herdr.private_root().mkdir()
+        receipt = herdr.private_root() / key
+        receipt.write_text(json.dumps(dict(agent="codex", workspace=workspace_id, host=True)))
+        directory = runtime.HOST_SESSIONS_ROOT / workspace_id
+        directory.mkdir(parents=True)
+        status = directory / (name + ".status")
+        with subprocess.Popen([sys.executable, "-c", "from agent_box.herdr_pane import record; import sys; "
+                               "record(sys.argv[1], sys.argv[2:])", str(status), sys.executable, "-c",
+                               "from time import sleep; print('ready', flush=True); sleep(10)"], stdout=subprocess.PIPE) as recorder:
+            self.assertTrue(select.select([recorder.stdout], [], [], 5)[0])
+            self.assertEqual(recorder.stdout.readline(), b"ready\n")
+            self.assertEqual(runtime.host_session_main([], stop=True), 0)
+            self.assertEqual(recorder.wait(timeout=2), 0)
+        self.assertFalse(receipt.exists())
+        self.assertFalse(status.exists())
+        self.assertFalse(status.with_suffix(".stop").exists())
 
     def test_clean_quit_retires_recovery_while_crash_keeps_the_conversation(self):
         """A provider failure in a surviving wrapper allows one recovery without a crash loop."""

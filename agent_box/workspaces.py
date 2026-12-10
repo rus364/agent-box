@@ -171,12 +171,12 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
         runtime.herdr.retire_records(item.id, host=False)
         sessions = runtime.HOST_SESSIONS_ROOT / item.id
         # A live session's directory is usually empty: ask its server, not the files.
-        if sessions.is_dir() and shutil.which("tmux"):
+        if sessions.is_dir():
             runtime.stop_host_sessions(sessions)
+            if not shutil.which("tmux"):
+                left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")
         else:
             runtime.herdr.retire_records(item.id, host=True)
-            if sessions.is_dir():
-                left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")
         links.stop(item.id)
         if podman:
             k3s.remove(item.id, root / "k3s", data=True)

@@ -5,6 +5,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -158,6 +159,10 @@ def exec_provider(command):
     from . import herdr
     if marker := os.environ.pop(herdr.HOST_ADMISSION_ENV, ""):
         herdr.prepare_host_provider(marker)
+    # The native hooks call the public launcher by name. A module or absolute
+    # launch still has a live pane when the provider cannot find that helper.
+    if herdr.RUN_ENV in os.environ and shutil.which("agent-box") is None:
+        del os.environ[herdr.RUN_ENV]
     os.environ[herdr.ROOT_PID_ENV] = str(os.getpid())
     os.execvp(command[0], command)
 

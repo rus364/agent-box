@@ -22,7 +22,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
 from .errors import AgentBoxError, WorkspaceAppeared
 from . import paths
-from .sessions import discard_status, exit_status
+from .sessions import desktop_session, discard_status, exit_status
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
@@ -165,7 +165,7 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
     return report
 
 
-def terminal(enabled):
+def terminal(enabled, *, on_unavailable=None):
     """Identify a top-level Core terminal without connecting to its control plane."""
     if not enabled or any(os.environ.get(name) for name in (
             "AGENT_BOX_RUNTIME_CONFIG", "CODEX_THREAD_ID", "CLAUDECODE", "TMUX")):
@@ -173,7 +173,14 @@ def terminal(enabled):
     if not re.fullmatch(r"t[1-9][0-9bcdfghjkmnpqrstvwxyz]*", core_env().get("HC_TERMINAL_ID", "")):
         return False
     socket = Path(core_env().get("HC_TERMINAL_SOCKET", ""))
-    return socket.is_absolute() and socket.is_socket()
+    if not socket.is_absolute():
+        return False
+    with suppress(OSError):
+        if socket.is_socket():
+            return True
+    if on_unavailable is not None and owns_terminal(os.getpid()):
+        on_unavailable()
+    return False
 
 
 def launcher_command(host, workspace, *args):
@@ -632,6 +639,35 @@ def request_pane_stop(directory, name):
         os.close(parent)
 
 
+def stop_host_recorders(directory):
+    """Revoke recovery and stop the recorded panes even when tmux is unreachable."""
+    retire_records(directory.name, host=True)
+    def recording(path):
+        try:
+            with exit_status(path):
+                return False
+        except BlockingIOError:
+            return True
+        except (OSError, ValueError) as exc:
+            raise AgentBoxError(f"Could not verify host pane {path.stem}: {exc}") from exc
+
+    pending = {path for path in directory.glob("*.status") if desktop_session(path.stem) and recording(path)}
+    for path in pending:
+        request_pane_stop(directory, path.stem)
+    names = sorted(path.stem for path in pending)
+    deadline = time.monotonic() + 8
+    while pending:
+        pending = {path for path in pending if recording(path)}
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            raise AgentBoxError("Herdr host panes did not acknowledge stop; retry before removing workspace state")
+        time.sleep(0.05)
+    for name in names:
+        (directory / (name + ".stop")).unlink(missing_ok=True)
+    return names
+
+
 def watch_exit(key):
     """An explicit Core kill also ends its private tmux pane. A lost client leaves it alive."""
     import select
@@ -752,11 +788,18 @@ def publish(key, cwd):
         return False
     def encode(arg):
         return base64.b64encode(os.fsencode(arg)).decode("ascii")
-    argv = [str(paths.public_launcher()), "_herdr-restore", key]
+    try:
+        launcher = paths.public_launcher()
+    except AgentBoxError:
+        return False
+    argv = [str(launcher), "_herdr-restore", key]
     body = f"pid={os.getpid()}:time={int(time.time())}:argv={','.join(map(encode, argv))}:cwd={encode(cwd)}"
     mac = hashlib.sha256((body + ":" + token).encode()).hexdigest()
-    os.write(sys.stdout.fileno(), f"\x1b]7577;{body}:mac={mac}\x1b\\".encode())
-    return True
+    frame = f"\x1b]7577;{body}:mac={mac}\x1b\\".encode()
+    try:
+        return os.write(sys.stdout.fileno(), frame) == len(frame)
+    except (OSError, ValueError):
+        return False
 
 
 def recovering():
@@ -1043,11 +1086,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
 
 
 def publish_initial(key, agent, cwd, options):
-    try:
-        if publish(key, cwd):
-            return
-    except OSError:
-        pass
+    if publish(key, cwd):
+        return
     attach = launcher_command(options.host, options.workspace, "attach", f"{agent}-{key}")
     print(f"agent-box: Herdr cold recovery unavailable; return to the live session with {attach}", file=sys.stderr)
 
