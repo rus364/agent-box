@@ -136,23 +136,32 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn(herdr.HOOK, str(json.loads(settings[-1].read_bytes())))
         self.assertFalse(herdr.activation_marker(codex, claude).exists())
 
-    def test_first_desktop_refresh_detects_an_edit_before_installing_identity_hooks(self):
-        """Package refresh can update the Claude status line before first-use registration."""
-        from agent_box.errors import HerdrApplyError
+    def test_conflicting_desktop_refresh_leaves_registration_for_the_next_command(self):
+        """A save detected during package refresh must survive the rest of the same launch."""
+        from agent_box import upgrades
         settings = self.root / "settings.json"
         settings.write_text("{}")
         self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root))
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
         config = Config()
-        with mock.patch("agent_box.claude_settings.statusline_intent", return_value=True):
-            original_exchange = atomicio._exchange_files
-            def entering_exchange(staged, target):
-                target.write_bytes(b'{"personal": true}')
-                original_exchange(staged, target)
-            with mock.patch.object(atomicio, "_exchange_files", side_effect=entering_exchange):
-                with self.assertRaises(HerdrApplyError):
-                    runtime.apply_desktop_settings(config)
+        original_exchange = atomicio._exchange_files
+        def entering_exchange(staged, target):
+            target.write_bytes(b'{"personal": true}')
+            original_exchange(staged, target)
+        with (mock.patch("agent_box.claude_settings.statusline_intent", return_value=True),
+              mock.patch.object(atomicio, "_exchange_files", side_effect=entering_exchange),
+              mock.patch.object(upgrades, "reconcile", side_effect=lambda: runtime.apply_desktop_settings(config)) as refresh,
+              mock.patch.object(runtime, "load_config", side_effect=AssertionError("registration retried")),
+              herdr.publisher_environment()):
+            upgrades.before_launch()
+            upgrades.before_launch()
+            self.assertTrue(runtime.desktop_launch(config, "codex", []))
+        refresh.assert_called_once_with()
+        self.assertFalse(herdr.registration_deferred())
         self.assertEqual(settings.read_bytes(), b'{"personal": true}')
         self.assertFalse(self.path.exists())
 
@@ -869,6 +878,12 @@ class HerdrTests(unittest.TestCase):
         receipt = herdr.private_root() / key
         receipt.touch()
         session = runtime.TmuxSession("codex-" + key, self.root / "status")
+        session.status_path.write_text("2")
+        self.assertEqual(session.finish(None, 0, host_root=self.root), 2)
+        self.assertFalse(receipt.exists())
+        receipt.touch()
+        herdr.identity_path("codex", key).write_bytes(
+            herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64))
         session.status_path.write_text("137")
         self.assertEqual(session.finish(None, 0, host_root=self.root), 137)
         self.assertTrue(receipt.exists())

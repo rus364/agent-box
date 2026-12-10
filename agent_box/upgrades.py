@@ -64,11 +64,15 @@ def reconcile(*, force=False):
 
 def before_launch():
     import sys
+    from . import herdr
+    if herdr.registration_deferred():
+        return
     try:
         report = reconcile()
     except HerdrApplyError as exc:
         # Keep the prior package marker for retry. Desktop configuration cannot
         # prevent launching an agent from an ordinary host or box terminal.
+        herdr.defer_registration()
         report = [str(exc)]
     for line in report:
         print(f"agent-box: {line}", file=sys.stderr)

@@ -2876,9 +2876,9 @@ class TmuxSession:
         if not recorded.isdigit():
             return None
         rc = int(recorded)
-        if rc == 0 and (pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name)):
-            # Keep zero visible until the restore record has been revoked.
-            herdr.retire(*pane.groups())
+        if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
+            # Keep the recorder's status visible until an unusable plan is revoked.
+            herdr.retire_after_exit(*pane.groups(), rc)
         self.status_path.unlink(missing_ok=True)
         return rc
 
@@ -3997,6 +3997,8 @@ def desktop_launch(config, agent, rest):
             or not herdr.terminal_created()):
         herdr.require_recovery_terminal()
         return False
+    if herdr.registration_deferred():
+        return True
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
         return True
@@ -4010,6 +4012,7 @@ def desktop_launch(config, agent, rest):
             try:
                 report = apply_config(saved, desktop_first_use=True)
             except HerdrApplyError as exc:
+                herdr.defer_registration()
                 if herdr.recovering():
                     raise
                 warn(str(exc))

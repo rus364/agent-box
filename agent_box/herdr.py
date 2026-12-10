@@ -28,6 +28,7 @@ CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "
 
 
 _publisher = ContextVar("herdr_publisher", default=None)
+_registration_deferred = ContextVar("herdr_registration_deferred", default=False)
 
 
 def core_env():
@@ -40,9 +41,11 @@ def publisher_environment():
     """Only the host publisher keeps Core coordinates and its per-PTY signing token."""
     saved = {key: os.environ.pop(key) for key in CORE_ENV if key in os.environ}
     token = _publisher.set(saved)
+    deferred = _registration_deferred.set(False)
     try:
         yield
     finally:
+        _registration_deferred.reset(deferred)
         _publisher.reset(token)
         os.environ.update(saved)
 
@@ -55,6 +58,15 @@ def host_publisher(function):
                 return function()
         return function()
     return run
+
+
+def registration_deferred():
+    return _registration_deferred.get()
+
+
+def defer_registration():
+    if _publisher.get() is not None:
+        _registration_deferred.set(True)
 
 
 def protect_mounts(binds):
@@ -612,8 +624,16 @@ def watch_exit(key):
         poller = select.poll()
         poller.register(0, select.POLLIN | select.POLLHUP)
         poller.poll()
+        workspace, agent = record["workspace"], record["agent"]
+        if not re.fullmatch(r"[0-9a-f]{16}", workspace):
+            return
+        identity_path(agent, key)
+        root = (paths.HOST_SESSIONS_ROOT / workspace if record["host"] else runtime.workspace_state_root(workspace) / "sessions")
+        status = root / f"{agent}-{key}.status"
         delay = 0.1
         while receipt.is_file():
+            if (rc := recorded_exit(status)) is not None and retire_after_exit(agent, key, rc):
+                return
             owner = attachment_owner(key, record)
             info = terminal_info(owner["socket"], owner["terminal"])
             if info and (info.get("created_ms") != owner["created_ms"] or info.get("reason")):
@@ -1028,6 +1048,19 @@ def retire(agent, key):
     (private_root() / key).unlink(missing_ok=True)
     identity_path(agent, key).unlink(missing_ok=True)
     (private_root() / (key + ".terminal")).unlink(missing_ok=True)
+
+
+def retire_after_exit(agent, key, status):
+    """A known exit can only be recovered if we have a conversation to resume."""
+    if status:
+        try:
+            identity, _, _ = read_binding(agent, key)
+        except OSError:
+            identity = None
+        if identity:
+            return False
+    retire(agent, key)
+    return True
 
 
 def retire_records(workspace_id=None, *, host=None):
