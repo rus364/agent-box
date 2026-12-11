@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import atomicio, herdr, paths, remote_control, runtime
-from agent_box.config import Config
+from agent_box.config import Config, LAUNCH_AGENTS
 from agent_box.errors import AgentBoxError
 
 
@@ -46,6 +46,13 @@ class HerdrTests(unittest.TestCase):
                          ["agent-box", "--host", "codex"])
         self.assertEqual(data["programs"]["agent-box-claude-host-2"]["run"], ["agent-box", "--host", "claude"])
         self.assertEqual(data["programs"]["agent-box-claude-box"]["run"], ["agent-box", "claude"])
+        for agent in LAUNCH_AGENTS:
+            for mode, flags in (("host", ["--host"]), ("box", [])):
+                if agent == "claude" and mode == "host":
+                    continue  # The existing user entry forces a suffixed key above.
+                entry = data["programs"][f"agent-box-{agent}-{mode}"]
+                self.assertEqual(entry["run"], ["agent-box", *flags, agent])
+        self.assertEqual(data["programs"]["agent-box-mcode-box"]["icon"], "icons/agent.svg")
         data["programs"]["agent-box-codex-box"]["icon"] = "custom.svg"
         data["programs"]["agent-box-codex-host"]["agent-box-owned"] = 1
         self.path.write_text(json.dumps(data))
@@ -144,7 +151,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"))
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         runtime.apply_desktop_settings(config)
         self.assertFalse(self.path.exists())
         self.assertFalse((codex / "hooks.json").exists())
@@ -158,6 +165,8 @@ class HerdrTests(unittest.TestCase):
               self.assertRaisesRegex(AgentBoxError, "retry the original recovery")):
             runtime.desktop_launch(config, "codex", ["resume", "thread"])
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.assertIsNone(runtime.desktop_launch(config, "mcode", []))
+        self.assertIn("agent-box-mcode-box", json.loads(self.path.read_bytes())["programs"])
         self.assertTrue(runtime.desktop_launch(config, "codex", []))
         settings = (self.path, codex / "hooks.json", claude / "settings.json")
         inodes = [path.stat().st_ino for path in settings]
@@ -174,7 +183,7 @@ class HerdrTests(unittest.TestCase):
         """A missing Core response needs a recovery hint. Inherited coordinates in a different PTY are ordinary."""
         config = Config()
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         endpoint = self.root / "core.sock"
         self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": str(endpoint)}))
         owns = self.enterContext(mock.patch.object(herdr, "owns_terminal", return_value=False))
@@ -213,7 +222,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"))
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         warning = self.enterContext(mock.patch.object(runtime, "warn"))
@@ -251,7 +260,7 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"),
               mock.patch.object(runtime, "load_config", return_value=config),
               mock.patch.object(runtime, "inside_box", return_value=False),
-              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime, "interactive_terminal", return_value=True),
               mock.patch.object(herdr, "terminal", return_value=True),
               mock.patch.object(herdr, "terminal_created", return_value=123),
               mock.patch.object(runtime, "atomic_write_json", side_effect=PermissionError("fixture denied")),
@@ -506,7 +515,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         config = Config()
         original_exchange = atomicio._exchange_files
         def entering_exchange(staged, target):
@@ -604,7 +613,7 @@ class HerdrTests(unittest.TestCase):
         from agent_box import upgrades
         codex, claude = self.root / "codex", self.root / "claude"
         cfg = Config()
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         for name, value in (("CODEX_HOME", codex), ("CLAUDE_HOME", claude)):
             self.enterContext(mock.patch.object(runtime, name, value))
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
@@ -645,7 +654,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "lock"))
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=cfg))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         warn = self.enterContext(mock.patch.object(runtime, "warn"))
@@ -721,7 +730,7 @@ class HerdrTests(unittest.TestCase):
         for first_use in (True, False):
             report = runtime.apply_desktop_settings(cfg, first_use=first_use)
             self.assertIn(f"preserved linked {settings}", "\n".join(report))
-            self.assertEqual(len(json.loads(self.path.read_bytes())["programs"]), 4)
+            self.assertEqual(len(json.loads(self.path.read_bytes())["programs"]), 2 * len(LAUNCH_AGENTS))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
         installed = json.loads((codex / "hooks.json").read_bytes())["hooks"]
         self.assertEqual(installed["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
@@ -924,7 +933,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "lock"))
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.path.write_text("broken")
@@ -1265,7 +1274,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"))
         self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "interactive_terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         with mock.patch.object(herdr, "running_app_directories", return_value=[app]) as discovered:

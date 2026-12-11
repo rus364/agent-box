@@ -38,11 +38,11 @@ from . import personal_browser, clipboard, herdr, workflow_state
 from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
-from . import k3s, browser, host_k3s
+from . import k3s, browser, host_k3s, mcode
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, EXTERNAL_AGENTS, LAUNCH_AGENTS
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
@@ -86,7 +86,7 @@ from .paths import (
     WORKFLOW_STATE,
     XDG_CACHE_HOME,
 )
-from .sessions import (desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
+from .sessions import (DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
                        tmux_argv, tmux_session_exists, tmux_sessions)
 from .workspace import Workspace, resolve_workspace
 
@@ -109,7 +109,9 @@ WORKSPACE_PATH_FILE = "path"
 KEEPER_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/keeper.sh"
 #: Only these run as a person's live session; ``doctor`` is a diagnostic
 #: script whose output belongs on the caller's stdout.
-TMUX_AGENTS = frozenset({"claude", "codex", "shell"})
+TMUX_AGENTS = frozenset((*LAUNCH_AGENTS, "shell"))
+BOX_COMMANDS = TMUX_AGENTS | {"doctor"}
+BROWSER_AGENTS = frozenset({"claude", "codex"})
 CONTAINER_RUNTIME_PATH = (
     f"{HOST_HOME}/.local/share/mise/shims:{HOST_HOME}/.cargo/bin:/usr/local/bin:{HOST_HOME}/.local/bin:"
     "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1203,6 +1205,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         # Claude's status line is drawn inside the box, where the saved file is not
         # mounted; whether agent-box owns the host's statusLine slot stays host-only.
         "agents": {
+            "default": config.agents.default,
             "claude": {"remote_control": config.agents.claude.remote_control,
                        "bypass_permissions": config.agents.claude.bypass_permissions,
                        "statusline": {key: value for key, value in config.agents.claude.statusline.to_dict().items()
@@ -1530,7 +1533,7 @@ def browser_session(
     browser" rather than aborting: a browser is an extra capability, and
     losing it is not a reason to refuse to start the agent.
     """
-    if not config.box.browser.active() or agent not in {"claude", "codex"}:
+    if not config.box.browser.active() or agent not in BROWSER_AGENTS:
         return None
     session_id = browser_session_id(agent)
     try:
@@ -2211,6 +2214,7 @@ def container_lifetime_args(
         f"--env=HOME={home}",
         f"--env=PATH={CONTAINER_RUNTIME_PATH}",
         f"--env=CODEX_HOME={CODEX_HOME}",
+        f"--env={mcode.WORKSPACE_ENV}={runtime_state.root / 'mcode'}",
         # A whole-home mount may expose host ~/.gitconfig. Pin the private
         # standard XDG snapshot for both Git reads and atomic global writes.
         f"--env=GIT_CONFIG_GLOBAL={box_global_git_config()}",
@@ -3095,10 +3099,10 @@ class TmuxSession:
                 return None
             if rc is None:
                 return None
-            if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
+            if desktop_session(self.name):
                 # Preserve the record across finalization while a cold plan can still inspect it.
                 scope = herdr.workspace_recovery_scope(self.workspace_id, host, self.name) if self.workspace_id else None
-                if not herdr.retire_after_exit(*pane.groups(), rc, host=host, scope=scope, workspace=workspace_root):
+                if not herdr.retire_after_exit(*self.name.split("-", 1), rc, host=host, scope=scope, workspace=workspace_root):
                     return rc
             try:
                 discard_status(self.status_path, opened, host=host)
@@ -3534,7 +3538,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     forwarded.extend(user_env(config, environment=env))
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
-        if sep and name in AGENT_PROXY_VARIABLES:
+        if sep and (name in AGENT_PROXY_VARIABLES or agent == "mcode"):
             env[name] = value
             forwarded[index] = f"--env={name}"
     if proxy and not tmux:
@@ -3566,6 +3570,11 @@ printf "%-20s %s\n" "user:" "$(id)"
 printf "%-20s %s\n" "workdir:" "$PWD"
 printf "%-20s %s\n" "claude:" "$(claude --version)"
 printf "%-20s %s\n" "codex:" "$(codex --version)"
+mcode_version=$(/usr/local/bin/mcode --version 2>/dev/null) || mcode_version=missing
+if [[ "$mcode_version" != 0.8.8 ]]; then
+  mcode_version="$mcode_version (expected 0.8.8, run agent-box build and restart the box)"
+fi
+printf "%-20s %s\n" "mcode:" "$mcode_version"
 printf "%-20s %s\n" "bun:" "$(bun --version)"
 printf "%-20s %s\n" "python:" "$(python --version 2>&1)"
 printf "%-20s %s\n" "uv:" "$(uv --version)"
@@ -3897,10 +3906,12 @@ def _runtime_main(
     existing = existing_workspace_spec(workspace, options, script_dir)
     config = launch_config(options, box_policy=existing.creation_config._box_policy if existing else None)
     agent, rest = config.agents.default, args
-    if args and args[0] in {"claude", "codex", "shell", "doctor"}:
+    if args and args[0] in BOX_COMMANDS:
         agent, rest = args[0], args[1:]
-    if agent not in {"claude", "codex", "shell", "doctor"}:
-        raise AgentBoxError(f"unsupported agent '{agent}'; expected claude or codex")
+    if agent not in BOX_COMMANDS:
+        raise AgentBoxError(f"unsupported agent '{agent}'; expected {', '.join(LAUNCH_AGENTS)}")
+    if agent == "mcode":
+        mcode.check_bundled_command(rest)
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, workspace_runtime_state(workspace).root)
@@ -3913,7 +3924,7 @@ def _runtime_main(
     if apply_integrations:
         prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
-        if agent not in {"claude", "codex"}:
+        if agent not in EXTERNAL_AGENTS:
             raise AgentBoxError(f"ext {api_provider} runs claude or codex, not {agent}")
         from .external_launch import selected_model
         selected_model(config, api_provider, agent, rest)
@@ -3950,7 +3961,8 @@ def _runtime_main(
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, str(workspace.host_root)))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
-    session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, options.tmux) else None
+    detachable = options.tmux and (agent != "mcode" or mcode.interactive(rest))
+    session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, detachable) else None
     if session is None:
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
@@ -3965,7 +3977,7 @@ def _runtime_main(
             warn(f"browser unavailable: {exc}; starting without it")
             browser_dir = None
     personal_dir = None
-    if (config.host.personal_browser.enabled and agent in {"claude", "codex"}
+    if (config.host.personal_browser.enabled and agent in BROWSER_AGENTS
             and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)):
         try:
             desktop, notice = personal_browser.prepare(config.host.personal_browser)
@@ -4026,10 +4038,14 @@ def _runtime_main(
                 ]
             else:
                 command = ["claude", *rest]
-        else:
+        elif agent == "mcode":
+            command = [mcode.BINARY, *rest]
+        elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
+        else:
+            raise AgentBoxError(f"No workspace command for {agent}")
         if existing is None:
             prepare_network(config)
             # The sidecar port enters the box identity, but its bind plan is already final.
@@ -4060,6 +4076,17 @@ def _runtime_main(
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
                                                      inherited_proxy=inherited_proxy)
+            pane_settings = {}
+            if agent == "mcode":
+                settings = forwarded_user_values(config, process_env) | config.box.env.set
+                process_env[mcode.DATA_ENV] = mcode.workspace_data(runtime_state.root / "mcode", rest, settings)
+                if mcode.DATA_ENV not in invocation:
+                    invocation.append(mcode.DATA_ENV)
+                if session:
+                    # The first client seeds a shared tmux server. Deliver the
+                    # account, API keys and proxy only to the intended pane.
+                    pane_settings = {key: process_env[key] for key in invocation if "=" not in key}
+                    invocation = [item for item in invocation if "=" in item]
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
             invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
@@ -4108,8 +4135,8 @@ def _runtime_main(
                 elif agent == "shell":
                     command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
                                *(f"{name}={value}" for name, value in proxy.items()), *command]
-                elif proxy or pane_git:
-                    overlay = dict(proxy)
+                elif proxy or pane_git or pane_settings:
+                    overlay = pane_settings | proxy
                     if pane_git:
                         overlay.update(selected_git)
                     path = session_environment_path(session, runtime_state.root / "launch-env")
@@ -4373,21 +4400,23 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
             warn("Herdr could not verify this terminal. To reopen a live session, use attach with the same launcher "
                  "and mode. To resume after exit, select the original conversation manually.")
 
-    if (inside_box() or not remote_control_invocation(agent, rest)
+    if (inside_box() or not interactive_terminal(agent, rest)
             or not herdr.terminal(config.host.herdr_desktop, on_unavailable=unavailable)
             or not (created_ms := herdr.terminal_created(on_unavailable=unavailable))):
         herdr.require_recovery_terminal()
         return None
+    # Menu registration is shared. Recorders require verified provider identity hooks.
+    recovery = created_ms if agent in DESKTOP_RECOVERY_AGENTS else None
     # Recovery uses the original provider policy and confirmed identity.
     # Optional menu reconciliation belongs to a fresh launch or config apply.
     if not register or herdr.recovering() or herdr.registration_deferred():
-        return created_ms
+        return recovery
     from . import upgrades
     try:
         app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME, discover_running=True)
         marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
         if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
-            return created_ms
+            return recovery
         with host_k3s.admission_lock(), upgrades.apply_lock():
             saved = load_config()
             if not saved.host.herdr_desktop:
@@ -4400,7 +4429,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     except (HerdrApplyError, SharedFileConflict, OSError) as exc:
         herdr.defer_registration()
         warn(str(exc))
-    return created_ms
+    return recovery
 
 
 def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False,
@@ -4729,7 +4758,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
 def prepare_repository_guidance(config, workspace, agent, rest):
     """Carry per-project upgrade diagnostics to the session as well as the terminal."""
-    if (herdr.recovering() or not config.workflow.enabled or agent not in {"claude", "codex"}
+    if (herdr.recovering() or not config.workflow.enabled or agent not in LAUNCH_AGENTS
             or not host_interactive_invocation(agent, rest, batch=True)):
         return
     from . import upgrades
@@ -4751,7 +4780,7 @@ def _host_main(
     agent: str | None, rest: list[str], options: LaunchOptions | None = None,
     *, api_provider: str, inherited_proxy: dict[str, str],
 ) -> int:
-    """``agent-box --host [claude|codex]``: run the installed host executable
+    """``agent-box --host [AGENT]``: run the installed host executable
     directly. The optional browser integrations use Podman.
 
     Workflow policy is read from the same global configuration as container mode.
@@ -4764,7 +4793,10 @@ def _host_main(
     for problem in model_warnings(config):
         warn(problem)
     agent = agent or config.agents.default
-    executable = shutil.which(agent)
+    mcode_root = os.environ.get(mcode.WORKSPACE_ENV) if agent == "mcode" and inside_box() else None
+    if mcode_root:
+        mcode.check_bundled_command(rest)
+    executable = shutil.which(mcode.BINARY if mcode_root else agent)
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)
@@ -4778,12 +4810,14 @@ def _host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env = builtin_environment(os.environ)
         env[PRESSURE_REAP_OPT_OUT] = "1"
-        proxy = agent_proxy_environment(config, inherited_proxy) if agent in {"claude", "codex"} else {}
+        proxy = agent_proxy_environment(config, inherited_proxy)
         # ``box.env.set`` states what a session should have; a host session is still a
         # session. ``box.env.forward`` has nothing to do here -- host mode already
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
+        if mcode_root:
+            env[mcode.DATA_ENV] = mcode.workspace_data(Path(mcode_root), rest, env)
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
@@ -4806,7 +4840,8 @@ def _host_main(
         browser_output = host_browser_output_root(STATE_ROOT, workspace_id)
         browser_dir = None
         browser_command = None
-        if config.box.browser.active() and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest):
+        use_browser = agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)
+        if use_browser and config.box.browser.active():
             browser_dir = browser_root / uuid.uuid4().hex
             try:
                 browser_command = browser.prepare(browser_dir, workspace.host_root, workspace.cwd,
@@ -4817,7 +4852,7 @@ def _host_main(
                 browser_dir = None
         personal_dir = None
         personal_command = None
-        if config.host.personal_browser.enabled and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest):
+        if use_browser and config.host.personal_browser.enabled:
             try:
                 desktop, notice = personal_browser.prepare(config.host.personal_browser)
                 print(f"agent-box: personal browser: {notice}", file=sys.stderr)
@@ -4928,7 +4963,11 @@ def remote_control_command(command: list[str], agent: str, config: Config, *, co
 
 
 def remote_control_invocation(agent: str, rest: list[str]) -> bool:
-    if agent not in {"claude", "codex"} or not (sys.stdin.isatty() and sys.stdout.isatty()):
+    return agent in {"claude", "codex"} and interactive_terminal(agent, rest)
+
+
+def interactive_terminal(agent: str, rest: list[str]) -> bool:
+    if agent not in LAUNCH_AGENTS or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
     flags = rest[:rest.index("--")] if "--" in rest else rest
     if agent == "claude" and any(arg in _CLAUDE_BACKGROUND_FLAGS for arg in flags):
@@ -4939,6 +4978,8 @@ def remote_control_invocation(agent: str, rest: list[str]) -> bool:
 def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fresh=False) -> bool:
     """Keep batch and management commands direct even at a real terminal."""
     flags = rest[:rest.index("--")] if "--" in rest else rest
+    if agent == "mcode":
+        return mcode.interactive(rest, batch=batch)
     if agent == "claude":
         command = flags
         if command[:1] == ["--model"]:
@@ -5094,7 +5135,8 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
             raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
     names = list(dict.fromkeys([*names, *previously_stopped]))
     for name in names:
-        if re.fullmatch(r"(?:claude|codex)-(?:[0-9a-f]{12}|[0-9a-f]{32})", name):
+        agent, _, key = name.partition("-")
+        if agent in LAUNCH_AGENTS and re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{32})", key):
             (root / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
     retire_session_environments(root, stopped_sessions=names)

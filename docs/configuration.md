@@ -258,7 +258,7 @@ there for the sessions of that box.
 
 ## Guided setup with `config ai`
 
-`agent-box config ai [claude|codex]` starts an interactive session in this
+`agent-box config ai [claude|codex|mcode]` starts an interactive session in this
 workspace's box whose first prompt is the shipped `ab-config` skill. The agent
 reads the repository and `agent-box config describe`, asks about your goals in
 your language, and explains each recommendation: its purpose, consequences,

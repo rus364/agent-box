@@ -6,13 +6,16 @@
 agent-box                                  # the default agent
 agent-box claude -p "summarize this repository"
 agent-box codex exec "inspect this repository"
+agent-box mcode login --region global --no-browser
+agent-box mcode exec --output-format json "inspect this repository"
+agent-box mcode --profile work --continue
 agent-box shell                            # a shell in this project's box
 agent-box doctor                           # check the box and its integrations
 ```
 
-The default agent is Claude, or Codex if you choose it under **Agents →
-Default agent** in `agent-box config` (`agents.default`). It is a global
-setting; an explicit `claude` or `codex` always wins. The default agent
+A bare `agent-box` starts Claude. Choose Claude Code, Codex CLI or MiniMax Code
+under **Agents → Default agent** in `agent-box config` (`agents.default`, global).
+An explicit `claude`, `codex` or `mcode` always wins. The default agent
 receives only options: a prompt needs the agent named, and a word that is not
 a command is refused rather than sent as a prompt.
 
@@ -25,10 +28,35 @@ under **Agents → Claude** or **Agents → Codex**. See
 [container permissions](configuration.md#defaults) for the flags and upgrade
 path. Native `--host` launches always retain their own permission settings.
 
+### MiniMax Code
+
+Run `agent-box mcode login --region global --no-browser` and follow the device
+verification instructions in your terminal. Keep the link and code private.
+Use the same `--profile NAME` for login, prompts and resume. Each workspace
+stores its own MiniMax data under `runtime/workspaces/<id>/mcode/<profile>`
+in agent-box state. Sessions and sign-in survive `agent-box stop`. Removing
+workspace state also removes these profiles. Processes sharing a box can read
+its files.
+
+For a shared account, explicitly mount a dedicated directory on a filesystem
+that supports hard links and select it on each launch. Include the mount
+when creating the box. An explicit data directory overrides profile selection.
+
+```bash
+agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode
+agent-box --env MINIMAX_DATA_DIR=/path/to/account mcode --continue
+```
+
+On the host, `agent-box --host mcode` uses your installed CLI and its native
+account. From `agent-box shell`, the same command uses the current box's CLI
+and workspace profiles. Use `--env MCODE_PROVIDER_API_KEY` to forward an
+exported key by name. For custom providers, use `mcode provider add` with
+`--api-key-env NAME` and forward that variable by name.
+
 ## The workspace box
 
 The first command in a project creates its box from the current settings and
-flags. Later `claude`, `codex`, `shell` (including `shell -c ...`) and
+flags. Later `claude`, `codex`, `mcode`, `shell` (including `shell -c ...`) and
 `doctor` commands for the same workspace join that box with `podman exec`,
 without repeating its creation flags. The box keeps its image, mounts,
 devices, k3s cluster and shared access choices; each new process uses its own
@@ -119,7 +147,7 @@ that profile; otherwise it runs managed; see [workflow routing](integrations/wor
 
 ## Detach and reattach
 
-Interactive `claude`, `codex` and `shell` sessions run under tmux inside the
+Interactive `claude`, `codex`, `mcode` and `shell` sessions run under tmux inside the
 box, so closing the terminal detaches instead of killing the session. Detach on
 purpose with `Ctrl-\ d` and come back with:
 
@@ -166,8 +194,8 @@ endpoint that supports CONNECT, enter optional Basic credentials separately,
 then enable the setting. Use **Bypass proxy for** to list hosts that should
 remain directly reachable. The default list covers localhost and loopback.
 
-The setting applies to new Claude and Codex processes in workspace boxes,
-with `--host`, and in managed workflow launches. Both cases of `HTTP_PROXY`,
+The setting applies to new Claude, Codex and MiniMax Code processes in workspace
+boxes and with `--host`, and to managed Claude and Codex workflow launches. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
 external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.

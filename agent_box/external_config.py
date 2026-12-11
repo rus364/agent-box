@@ -100,11 +100,11 @@ def codex_options(raw, path, *, provider=False):
     except (TypeError, ValueError):
         raise AgentBoxError(f'Invalid {path}: expected finite JSON values') from None
     if provider:
-        for field in ('http_headers', 'env_http_headers'):
-            headers = raw.get(field, {})
+        for header_field in ('http_headers', 'env_http_headers'):
+            headers = raw.get(header_field, {})
             if (not isinstance(headers, dict) or any(not isinstance(v, str) or
                     k.lower() in {'authorization', 'proxy-authorization', 'x-api-key'} for k, v in headers.items())):
-                raise AgentBoxError(f'Invalid {path}.{field}: expected string headers without authentication overrides')
+                raise AgentBoxError(f'Invalid {path}.{header_field}: expected string headers without authentication overrides')
     return dict(raw)
 
 

@@ -2,7 +2,7 @@
 
 # agent-box
 
-**Run Claude Code and Codex CLI in isolated, reusable Podman workspaces.**
+**Run Claude Code, Codex CLI and MiniMax Code in isolated, reusable Podman workspaces.**
 
 One project. One shared container. Your agents, shell, tools, state, and detachable sessions stay together without giving the container your whole host.
 
@@ -32,7 +32,7 @@ while keeping the workflow close to local development:
 - **Workspace isolation** — only the project root and the mounts you ask for are exposed.
 - **One box per project** — Claude, Codex and `agent-box shell` share the same container.
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
-- **Persistent agent state** — logins, settings and history stay in your host's `~/.claude` and `~/.codex`.
+- **Persistent agent state** — logins, settings and history stay in the host's `~/.claude` and `~/.codex` or in workspace-specific MiniMax profiles.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
 - **Herdr Desktop** — Run your usual command in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when Claude Code or Codex needs input and reconnect to the session, on the host or in Podman. [Desktop guide](docs/integrations/herdr.md).
 - **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
@@ -66,13 +66,13 @@ agent-box config
 The distribution is `agent-box-tool`; the command stays `agent-box`.
 [pipx, public Git and editable installs](docs/installation.md) are also supported.
 
-3. Log in with `claude` and `codex` on the host; agent-box reuses those logins.
+3. Log in to Claude or Codex on the host, or use [MiniMax device login](docs/usage.md#minimax-code) in the workspace.
 4. Start a session in your project. The workspace image is built automatically
    the first time, which takes a few minutes once.
 
 ```bash
 cd ~/code/my-project
-agent-box claude          # or: agent-box codex
+agent-box claude          # or agent-box codex, agent-box mcode
 ```
 
 Shell completion, updating and uninstalling are covered in
@@ -118,7 +118,7 @@ workload left exits and is removed. The box mounts the Git top level of the
 current directory and your agent state; any other host path, credential or
 device only when you enable it.
 
-**Host mode.** `--host` runs your installed `claude` or `codex` directly, with
+**Host mode.** `--host` runs your installed `claude`, `codex` or `mcode` directly, with
 your own environment and credentials. Tracker, workflow and model routing
 behave the same. Extra workspace mounts remain container-only. The optional
 isolated browser uses a separate Podman container in either mode.

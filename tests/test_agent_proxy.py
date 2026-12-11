@@ -272,7 +272,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_enabled', return_value=False),
               mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
               mock.patch.object(runtime, 'launch_in_workspace_container', return_value=0) as launch):
-            for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('shell', False)):
+            for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('mcode', False), ('mcode', True), ('shell', False)):
                 self.proxy.enabled = not inherited
                 source = {**proxy, 'NO_PROXY': '*', 'HTTP_PROXY': 'http://old:80'} if inherited else {}
                 with (self.subTest(agent=agent, inherited=inherited),

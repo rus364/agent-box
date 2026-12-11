@@ -24,7 +24,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
 from . import paths
-from .sessions import desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
+from .sessions import DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
@@ -157,12 +157,14 @@ def host_mount_boundaries():
 
 
 def _programs():
-    for provider, label in (("claude", "Claude Code"), ("codex", "Codex")):
+    from .config import AGENT_LABELS
+    icons = {"claude": "claude", "codex": "codex"}
+    for provider, label in AGENT_LABELS.items():
         for mode in ("host", "box"):
             yield f"agent-box-{provider}-{mode}", {
                 "agent-box-owned": True,
                 "name": f"{label} · agent-box ({mode})",
-                "icon": f"icons/{provider}.svg",
+                "icon": f"icons/{icons.get(provider, 'agent')}.svg",
                 "run": ["agent-box", *(["--host"] if mode == "host" else []), provider],
             }
 
@@ -273,7 +275,8 @@ def launcher_hint(host, workspace, *args):
 
 
 def resume_hint(host, workspace, agent):
-    return launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
+    selector = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
+    return launcher_hint(host, workspace, agent, selector[agent])
 
 
 def manual_recovery_action(host, workspace, agent, api_provider=""):
@@ -413,7 +416,7 @@ def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
 
 
 def identity_path(agent, key):
-    if agent not in ("claude", "codex") or not re.fullmatch(r"[0-9a-f]{32}", key):
+    if agent not in DESKTOP_RECOVERY_AGENTS or not re.fullmatch(r"[0-9a-f]{32}", key):
         raise AgentBoxError("Invalid Herdr session reference")
     return private_root() / (key + ".identity")
 

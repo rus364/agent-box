@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import AGENT_EFFORTS, AGENT_PROVIDERS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
+from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
@@ -49,7 +49,7 @@ HELP = {
     "workflow.tracker_language": ("Language of tracker tasks, plans, comments, normalization, adoption and plan sync. "
                  "Empty inherits Engineering language; when both are empty, new tasks use your interaction language "
                  "and existing tasks keep their language. A project may override it; no bulk translation."),
-    "agents.default": "Agent started by `agent-box` without claude/codex; an explicit claude or codex always wins. Global only; not a project setting.",
+    "agents.default": "Agent started by `agent-box` without an agent name; an explicit name always wins. Global only; not a project setting.",
     "agents.claude": "Claude session settings, including --host, and its status line. Global only.",
     "agents.claude.telegram_channel": "Start Claude with Anthropic's official Telegram channel plugin. This requires its host-side setup and exposes the session through that channel.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
@@ -208,7 +208,7 @@ LABELS = {
     "agents": "Agents", "box": "Workspace box", "credentials": "Credentials", "host": "Host",
     "language": "Engineering language", "tracker_language": "Tracker language",
     "default": "Default agent", "statusline": "Status line",
-    "claude": "Claude", "codex": "Codex", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
+    **AGENT_LABELS, "claude": "Claude", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
     "claude_usage": "Claude usage", "codex_usage": "Codex usage", "custom_usage": "Custom usage",
     "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
     "env": "Environment", "host_env": "Provider environment", "tools": "Image tools",
@@ -252,8 +252,7 @@ OPTION_HELP = {
     "box.network.mode": {"default": "Separate network namespace using the ordinary rootless backend.",
                          "host": "Share host localhost and ports; all workspace processes gain host network access."},
     "agents.default": {
-        "claude": "A bare `agent-box` starts Claude Code.",
-        "codex": "A bare `agent-box` starts Codex CLI.",
+        name: f"A bare `agent-box` starts {label}." for name, label in AGENT_LABELS.items()
     },
     "tracker.provider": {
         "": "No default tracker. Choose a provider here or in the project before using tracker commands.",
@@ -481,7 +480,7 @@ def label_for(key, path=()):
 def json_field(path):
     rel = external(path)
     return (path in (('box', 'env', 'set'), ('box', 'k3s', 'registry_mirrors'), ('workflow', 'balance', 'weights')) or rel is not None
-            and (len(rel) == 3 and rel[1] in LAUNCH_AGENTS and rel[-1] in ('env', 'provider_options', 'config')
+            and (len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[-1] in ('env', 'provider_options', 'config')
                  or len(rel) == 5 and rel[1] == 'models' and rel[-1] in ('env', 'metadata')))
 
 
@@ -498,12 +497,12 @@ def help_for(path):
         # Provider names and model IDs are the user's own; every fixed field below needs its own help.
         if len(rel) == 1:
             return HELP["agents.external_apis"]
-        if len(rel) == 2 and path[-1] in LAUNCH_AGENTS:
+        if len(rel) == 2 and path[-1] in EXTERNAL_AGENTS:
             return f"{path[-1].title()} endpoint of this API: its own URL, default model and environment, used only when {path[-1]} runs against it."
         if len(rel) == 3 and rel[1] == "models":
             return ("Settings for this model ID, shared by every CLI with a URL here. Workflow candidates select it through the "
                     "model picker; the ID sent to the API is the key itself.")
-        if len(rel) == 4 and rel[1] == "models" and path[-1] in LAUNCH_AGENTS:
+        if len(rel) == 4 and rel[1] == "models" and path[-1] in EXTERNAL_AGENTS:
             return f"Settings only {path[-1]} uses for this model."
         text = {"enabled": "Expose this API connection to agent-box sessions. Off by default.",
                 "api_key": "Stored in the protected global config; masked in displays and excluded from command arguments.",
@@ -652,7 +651,7 @@ def value_choices(path, section, tree):
         if name == 'effort' and (len(rel) == 4 and rel[1] == 'models' or len(rel) == 3 and rel[1] == 'model_defaults'):
             section = menu_model_values(section, path[:-1], tree) or section
             options = effort_choices(section, EFFORTS, section[name])
-        elif len(rel) == 3 and rel[1] in LAUNCH_AGENTS and name == 'default_model':
+        elif len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and name == 'default_model':
             options = ['', *tree['agents']['external_apis'][rel[0]]['models']]
     return options
 
@@ -660,7 +659,7 @@ def value_choices(path, section, tree):
 def option_help(path, options):
     """What each offered value means, or None when only the field's own help describes them."""
     rel = external(path)
-    if rel is not None and len(rel) == 3 and rel[1] in LAUNCH_AGENTS and path[-1] == 'default_model':
+    if rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and path[-1] == 'default_model':
         return ["Launches without --model use the first configured model." if not option
                 else f"Launches without --model use {option}." for option in options]
     if rel is not None and path[-1] in ('effort', 'supported_efforts'):
@@ -708,10 +707,10 @@ def sync_models(api, provider, listed, *, workflow=None):
     removed = current.keys() - models.keys()
     added = len(models.keys() - current.keys())
     candidate = {**provider, 'models': models}
-    cleared = [cli for cli in LAUNCH_AGENTS if provider[cli]['default_model'] in removed]
+    cleared = [cli for cli in EXTERNAL_AGENTS if provider[cli]['default_model'] in removed]
     implicit = next(iter(current), None)
     # JSON storage sorts keys. Pin the surviving implicit choice only if the new order would change it.
-    kept = [cli for cli in LAUNCH_AGENTS if not provider[cli]['default_model']
+    kept = [cli for cli in EXTERNAL_AGENTS if not provider[cli]['default_model']
             and implicit in models and implicit != next(iter(models), None)]
     for cli in [*cleared, *kept]:
         candidate[cli] = {**provider[cli], 'default_model': implicit if cli in kept else ''}
@@ -1381,7 +1380,7 @@ def edit(config, *, project=None):
                             + ("Copy current global unavailable: no global value for this project identity field. "
                                if default_value(selected_path, global_values) is None
                                else "G: Copy current global (copy and pin current effective global values). ")) + hint
-                elif model_values and keys[selected] not in LAUNCH_AGENTS:
+                elif model_values and keys[selected] not in EXTERNAL_AGENTS:
                     hint = 'Edit to override. R follows the API or connection default. ' + hint
                 else:
                     hint = "R: Reset to default (built-in program values; remove global override on save). " + hint
@@ -1431,7 +1430,7 @@ def edit(config, *, project=None):
                     notice = "Inherit global: override removed; following global values"
                 elif key in ("r", "R") or project_mode:
                     value = default_value(full, global_values if project_mode else defaults)
-                    if model_values and keys[selected] not in LAUNCH_AGENTS:
+                    if model_values and keys[selected] not in EXTERNAL_AGENTS:
                         data[keys[selected]] = None
                         notice = 'Model override removed'
                     elif value is None:
@@ -1535,12 +1534,12 @@ def edit(config, *, project=None):
                     if action in ('default_model', 'delete_model'):
                         provider = draft['agents']['external_apis'][path[2]]
                         if action == 'default_model':
-                            for cli in LAUNCH_AGENTS:
+                            for cli in EXTERNAL_AGENTS:
                                 provider[cli]['default_model'] = path[4]
                             notice = 'Default model updated in draft for Codex and Claude'
                         elif choose(screen, ['Keep model', 'Delete model'], 'Delete ' + path[4], 0) == 1:
                             del provider['models'][path[4]]
-                            for cli in LAUNCH_AGENTS:
+                            for cli in EXTERNAL_AGENTS:
                                 if provider[cli]['default_model'] == path[4]:
                                     provider[cli]['default_model'] = ''
                             return None

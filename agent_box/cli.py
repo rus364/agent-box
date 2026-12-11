@@ -15,6 +15,8 @@ from . import usage as usage_module
 from .atomicio import read_json
 from .config import (
     CLAUDE_TELEGRAM_CHANNEL,
+    EXTERNAL_AGENTS,
+    LAUNCH_AGENTS,
     effective_config,
     effective_config_source,
     load_config,
@@ -32,14 +34,16 @@ def die(message: str) -> NoReturn:
 
 def usage_text() -> None:
     from .launch_options import SPEC, help_text
+    agents = "|".join(LAUNCH_AGENTS)
+    external = "|".join(EXTERNAL_AGENTS)
     print(f"""Usage:
-  agent-box [OPTIONS] [claude|codex|shell|doctor] [AGENT ARGS...]
-  agent-box [OPTIONS] ext API [claude|codex] [AGENT ARGS...]
+  agent-box [OPTIONS] [{agents}|shell|doctor] [AGENT ARGS...]
+  agent-box [OPTIONS] ext API [{external}] [AGENT ARGS...]
   agent-box [--host] [--workspace PATH] attach [SESSION] | stop
   agent-box config [--project | show | describe [PATH] | check | apply]
   agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
-  agent-box config ai [claude|codex]
+  agent-box config ai [{agents}]
   agent-box usage [codex|claude|all] [--no-cache] [--json]
   agent-box notify test
   agent-box links open URL
@@ -50,7 +54,7 @@ def usage_text() -> None:
   agent-box selftest | help
 
 Options go before the agent; everything after it reaches the agent unchanged,
-and '--' ends them early. Without claude/codex the default agent starts
+and '--' ends them early. Without an agent name the default agent starts
 (agents.default) and receives only options: a prompt needs the agent named,
 so an unknown word is refused as a command instead of becoming a prompt. Launch options shape only this launch. Options in the
 "for this session" groups travel with the session, are never saved, and
@@ -60,11 +64,11 @@ SPEC is {SPEC}, for example claude:opus:high.
 {help_text()}
 
 Sessions:
-  claude, codex           Start the agent in this workspace's box, or on the host with --host
+  {", ".join(LAUNCH_AGENTS):<24}Start the agent in this workspace's box, or on the host with --host
   shell, doctor           A shell in the box; check the box and its integrations
                           Create from current settings, or enter the running box;
                           explicit shared-access conflicts require agent-box stop
-  ext API                 Start claude/codex against an enabled external API provider
+  ext API                 Start {"/".join(EXTERNAL_AGENTS)} against an enabled external API provider
   attach [SESSION]        Reattach to a detached session; detach with C-\\ d
   stop [--cluster-data] [--podman-data]
                           Remove the box and its sessions and stop its k3s cluster; --cluster-data also
@@ -740,7 +744,7 @@ def _offer_global_proposal() -> None:
 
 
 def config_ai(args: list[str]) -> None:
-    """``config ai [claude|codex]``: configure agent-box together with an agent.
+    """``config ai [AGENT]``: configure agent-box together with an agent.
 
     The session is an ordinary interactive box launch whose first prompt points
     at the shipped ab-config skill on the read-only launcher mount, so launching
@@ -752,8 +756,8 @@ def config_ai(args: list[str]) -> None:
     from . import runtime
     from .launch_options import LaunchOptions
     from .paths import CONTAINER_LAUNCHER_ROOT, MANAGED_SKILLS_SOURCE, PACKAGE_ROOT
-    if len(args) > 1 or args and args[0] not in ("claude", "codex"):
-        die("expected: agent-box config ai [claude|codex]")
+    if len(args) > 1 or args and args[0] not in LAUNCH_AGENTS:
+        die(f"expected: agent-box config ai [{'|'.join(LAUNCH_AGENTS)}]")
     if _inside_session():
         die("config ai starts its own agent session; run it in your own host terminal. Inside this session, ask "
             f"the agent to read {MANAGED_SKILLS_SOURCE / CONFIG_AI_SKILL} and follow it")
@@ -940,8 +944,6 @@ NON_RUNTIME = {
     "build", "update", "rebuild", "tracker", "workflow", "text", "attach", "stop", "uninstall",
     "completion", "links", "workspaces",
 }
-#: --host only makes sense for a real agent launch, never for these.
-HOST_ONLY_AGENTS = {"claude", "codex"}
 
 
 def unknown_command(args: list[str], known, launch: str) -> str:
@@ -956,13 +958,14 @@ def unknown_command(args: list[str], known, launch: str) -> str:
     import difflib
     close = difflib.get_close_matches(args[0], sorted(known), n=1)
     hint = f"; did you mean '{close[0]}'?" if close else ""
+    names = "|".join(agent for agent in LAUNCH_AGENTS if agent in known)
     return (f"unknown command '{args[0]}'{hint}\n"
-            f"A prompt needs the agent named: {launch} claude|codex PROMPT; see agent-box help")
+            f"A prompt needs the agent named: {launch} {names} PROMPT; see agent-box help")
 
 
 def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
-    """An explicit claude/codex, or None so the launch resolves the default agent."""
-    return (args[0], args[1:]) if args and args[0] in HOST_ONLY_AGENTS else (None, args)
+    """An explicit agent name, or None so the launch resolves the default agent."""
+    return (args[0], args[1:]) if args and args[0] in LAUNCH_AGENTS else (None, args)
 
 
 @herdr.host_publisher
@@ -1109,7 +1112,7 @@ def main() -> None:
             name, rest = args[1], args[2:]
             if rest and rest[0] in {"shell", "doctor"}:
                 die(f"ext runs claude or codex; {rest[0]} does not use an API provider")
-            refused = unknown_command(rest, HOST_ONLY_AGENTS, f"agent-box ext {name}")
+            refused = unknown_command(rest, EXTERNAL_AGENTS, f"agent-box ext {name}")
             if refused:
                 die(refused)
             from .upgrades import before_launch
@@ -1120,7 +1123,7 @@ def main() -> None:
             return
         if options.host:
             if args and args[0] in {"shell", "doctor"}:
-                die("--host runs claude or codex; shell/doctor are container-only")
+                die("--host runs an agent CLI; shell/doctor are container-only")
             from . import runtime
             from .upgrades import before_launch
             before_launch()

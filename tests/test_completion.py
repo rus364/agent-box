@@ -38,7 +38,7 @@ class CandidateTests(unittest.TestCase):
         The names are read from main's own `args[0]` comparisons, so a new dispatch
         branch counts even when it is not in NON_RUNTIME, as `ext` is not.
         """
-        dispatched = set(cli.HOST_ONLY_AGENTS)
+        dispatched = set(cli.LAUNCH_AGENTS)
         for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(cli.main)))):
             if isinstance(node, ast.Compare) and ast.unparse(node.left) == "args[0]":
                 for part in (part for comparator in node.comparators for part in ast.walk(comparator)):

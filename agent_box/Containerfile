@@ -491,8 +491,7 @@ RUN set -eux; \
 # npm goes first: the npm bundled with Node.js 22 lags behind fixes to its own
 # dependencies, and the Node.js refresh above restores that bundled copy
 # whenever it upgrades the package. Current npm blocks install scripts unless
-# allowed by name; Claude Code's postinstall places its native binary, so it is
-# the one allowed.
+# allowed by name. Claude Code installs its binary and MiniMax verifies SQLite.
 #
 
 RUN --mount=type=cache,id=agent-box-npm,target=/root/.npm \
@@ -501,6 +500,22 @@ RUN --mount=type=cache,id=agent-box-npm,target=/root/.npm \
     npm install --global --allow-scripts=@anthropic-ai/claude-code \
         @openai/codex@latest \
         @anthropic-ai/claude-code@latest
+
+# Keep the pinned CLI in an image-owned prefix outside npm's global update path.
+RUN --mount=type=cache,id=agent-box-npm,target=/root/.npm \
+    set -eux; \
+    version=0.8.8; \
+    curl -fsSL --retry 3 "https://registry.npmjs.org/@minimax-ai/code/-/code-${version}.tgz" -o /tmp/mcode.tgz; \
+    echo "4ba008f0586aaa9a8456a9af0733662475a1f15a3609ab5647e7a0aa4497f6c267100e9486ba456aa6f8d0ea833ebc96bba8eab633b54cb47131e5663430858f  /tmp/mcode.tgz" | sha512sum -c -; \
+    npm install --global --prefix /opt/agent-box-mcode --registry https://registry.npmjs.org/ \
+        --include=optional --ignore-scripts=false --allow-scripts=@minimax-ai/code,better-sqlite3 \
+        /tmp/mcode.tgz; \
+    rm /tmp/mcode.tgz; \
+    for cli in mcode mcode-tools; do \
+        printf '#!/bin/sh\nexec /usr/bin/node /opt/agent-box-mcode/bin/%s "$@"\n' "$cli" > "/usr/local/bin/$cli"; \
+        chmod 755 "/usr/local/bin/$cli"; \
+    done; \
+    test "$(mcode --version)" = "$version"
 
 # An empty file-capability set clears ambient privileges on exec of bwrap
 # alone. Dropping them from Codex itself breaks nested Podman's ID helpers.

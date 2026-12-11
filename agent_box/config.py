@@ -36,7 +36,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from .atomicio import read_json
 from . import migrations, networking
 from .paths import CONFIG_FILE
-from .external_config import API_EFFORTS, ExternalProvider, parse_connections, valid_name
+from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, parse_connections, valid_name
 
 VERSION = migrations.GLOBAL_CONFIG.version
 SECRET_MODE = stat.S_IRUSR | stat.S_IWUSR
@@ -182,7 +182,10 @@ class CodexConfig:
         return self.native_agent_wait.validate()
 
 
-LAUNCH_AGENTS = ("claude", "codex")
+# A launchable CLI can precede its API adapter and workflow role support.
+AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Code"}
+LAUNCH_AGENTS = tuple(AGENT_LABELS)
+EXTERNAL_AGENTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
 
 
 @dataclass
@@ -1310,7 +1313,7 @@ class AgentProxyConfig:
 class AgentsConfig:
     """Which agent starts, how each CLI runs, and which APIs it may reach."""
 
-    #: The agent a bare ``agent-box`` starts; an explicit ``claude``/``codex`` wins.
+    #: The agent a bare ``agent-box`` starts; an explicit agent name wins.
     #: Global only: which TUI to open is the user's habit, not a repository's policy.
     default: str = "claude"
     claude: ClaudeConfig = field(default_factory=ClaudeConfig)

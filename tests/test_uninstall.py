@@ -162,7 +162,7 @@ class UninstallTests(UninstallTestCase):
               mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.config_root / "package-apply.lock"),
               mock.patch.object(runtime.herdr, "terminal", return_value=True),
               mock.patch.object(runtime.herdr, "terminal_created", return_value=1),
-              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime, "interactive_terminal", return_value=True),
               mock.patch.object(runtime, "load_config", return_value=current),
               ThreadPoolExecutor(3) as pool):
             uninstall = pool.submit(self._uninstall, "--purge")

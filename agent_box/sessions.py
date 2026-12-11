@@ -25,6 +25,8 @@ TMUX_CONFIG_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf"
 #: A private server socket, so a tmux the user starts by hand inside the box
 #: never shares a server with agent-box's own agent sessions.
 TMUX_SOCKET = "agent-box"
+# A Desktop recorder requires an identity adapter, independently of menu shortcuts.
+DESKTOP_RECOVERY_AGENTS = frozenset({"claude", "codex"})
 
 
 def request_pane_stop(directory, name) -> bool:
@@ -132,7 +134,8 @@ def host_tmux_env(environment: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def desktop_session(name: str) -> bool:
-    return re.fullmatch(r"(?:claude|codex)-[0-9a-f]{32}", name) is not None
+    agent, _, key = name.partition("-")
+    return agent in DESKTOP_RECOVERY_AGENTS and re.fullmatch(r"[0-9a-f]{32}", key) is not None
 
 
 def tmux_argv(*args: str, host_root: Path | None = None, desktop: bool = False) -> list[str]:

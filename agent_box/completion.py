@@ -18,6 +18,7 @@ import shlex
 import sys
 from pathlib import Path
 
+from .config import EXTERNAL_AGENTS, LAUNCH_AGENTS
 from .launch_options import FLAGS
 from .paths import public_launcher
 
@@ -85,7 +86,7 @@ def external_command(args):
         config = effective_config(include_project=False)
         return "words", [(name, "") for name, spec in config.agents.external_apis.items() if spec.enabled]
     if len(args) == 2:
-        return "words", [("claude", ""), ("codex", "")]
+        return "words", [(name, "") for name in EXTERNAL_AGENTS]
     return files(args)
 
 
@@ -95,7 +96,7 @@ def config_words(args):
         once = ("--project", "--global", "--dry-run")
         return "words", [(word, "") for word in (*once, "--reset") if word == "--reset" or word not in args[1:-1]]
     if len(args) > 1 and args[0] in ("proposal", "ai"):
-        return fixed(*(("apply", "discard") if args[0] == "proposal" else ("claude", "codex")))(args[1:])
+        return fixed(*(("apply", "discard") if args[0] == "proposal" else LAUNCH_AGENTS))(args[1:])
     return fixed("--project", "show", "describe", "set", "proposal", "ai", "check", "apply")(args)
 
 
@@ -110,7 +111,7 @@ def workspaces_words(args):
 
 #: Every command ``cli.main`` dispatches, except HIDDEN; a test fails when one is missing.
 COMMANDS = {
-    "claude": files, "codex": files, "shell": fixed(), "doctor": fixed(), "ext": external_command,
+    **dict.fromkeys(LAUNCH_AGENTS, files), "shell": fixed(), "doctor": fixed(), "ext": external_command,
     "attach": fixed(), "stop": fixed("--cluster-data", "--podman-data"), "workspaces": workspaces_words,
     "config": config_words,
     "usage": fixed("codex", "claude", "all", "--no-cache", "--json"),

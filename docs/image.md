@@ -8,7 +8,7 @@ chosen under **Workspace box → Image tools** in `agent-box config`
 
 | Always | Included |
 | --- | --- |
-| Agents | Claude Code, Codex CLI |
+| Agents | Claude Code, Codex CLI, MiniMax Code |
 | Languages | Python, uv, Node.js 22, Bun, mise |
 | Source control | git, git-lfs, gh, glab |
 | Shell tooling | tmux, jq, ripgrep, fd, fzf, just, build essentials, network utilities |
@@ -73,6 +73,13 @@ whose runtime cannot be identified retain the copies. Atomic-write staging files
 use writer locks; a later write removes abandoned files older than one day in the
 same directory, preserving active writers. These are internal retention rules,
 not cleanup of installed tools, workflow evidence or user project data.
+
+MiniMax Code is pinned to `@minimax-ai/code@0.8.8`. The build verifies the
+tarball SHA-512 and installs the CLI and native SQLite dependency in a
+root-owned prefix. The launcher uses the image's Node.js even in projects
+with their own Node version. To adopt a new pin, run `agent-box build` and
+restart the workspace after saving active sessions. Check `agent-box doctor`
+for the installed version. See [MiniMax Code](usage.md#minimax-code) for sign-in.
 
 ## Building and refreshing
 

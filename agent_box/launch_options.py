@@ -34,7 +34,7 @@ class Option:
 
 LAUNCH, WORKFLOW, TRACKER, ACCESS = "Launch", "Workflow for this session", "Tracker for this session", "Access for this session"
 OPTIONS = (
-    Option("host", LAUNCH, "Run the host's claude/codex, without a container", session=False),
+    Option("host", LAUNCH, "Run the host's agent CLI, without a container", session=False),
     Option("workspace", LAUNCH, "Workspace root instead of the Git top level", "PATH", session=False),
     Option("mount", LAUNCH, "Also bind-mount a host directory; repeatable", "PATH[:ro]", container=True, session=False),
     Option("network", LAUNCH, "Workspace network; host shares localhost and host ports", "default|host",

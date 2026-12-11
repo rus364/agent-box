@@ -14,6 +14,14 @@ including when agent-box uses default settings.
 | Claude Code · agent-box (host) | `agent-box --host claude` |
 | Codex · agent-box (box) | `agent-box codex` |
 | Codex · agent-box (host) | `agent-box --host codex` |
+| MiniMax Code · agent-box (box) | `agent-box mcode` |
+| MiniMax Code · agent-box (host) | `agent-box --host mcode` |
+
+MiniMax Code uses ordinary tmux sessions. Use `agent-box attach` for a live
+box session or `agent-box --host attach` on the host. After exit, select
+the conversation with `agent-box mcode --session` in the original workspace
+and profile, adding `--host` before `mcode` for a host conversation.
+The status hooks and automatic recovery below apply to Claude and Codex.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
@@ -193,7 +201,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   `CODEX_HOME` and `CLAUDE_CONFIG_DIR` that you used. This removes the owned entries in each profile.
 - To remove the integration from a single profile, turn the setting off and save, or run
   `agent-box uninstall` from a host terminal outside agent-box before removing the package. Agent-box updates its
-  four entries in Herdr App's `programs.json` and its provider hooks. Conflicting
+  entries in Herdr App's `programs.json` and its provider hooks. Conflicting
   or edited menu entries are preserved and reported. If another command owns
   a menu key, agent-box adds its launch choice under a free key. Ordinary
   launches, new Desktop sessions and verified recovery can continue while

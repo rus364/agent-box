@@ -1,0 +1,79 @@
+"""Launch conventions for the bundled MiniMax Code CLI."""
+
+import re
+
+from .errors import AgentBoxError
+from .paths import expand_user
+
+BINARY = "/usr/local/bin/mcode"
+WORKSPACE_ENV = "AGENT_BOX_MCODE_ROOT"
+
+COMMANDS = frozenset({
+    "acp", "app", "app-server", "exec", "help", "init", "login", "logout",
+    "mcp", "plugin", "ppt", "provider", "update",
+})
+VALUE_OPTIONS = frozenset({
+    "-m", "-o", "--connection", "--env", "--lane", "--marketplace", "--plugin", "--ref", "--request",
+    "--advisor", "--api-format", "--api-key-env", "--append-system-prompt",
+    "--append-system-prompt-file", "--base-url", "--config", "--context-limit", "--cwd",
+    "--diagnostics-dir", "--effort", "--file", "--input", "--input-format", "--max-steps",
+    "--mode", "--model", "--name", "--output-format", "--output-last-message",
+    "--output-limit", "--output-schema", "--permission", "--profile", "--prompt-mode",
+    "--region", "--resume", "--system-prompt", "--system-prompt-file", "--timeout", "--tui-mode",
+})
+INFO_OPTIONS = frozenset({"--help", "-h", "--version", "-V"})
+DATA_ENV = "MINIMAX_DATA_DIR"
+
+
+def invocation(args):
+    """Read launch metadata without taking ownership of the CLI's arguments."""
+    command = profile = None
+    info = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            break
+        option, equals, value = arg.partition("=")
+        index += 1
+        if not equals and option in VALUE_OPTIONS and index < len(args):
+            value = args[index]
+            index += 1
+        elif arg in {"--session", "--project"} and index < len(args) and not args[index].startswith("-"):
+            index += 1
+        if option == "--profile":
+            profile = value
+        elif arg in INFO_OPTIONS:
+            info = True
+        elif command is None and not arg.startswith("-"):
+            command = arg
+    return command if command in COMMANDS else None, profile, info
+
+
+def check_bundled_command(args):
+    command, _, info = invocation(args)
+    if command == "update" and not info:
+        raise AgentBoxError("MiniMax Code is bundled with the workspace image. Run agent-box build and restart the box.")
+
+
+def interactive(args, *, batch=False):
+    command, _, info = invocation(args)
+    return not info and (command is None or batch and command in {"exec", "init"})
+
+
+def workspace_data(root, args, environment):
+    """Use the workspace's state unless the user explicitly forwards a root."""
+    for name in (DATA_ENV, "MAVIS_DATA_DIR"):
+        if value := environment.get(name, "").strip():
+            return str(expand_user(value))
+
+    _, profile, _ = invocation(args)
+    if profile is None:
+        profile = environment.get("MINIMAX_PROFILE") or "default"
+    # The same profile becomes a directory name, so validate before crossing
+    # into the workspace state or letting the CLI use an alternate path.
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", profile)
+            or ".." in profile or profile.endswith(".")
+            or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
+        raise AgentBoxError("Invalid MiniMax Code profile name")
+    return str(root / profile)
