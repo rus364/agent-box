@@ -92,8 +92,12 @@ still find a live pane in its box after the host recovery files are lost.
 Automatic Core recovery retains the state and configuration directories used by
 the original launch.
 Use the original `AGENT_BOX_STATE_DIR` for manual workspace attachment and stop.
-Agent-box checks the box's state profile before either operation so that a
-different profile cannot change terminal ownership or leave recovery armed.
+Agent-box checks the box's state profile before stopping it or transferring
+its terminal ownership.
+If another state profile still has a parked boxed recovery, `stop` ends the
+selected profile's box and recovery and reports the remaining scope. Shared
+data stays available. Stop the parked recovery from its original profile,
+then retry the original stop or workspace removal to finish cleanup.
 
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,

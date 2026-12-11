@@ -4234,6 +4234,8 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     ``--cluster-data`` asks for it to go. Nested Podman data follows its own
     ``persistent_data`` the same way, and ``--podman-data`` deletes it anyway.
     """
+    from .paths import herdr_scope_root
+
     flags = {"--cluster-data", "--podman-data"}
     for arg in args:
         if arg not in flags:
@@ -4243,13 +4245,18 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     host_podman.require()
     workspace = resolved_workspace(workspace_root)
     name = workspace_container_name(workspace)
+    workspace_id = workspace_identity(workspace)
     runtime_state = workspace_runtime_state(workspace)
     config = effective_config(runtime_config_base())
     with workspace_transition_lock(workspace):
         current = inspect_workspace_container(name)
         require_workspace_state(current)
-        if current is None:
-            herdr.require_box_recovery_profile(workspace_identity(workspace))
+        foreign_recovery = herdr.has_foreign_recovery(workspace_id, host=False)
+        remaining_recovery = ("Another state profile can still recover this workspace. "
+                              "Run agent-box stop with the original AGENT_BOX_STATE_DIR")
+        if foreign_recovery and current is None and not any(
+                herdr.recovery_entries(herdr_scope_root(), workspace_id, host=False)):
+            raise AgentBoxError(remaining_recovery)
         host_k3s.refuse_owners(runtime_state.root)
         retained = host_k3s.load(runtime_state.root)
         box_config = last_box_config(runtime_state, config)
@@ -4260,7 +4267,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         else:
             # An unreadable creation policy cannot authorize deleting data.
             config.box.k3s = replace(config.box.k3s, persistent_data=True)
-        herdr.retire_records(workspace_identity(workspace), host=False)
+        herdr.retire_records(workspace_id, host=False)
         if current is not None:
             if current.get("State", {}).get("Status") == "running":
                 try:
@@ -4280,7 +4287,9 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         if current is not None:
             print(f"agent-box: removed workspace container {name}", file=sys.stderr)
         links.stop(runtime_state.root.name)
-        workspace_id = workspace_identity(workspace)
+        if foreign_recovery:
+            raise AgentBoxError(f"Stopped the selected profile. {remaining_recovery}. "
+                                "Then retry this stop to finish shared resource cleanup")
         sidecar = k3s.name(workspace_id)
         if cluster_data:
             k3s.remove(workspace_id, k3s_state_dir(runtime_state), data=True)

@@ -1878,18 +1878,16 @@ def other_recovery_profiles():
             yield profile / "herdr-scopes"
 
 
-def require_box_recovery_profile(workspace_id):
-    """A missing Podman box can still have a parked recovery plan in its profile."""
-    if any(recovery_entries(paths.herdr_scope_root(), workspace_id, host=False)):
-        return
-    for base in other_recovery_profiles():
-        if any(recovery_entries(base, workspace_id, host=False)):
-            raise AgentBoxError("this workspace has Desktop recovery in another state profile; "
-                                "run this command with the original AGENT_BOX_STATE_DIR")
+def has_foreign_recovery(workspace_id=None, *, host=None):
+    """A parked terminal can retain a recovery scope after its container is gone."""
+    return any(any(recovery_entries(base, workspace_id, host=host)) for base in other_recovery_profiles())
 
 
-def require_no_foreign_recovery():
-    if any(any(recovery_entries(base)) for base in other_recovery_profiles()):
+def require_no_foreign_recovery(workspace_id=None):
+    if has_foreign_recovery(workspace_id):
+        if workspace_id:
+            raise AgentBoxError("this workspace has Desktop recovery in another state profile. "
+                                "Stop it with the original AGENT_BOX_STATE_DIR before removing the workspace")
         raise AgentBoxError("another agent-box state profile has Desktop sessions that can still recover; "
                             "stop them from their original profiles before uninstalling")
 
@@ -2056,7 +2054,7 @@ def _restore_record(key, allow_cold, attachment):
         attach = launcher_hint(options.host, original_root, "attach")
         manual_attach = launcher_hint(options.host, original_root, "attach", name)
         manual_action = manual_recovery_action(options.host, original_root, agent, record["api_provider"])
-        after_exit = f"If the original process exited, {manual_action}."
+        after_exit = f"After confirming that the original process exited, {manual_action}."
         # Recovery verifies the saved policies without applying shared files.
         try:
             config = runtime.launch_config(options)
@@ -2186,21 +2184,26 @@ def _restore_record(key, allow_cold, attachment):
                 raise AgentBoxError(f"Herdr could not reattach after repeated client failures; use {manual_attach}")
         # The recorder writes before tmux drops the pane. Recheck in that order
         # so a clean quit during session discovery cannot turn into a new launch.
-        if checked_exit() == 0:
+        ended = checked_exit()
+        if ended == 0:
             retire(agent, key, scope=scope)
             raise AgentBoxError("Herdr: this agent already exited")
+
+        def restart_refused(reason):
+            if ended is None:
+                return AgentBoxError(f"{reason}. Inspect {manual_attach}. {after_exit}")
+            return AgentBoxError(f"{reason}. In the original worktree, {manual_action}.")
+
         if record["api_provider"]:
-            raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume. In the original worktree, "
-                                f"{manual_action}.")
+            raise restart_refused("Herdr: the external provider has no automatic conversation resume")
         if policy(config) != record["policy"]:
-            raise manual_recovery_error(options.host, original_root, agent, "launch settings changed")
+            raise restart_refused("Herdr recovery: launch settings changed")
         try:
             identity, binding_policy, stamp = read_binding(agent, key)
         except OSError:
             identity, binding_policy, stamp = None, None, None
         if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
-            raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically. In the original worktree, "
-                                f"{manual_action}.")
+            raise restart_refused("Herdr cannot safely restore this conversation automatically")
         if options.host or box_running(runtime.inspect_workspace_container(record["container"])):
             try:
                 exited = original_exited(stamp, record["container"])

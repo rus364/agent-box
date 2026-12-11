@@ -2628,7 +2628,9 @@ class HerdrTests(unittest.TestCase):
                     with self.assertRaisesRegex(AgentBoxError, "launch settings changed") as refusal:
                         herdr.restore(key)
                     self.assertIn(herdr.launcher_command(host, str(project), agent, flag), str(refusal.exception))
-                    self.assertNotIn("attach", str(refusal.exception))
+                    self.assertIn(herdr.launcher_command(host, str(project), "attach", f"{agent}-{key}"),
+                                  str(refusal.exception))
+                    self.assertIn("After confirming that the original process exited", str(refusal.exception))
                     self.assertTrue(scope.is_file())
             host_launch.assert_not_called()
             box_launch.assert_not_called()

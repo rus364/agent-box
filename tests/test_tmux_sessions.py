@@ -555,7 +555,8 @@ class AttachAndStopTests(unittest.TestCase):
         """An absent box can still return from a kept terminal until its original profile revokes it."""
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", Path(self.tmp.name) / "private"))
         record = {"agent": "codex", "host": False, "workspace": runtime.workspace_identity(self.workspace)}
-        with mock.patch.object(paths, "STATE_ROOT", Path(self.tmp.name) / "old-state"):
+        origin = Path(self.tmp.name) / "old-state"
+        with mock.patch.object(paths, "STATE_ROOT", origin):
             scope = herdr.recovery_scope(record, "a" * 32)
             scope.parent.mkdir(parents=True)
             scope.touch()
@@ -565,11 +566,26 @@ class AttachAndStopTests(unittest.TestCase):
         self.assertTrue(scope.is_file())
         local = herdr.recovery_scope(record, "b" * 32)
         local.parent.mkdir(parents=True)
-        local.touch()
-        with mock.patch.object(runtime, "inspect_workspace_container", return_value=None):
+        for current in (None, {"Id": self.name, "State": {"Status": "running"}}):
+            local.touch()
+            with (self.subTest(running=bool(current)),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=current),
+                  mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+                  mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove,
+                  mock.patch.object(runtime.k3s, "remove") as cluster,
+                  mock.patch.object(runtime, "remove_nested_podman_volume") as volume,
+                  self.assertRaisesRegex(AgentBoxError, "Stopped the selected profile.*original AGENT_BOX_STATE_DIR")):
+                runtime.stop_main(["--cluster-data", "--podman-data"])
+            self.assertEqual(remove.call_count, int(bool(current)))
+            cluster.assert_not_called()
+            volume.assert_not_called()
+            self.assertFalse(local.exists())
+            self.assertTrue(scope.is_file())
+
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(paths, "STATE_ROOT", origin), mock.patch.object(runtime, "STATE_ROOT", origin)):
             self.assertEqual(runtime.stop_main([]), 0)
-        self.assertFalse(local.exists())
-        self.assertTrue(scope.is_file())
+        self.assertFalse(scope.exists())
 
     def test_interrupted_box_stop_already_revoked_herdr_recovery(self):
         """A failed absence confirmation must not let the explicitly stopped conversation restart."""

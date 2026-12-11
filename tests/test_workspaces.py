@@ -172,6 +172,22 @@ class RemovalTests(WorkspacesTestCase):
         self.removed.herdr.assert_not_called()
         self.removed.cluster.assert_not_called()
 
+    def test_rm_refuses_foreign_recovery_even_with_a_locally_owned_box(self):
+        """Deleting the local box must not leave another profile able to recreate it."""
+        from agent_box import paths
+
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.tmp / "private"))
+        record = {"agent": "codex", "host": False, "workspace": self.box}
+        with mock.patch.object(paths, "STATE_ROOT", self.tmp / "foreign"):
+            scope = runtime.herdr.recovery_scope(record, "a" * 32)
+            scope.parent.mkdir(parents=True)
+            scope.touch()
+        with self.assertRaisesRegex(AgentBoxError, "original AGENT_BOX_STATE_DIR before removing"):
+            workspaces.main(["rm", str(self.live), "--yes"])
+        self.assertTrue(scope.is_file())
+        self.assertFalse(self.removed.mock_calls)
+        self.assertTrue(runtime.workspace_state_root(self.box).is_dir())
+
     def test_rm_of_something_agent_box_does_not_keep_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "keeps nothing"):
             workspaces.main(["rm", str(self.tmp / "elsewhere"), "--yes"])

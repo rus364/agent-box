@@ -171,13 +171,12 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
         if only_vanished and not item.vanished:
             return False
         runtime.host_k3s.refuse_owners(root)
+        runtime.herdr.require_no_foreign_recovery(item.id)
         if podman:
             boxes = [(box.get("Names") or [""])[0] for box in _podman_json(
                 "ps", "--all", f"--filter=label={runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL}={item.id}")]
             for name in boxes:
                 runtime.require_workspace_state(runtime.inspect_workspace_container(name))
-        if not boxes:
-            runtime.herdr.require_box_recovery_profile(item.id)
         return True
 
     with runtime.herdr.host_recorders_stopped(lock, sessions, preflight=removable) as stopped:
