@@ -105,8 +105,10 @@ In-flight commands and unsubmitted input belong to the lost process.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use
   the original mode with `codex resume` or `claude --resume` and select the
-  conversation. A moved worktree or changed launch policy requires manual
-  selection. Restore the original API endpoint and proxy environment when
+  conversation. If agent-box settings are unreadable, manual attachment can
+  still open the live pane with its previous Desktop owner. A moved worktree
+  or changed launch policy requires manual selection. Restore the original
+  API endpoint and proxy environment when
   routing changed. A paused box keeps its panes and local k3s data. Unpause
   the box before starting or reattaching a pane. Closing a paused pane cancels recovery immediately and ends
   its agent on unpause. If the tmux socket disappears while its agent is still running,

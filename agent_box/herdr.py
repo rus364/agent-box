@@ -719,7 +719,14 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
     if runtime.inside_box() or not terminal(True):
         return start(command, **kwargs)
     created = terminal_created()
-    if not created or not runtime.load_config().host.herdr_desktop:
+    if not created:
+        return start(command, **kwargs)
+    try:
+        enabled = runtime.load_config().host.herdr_desktop
+    except AgentBoxError as exc:
+        runtime.warn(f"Herdr ownership transfer is unavailable ({exc})")
+        return start(command, **kwargs)
+    if not enabled:
         return start(command, **kwargs)
     agent, key = name.split("-", 1)
     path = private_root() / key
@@ -1410,7 +1417,8 @@ def prepare_host_provider(marker):
     raise AgentBoxError("Herdr replacement authorization was interrupted")
 
 
-def admit_host_replacement(process, agent, key, cwd):
+def admit_host_replacement(process, agent, key, workspace):
+    from . import runtime
     identity = identity_path(agent, key)
     deadline = time.monotonic() + 12
     while process.poll() is None and time.monotonic() < deadline:
@@ -1426,15 +1434,18 @@ def admit_host_replacement(process, agent, key, cwd):
     if not stamp:
         raise AgentBoxError("Herdr replacement pane did not start; retry the original recovery")
     previous = _replacing.get()
-    try:
-        check_recovery_admission()
-        if not publish(key, cwd):
-            raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
-        identity.with_suffix(".grant").touch(mode=0o600, exist_ok=False)
-    except BaseException:
-        if (private_root() / previous["key"]).is_file():
-            publish(previous["key"], cwd)
-        raise
+    with runtime.host_k3s.admission_lock(), runtime.workspace_transition_lock(workspace):
+        try:
+            check_recovery_admission()
+            if not (private_root() / key).is_file():
+                raise AgentBoxError("Herdr replacement was stopped before the provider started")
+            if not publish(key, workspace.cwd):
+                raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
+            identity.with_suffix(".grant").touch(mode=0o600, exist_ok=False)
+        except BaseException:
+            if (private_root() / previous["key"]).is_file():
+                publish(previous["key"], workspace.cwd)
+            raise
 
 
 def confirmed_start(agent, rollback):

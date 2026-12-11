@@ -1620,6 +1620,79 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
             self.assertEqual(herdr.identity_path("codex", key).exists(), key != keys[0])
 
+    def test_host_recovery_grant_is_serialized_with_stop(self):
+        """A replacement already waiting for a grant cannot start after stop revoked it."""
+        from contextlib import contextmanager, nullcontext
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        directory = herdr.private_root()
+        directory.mkdir()
+        old, new = "1" * 32, "2" * 32
+        identity = herdr.identity_path("codex", new)
+        grant = identity.with_suffix(".grant")
+        process = mock.Mock(poll=mock.Mock(return_value=None))
+        token = herdr._replacing.set({"key": old})
+        self.addCleanup(herdr._replacing.reset, token)
+        record = {"agent": "codex", "host": True, "workspace": runtime.workspace_identity(workspace)}
+        for stopped in (False, True):
+            for key in (old, new):
+                (directory / key).write_text(json.dumps(record))
+            identity.write_bytes(herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64)
+                                 + herdr.process_stamp(os.getpid()))
+            held = []
+
+            @contextmanager
+            def workspace_lock(requested):
+                self.assertEqual(requested, workspace)
+                if stopped:
+                    herdr.retire_records(record["workspace"], host=True)
+                held.append(True)
+                try:
+                    yield
+                    self.assertTrue(grant.exists())
+                finally:
+                    held.pop()
+
+            def publish(*_args):
+                self.assertTrue(held)
+                return True
+
+            with (self.subTest(stopped=stopped),
+                  mock.patch.object(runtime.host_k3s, "admission_lock", side_effect=nullcontext),
+                  mock.patch.object(runtime, "workspace_transition_lock", side_effect=workspace_lock),
+                  mock.patch.object(herdr, "publish", side_effect=publish) as announce):
+                if stopped:
+                    with self.assertRaisesRegex(AgentBoxError, "stopped"):
+                        herdr.admit_host_replacement(process, "codex", new, workspace)
+                    announce.assert_not_called()
+                else:
+                    herdr.admit_host_replacement(process, "codex", new, workspace)
+                    announce.assert_called_once_with(new, workspace.cwd)
+            self.assertEqual(grant.exists(), not stopped)
+            herdr.retire_records(record["workspace"], host=True)
+
+    def test_unreadable_settings_allow_manual_attachment_in_both_modes(self):
+        """An unreadable config disables ownership transfer without stranding the pane."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        signal = mock.Mock()
+        output = StringIO()
+        command = ["tmux", "attach-session"]
+        name = "codex-" + "1" * 32
+        with (mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(herdr, "terminal", return_value=True),
+              mock.patch.object(herdr, "terminal_created", return_value=123),
+              mock.patch.object(runtime, "load_config", side_effect=AgentBoxError("invalid config.json")),
+              mock.patch.object(herdr, "observe") as observe,
+              mock.patch.object(herdr, "publish") as publish, redirect_stderr(output)):
+            self.assertIs(herdr.start_attachment(signal, command, name, "workspace", host=True), signal.return_value)
+            self.assertIs(herdr.start_attachment(signal, command, name, "workspace", host=False), signal.return_value)
+        self.assertEqual(signal.call_args_list, [mock.call(command), mock.call(command)])
+        self.assertIn("invalid config.json", output.getvalue())
+        observe.assert_not_called()
+        publish.assert_not_called()
+
     def test_host_creation_and_stop_share_admission_until_tmux_acknowledges_the_pane(self):
         """Stop must observe an admitted pane, including before the original client attaches."""
         import fcntl

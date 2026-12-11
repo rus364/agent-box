@@ -4722,7 +4722,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                 kill = tmux_argv("kill-session", "-t", "=" + name, host_root=root)
                 try:
                     process = subprocess.Popen(attach, env=host_tmux_env())
-                    herdr.admit_host_replacement(process, agent, herdr_key, workspace.cwd)
+                    herdr.admit_host_replacement(process, agent, herdr_key, workspace)
                     on_started()
                 except BaseException:
                     with suppress(OSError, subprocess.SubprocessError):
