@@ -65,12 +65,12 @@ def interactive(args, *, batch=False):
     return not info and (command is None or batch and command in {"exec", "init"})
 
 
-def workspace_environment(root, args, environment):
+def workspace_environment(root, args, environment, *, explicit=()):
     """Use the workspace's state unless the user explicitly forwards a root."""
     inherited = environment.get(PROFILE_DIR_ENV)
     for name in (DATA_ENV, "MAVIS_DATA_DIR"):
         value = environment.get(name, "").strip()
-        if value and value != inherited:
+        if value and (name in explicit or value != inherited):
             return {DATA_ENV: str(expand_user(value))}
 
     _, profile, _ = invocation(args)

@@ -55,13 +55,15 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "release_nested_podman"),
               mock.patch.object(mcode, "check_image", return_value={}),
               mock.patch.object(runtime.subprocess, "Popen", return_value=process) as popen):
-            for command in ("exec", "acp", "app-server", "login"):
-                with self.subTest(command=command), self.assertRaises(SystemExit):
+            for command, terminal in (("exec", True), ("acp", True), ("app-server", True),
+                                      ("login", True), ("provider", False), ("login", False)):
+                with (self.subTest(command=command, terminal=terminal), mock.patch("sys.stderr.isatty", return_value=terminal),
+                      self.assertRaises(SystemExit)):
                     runtime.runtime_main(["mcode", "--profile=work", command], runtime.PACKAGE_ROOT)
                 argv = popen.call_args.args[0]
                 self.assertEqual(argv[:2], ["podman", "exec"])
                 self.assertIn("--interactive", argv)
-                self.assertEqual("--tty" in argv, command == "login")
+                self.assertEqual("--tty" in argv, terminal and command == "login")
 
     def test_interactive_credentials_belong_to_one_pane(self):
         """A later client must not inherit the first MiniMax account from the shared tmux server."""
@@ -159,6 +161,21 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertNotIn("__MAVIS_RUNTIME_MANAGED", env)
                 self.assertNotIn("MAVIS_DATA_DIR", env)
                 self.assertEqual(env.get(mcode.PROFILE_DIR_ENV), expected if not extra else None)
+
+    def test_explicit_parent_directory_stays_selected_despite_a_new_profile(self):
+        """Passing the same path deliberately must override the inherited profile marker."""
+        parent = mcode.workspace_environment(Path("/profiles"), ["--profile=personal"], {})
+        parent.update({mcode.WORKSPACE_ENV: "/profiles", "MAVIS_DATA_DIR": "/profiles/personal"})
+        for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
+            for value in (None, parent[key]):
+                options = runtime.LaunchOptions(env=[(key, value)])
+                with (self.subTest(key=key, value=value), mock.patch.object(runtime, "inside_box", return_value=True),
+                      mock.patch.object(mcode, "check_image"), mock.patch.dict(os.environ, parent, clear=True),
+                      mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                    runtime.host_main("mcode", ["--profile=work", "provider", "list"], options)
+                    env = call.call_args.kwargs["env"]
+                    self.assertEqual(env[mcode.DATA_ENV], "/profiles/personal")
+                    self.assertNotIn(mcode.PROFILE_DIR_ENV, env)
 
     def test_invalid_profile_starts_no_workspace_resources(self):
         """A rejected launch has no consumer to release a box-scoped cluster."""

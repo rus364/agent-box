@@ -3518,12 +3518,6 @@ def launch_in_workspace_container(
                 process = start(argv, env=process_env)
                 if on_started:
                     on_started(process)
-                if admission is not spec:
-                    policy_path = spec.runtime_state.root / f"box-{spec.policy_id}.json"
-                    policy = migrations.read(policy_path, migrations.BOX_POLICY)
-                    policy["box"]["k3s"] = cluster.to_dict()
-                    migrations.write(policy_path, policy, migrations.BOX_POLICY)
-                    host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             except (OSError, subprocess.SubprocessError):
                 for written_path in written:
                     written_path.unlink(missing_ok=True)
@@ -3536,10 +3530,18 @@ def launch_in_workspace_container(
             # The keeper takes this same advisory lock before it makes its final
             # idle-to-exit decision. Holding it until a real non-keeper process is
             # visible makes admission and shutdown mutually exclusive.
-            while process.poll() is None:
+            while (status := process.poll()) is None:
                 if container_has_workloads(target) is True:
                     break
                 time.sleep(0.01)
+            # A fast successful command may elude podman top. Without either
+            # signal, an early client error cannot authorize volume disposal.
+            if admission is not spec and status in (None, 0):
+                policy_path = spec.runtime_state.root / f"box-{spec.policy_id}.json"
+                policy = migrations.read(policy_path, migrations.BOX_POLICY)
+                policy["box"]["k3s"] = cluster.to_dict()
+                migrations.write(policy_path, policy, migrations.BOX_POLICY)
+                host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
         rc = process.wait()
     # Never retry an exec command: after Popen starts, its provider command
     # may already have performed side effects even if Podman returns 125.
@@ -4217,7 +4219,9 @@ def _runtime_main(
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
             # Podman's PTY folds diagnostic output into the protocol stream.
-            launch_args["tty"] = mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
+            launch_args["tty"] = session is not None or (
+                sys.stderr.isatty() and mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
+            )
         if herdr_key:
             def box_started(_process):
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
@@ -4884,7 +4888,8 @@ def _host_main(
         # the values are present already.
         env.update(config.box.env.set)
         if mcode_root:
-            data = mcode.workspace_environment(Path(mcode_root), rest, env)
+            explicit = config.box.env.set.keys() | dict(options.env).keys()
+            data = mcode.workspace_environment(Path(mcode_root), rest, env, explicit=explicit)
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
             for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV,
