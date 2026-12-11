@@ -24,7 +24,8 @@ Workspace and browser mounts exclude Herdr Core, private host recovery paths
 and the host coordination locks in `/dev/shm`, including before those paths
 exist. A bind of a parent directory includes future files beneath it. If the
 workspace resolves to such a parent, such as the whole home directory, launch
-from the project folder or use `--workspace PATH` to select it.
+from the project folder or use `--workspace PATH` to select it. A native
+`--host` launch can run from the whole home directory.
 
 The host coordination locks are shared across state profiles and use Linux's
 local runtime filesystem so a relocated state profile can launch with a

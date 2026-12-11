@@ -520,7 +520,8 @@ Path(sys.argv[4]).write_text(str(root))
         with mock.patch.dict(os.environ, {"HERDR_APP_HOME": ""}):
             self.assertEqual(self._uninstall("--purge", "--yes"), 1)
             self.assertEqual(json.loads(menus[0].read_bytes())["programs"], {"user-program": user_entry})
-            self.assertTrue(all(marker.is_file() for marker in markers))
+            self.assertFalse(markers[0].exists())
+            self.assertTrue(markers[1].is_file())
             menus[1].write_bytes(saved)
             self.assertEqual(self._uninstall("--purge", "--yes"), 0)
         for menu in menus:
@@ -531,6 +532,9 @@ Path(sys.argv[4]).write_text(str(root))
         """Cleanup must not lose the only record of another profile's menu and hooks."""
         herdr = runtime.herdr
         self._installed_state()
+        local_app = self.root / "local-app"
+        runtime.apply_desktop_settings(Config(), first_use=True, app_dir=local_app)
+        local_marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=local_app)
         app = self.root / "other-app"
         codex = self.root / "other-codex-home"
         with mock.patch.object(runtime, "CODEX_HOME", codex):
@@ -540,6 +544,7 @@ Path(sys.argv[4]).write_text(str(root))
         before = menu.read_bytes()
         with mock.patch.dict(os.environ, {"HERDR_APP_HOME": ""}):
             self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertFalse(local_marker.exists())
             self.assertTrue(marker.is_file())
             self.assertEqual(menu.read_bytes(), before)
             with mock.patch.object(runtime, "CODEX_HOME", codex):

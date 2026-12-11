@@ -812,13 +812,15 @@ def remove_registrations(codex_home, claude_home, app_dir, *, cleanup_errors):
     except AgentBoxError as exc:
         cleanup_errors.append(str(exc))
         return []
+    shared_hooks_clean = not cleanup_errors
     profiles = remembered_registrations(codex_home, claude_home, cleanup_errors=cleanup_errors)
-    profiles.setdefault(app_dir, activation_marker(codex_home, claude_home, app_dir=app_dir))
+    profiles.setdefault(app_dir, None)
     report = []
-    for directory in profiles:
-        report.extend(reconcile(False, app_dir=directory, removing=True, cleanup_errors=cleanup_errors))
-    if not cleanup_errors:
-        for marker in profiles.values():
+    for directory, marker in profiles.items():
+        menu_errors = []
+        report.extend(reconcile(False, app_dir=directory, removing=True, cleanup_errors=menu_errors))
+        cleanup_errors.extend(menu_errors)
+        if marker is not None and shared_hooks_clean and not menu_errors:
             try:
                 marker.unlink(missing_ok=True)
             except OSError as exc:
