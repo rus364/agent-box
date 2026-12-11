@@ -128,6 +128,9 @@ class RemovalTests(WorkspacesTestCase):
         self.populate()
 
     def test_rm_by_path_deletes_the_box_cluster_podman_data_and_every_state_directory(self):
+        output = runtime.host_browser_output_root(runtime.STATE_ROOT, self.box) / "browser-session"
+        output.mkdir(parents=True)
+        (output / "artifact.txt").write_text("test output")
         self.assertEqual(workspaces.main(["rm", str(self.live), "--yes"]), 0)
         self.removed.herdr.assert_any_call(self.box, host=False)
         self.removed.box.assert_called_once_with("agent-box-live-" + self.box)

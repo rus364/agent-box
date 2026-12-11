@@ -1032,7 +1032,7 @@ def watch_exit(key):
                     continue
             except OSError:
                 continue
-            if (rc := recorded_exit(status)) is not None and retire_after_exit(agent, key, rc):
+            if (rc := recorded_exit(status)) is not None and retire_after_exit(agent, key, rc, scope=scope):
                 return
             owner = None
             with suppress(OSError, ValueError):
@@ -1344,16 +1344,18 @@ def state_unavailable(directory, exc):
 
 
 def recovery_scope(record, key):
-    from . import runtime
     if not isinstance(record, dict) or type(record.get("host")) is not bool:
         raise AgentBoxError("Invalid Herdr recovery scope")
-    workspace = record.get("workspace", "")
-    name = f"{record.get('agent')}-{key}"
-    if not isinstance(workspace, str) or not re.fullmatch(r"[0-9a-f]{16}", workspace) or not desktop_session(name):
+    return workspace_recovery_scope(record.get("workspace"), record["host"], f"{record.get('agent')}-{key}")
+
+
+def workspace_recovery_scope(workspace_id, host, name):
+    from . import runtime
+    if not isinstance(workspace_id, str) or not re.fullmatch(r"[0-9a-f]{16}", workspace_id) or not desktop_session(name):
         raise AgentBoxError("Invalid Herdr recovery scope")
     # The ordinary box state is mounted. Both authorization scopes must stay on the host.
-    mode = "host" if record["host"] else "box"
-    return runtime.HOST_SESSIONS_ROOT / workspace / "herdr" / mode / name
+    mode = "host" if host else "box"
+    return runtime.HOST_SESSIONS_ROOT / workspace_id / "herdr" / mode / name
 
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
@@ -1663,7 +1665,10 @@ def retire(agent, key, *, scope=None):
         with suppress(OSError, ValueError, AgentBoxError, RecursionError):
             scope = recovery_scope(read_receipt(receipt), key)
     if scope is not None:
-        scope.unlink(missing_ok=True)
+        try:
+            scope.unlink(missing_ok=True)
+        except OSError as exc:
+            raise AgentBoxError(f"Could not revoke Herdr recovery scope {scope}: {exc}") from exc
     identity = identity_path(agent, key)
     failures = []
     for path in (receipt, identity, identity.with_suffix(".grant"), private_root() / (key + ".terminal")):
@@ -1686,12 +1691,12 @@ def read_receipt(path):
     return record if isinstance(record, dict) else {}
 
 
-def retire_after_exit(agent, key, status, *, host=None):
+def retire_after_exit(agent, key, status, *, host=None, scope=None):
     """A known exit can only be recovered if we have a conversation to resume."""
     if status:
         try:
             record = read_receipt(private_root() / key)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             record = {}
         if record.get("cold") is True:
             try:
@@ -1710,7 +1715,7 @@ def retire_after_exit(agent, key, status, *, host=None):
                 command = launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
                 print(f"agent-box: Herdr could not confirm the conversation; use {command} "
                       "and select the original conversation", file=sys.stderr)
-    retire(agent, key)
+    retire(agent, key, scope=scope)
     return True
 
 
@@ -1736,10 +1741,7 @@ def retire_records(workspace_id=None, *, host=None):
             for entry in entries:
                 if desktop_session(entry.name):
                     agent, key = entry.name.split("-", 1)
-                    try:
-                        retire(agent, key, scope=entry)
-                    except OSError as exc:
-                        raise AgentBoxError(f"Could not revoke Herdr recovery scope {entry}: {exc}") from exc
+                    retire(agent, key, scope=entry)
 
 
 def recorded_exit(status_file, *, strict=False):
@@ -1893,7 +1895,7 @@ def _restore_record(key, allow_cold):
                     if opened:
                         recorder.callback(discard_retired_status, opened)
                 elif finish:
-                    status = runtime.TmuxSession(name, status_file).recorded_status(host=options.host, strict=True)
+                    status = runtime.TmuxSession(name, status_file, record["workspace"]).recorded_status(host=options.host, strict=True)
                 else:
                     status = recorded_exit(status_file, strict=True)
             except BlockingIOError:
@@ -1916,7 +1918,7 @@ def _restore_record(key, allow_cold):
                     print(f"agent-box: could not clean up replaced session exit status: {exc}", file=sys.stderr)
 
         if checked_exit() == 0:
-            retire(agent, key)
+            retire(agent, key, scope=scope)
             raise AgentBoxError("Herdr: this agent already exited")
 
         live = False
@@ -2002,7 +2004,7 @@ def _restore_record(key, allow_cold):
         # The recorder writes before tmux drops the pane. Recheck in that order
         # so a clean quit during session discovery cannot turn into a new launch.
         if checked_exit() == 0:
-            retire(agent, key)
+            retire(agent, key, scope=scope)
             raise AgentBoxError("Herdr: this agent already exited")
         if policy(config) != record["policy"]:
             raise AgentBoxError(f"Herdr recovery: launch settings changed; inspect {attach} or resume manually")
@@ -2027,7 +2029,7 @@ def _restore_record(key, allow_cold):
         # The process may have exited while we were verifying it. An active
         # recorder owns this lock until its final status is on disk.
         if checked_exit(cold=True) == 0:
-            retire(agent, key)
+            retire(agent, key, scope=scope)
             raise AgentBoxError("Herdr: this agent already exited")
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.

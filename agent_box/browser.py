@@ -36,7 +36,7 @@ def ensure_image():
         raise AgentBoxError("browser image download failed; retry online or disable browsing with --no-browser / --no-personal-browser")
 
 
-def container_command(directory, project, cwd, mounts, *, container="", workspace="", personal=False):
+def container_command(directory, project, cwd, mounts, *, container="", workspace="", personal=False, output_dir=None):
     """A sibling browser must not inherit the workspace's other host access."""
     name = "agent-box-browser-" + uuid.uuid4().hex[:20]
     argv = ["podman", "run", "--rm", "-i", "--pull=never", "--name", name,
@@ -46,8 +46,9 @@ def container_command(directory, project, cwd, mounts, *, container="", workspac
             "--userns=keep-id:uid=1000,gid=1000", "--user=1000:1000",
             "--cap-drop=all", "--security-opt=no-new-privileges", "--shm-size=256m",
             "--workdir", str(cwd)]
+    output_dir = Path(directory) / "output" if output_dir is None else output_dir
     selected = plan_mounts([MountSpec(Path(project), False, "project"), *mounts,
-                            MountSpec(Path(directory) / "output", False, "browser output")])
+                            MountSpec(output_dir, False, "browser output")])
     from . import herdr
     herdr.protect_mounts({mount.path: (mount.path, mount.read_only) for mount in selected})
     for mount in selected:
@@ -59,7 +60,7 @@ def container_command(directory, project, cwd, mounts, *, container="", workspac
     mode = (["--extension", "--browser", "chromium", "--executable-path", "/agent-box-opener/open"]
             if personal else ["--isolated"])
     argv += [IMAGE, *mode, "--allow-unrestricted-file-access",
-             "--output-dir", str(Path(directory) / "output")]
+             "--output-dir", str(output_dir)]
     return argv
 
 
@@ -142,13 +143,15 @@ def serve(directory, argv, owner, desktop=()):
         (directory / "mcp.sock").unlink(missing_ok=True)
 
 
-def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=()):
+def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=(), output_dir=None):
     """Prepare one invocation; host stdio naturally follows the agent/tmux lifetime."""
     ensure_image()
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    (directory / "output").mkdir(mode=0o700, exist_ok=True)
-    argv = container_command(directory, project, cwd, list(mounts), container=container, workspace=workspace, personal=bool(desktop))
+    output_dir = directory / "output" if output_dir is None else output_dir
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    argv = container_command(directory, project, cwd, list(mounts), container=container, workspace=workspace,
+                             personal=bool(desktop), output_dir=output_dir)
     bundle = runtime_bundle.prepare(PACKAGE_ROOT, STATE_ROOT / "runtime/launcher", managed=True)
     # Keep the immutable package visible in argv after the broker changes cwd.
     # The same bundle can be mounted as the box's verified Herdr runtime.

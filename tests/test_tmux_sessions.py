@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
-from agent_box import runtime, sessions
+from agent_box import herdr, paths, runtime, sessions
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 
@@ -368,6 +368,53 @@ class AttachAndStopTests(unittest.TestCase):
               self.assertRaisesRegex(AgentBoxError, "private host state")):
             runtime.attach_main([])
         discover.assert_not_called()
+
+    def test_clean_manual_attach_exit_revokes_recovery_even_when_receipt_is_inaccessible(self):
+        """The admitted workspace and mode are enough to finalize a successful quit."""
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", runtime.STATE_ROOT))
+        host_root = runtime.STATE_ROOT / "host-sessions"
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", host_root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=False))
+        private = herdr.private_root()
+        private.mkdir(parents=True)
+        workspace_id = runtime.workspace_identity(self.workspace)
+        key = "9" * 32
+        name = "codex-" + key
+        active = {"Id": self.name, "State": {"Status": "running"}}
+        unlink = Path.unlink
+
+        def inaccessible(path, *args, **kwargs):
+            if path.parent == private:
+                raise PermissionError("could not access receipt")
+            return unlink(path, *args, **kwargs)
+
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=active),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[name]),
+              mock.patch.object(runtime, "cleanup_workspace_container_if_idle") as cleanup,
+              mock.patch.object(runtime, "release_k3s"), mock.patch.object(runtime, "release_nested_podman"),
+              mock.patch.object(runtime.links, "reattach"),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/tmux"),
+              mock.patch.object(runtime.subprocess, "Popen", return_value=mock.Mock(wait=mock.Mock(return_value=0))),
+              mock.patch.object(runtime.clipboard, "launcher", side_effect=lambda _name: nullcontext(runtime.subprocess.Popen)),
+              mock.patch.object(herdr, "read_receipt", side_effect=PermissionError("could not read receipt")),
+              mock.patch.object(Path, "unlink", inaccessible), contextlib.redirect_stderr(io.StringIO())):
+            for host in (True, False):
+                with self.subTest(host=host):
+                    scope = herdr.workspace_recovery_scope(workspace_id, host, name)
+                    scope.parent.mkdir(parents=True)
+                    scope.touch()
+                    (private / key).touch()
+                    status = (host_root / workspace_id if host else
+                              runtime.workspace_runtime_state(self.workspace).root / "sessions") / f"{name}.status"
+                    status.parent.mkdir(parents=True, exist_ok=True)
+                    status.write_text("0")
+                    command = runtime.host_session_main if host else runtime.attach_main
+                    self.assertEqual(command([name]), 0)
+                    self.assertFalse(scope.exists())
+                    self.assertFalse(status.exists())
+                    self.assertTrue((private / key).is_file())
+        cleanup.assert_called_once_with(self.name, runtime.workspace_runtime_state(self.workspace))
 
     def test_desktop_attach_pins_tmux_and_clipboard_to_the_container_id(self):
         """Both client channels use the exact box while the link broker keeps its creation name."""

@@ -1,5 +1,7 @@
 """Sibling browser boundaries, independent of installed Podman."""
 from pathlib import Path
+import json
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
@@ -161,27 +163,47 @@ class HostBrowserTests(IsolatedRuntimeTest):
 
     def test_host_agents_receive_per_invocation_browser_without_rewriting_user_files(self):
         """Native host mode must expose the same named MCP capability as a workspace."""
+        project = self.root / 'project'
+        project.mkdir()
+        workspace = Workspace(project, project)
+        host_sessions = self.root / 'sessions'
+        output_root = runtime.host_browser_output_root(runtime.STATE_ROOT, runtime.workspace_identity(workspace))
+        names = {runtime.BROWSER_MCP_SERVER_NAME, runtime.personal_browser.SERVER}
         for agent in ('claude', 'codex'):
             with self.subTest(agent=agent):
                 cfg = config.Config()
+                cfg.host.herdr_desktop = False
                 cfg.box.browser.enabled = True
-                command = ['python3', '/immutable/agent_box/__main__.py', '_browser', 'run', '[]']
+                cfg.host.personal_browser.enabled = True
                 with patch.object(runtime, 'launch_config', return_value=cfg), \
-                     patch.object(runtime, 'resolved_workspace', return_value=Workspace(self.root, self.root)), \
+                     patch.object(runtime, 'resolved_workspace', return_value=workspace), \
                      patch.object(runtime.shutil, 'which', return_value='/bin/'+agent), \
-                     patch.object(runtime, 'HOST_SESSIONS_ROOT', self.root/'sessions'), \
-                     patch.object(browser, 'prepare', return_value=command), \
+                     patch.object(runtime, 'HOST_SESSIONS_ROOT', host_sessions), \
+                     patch.object(browser, 'ensure_image'), \
+                     patch.object(runtime.personal_browser, 'prepare', return_value=(['fixture'], 'test profile')), \
                      patch.object(runtime, 'tmux_enabled', return_value=False), \
-                     patch.object(runtime, 'browser_claude_args', wraps=runtime.browser_claude_args), \
                      patch.object(runtime.subprocess, 'call', return_value=0) as call:
                     runtime.host_main(agent, ['sample prompt'])
                 argv = call.call_args.args[0]
                 if agent == 'codex':
-                    self.assertIn('mcp_servers.agent_box_browser=', ' '.join(argv))
-                    self.assertIn('/immutable/agent_box', ' '.join(argv))
+                    overrides = '\n'.join(arg for arg in argv if any(arg.startswith(f'mcp_servers.{name}=') for name in names))
+                    servers = tomllib.loads(overrides)['mcp_servers']
                 else:
-                    self.assertIn('--mcp-config', argv)
                     self.assertLess(argv.index('sample prompt'), argv.index('--mcp-config'))
+                    servers = {}
+                    for index, option in enumerate(argv):
+                        if option == '--mcp-config':
+                            servers.update(json.loads(Path(argv[index + 1]).read_bytes())['mcpServers'])
+                self.assertEqual(set(servers), names)
+                for name, server in servers.items():
+                    args = server['args']
+                    command = json.loads(args[args.index('_browser') + 2])
+                    output = Path(command[-1])
+                    self.assertEqual(output.parent, output_root)
+                    self.assertTrue(output.is_dir())
+                    self.assertIn(f'type=bind,src={output},dst={output},ro=false', command)
+                    self.assertNotIn(str(host_sessions), ' '.join(command))
+                    self.assertEqual('--extension' in command, name == runtime.personal_browser.SERVER)
 
     def test_disabled_host_browser_performs_no_container_work(self):
         """Host-only users must not require Podman unless the browser is enabled."""

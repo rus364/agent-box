@@ -70,6 +70,7 @@ from .paths import (
     CONTAINER_WORKFLOW_STATE,
     HOST_HOME,
     glab_config_dir,
+    host_browser_output_root,
     HOST_RUNTIME_DIR,
     HOST_SESSIONS_ROOT,
     HOST_SESSION_RUNNER,
@@ -934,7 +935,8 @@ def workspace_state_dirs(workspace_id: str) -> list[Path]:
     return [workspace_state_root(workspace_id), TRACKER_RUNTIME_DIR / "workspaces" / workspace_id,
             POLICY_RUNTIME_DIR / "workspaces" / workspace_id, registries.runtime_dir(workspace_id),
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
-            HOST_SESSIONS_ROOT / workspace_id, links.directory(workspace_id)]
+            HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
+            links.directory(workspace_id)]
 
 
 def record_workspace_path(workspace_id: str, path: str) -> None:
@@ -2888,6 +2890,7 @@ class TmuxSession:
 
     name: str
     status_path: Path
+    workspace_id: str = ""
 
     def wrap(self, command: list[str], *, host_root: Path | None = None,
              cwd: Path | None = None, shell: str = "bash", environment=()) -> list[str]:
@@ -2921,7 +2924,8 @@ class TmuxSession:
                 return None
             if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
                 # Preserve the record across finalization while a cold plan can still inspect it.
-                if not herdr.retire_after_exit(*pane.groups(), rc, host=host):
+                scope = herdr.workspace_recovery_scope(self.workspace_id, host, self.name) if self.workspace_id else None
+                if not herdr.retire_after_exit(*pane.groups(), rc, host=host, scope=scope):
                     return rc
             try:
                 discard_status(self.status_path, opened, host=host)
@@ -2970,7 +2974,7 @@ def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState, *, key=None) 
     # The launcher's PID is unique among the live launches of one workspace,
     # which is all the uniqueness a session name needs.
     name = f"{agent}-{key or os.getpid()}"
-    return TmuxSession(name=name, status_path=sessions / f"{name}.status")
+    return TmuxSession(name=name, status_path=sessions / f"{name}.status", workspace_id=runtime_state.root.name)
 
 
 def session_environment_path(session: TmuxSession, directory: Path) -> Path:
@@ -4027,10 +4031,11 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
     desktop_attach = observe_desktop and desktop_session(session) and not inside_box()
     if desktop_attach:
         # A manual client must revoke a clean exit before the idle keeper removes the box.
-        status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
+        runtime_state = workspace_runtime_state(workspace)
+        status = runtime_state.root / "sessions" / f"{session}.status"
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(name, session)
-        rc = TmuxSession(session, status).finish(name, rc, workspace_root=str(workspace.host_root))
+        rc = TmuxSession(session, status, runtime_state.root.name).finish(name, rc, workspace_root=str(workspace.host_root))
     try:
         with workspace_transition_lock(workspace):
             current = inspect_workspace_container(workspace_name)
@@ -4521,14 +4526,17 @@ def _host_main(
             if config.box.k3s.enabled:
                 env["KUBECONFIG"] = str(k3s.kubeconfig_path(reservation[0] / "k3s"))
 
+        workspace_id = workspace_identity(workspace)
+        browser_root = HOST_SESSIONS_ROOT / workspace_id / "browser"
+        browser_output = host_browser_output_root(STATE_ROOT, workspace_id)
         browser_dir = None
         browser_command = None
         if config.box.browser.active() and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest):
-            browser_dir = HOST_SESSIONS_ROOT / workspace_identity(workspace) / "browser" / uuid.uuid4().hex
+            browser_dir = browser_root / uuid.uuid4().hex
             try:
                 browser_command = browser.prepare(browser_dir, workspace.host_root, workspace.cwd,
-                                                  workspace=workspace_identity(workspace))
-                record_workspace_path(workspace_identity(workspace), str(workspace.host_root.resolve()))
+                                                  workspace=workspace_id, output_dir=browser_output / browser_dir.name)
+                record_workspace_path(workspace_id, str(workspace.host_root.resolve()))
             except (AgentBoxError, OSError) as exc:
                 warn(f"browser unavailable: {exc}; starting without it")
                 browser_dir = None
@@ -4538,11 +4546,11 @@ def _host_main(
             try:
                 desktop, notice = personal_browser.prepare(config.host.personal_browser)
                 print(f"agent-box: personal browser: {notice}", file=sys.stderr)
-                personal_dir = HOST_SESSIONS_ROOT / workspace_identity(workspace) / "browser" / uuid.uuid4().hex
+                personal_dir = browser_root / uuid.uuid4().hex
                 personal_command = browser.prepare(personal_dir, workspace.host_root, workspace.cwd,
-                                                   workspace=workspace_identity(workspace),
-                                                   desktop=desktop)
-                record_workspace_path(workspace_identity(workspace), str(workspace.host_root.resolve()))
+                                                   workspace=workspace_id, desktop=desktop,
+                                                   output_dir=browser_output / personal_dir.name)
+                record_workspace_path(workspace_id, str(workspace.host_root.resolve()))
             except (AgentBoxError, OSError) as exc:
                 warn(f"personal browser unavailable: {exc}")
                 personal_dir = None
@@ -4707,7 +4715,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         print(f"agent-box: host sessions already running ({', '.join(existing)}); "
               "return with 'agent-box --host attach'", file=sys.stderr)
     name = f"{agent}-{herdr_key or uuid.uuid4().hex[:12]}"
-    session = TmuxSession(name, root / f"{name}.status")
+    session = TmuxSession(name, root / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
     env_path = session_environment_path(session, root)
@@ -4855,6 +4863,6 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     if desktop_session(name):
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(None, name, host_root=root)
-        rc = TmuxSession(name, status).finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
+        rc = TmuxSession(name, status, root.name).finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
         return herdr.recover_attachment(name, rc) if crashed else rc
     return TmuxSession(name, status).finish(None, rc, host_root=root)

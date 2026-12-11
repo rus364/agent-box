@@ -1752,7 +1752,7 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(herdr, "retire") as retire,
               self.assertRaisesRegex(AgentBoxError, "already exited")):
             herdr.restore(key)
-        retire.assert_called_once_with("codex", key)
+        retire.assert_called_once_with("codex", key, scope=status_dir / "herdr" / "host" / f"codex-{key}")
         status_file.unlink()
         def launch(*args):
             from contextlib import ExitStack

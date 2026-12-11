@@ -206,6 +206,10 @@ HOST_TMUX_CONFIG = Path(__file__).with_name("tmux.conf")
 HOST_SESSION_RUNNER = Path(__file__).with_name("host_session.py")
 
 
+def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
+    return state_root / "runtime/host-browser-output" / workspace_id
+
+
 def host_admission_lock(state_root: Path) -> Path:
     """Keep admission serialized even while uninstall purges the state tree."""
     return state_root.with_name(f".{state_root.name}-host-admission.lock")

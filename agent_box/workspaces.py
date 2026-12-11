@@ -160,6 +160,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     """
     root = runtime.workspace_state_root(item.id)
     sessions = runtime.HOST_SESSIONS_ROOT / item.id
+    host_paths = {sessions, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)}
     left = []
     def lock():
         return runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE)
@@ -194,10 +195,10 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
                         shutil.rmtree(child, ignore_errors=True)
                     elif child.name != runtime.WORKSPACE_LOCK_FILE:
                         child.unlink(missing_ok=True)
-            elif not left or directory != sessions:
+            elif not left or directory not in host_paths:
                 shutil.rmtree(directory, ignore_errors=True)
     return left + [str(directory) for directory in runtime.workspace_state_dirs(item.id)
-                   if directory.exists() and _has_state(directory) and not (left and directory == sessions)]
+                   if directory.exists() and _has_state(directory) and not (left and directory in host_paths)]
 
 
 def _resolve(targets: list[str], items: list[Entry]) -> list[Entry]:

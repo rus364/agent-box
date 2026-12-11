@@ -41,9 +41,10 @@ work. If setup fails, the launcher explains the error and starts without browsin
 | Artifacts | Automatically named files go to the session output directory; explicit relative filenames follow the MCP workspace root |
 | Concurrency | Independent browser containers and profiles per agent session |
 
-Workspace outputs live under the workspace runtime's `browser/<session>/output`;
-host outputs under the host-session runtime's `browser/<session>/output`. These
-roots follow agent-box's configured state location. Agent exit ends browser
+Workspace outputs live under the workspace runtime's `browser/<session>/output`.
+Host outputs live under `runtime/host-browser-output/<workspace>/<session>` in
+agent-box's configured state directory. Host session metadata stays outside
+the browser mount. Agent exit ends browser
 processes; tmux detach keeps them alive. Explicit workspace stop also cleans up
 owned browser containers left by an interrupted supervisor.
 
