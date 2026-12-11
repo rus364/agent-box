@@ -892,7 +892,7 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
 class HostModeTests(IsolatedRuntimeTest):
     def agent_command(self, call):
         argv = call.call_args.args[0]
-        return argv[3:] if argv[1:3] == [str(runtime.HOST_SESSION_RUNNER), "--direct"] else argv
+        return argv[5:] if argv[1:5] == ["-I", "-S", str(runtime.HOST_SESSION_RUNNER), "--direct"] else argv
 
 
     def test_native_host_ignores_conflicting_container_network_settings(self):

@@ -121,6 +121,6 @@ class PermissionModesTests(IsolatedRuntimeTest):
                          mock.patch.object(runtime.subprocess, "call", return_value=0) as call:
                         runtime.host_main(agent, args)
                         command = call.call_args.args[0]
-                        if command[1:2] == [str(runtime.HOST_SESSION_RUNNER)]:
-                            command = command[3:]
+                        if command[1:5] == ["-I", "-S", str(runtime.HOST_SESSION_RUNNER), "--direct"]:
+                            command = command[5:]
                         self.assertEqual(command, [f"/usr/bin/{agent}", *args])

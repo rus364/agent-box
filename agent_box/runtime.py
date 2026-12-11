@@ -1994,6 +1994,9 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             # race and owns its cluster policy, even when its hash matches.
             if not workspace_box_recreatable(box):
                 raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
+            # Recreation will reject unreadable policy. Do so before touching
+            # the sidecar and repeat under the later box creation lock.
+            last_box_config(runtime_state, config, require_readable=True)
             # A box-bound cluster whose box ended on its own is noticed
             # only now, and the new box must not inherit it.
             retained = host_k3s.load(runtime_state.root)
@@ -2028,9 +2031,9 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         return
     recorded = (Config.from_dict({"box": retained["box"]}) if retained else
                 last_box_config(runtime_state, config))
-    if recorded is None:
+    if recorded is None and (failed_start is None or config is None):
         return
-    settings = recorded.box.k3s
+    settings = (recorded or config).box.k3s
     if failed_start is not None:
         # A failed plan may predate publication of its own box policy. It
         # owns this start, never the prior volume or a replacement cluster.
@@ -4884,6 +4887,10 @@ def _host_main(
                         host_k3s.ENV, host_k3s.CHILD_ENV):
                 env.pop(key, None)
             env.update(data)
+        elif agent == "mcode":
+            for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
+                if env.get(name) and env[name] != env[name].strip():
+                    env[name] = mcode.account_path(env[name])
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
@@ -4999,7 +5006,7 @@ def _host_main(
         if herdr_terminal:
             warn(herdr.direct_notice(agent, True, api_provider, str(workspace.host_root)))
         if reservation:
-            command = [sys.executable, str(HOST_SESSION_RUNNER), "--direct", *command]
+            command = [sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), "--direct", *command]
         try:
             return subprocess.call(command, cwd=str(workspace.cwd), env=env)
         finally:
@@ -5110,7 +5117,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
     env_path = session_environment_path(session, private_host_launch_root() / root.name if on_started else root)
-    wrapped = session.wrap([sys.executable, str(HOST_SESSION_RUNNER), str(env_path), *command],
+    wrapped = session.wrap([sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable
     # The server must not retain credentials or source BASH_ENV from its first

@@ -65,14 +65,22 @@ def interactive(args, *, batch=False):
     return not info and (command is None or batch and command in {"exec", "init"})
 
 
+def account_path(value):
+    """Protect significant edge spaces from the CLI's data directory trim."""
+    path = str(expand_user(value))
+    if path != path.lstrip():
+        path = "./" + path
+    return path + "/." if path != path.rstrip() else path
+
+
 def workspace_environment(root, args, environment, *, explicit=()):
     """Use the workspace's state unless the user explicitly forwards a root."""
     inherited = environment.get(PROFILE_DIR_ENV)
     names = (DATA_ENV, "MAVIS_DATA_DIR")
     for name in sorted(names, key=lambda key: key not in explicit):
-        value = environment.get(name, "").strip()
+        value = environment.get(name, "")
         if value and (name in explicit or value != inherited):
-            return {DATA_ENV: str(expand_user(value))}
+            return {DATA_ENV: account_path(value)}
 
     _, profile, _ = invocation(args)
     if profile is None:
@@ -96,7 +104,7 @@ def check_image(container=None, cwd=None):
     try:
         probe = subprocess.run(
             [*prefix, "/bin/sh", "-c",
-             'version=$("$1" --version) && [ "$version" = "$2" ] && exec /usr/bin/env -0',
+             'version=$(/usr/bin/env -i PATH=/usr/bin:/bin "$1" --version) && [ "$version" = "$2" ] && exec /usr/bin/env -0',
              "agent-box", BINARY, VERSION],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         )

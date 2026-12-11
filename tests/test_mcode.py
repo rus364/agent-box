@@ -253,7 +253,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         prior.box.k3s.lifetime = "persistent"
         state = runtime.workspace_runtime_state(self.workspace)
         runtime.k3s_state_dir(state).mkdir(parents=True, exist_ok=True)
-        for case in ("started", "restarted", "replaced", "reused", "host", "box"):
+        for case in ("started", "unreadable", "restarted", "replaced", "reused", "host", "box"):
             instance = ("cluster", "now")
             current = {"restarted": ("cluster", "later"), "replaced": ("new", "now")}.get(case, instance)
             owners = {"owners": {"host": {}}} if case == "host" else None
@@ -261,7 +261,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with (self.subTest(case=case), mock.patch.object(runtime, "prepare_k3s",
                   return_value=None if case == "reused" else instance),
                   mock.patch.object(runtime, "workspace_container_spec", side_effect=AgentBoxError("mount refused")),
-                  mock.patch.object(runtime, "last_box_config", return_value=prior),
+                  mock.patch.object(runtime, "last_box_config", return_value=None if case == "unreadable" else prior),
                   mock.patch.object(runtime.host_k3s, "inherit"),
                   mock.patch.object(runtime.host_k3s, "load", return_value=owners),
                   mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
@@ -270,10 +270,54 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                   mock.patch.object(runtime.k3s, "stop", return_value=False) as stop):
                 with self.assertRaisesRegex(AgentBoxError, "mount refused"):
                     runtime.runtime_main(["mcode", "--help"], runtime.PACKAGE_ROOT)
-                self.assertEqual(stop.call_count, int(case == "started"))
+                self.assertEqual(stop.call_count, int(case in ("started", "unreadable")))
                 if stop.called:
                     self.assertTrue(stop.call_args.args[1].persistent_data)
                 self.launch.assert_not_called()
+
+    def test_corrupt_creation_policy_blocks_cluster_start_before_recreation(self):
+        """A known box refusal must not leave the cluster running without a client."""
+        self.config.box.k3s.enabled = True
+        state = runtime.workspace_runtime_state(self.workspace)
+        state.root.mkdir(parents=True, exist_ok=True)
+        (state.root / "box-damaged.json").write_text("{")
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.k3s, "ensure") as start,
+              self.assertRaisesRegex(AgentBoxError, "unreadable")):
+            runtime.runtime_main(["mcode", "exec"], runtime.PACKAGE_ROOT)
+        start.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_custom_account_directory_survives_the_cli_whitespace_trim(self):
+        """A trailing space can distinguish a mounted account from an unrelated sibling."""
+        for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
+            for value in ("/srv/account ", " relative account ", "/srv/ordinary"):
+                selected = mcode.workspace_environment(Path("/state"), [], {name: value})
+                self.assertEqual(Path(selected[mcode.DATA_ENV].strip()), Path(value))
+
+    def test_native_exec_preserves_python_settings_only_for_the_agent(self):
+        """The host reservation runner must start even if the selected Python home is for a tool."""
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory) / "mcode"
+            cli.write_text("#!/bin/sh\n[ \"$PYTHONHOME\" = /tool-python ] && exit 42\nexit 1\n")
+            cli.chmod(0o755)
+            self.config.box.env.set = {"PYTHONHOME": "/tool-python"}
+            with (mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch.dict(os.environ, PATH=directory + ":" + os.environ["PATH"]),
+                  mock.patch.object(runtime.host_k3s, "local_podman")):
+                self.assertEqual(runtime.host_main("mcode", ["exec"], runtime.LaunchOptions(tmux=False)), 42)
+
+    def test_nested_image_probe_ignores_parent_node_preloads(self):
+        """A broken preload must not block a corrected nested launch or suggest an image rebuild."""
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, {mcode.WORKSPACE_ENV: directory, "NODE_OPTIONS": "--require=/absent"})):
+            cli = Path(directory) / "mcode"
+            cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {mcode.VERSION}\n')
+            cli.chmod(0o755)
+            self.config.box.env.set = {"NODE_OPTIONS": ""}
+            with mock.patch.object(mcode, "BINARY", str(cli)):
+                self.assertEqual(runtime.host_main("mcode", ["--version"]), 0)
 
     def test_profile_cannot_escape_the_workspace(self):
         """Profile names become state directories before the CLI validates them."""
