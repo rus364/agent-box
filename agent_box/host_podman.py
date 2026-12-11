@@ -32,6 +32,12 @@ def mount_inspector() -> str | None:
     return shutil.which("podman") or shutil.which("podman", path=os.defpath)
 
 
+def local_environment():
+    # Podman resolves a named connection during startup even with --remote=false.
+    return {key: value for key, value in os.environ.items()
+            if key not in {"CONTAINER_HOST", "CONTAINER_CONNECTION"}}
+
+
 #: The project directory a per-workspace resource (box, cluster, nested
 #: Podman volume) was created for: its workspace id is a hash that cannot be
 #: turned back into a path, so ``agent-box workspaces`` reads this instead.

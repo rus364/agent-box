@@ -42,9 +42,10 @@ terminal capabilities per launch. The signing token, Core socket and host
 recovery commands stay on the host. A workspace or browser mount that would
 include the Core state, socket or private recovery directory needs a narrower
 path. The check covers ordinary terminals, pipes and launches with Herdr
-integration disabled. It checks installed Core state, configured socket paths
-and visible running Core listeners. Before writing new recovery data for either
-launch mode, agent-box also checks existing workspace and browser containers.
+integration disabled. It reserves known Core directories and private host state
+before they exist. It also checks configured socket paths and visible running Core listeners. Before
+writing new recovery data for either launch mode, agent-box checks existing
+workspace and browser containers on the local Podman engine.
 One host-private directory protects recovery files for all state profiles,
 including launches with different `AGENT_BOX_STATE_DIR` settings. If a container
 already shares that directory, or Podman cannot verify its mounts promptly,

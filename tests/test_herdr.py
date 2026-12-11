@@ -21,6 +21,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp.name}, clear=True))
         self.enterContext(mock.patch.object(runtime.host_podman, "mount_inspector", return_value="podman"))
         self.enterContext(mock.patch.object(runtime.runtime_bundle, "system_bootstrap", return_value=True))
+        self.actual_container_listing = runtime.managed_container_names
         self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
         self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"))
         self.enterContext(mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"))
@@ -320,7 +321,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps([box]))))
         for target in (runtime.WORKSPACE_CONTAINER_LABEL, browser.LABEL):
             with (self.subTest(target=target), mock.patch.object(runtime, "managed_container_names", side_effect=
-                  lambda *, label, strict, timeout, executable: ["existing"] if label == target else []),
+                  lambda *, label, strict, timeout, executable, local: ["existing"] if label == target else []),
                   self.assertRaisesRegex(HerdrStateUnavailable, "existing.*overlaps private host state")):
                 herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), settings,
                                    LaunchOptions(host=True), [], "", created_ms=123)
@@ -365,6 +366,48 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(herdr.private_root().exists())
         with runtime.mount_admission_lock(shared=False, timeout=0):
             pass
+
+    def test_recovery_mount_inventory_always_uses_the_local_podman_engine(self):
+        """A remote connection must not hide a writable mount on the machine launching Herdr."""
+        self.enterContext(mock.patch.dict(os.environ, {"CONTAINER_HOST": "ssh://fixture.invalid",
+                                                       "CONTAINER_CONNECTION": "remote-fixture"}))
+        self.enterContext(mock.patch.object(runtime, "managed_container_names", self.actual_container_listing))
+        inventory = [{
+            "Mounts": [{"Type": "bind", "Source": str(paths.HOST_PRIVATE_STATE_ROOT.parent),
+                        "Destination": "/project", "RW": True}],
+        }]
+        results = (subprocess.CompletedProcess([], 0, "local-box\n"),
+                   subprocess.CompletedProcess([], 0, ""),
+                   subprocess.CompletedProcess([], 0, json.dumps(inventory)))
+        with (mock.patch.object(runtime.subprocess, "run", side_effect=results) as calls,
+              self.assertRaisesRegex(AgentBoxError, "local-box: .*private host state")):
+            with runtime.private_host_state():
+                self.fail("a writable local mount passed admission")
+        self.assertEqual([call.args[0][:3] for call in calls.call_args_list],
+                         [["podman", "--remote=false", step] for step in ("ps", "ps", "container")])
+        for call in calls.call_args_list:
+            self.assertFalse({"CONTAINER_HOST", "CONTAINER_CONNECTION"}.intersection(call.kwargs["env"]))
+
+    def test_box_admission_protects_future_core_sockets_and_allows_sibling_projects(self):
+        """A missing Core directory can appear under an already-admitted parent bind."""
+        parent = self.root / "desktop runtime"
+        project = parent / "project"
+        project.mkdir(parents=True)
+        with (mock.patch.object(paths, "HOST_RUNTIME_DIR", parent),
+              mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")})):
+            self.assertFalse((parent / "herdr-core").exists())
+            for read_only in (True, False):
+                with self.subTest(read_only=read_only), self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    runtime.protect_mounts({"/project": (parent, read_only)})
+            runtime.protect_mounts({"/project": (project, False)})
+
+    def test_box_admission_reserves_the_host_private_state_before_first_use(self):
+        """A later host launch can create a handoff outside all newly admitted box mounts."""
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")}))
+        self.assertFalse(paths.HOST_PRIVATE_STATE_ROOT.exists())
+        with self.assertRaisesRegex(AgentBoxError, "private host state"):
+            runtime.protect_mounts({"/project": (paths.HOST_PRIVATE_STATE_ROOT.parent, False)})
+        runtime.protect_mounts({"/project": (self.root / "separate-project", False)})
 
     def test_missing_podman_refuses_to_publish_a_recovery_scope(self):
         """A login shell without Podman cannot prove that another shell did not mount the state parent."""
@@ -2802,11 +2845,15 @@ class HerdrTests(unittest.TestCase):
         directory.mkdir(parents=True)
         name = "codex-" + key
         with ((directory / (name + ".status")).open("wb") as status,
-              mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
+              receipt.open("rb") as restore,
+              mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll") as poll,
               mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}),
               mock.patch("subprocess.run", side_effect=AssertionError("the pane stop must bypass Podman"))):
             fcntl.flock(status, fcntl.LOCK_EX)
+            fcntl.flock(restore, fcntl.LOCK_EX)
+            poll.return_value.poll.return_value = []
             herdr.watch_exit(key)
+        poll.return_value.poll.assert_called_once_with(0)
         self.assertFalse(receipt.exists())
         self.assertFalse(scope.exists())
         self.assertTrue((directory / (name + ".stop")).is_file())

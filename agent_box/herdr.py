@@ -134,9 +134,10 @@ def host_mount_boundaries():
     for endpoint in tuple(endpoints):
         with suppress(OSError, RuntimeError):
             endpoints.add(endpoint.resolve())
-    directories = {*paths.herdr_core_dirs(), *running_app_directories(), paths.herdr_app_dir(),
+    directories = {*running_app_directories(), paths.herdr_app_dir(),
                    paths.default_herdr_app_dir(), paths.HOST_HOME / ".config/herdr-app"}
-    protected = set()
+    # A bind of a parent would otherwise give a running box newly created sockets.
+    protected = paths.herdr_core_dirs()
     for directory in directories:
         if directory.is_absolute():
             try:
@@ -844,6 +845,17 @@ def attachment_owner(key, record):
     return {name: owner[name] for name in names}
 
 
+@contextmanager
+def recovery_owner_lock(scope):
+    """Serialize ownership transfer and close independently of a running restore."""
+    fd = os.open(scope, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def start_attachment(start, command, name, workspace_id, *, host, container=None, **kwargs):
     from . import runtime
     from .sessions import host_tmux_env, tmux_argv
@@ -880,7 +892,7 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         return start(command, **kwargs)
     except OSError as exc:
         return without_transfer(exc)
-    with os.fdopen(fd, "rb") as receipt:
+    with os.fdopen(fd, "rb") as receipt, ExitStack() as locks:
         try:
             fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -905,9 +917,10 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
             raise AgentBoxError("Herdr attachment does not match the recorded box")
         scope = recovery_scope(record, key)
         try:
-            if not scope.is_file():
-                return start(command, **kwargs)
+            locks.enter_context(recovery_owner_lock(scope))
             previous_owner = attachment_owner(key, record)
+        except FileNotFoundError:
+            return start(command, **kwargs)
         except (OSError, ValueError) as exc:
             return without_transfer(exc)
         owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
@@ -1014,7 +1027,6 @@ def watch_exit(key):
         record = json.load(handle)
         poller = select.poll()
         poller.register(0, select.POLLIN | select.POLLHUP)
-        poller.poll()
         workspace, agent = record["workspace"], record["agent"]
         if not re.fullmatch(r"[0-9a-f]{16}", workspace):
             return
@@ -1025,8 +1037,11 @@ def watch_exit(key):
         name = f"{agent}-{key}"
         status = root / (name + ".status")
         delay = 0
+        launcher_exited = False
         while True:
-            if delay:
+            if not launcher_exited:
+                launcher_exited = bool(poller.poll(int(delay * 1000)))
+            elif delay:
                 time.sleep(delay)
             delay = min(max(delay * 2, 0.1), 2)
             try:
@@ -1036,37 +1051,37 @@ def watch_exit(key):
                 return
             except OSError:
                 continue
-            # A clean exit needs no receipt. Retain crash recovery until its identity can be checked.
-            rc = recorded_exit(status)
-            with suppress(OSError):
-                if (rc == 0 or (rc is not None and receipt.is_file())) and retire_after_exit(agent, key, rc, scope=scope):
-                    return
+            if launcher_exited:
+                # Retain crash recovery until its identity can be checked.
+                rc = recorded_exit(status)
+                with suppress(OSError):
+                    if (rc == 0 or (rc is not None and receipt.is_file())) and retire_after_exit(agent, key, rc, scope=scope):
+                        return
             owner = None
             with suppress(OSError, ValueError):
                 owner = attachment_owner(key, record)
             info = terminal_info(owner["socket"], owner["terminal"]) if owner else None
             if info and (info.get("created_ms") != owner["created_ms"] or info.get("reason")):
-                # An attach can transfer ownership while the socket request is
-                # in flight. Recheck under the receipt lock before acting.
+                killed = info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed"
+                if not killed and not launcher_exited:
+                    continue
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    pass
-                else:
-                    try:
+                    # Recheck against a concurrent manual ownership transfer.
+                    with recovery_owner_lock(scope):
                         owner_unchanged = False
                         with suppress(OSError, ValueError):
                             owner_unchanged = scope.is_file() and attachment_owner(key, record) == owner
                         if not owner_unchanged:
                             continue
-                        killed = info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed"
                         if killed:
                             retire(agent, key, scope=scope)
-                    finally:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
-                    if killed:
-                        runtime.stop_detachable_session(name, root, container=container)
+                except FileNotFoundError:
                     return
+                except OSError:
+                    continue
+                if killed:
+                    runtime.stop_detachable_session(name, root, container=container)
+                return
 
 
 def observe(key, record):

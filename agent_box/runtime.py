@@ -2448,21 +2448,11 @@ def mount_admission_lock(*, shared=True, timeout=None):
     return transition_lock_at(mount_admission_lock_path(), shared=shared, timeout=timeout)
 
 
-def protected_host_state() -> tuple[Path, ...]:
-    from .paths import HOST_PRIVATE_STATE_ROOT
-    try:
-        HOST_PRIVATE_STATE_ROOT.lstat()
-    except FileNotFoundError:
-        return ()
-    except OSError:
-        pass
-    return (HOST_PRIVATE_STATE_ROOT,)
-
-
 def protect_mounts(binds):
+    from .paths import HOST_PRIVATE_STATE_ROOT
     sources, destinations = herdr.host_mount_boundaries()
     try:
-        check_mount_boundaries(binds, protected_sources=sources.union(protected_host_state()),
+        check_mount_boundaries(binds, protected_sources=sources.union((HOST_PRIVATE_STATE_ROOT,)),
                                reserved_destinations=destinations, protected_writable_sources=herdr.recovery_launch_dependencies())
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
@@ -2486,10 +2476,12 @@ def private_host_state(*, protected_writable_sources=()):
         try:
             names = [name for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL)
                      for name in managed_container_names(label=label, strict=True, executable=executable,
+                                                         local=True,
                                                          timeout=max(0, deadline - time.monotonic()))]
             if names:
-                result = subprocess.run([executable, "container", "inspect", *names],
-                                        capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+                result = subprocess.run([executable, "--remote=false", "container", "inspect", *names],
+                                        capture_output=True, text=True, env=host_podman.local_environment(),
+                                        timeout=max(0, deadline - time.monotonic()))
                 if result.returncode:
                     raise AgentBoxError(f"could not verify existing container mounts: {result.stderr.strip()}")
                 containers = json.loads(result.stdout)
@@ -4429,14 +4421,16 @@ def apply_desktop_settings(config, *, first_use=False):
     return report
 
 
-def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False, timeout=None, executable="podman") -> list[str]:
+def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False, timeout=None, executable="podman",
+                            local=False) -> list[str]:
     """Every container with the given agent-box label, across all projects."""
     command = [
-        executable, "ps", "--all", "--filter", f"label={label}=true",
+        executable, *(["--remote=false"] if local else []), "ps", "--all", "--filter", f"label={label}=true",
         "--format", "{{.Names}}",
     ]
     try:
-        result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+        result = subprocess.run(command, text=True, capture_output=True, timeout=timeout,
+                                env=host_podman.local_environment() if local else None)
     except OSError as exc:
         if strict:
             raise AgentBoxError(f"could not list containers: {exc}") from exc
