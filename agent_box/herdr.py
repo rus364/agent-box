@@ -1011,10 +1011,27 @@ def watch_exit(key):
         if not re.fullmatch(r"[0-9a-f]{16}", workspace):
             return
         identity_path(agent, key)
+        scope = recovery_scope(record, key)
         root = (paths.HOST_SESSIONS_ROOT / workspace if record["host"] else runtime.workspace_state_root(workspace) / "sessions")
         status = root / f"{agent}-{key}.status"
-        delay = 0.1
-        while receipt.is_file():
+        delay = 0
+        while True:
+            if delay:
+                time.sleep(delay)
+            delay = min(max(delay * 2, 0.1), 2)
+            try:
+                if not stat.S_ISREG(scope.lstat().st_mode):
+                    return
+            except FileNotFoundError:
+                return
+            except OSError:
+                continue
+            # The receipt can briefly disappear or become inaccessible without revoking the scope.
+            try:
+                if not receipt.is_file():
+                    continue
+            except OSError:
+                continue
             if (rc := recorded_exit(status)) is not None and retire_after_exit(agent, key, rc):
                 return
             owner = None
@@ -1032,15 +1049,13 @@ def watch_exit(key):
                     try:
                         owner_unchanged = False
                         with suppress(OSError, ValueError):
-                            owner_unchanged = receipt.is_file() and attachment_owner(key, record) == owner
+                            owner_unchanged = scope.is_file() and receipt.is_file() and attachment_owner(key, record) == owner
                         if owner_unchanged:
                             if info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed":
                                 _stop_killed_pane(key, record)
                             return
                     finally:
                         fcntl.flock(handle, fcntl.LOCK_UN)
-            time.sleep(delay)
-            delay = min(delay * 2, 2)
 
 
 def _stop_killed_pane(key, record):

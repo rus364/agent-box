@@ -25,6 +25,7 @@ class HerdrTests(unittest.TestCase):
         scope = herdr.recovery_scope(record, key)
         scope.parent.mkdir(parents=True, exist_ok=True)
         scope.touch()
+        self.addCleanup(scope.unlink, missing_ok=True)
         return scope
 
     def test_menu_preserves_native_and_edited_entries_across_apply_and_disable(self):
@@ -2274,7 +2275,9 @@ class HerdrTests(unittest.TestCase):
         status.write_text("7")
         herdr.private_root().mkdir()
         receipt = herdr.private_root() / key
-        receipt.write_text(json.dumps(dict(agent="codex", host=True, workspace=workspace, cold=False)))
+        record = dict(agent="codex", host=True, workspace=workspace, cold=False)
+        receipt.write_text(json.dumps(record))
+        self.register_scope(record, key)
         identity = herdr.identity_path("codex", key)
         identity.write_bytes(herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64))
         with (mock.patch("select.poll"),
@@ -2356,6 +2359,7 @@ class HerdrTests(unittest.TestCase):
         record = dict(agent="codex", host=True, cwd=str(self.root), root=str(self.root),
                       workspace="1" * 16, workspace_arg=False, created_ms=10, socket="/unused", terminal="t1")
         path.write_text(json.dumps(record))
+        self.register_scope(record, key)
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=SimpleNamespace(
             cwd=self.root, host_root=self.root)))
         with (mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 10, "reason": "server_stop"}),
@@ -2369,7 +2373,7 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_watcher_retries_unreadable_owner_and_never_guesses_from_original_receipt(self):
-        """The original tab must not be killed when a recorded transfer cannot be read yet."""
+        """The watcher survives missing storage and waits until it can verify the current owner."""
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         key = "a" * 32
@@ -2378,8 +2382,20 @@ class HerdrTests(unittest.TestCase):
         record = dict(agent="codex", host=True, cwd=str(self.root), workspace="1" * 16,
                       created_ms=10, socket="/old", terminal="t1")
         path.write_text(json.dumps(record))
+        self.register_scope(record, key)
+        is_file = Path.is_file
+        first_probe = True
+
+        def inaccessible(receipt):
+            nonlocal first_probe
+            if receipt == path and first_probe:
+                first_probe = False
+                return False
+            return is_file(receipt)
+
         owner = {"socket": "/new", "terminal": "t2", "created_ms": 20}
         with (mock.patch("select.poll"), mock.patch("time.sleep"),
+              mock.patch.object(Path, "is_file", inaccessible),
               mock.patch.object(herdr, "recorded_exit", return_value=None),
               mock.patch.object(herdr, "attachment_owner", side_effect=[PermissionError(), owner, owner]),
               mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 20, "reason": "killed"}) as info,
@@ -2398,6 +2414,7 @@ class HerdrTests(unittest.TestCase):
             record = dict(agent="codex", host=False, root=str(self.root), cwd=str(self.root),
                           workspace="1" * 16, workspace_arg=False, socket="/unused", terminal="t1", created_ms=1, container="original")
             receipt.write_text(json.dumps(record))
+            self.register_scope(record, key)
             workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
             def unpause(_):
                 self.assertFalse(receipt.exists())
@@ -2424,8 +2441,10 @@ class HerdrTests(unittest.TestCase):
         os.mkfifo(directory / ("codex-" + key + ".status"))
         herdr.private_root().mkdir()
         receipt = herdr.private_root() / key
-        receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace=workspace, terminal="t1",
-                                           created_ms=1, socket="/unused", container="original")))
+        record = dict(agent="codex", host=False, workspace=workspace, terminal="t1",
+                      created_ms=1, socket="/unused", container="original")
+        receipt.write_text(json.dumps(record))
+        self.register_scope(record, key)
         with (mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
               mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}),
               mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": "original", "State": {"Status": "running"}}),
