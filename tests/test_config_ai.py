@@ -8,10 +8,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import cli, completion, config as config_module, config_proposal, runtime
+from agent_box import cli, completion, config as config_module, config_proposal, herdr, runtime
 from agent_box.config import Config, load_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.paths import CONTAINER_LAUNCHER_ROOT, MANAGED_SKILLS_SOURCE, PACKAGE_ROOT
+from agent_box.workspace import Workspace
 
 SKILL = MANAGED_SKILLS_SOURCE / "ab-config" / "SKILL.md"
 
@@ -27,6 +28,7 @@ class ConfigAiTests(unittest.TestCase):
             raise AgentBoxError(message)
 
         self.launch = Mock(side_effect=SystemExit(0))
+        self.runtime_entry = runtime.runtime_main
         self.apply = Mock(return_value=["applied"])
         self.answers = []
         for patcher in (patch.dict(os.environ, {}, clear=True),
@@ -55,14 +57,45 @@ class ConfigAiTests(unittest.TestCase):
         self.assertEqual(args[0], "codex")
         self.assertIn(str(CONTAINER_LAUNCHER_ROOT / "agent_box/skills/ab-config/SKILL.md"), args[1])
         self.assertEqual(script_dir, PACKAGE_ROOT)
+        self.assertEqual(self.launch.call_args.kwargs, {"apply_integrations": False})
         self.assertTrue((script_dir / "skills/ab-config/SKILL.md").is_file(), "the prompt names a shipped file")
         self.run_ai()
         self.assertEqual(len(self.launch.call_args.args[0]), 1, "without an agent the configured default starts")
         self.apply.assert_not_called()
 
+    def test_guided_session_reaches_a_verified_desktop_terminal_without_applying_integrations(self):
+        """The actual launch planner may use the Desktop terminal while leaving shared settings alone."""
+        workspace = Workspace(self.root, self.root)
+        settings = Config()
+        settings.workflow.enabled = True
+        self.launch.side_effect = self.runtime_entry
+        with (patch.object(runtime.host_podman, "require"),
+              patch.object(runtime, "resolve_workspace", return_value=workspace),
+              patch.object(runtime, "ensure_state_dirs"),
+              patch.object(runtime, "ensure_refresh_token"),
+              patch.object(runtime, "existing_workspace_spec", return_value=None),
+              patch.object(runtime, "launch_config", return_value=settings),
+              patch.object(runtime, "workspace_transition_lock", side_effect=lambda *_: contextlib.nullcontext()),
+              patch.object(runtime.host_k3s, "inherit"),
+              patch.object(runtime, "ensure_workspace_image", return_value="fixture-image"),
+              patch.object(runtime, "prepare_repository_guidance") as guidance,
+              patch.object(runtime, "inside_box", return_value=False),
+              patch.object(cli.sys, "stdout", Mock(isatty=Mock(return_value=True))),
+              patch.object(herdr, "terminal", return_value=True),
+              patch.object(herdr, "terminal_created", return_value=123) as created,
+              patch.object(herdr, "profile_ready") as profile,
+              patch.object(runtime, "launch_in_workspace_container", side_effect=AssertionError("missed tmux admission")),
+              patch.object(runtime, "tmux_session", side_effect=SystemExit(0)) as admission):
+            cli.config_command(["ai", "codex"])
+        created.assert_called_once()
+        self.assertIsNotNone(admission.call_args.kwargs["key"])
+        profile.assert_not_called()
+        guidance.assert_not_called()
+        self.apply.assert_not_called()
+
     def test_a_proposal_made_in_the_session_is_offered_when_it_ends(self):
         """The box can never apply global changes, so the host command offers them as soon as the session returns."""
-        def session(*_):
+        def session(*_args, **_kwargs):
             config_proposal.save(self.proposal, {"set": {"workflow.review.max_files": 9}, "reset": []})
             raise SystemExit(0)
 

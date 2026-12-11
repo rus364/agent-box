@@ -270,7 +270,7 @@ workspace's box whose first prompt is the shipped `ab-config` skill. The agent
 reads the repository and `agent-box config describe`, asks about your goals in
 your language, and explains each recommendation: its purpose, consequences,
 alternatives, and whether it belongs to the project or your global
-configuration. Starting it installs and applies nothing.
+configuration. Starting it installs and applies nothing, including in Herdr Desktop.
 
 The agent changes settings only through checked commands, after showing you
 the change:

@@ -3624,14 +3624,15 @@ def separate_agent_proxy():
 
 
 def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-                 *, api_provider: str = "") -> None:
+                 *, api_provider: str = "", apply_integrations: bool = True) -> None:
     with separate_agent_proxy() as inherited_proxy:
-        _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy)
+        _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
+                      apply_integrations=apply_integrations)
 
 
 def _runtime_main(
     args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-    *, api_provider: str, inherited_proxy: dict[str, str],
+    *, api_provider: str, inherited_proxy: dict[str, str], apply_integrations: bool,
 ) -> None:
     from .mounts import MountError, parse_mount_arg, plan_mounts
 
@@ -3670,7 +3671,8 @@ def _runtime_main(
     if errors:
         raise AgentBoxError(errors[0])
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
-    prepare_repository_guidance(config, workspace, agent, rest)
+    if apply_integrations:
+        prepare_repository_guidance(config, workspace, agent, rest)
     if api_provider:
         if agent not in {"claude", "codex"}:
             raise AgentBoxError(f"ext {api_provider} runs claude or codex, not {agent}")
@@ -3695,7 +3697,7 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
-    desktop_created = desktop_launch(config, agent, rest)
+    desktop_created = desktop_launch(config, agent, rest, register=apply_integrations)
     herdr_terminal = bool(desktop_created)
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
@@ -4107,7 +4109,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     return 0
 
 
-def desktop_launch(config, agent, rest) -> int | None:
+def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     """The first interactive launch from a real Core terminal owns initial registration."""
     def unavailable():
         if not herdr.recovering():
@@ -4121,7 +4123,7 @@ def desktop_launch(config, agent, rest) -> int | None:
         return None
     # Recovery uses the original provider policy and confirmed identity.
     # Optional menu reconciliation belongs to a fresh launch or config apply.
-    if herdr.recovering() or herdr.registration_deferred():
+    if not register or herdr.recovering() or herdr.registration_deferred():
         return created_ms
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     from . import upgrades

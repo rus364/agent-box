@@ -761,7 +761,7 @@ def config_ai(args: list[str]) -> None:
     skill = CONTAINER_LAUNCHER_ROOT / "agent_box/skills" / CONFIG_AI_SKILL
     prompt = f"Read {skill} completely and follow it to configure agent-box for this project with me."
     try:
-        runtime.runtime_main([*args, prompt], PACKAGE_ROOT, LaunchOptions())
+        runtime.runtime_main([*args, prompt], PACKAGE_ROOT, LaunchOptions(), apply_integrations=False)
         code = 0
     except SystemExit as exc:
         code = exc.code
