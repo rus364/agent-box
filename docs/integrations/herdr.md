@@ -79,7 +79,8 @@ Git checkout. Once tmux confirms the
 attachment, the new terminal handles recovery and explicit close. You can close
 the previous terminal and continue in the new one. `agent-box attach` can
 still find a live pane in its box after the host recovery files are lost.
-Automatic Core recovery retains the state directory used by the original launch.
+Automatic Core recovery retains the state and configuration directories used by
+the original launch.
 Use the original `AGENT_BOX_STATE_DIR` for manual workspace attachment and stop.
 Agent-box checks the box's state profile before either operation so that a
 different profile cannot change terminal ownership or leave recovery armed.

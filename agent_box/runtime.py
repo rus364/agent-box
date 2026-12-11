@@ -85,7 +85,7 @@ from .paths import (
     WORKFLOW_STATE,
     XDG_CACHE_HOME,
 )
-from .sessions import (desktop_session, discard_status, exit_status, host_tmux_env, request_pane_stop,
+from .sessions import (desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
                        tmux_argv, tmux_session_exists, tmux_sessions)
 from .workspace import Workspace, resolve_workspace
 
@@ -3085,22 +3085,16 @@ def stop_detachable_session(name: str, directory: Path, *, container: str | None
                         host_root=directory if container is None else None, desktop=desktop_session(name))
     if container is not None:
         command = ["podman", "exec", container, *command]
-        # A paused box refuses exec. Wait for the exact admitted container to resume.
-        while True:
-            with suppress(AgentBoxError, OSError, subprocess.SubprocessError):
-                current = inspect_workspace_container(container)
-                if current is None or current.get("Id") != container:
-                    return
-                state = current.get("State", {}).get("Status")
-                if state in {"stopped", "exited"}:
-                    return
-                if state == "running":
-                    break
-            time.sleep(1)
+        # The recorded pane can consume the marker even when Podman times
+        # out or refuses exec while its original container is paused.
+        with suppress(AgentBoxError, OSError):
+            if request_pane_stop(directory, name) and recorder_active(directory / (name + ".status")):
+                return
     with suppress(OSError, subprocess.SubprocessError):
         if not subprocess.run(command, env=host_tmux_env(), timeout=8).returncode:
             return
-    request_pane_stop(directory, name)
+    if container is None:
+        request_pane_stop(directory, name)
 
 
 def session_environment_path(session: TmuxSession, directory: Path) -> Path:

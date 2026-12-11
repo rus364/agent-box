@@ -27,20 +27,21 @@ TMUX_CONFIG_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf"
 TMUX_SOCKET = "agent-box"
 
 
-def request_pane_stop(directory, name):
+def request_pane_stop(directory, name) -> bool:
     # The recorder must see a new marker for this launch without following a box-supplied link.
     try:
         parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
-        return
+        return False
     try:
         try:
             fd = os.open(name + ".stop", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=parent)
         except FileExistsError:
-            return
+            return True
         os.close(fd)
     finally:
         os.close(parent)
+    return True
 
 
 @contextmanager
@@ -79,6 +80,17 @@ def exit_status(path: Path):
             raise ValueError("exit status changed")
         # An unlocked empty file is left by a recorder lost before its final write.
         yield (int(data), (parent, info)) if data else (None, None)
+
+
+def recorder_active(path):
+    """A pane recorder holds its exit status lock until it has stopped the child."""
+    try:
+        with exit_status(path):
+            return False
+    except BlockingIOError:
+        return True
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Could not verify pane {path.stem}: {exc}") from exc
 
 
 def discard_status(path, opened, *, host):

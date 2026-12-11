@@ -126,7 +126,7 @@ class Reports:
 def wait_for_provider(command, stop):
     """The recorder can still stop its own child when the tmux socket is missing."""
     with subprocess.Popen(command) as child:
-        while not stop.exists():
+        while not os.path.lexists(stop):
             try:
                 return child.wait(timeout=1)
             except subprocess.TimeoutExpired:
@@ -145,7 +145,7 @@ def record(path, command):
         fcntl.flock(stream, fcntl.LOCK_EX)
         stop = Path(path).with_suffix(".stop")
         try:
-            rc = 0 if stop.exists() else wait_for_provider(command, stop)
+            rc = 0 if os.path.lexists(stop) else wait_for_provider(command, stop)
         finally:
             stop.unlink(missing_ok=True)
         status = 128 - rc if rc < 0 else rc

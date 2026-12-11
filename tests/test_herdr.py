@@ -1413,16 +1413,20 @@ class HerdrTests(unittest.TestCase):
         entry.write_bytes(paths.HOST_LAUNCHER.read_bytes())
         (package / "__init__.py").touch()
         (package / "cli.py").write_text(
-            "import json, os, sys\ndef main():\n    print(json.dumps([sys.path, os.environ['AGENT_BOX_STATE_DIR']]))\n")
+            "import json, os, sys\ndef main():\n"
+            "    print(json.dumps([sys.path, os.environ['AGENT_BOX_STATE_DIR'], os.environ['AGENT_BOX_CONFIG_DIR']]))\n")
         profile = self.root / "command scoped state"
+        config = self.root / "command scoped config"
         with (mock.patch.object(paths, "PACKAGE_ROOT", package), mock.patch.object(paths, "HOST_LAUNCHER", entry),
-              mock.patch.object(paths, "STATE_ROOT", profile)):
+              mock.patch.object(paths, "STATE_ROOT", profile), mock.patch.object(paths, "CONFIG_ROOT", config)):
             command = herdr.isolated_box_launcher({"Mounts": []}, search=os.defpath)
             output = subprocess.check_output(command, cwd=host_root, text=True, timeout=5,
-                                             env={**os.environ, "AGENT_BOX_STATE_DIR": str(self.root / "Core startup state")})
-        import_paths, actual_profile = json.loads(output)
+                                             env={**os.environ, "AGENT_BOX_STATE_DIR": str(self.root / "Core startup state"),
+                                                  "AGENT_BOX_CONFIG_DIR": str(self.root / "Core startup config")})
+        import_paths, actual_profile, actual_config = json.loads(output)
         self.assertNotIn(str(host_root), import_paths)
         self.assertEqual(actual_profile, str(profile))
+        self.assertEqual(actual_config, str(config))
 
     def test_identity_update_does_not_retry_a_missing_collector(self):
         """Once admitted, a provider must keep turning even after its identity collector exits."""
@@ -2782,31 +2786,30 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(owner.exists())
         self.assertTrue(receipt.exists())
 
-    def test_kill_waits_for_the_original_paused_container_to_resume(self):
-        """Cancel the parked plan immediately, then terminate only its still-live pane on unpause."""
-        from types import SimpleNamespace
-        key = "a" * 32
-        with mock.patch.object(paths, "STATE_ROOT", self.root):
-            herdr.private_root().mkdir(parents=True)
-            receipt = herdr.private_root() / key
-            record = dict(agent="codex", host=False, root=str(self.root), cwd=str(self.root),
-                          workspace="1" * 16, workspace_arg=False, socket="/unused", terminal="t1", created_ms=1, container="original")
-            receipt.write_text(json.dumps(record))
-            self.register_scope(record, key)
-            workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
-            def unpause(_):
-                self.assertFalse(receipt.exists())
-            with mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"), \
-                    mock.patch.object(runtime, "resolved_workspace", return_value=workspace), \
-                    mock.patch.object(runtime, "workspace_container_name", return_value="box"), \
-                    mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}), \
-                    mock.patch("time.sleep", side_effect=unpause), \
-                    mock.patch.object(runtime, "inspect_workspace_container", side_effect=[
-                        {"Id": "original", "State": {"Status": status}} for status in ("paused", "running")]), \
-                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as kill:
-                herdr.watch_exit(key)
-                self.assertEqual(kill.call_args.args[0][:3], ["podman", "exec", "original"])
-                self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
+    def test_core_close_notifies_a_live_box_recorder_without_running_podman(self):
+        """A paused or responsive recorder can receive stop while Podman cannot inspect or exec."""
+        import fcntl
+        key, workspace = "a" * 32, "1" * 16
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        herdr.private_root().mkdir(parents=True)
+        receipt = herdr.private_root() / key
+        record = dict(agent="codex", host=False, workspace=workspace, terminal="t1",
+                      created_ms=1, socket="/unused", container="original")
+        receipt.write_text(json.dumps(record))
+        scope = self.register_scope(record, key)
+        directory = runtime.workspace_state_root(workspace) / "sessions"
+        directory.mkdir(parents=True)
+        name = "codex-" + key
+        with ((directory / (name + ".status")).open("wb") as status,
+              mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
+              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}),
+              mock.patch("subprocess.run", side_effect=AssertionError("the pane stop must bypass Podman"))):
+            fcntl.flock(status, fcntl.LOCK_EX)
+            herdr.watch_exit(key)
+        self.assertFalse(receipt.exists())
+        self.assertFalse(scope.exists())
+        self.assertTrue((directory / (name + ".stop")).is_file())
 
     def test_unresponsive_box_tmux_uses_the_existing_pane_stop_marker(self):
         """A stuck tmux server cannot prevent its recorder from stopping the provider."""
@@ -2823,13 +2826,28 @@ class HerdrTests(unittest.TestCase):
                       created_ms=1, socket="/unused", container="original")
         receipt.write_text(json.dumps(record))
         self.register_scope(record, key)
+        def blocked(argv, **kwargs):
+            self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
+            self.assertEqual(argv[:3], ["podman", "exec", "original"])
+            raise subprocess.TimeoutExpired("tmux", kwargs["timeout"])
+
         with (mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
               mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 1, "reason": "killed"}),
-              mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": "original", "State": {"Status": "running"}}),
-              mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("tmux", 8))):
+              mock.patch("subprocess.run", side_effect=blocked)):
             herdr.watch_exit(key)
         self.assertFalse(receipt.exists())
         self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
+
+    def test_pane_stop_marker_is_not_resolved_through_a_link(self):
+        """An existing reserved marker still stops the pane when its target is missing."""
+        from agent_box import herdr_pane, sessions
+        status = self.root / "codex-pane.status"
+        marker = status.with_suffix(".stop")
+        marker.symlink_to(self.root / "missing")
+        self.assertTrue(sessions.request_pane_stop(self.root, "codex-pane"))
+        with mock.patch.object(herdr_pane, "wait_for_provider", side_effect=AssertionError("provider started")):
+            self.assertEqual(herdr_pane.record(status, ["/bin/false"]), 0)
+        self.assertFalse(marker.is_symlink())
 
     def test_oversized_unterminated_record_is_dropped_through_split_terminator(self):
         """Untrusted status bytes cannot turn into terminal text or consume the next valid report."""

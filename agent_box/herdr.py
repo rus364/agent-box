@@ -24,7 +24,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
 from . import paths
-from .sessions import desktop_session, discard_status, exit_status, request_pane_stop
+from .sessions import desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
@@ -605,6 +605,7 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
         interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
         env_program = Path("/usr/bin/env").resolve()
         state_dir = paths.STATE_ROOT.resolve()
+        config_dir = paths.CONFIG_ROOT.resolve()
         entry = (paths.HOST_LAUNCHER if package is None else package / "__main__.py").resolve()
         package = (paths.PACKAGE_ROOT if package is None else package).resolve()
         if not env_program.is_file() or not interpreter.is_file() or not entry.is_file() or not entry.is_relative_to(package):
@@ -642,8 +643,9 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
     if dependencies is not None:
         dependencies.update(path for path in code if not any(parent in code for parent in path.parents))
     # Core can restore from the desktop's original environment, even when the
-    # first provider command selected another state directory in its shell.
+    # first provider command selected another agent-box profile in its shell.
     return [str(env_program), "PATH=" + search, "AGENT_BOX_STATE_DIR=" + str(state_dir),
+            "AGENT_BOX_CONFIG_DIR=" + str(config_dir),
             str(interpreter), *python_flags, str(entry)]
 
 
@@ -947,21 +949,11 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         return process
 
 
-def host_recording(path):
-    try:
-        with exit_status(path):
-            return False
-    except BlockingIOError:
-        return True
-    except (OSError, ValueError) as exc:
-        raise AgentBoxError(f"Could not verify host pane {path.stem}: {exc}") from exc
-
-
 def request_host_recorder_stops(directory):
     """Revoke recovery before signaling any named pane."""
     retire_records(directory.name, host=True)
     names = sorted(path.stem for path in directory.glob("*.status")
-                   if desktop_session(path.stem) and host_recording(path))
+                   if desktop_session(path.stem) and recorder_active(path))
     for name in names:
         request_pane_stop(directory, name)
     return names
@@ -973,7 +965,7 @@ def wait_host_recorder_stops(directory, names, *, deadline=None):
     deadline = time.monotonic() + 8 if deadline is None else deadline
     pending = {directory / (name + ".status") for name in names}
     while pending:
-        pending = {path for path in pending if host_recording(path)}
+        pending = {path for path in pending if recorder_active(path)}
         if not pending:
             break
         if time.monotonic() >= deadline:
