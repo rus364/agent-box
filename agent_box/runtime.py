@@ -3949,7 +3949,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
     # reads EOF and would otherwise keep the session to itself forever.
     command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
     bridge = not inside_box() and session.startswith(("claude-", "codex-"))
-    with clipboard.launcher(name if bridge else "") as start:
+    with ExitStack() as attachment:
         with workspace_transition_lock(workspace):
             if observe_desktop and desktop_session(session):
                 actual = inspect_workspace_container(name)
@@ -3970,6 +3970,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             # The box is holding a live tmux server, so unlike a first launch
             # there is no idle window here for the keeper to shut down.
             argv = exec_argv(name, workspace, command, [])
+            start = attachment.enter_context(clipboard.launcher(name if bridge else ""))
             if observe_desktop and desktop_session(session):
                 process = herdr.start_attachment(start, argv, session, workspace_identity(workspace), host=False, container=name)
             else:

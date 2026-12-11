@@ -359,25 +359,30 @@ class AttachAndStopTests(unittest.TestCase):
             with self.assertRaises(AgentBoxError):
                 runtime.attach_main([])
 
-    def test_desktop_attach_targets_the_container_id_and_the_existing_named_link_broker(self):
-        """The tmux exec is bound to the original box while its broker keeps the creation name."""
+    def test_desktop_attach_pins_tmux_and_clipboard_to_the_container_id(self):
+        """Both client channels use the exact box while the link broker keeps its creation name."""
         original = "a" * 64
         container = {"Id": original, "State": {"Status": "running"}}
         session = "codex-" + "b" * 32
-        process = mock.Mock(wait=mock.Mock(return_value=0))
-        start = mock.Mock(return_value=process)
-        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-              mock.patch.object(runtime, "tmux_sessions", return_value=[session]) as discover,
-              mock.patch.object(runtime.links, "reattach") as broker,
-              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
-              mock.patch.object(runtime.herdr, "terminal", return_value=False),
-              mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(start))):
-            self.assertEqual(runtime.attach_main([session], observe_desktop=False, container_id=original), 0)
-        discover.assert_called_once_with(original, desktop=True)
-        broker.assert_called_once_with(runtime.workspace_identity(self.workspace), self.name)
-        argv = start.call_args.args[0]
-        self.assertIn(original, argv)
-        self.assertNotIn(self.name, argv)
+        for manual in (True, False):
+            process = mock.Mock(wait=mock.Mock(return_value=0))
+            start = mock.Mock(return_value=process)
+            with (self.subTest(manual=manual),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  mock.patch.object(runtime, "tmux_sessions", return_value=[session]) as discover,
+                  mock.patch.object(runtime, "tmux_session_exists", return_value=True),
+                  mock.patch.object(runtime.links, "reattach") as broker,
+                  mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+                  mock.patch.object(runtime.herdr, "terminal", return_value=False),
+                  mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(start)) as proxy):
+                self.assertEqual(runtime.attach_main([session], observe_desktop=manual,
+                                                     container_id=None if manual else original), 0)
+            discover.assert_called_once_with(self.name if manual else original, desktop=True)
+            broker.assert_called_once_with(runtime.workspace_identity(self.workspace), self.name)
+            proxy.assert_called_once_with(original)
+            argv = start.call_args.args[0]
+            self.assertIn(original, argv)
+            self.assertNotIn(self.name, argv)
 
     def test_attach_automatically_bridges_agent_sessions_only_from_the_host(self):
         """Reattach needs no saved setting and cannot grant a nested box desktop access."""
