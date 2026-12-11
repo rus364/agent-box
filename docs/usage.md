@@ -44,7 +44,7 @@ when creating the box. An explicit data directory overrides profile selection.
 
 ```bash
 agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode
-agent-box --env MINIMAX_DATA_DIR=/path/to/account mcode --continue
+agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode --continue
 ```
 
 On the host, `agent-box --host mcode` uses your installed CLI and its native

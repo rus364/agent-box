@@ -82,6 +82,26 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(output, b"/only-in-box one\ntwo " + (b"pane\n" if interactive else b"dumb\n"))
             self.assertFalse(path.exists())
 
+    def test_pane_defaults_lose_to_users_but_policy_wins(self):
+        """MiniMax can start Claude children, so a reaper override must survive tmux."""
+        name = runtime.PRESSURE_REAP_OPT_OUT
+        proxy = {"HTTPS_PROXY": "http://configured"}
+        for source, expected in (("default", "1"), ("forward", "0"), ("literal", "0")):
+            self.config.box.env.forward = [name] if source == "forward" else []
+            self.config.box.env.set = {"AGENT_BOX_RUNTIME_CONFIG": "/stale", "HTTPS_PROXY": "http://stale"}
+            if source == "literal":
+                self.config.box.env.set[name] = "0"
+            with (self.subTest(source=source), mock.patch.dict(os.environ, {name: "0"}),
+                  mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
+                  mock.patch.object(runtime, "announce_existing_sessions"),
+                  mock.patch.object(runtime, "agent_proxy_environment", return_value=proxy),
+                  mock.patch.object(runtime.TmuxSession, "finish", return_value=0), self.assertRaises(SystemExit)):
+                runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
+            _, _, values = self.launch.call_args.kwargs["pane_env"]
+            self.assertEqual(values[name], expected)
+            self.assertNotEqual(values["AGENT_BOX_RUNTIME_CONFIG"], "/stale")
+            self.assertEqual(values["HTTPS_PROXY"], proxy["HTTPS_PROXY"])
+
     def test_idle_keeper_removes_abandoned_direct_environment(self):
         """The last launcher may die before the box process consumes the private file."""
         self.config.box.env.set = {"KEY": "private"}
