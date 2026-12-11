@@ -19,6 +19,44 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def check_stop_after_failed_persistent_launch(self, *, host):
+        podman = FakePodman()
+        root = self.state.parent
+        podman.owner = root.name
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(host_k3s, "box_policy", return_value=None),
+              mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "effective_config", return_value=Config()),
+              mock.patch.object(runtime, "_nested_podman_volume_owner", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down"))):
+            for keep in (False, True):
+                with self.subTest(keep=keep):
+                    config = k3s_config(lifetime="persistent", persistent_data=keep)
+                    with self.assertRaisesRegex(AgentBoxError, "host cannot reach"):
+                        host_k3s.reserve(config, LaunchOptions(), self.workspace)
+                    self.assertFalse(host_k3s.has_owners(root))
+                    self.assertEqual(host_k3s.load(root)["box"]["k3s"]["persistent_data"], keep)
+                    self.assertTrue(podman.container["running"])
+                    self.assertTrue(podman.volumes)
+                    if host:
+                        host_k3s.stop(root)
+                    else:
+                        runtime.stop_main([])
+                    self.assertEqual(bool(podman.volumes), keep)
+                    self.assertFalse(podman.container and podman.container["running"])
+
+    def test_host_stop_honors_storage_of_failed_first_persistent_launch(self):
+        """A failed probe must leave a stoppable cluster with the requested volume policy."""
+        self.check_stop_after_failed_persistent_launch(host=True)
+
+    def test_workspace_stop_honors_storage_of_failed_first_host_launch(self):
+        """The ordinary stop command uses the same policy even with no published host owner."""
+        self.check_stop_after_failed_persistent_launch(host=False)
+
     def test_failed_first_host_probe_reclaims_fresh_box_storage(self):
         """Both the in-cluster and the host readiness probes precede reservation publication."""
         podman = FakePodman()
@@ -268,17 +306,6 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.assertIsNone(host_k3s.load(self.root))
         self.assertFalse(runtime.last_box_config(runtime.workspace_runtime_state(self.workspace)).box.k3s.persistent_data)
         k3s.stop.assert_not_called()
-
-    def test_failed_first_persistent_launch_remains_stoppable_without_deleting_data(self):
-        """A failed host probe must leave enough state for explicit stop without committing disposal."""
-        with (mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down")),
-              self.assertRaisesRegex(AgentBoxError, "host cannot reach")):
-            self.reserve(k3s_config(lifetime="persistent", persistent_data=False))
-        self.assertFalse(host_k3s.has_owners(self.root))
-        k3s.stop.assert_not_called()
-        host_k3s.stop(self.root)
-        k3s.stop.assert_called_once()
-        self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
 
     def test_failed_host_admission_cannot_make_a_retained_volume_disposable_on_retry(self):
         """A rejected lifetime change must not let the next reservation delete existing data."""

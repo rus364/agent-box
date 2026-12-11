@@ -230,14 +230,14 @@ def _reserve(config, options, workspace):
                 host_root = runtime.HOST_SESSIONS_ROOT / root.name
                 if host_root.is_dir() and runtime.shutil.which("tmux") and runtime.tmux_sessions(None, host_root=host_root):
                     raise AgentBoxError("existing host sessions have no shared cluster policy; end them and relaunch")
-            prior_enabled = data and data["box"]["k3s"]["enabled"]
+            prior_cluster = data and data["box"]["k3s"]["enabled"] and (root / "k3s").is_dir()
             data = {"box": {"k3s": config.box.k3s.to_dict()},
                     "runtime": runtime_bundle.identity(PACKAGE_ROOT), "owners": {},
                     "project": str(workspace.host_root)}
             # A first persistent start must remain discoverable by --host stop
-            # even if probing fails. Only a successful owner may opt into deletion.
-            if policy is None and not prior_enabled and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent":
-                save(root, {**data, "box": {"k3s": {**data["box"]["k3s"], "persistent_data": True}}})
+            # even if probing fails. Stop verifies the volume before disposal.
+            if policy is None and not prior_cluster and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent":
+                save(root, data)
         if config.box.k3s.enabled:
             sidecar = k3s.inspect(root.name)
             if policy is not None or data and data["owners"]:

@@ -154,6 +154,12 @@ To start over, first save any data you need and end the project's sessions.
 **`agent-box stop --cluster-data` permanently deletes the cluster and its data.**
 The next launch can create a fresh disposable volume.
 
+Before a box is created, a failed start of a box-lifetime cluster rolls
+back only the new sidecar start and any new disposable storage. Once the
+box is created, its recorded policy applies when it ends, even if the CLI
+fails to start. A persistent-lifetime cluster can outlive a failed host
+readiness check. Both stop commands use its recorded storage policy.
+
 | Event | Cluster | Data |
 | --- | --- | --- |
 | The box ends (`lifetime: persistent`) | keeps running | kept |
