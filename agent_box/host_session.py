@@ -63,7 +63,7 @@ def main():
         try:
             confirmation.touch(mode=0o600, exist_ok=False)
         except OSError as exc:
-            print(f"agent-box: cannot confirm pane startup: {exc}", file=sys.stderr)
+            print(f"agent-box: cannot confirm child startup: {exc}", file=sys.stderr)
         status = child.wait()
         raise SystemExit(status if status >= 0 else 128 - status)
     os.execvpe(command[0], command, environment)

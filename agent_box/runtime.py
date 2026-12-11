@@ -3411,7 +3411,7 @@ def launch_in_workspace_container(
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession | None, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
-    image_probe=None, tty=True, pane_started=None,
+    image_probe=None, tty=True, child_started=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
@@ -3507,8 +3507,8 @@ def launch_in_workspace_container(
                 if pane_env and pane_env[1] is not None:
                     path, session, settings = pane_env
                     pane_env = (path, session, baseline | settings)
-            if pane_started is not None:
-                handoffs.callback(pane_started.unlink, missing_ok=True)
+            if child_started is not None:
+                handoffs.callback(child_started.unlink, missing_ok=True)
             argv = exec_argv(target, workspace, command, extra_env, tty=tty)
             start = client.enter_context(clipboard.launcher(target if clipboard_input else ""))
             written = []
@@ -3542,13 +3542,13 @@ def launch_in_workspace_container(
             # Fast commands may elude podman top. Podman reserves 125–127
             # for launch failures. A killed client also leaves startup unknown.
             admitted = status is None or (status >= 0 and status not in (125, 126, 127))
-            if pane_started is not None:
-                # Neither the tmux server nor its client status proves that a
-                # pane started. On timeout keep the conservative policy.
+            if child_started is not None:
+                # Podman can observe tmux or the environment runner even if
+                # the CLI never starts. Keep retained data on timeout.
                 deadline = time.monotonic() + 10
-                while not pane_started.exists() and process.poll() is None and time.monotonic() < deadline:
+                while not child_started.exists() and process.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
-                admitted = pane_started.is_file()
+                admitted = child_started.is_file()
             if admission is not spec and admitted:
                 policy_path = spec.runtime_state.root / f"box-{spec.policy_id}.json"
                 policy = migrations.read(policy_path, migrations.BOX_POLICY)
@@ -4119,11 +4119,12 @@ def _runtime_main(
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         provider_gate = None
-        pane_started = None
-        if agent == "mcode" and session and not spec.admitted_id:
+        child_started = None
+        if agent == "mcode" and not spec.admitted_id:
             cluster = spec.creation_config.box.k3s
             if cluster.enabled and not cluster.persistent_data:
-                pane_started = session.status_path.with_suffix(f".{uuid.uuid4().hex}.started")
+                child_started = runtime_state.root / f"mcode-{uuid.uuid4().hex}.started"
+        confirm = ["--confirm", str(child_started)] if child_started is not None else []
 
         def invocation_for(roots, command=command):
             nonlocal provider_gate
@@ -4161,8 +4162,11 @@ def _runtime_main(
                     if overlay:
                         path = session_environment_path(agent, runtime_state.root / "launch-env")
                         pane_env = (path, None, overlay)
+                    if overlay or confirm:
                         runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay-direct", str(path), *command]
+                        source = str(path) if overlay else "--direct"
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), *confirm,
+                                   "--overlay-direct", source, *command]
             # Channel/workflow values are invocation policy, not box identity.
             policy = [*extra_env, *pane_workflow]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
@@ -4221,7 +4225,6 @@ def _runtime_main(
                     pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                     if pane_settings:
-                        confirm = ["--confirm", str(pane_started)] if pane_started is not None else []
                         command = ["/usr/bin/python3", "-I", "-S", str(runner), *confirm, str(path), *command]
                     else:
                         mode = "--overlay-git" if pane_git else "--overlay"
@@ -4237,8 +4240,8 @@ def _runtime_main(
         launch_args = {"clipboard_input": True} if bridge else {}
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
-            if pane_started is not None:
-                launch_args["pane_started"] = pane_started
+            if child_started is not None:
+                launch_args["child_started"] = child_started
             # Podman's PTY folds diagnostic output into the protocol stream.
             launch_args["tty"] = mcode.interactive(rest) or (
                 sys.stderr.isatty() and mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
