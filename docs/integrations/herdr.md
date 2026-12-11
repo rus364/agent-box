@@ -160,8 +160,12 @@ In-flight commands and unsubmitted input belong to the lost process.
   the box before starting or reattaching a pane. Closing a paused pane cancels recovery immediately and ends
   its agent on unpause. If the tmux socket disappears while its agent is still running,
   agent-box refuses to start a duplicate. Restore the socket or end the original
-  process before resuming. An unverifiable process lifetime requires manual recovery. A changed history directory, native account or unverifiable Codex keyring requires
-  manual selection. An explicit quit or terminal kill ends the interaction.
+  process before resuming. An unverifiable process lifetime requires manual
+  recovery. A changed history directory, account or unverifiable Codex keyring
+  requires manual selection. A Claude OAuth refresh can change the credential
+  file without proving account continuity. In that case, confirm the original
+  account and use the displayed agent-box resume command. An explicit quit or
+  terminal kill ends the interaction.
 - `--no-tmux` and host launches without tmux use a direct terminal. After
   process loss, select the conversation manually. An older provider may offer
   fewer terminal states. Codex gets `--no-daemon` only when the executable in

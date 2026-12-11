@@ -1570,7 +1570,7 @@ class HerdrTests(unittest.TestCase):
         directory.mkdir(parents=True)
         old, new = "1" * 32, "2" * 32
         (directory / old).touch()
-        (directory / new).write_text('{"route":null}')
+        (directory / new).write_text(json.dumps({"route": None, "root": str(self.root), "agent": "codex"}))
         overlay = {"PATH": "/work/bin:/usr/bin", "MY_ENDPOINT": "original"}
         environment = {"https_proxy": "http://original.invalid:8080"} | overlay
         route = herdr.route_identity(environment, {"MY_ENDPOINT"})
@@ -1584,8 +1584,10 @@ class HerdrTests(unittest.TestCase):
         with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
               mock.patch.object(herdr, "publish", return_value=True) as publish,
               mock.patch.object(herdr, "observe") as observe,
-              self.assertRaisesRegex(AgentBoxError, "provider routing changed")):
+              mock.patch.object(paths, "public_launcher", return_value=Path("/usr/bin/agent-box")),
+              self.assertRaisesRegex(AgentBoxError, "provider routing changed") as failure):
             herdr.admit_box_provider(gate, new, self.root)
+        self.assertIn(herdr.launcher_command(False, str(self.root), "codex", "resume"), str(failure.exception))
         publish.assert_called_once_with(old, self.root)
         observe.assert_not_called()
         gate.stdin.write.assert_not_called()
@@ -1805,6 +1807,64 @@ class HerdrTests(unittest.TestCase):
         self.assertNotEqual(original, policy("bob", "renewed"))
         (home / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
         self.assertIsNone(policy("bob", "renewed"))
+
+    def test_claude_oauth_renewal_keeps_the_original_plan_and_shows_the_correct_resume_command(self):
+        """A credential change with no bound account ID needs an exact manual route in both modes."""
+        from types import SimpleNamespace
+        from agent_box import usage_auth
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+
+        home = self.root / "claude"
+        home.mkdir()
+        credential = home / ".credentials.json"
+        old_oauth = {"accessToken": "fixture-one", "refreshToken": "fixture-refresh", "expiresAt": 0}
+        credential.write_text(json.dumps({"claudeAiOauth": old_oauth}))
+        project = self.root / "workspace with spaces"
+        project.mkdir()
+        workspace = Workspace(project, project)
+        config = Config()
+        environment = {"CLAUDE_CONFIG_DIR": str(home)}
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", home))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        old_policy = herdr.provider_settings("claude", project, environment)
+        usage_auth.refresh(credential, old_oauth, lambda *_: {
+            "access_token": "fixture-two", "refresh_token": "fixture-new-refresh", "expires_in": 3600})
+        self.assertNotEqual(herdr.provider_settings("claude", project, environment), old_policy)
+
+        def boxed_policy(argv, *, input, **_kwargs):
+            self.assertEqual(argv[-2:], ["_herdr-policy", "claude"])
+            self.assertEqual(json.loads(input), environment)
+            digest = herdr.provider_settings("claude", project, environment)
+            return subprocess.CompletedProcess(argv, 0, digest.encode(), b"")
+
+        herdr.private_root().mkdir(parents=True)
+        old, new = "a" * 32, "b" * 32
+        original_receipt = herdr.private_root() / old
+        original_receipt.write_bytes(b"{}")
+        box = {"Id": "fixture-box", "HostConfig": {"IpcMode": "private"}}
+        spec = SimpleNamespace(name="fixture-box", admitted_id="fixture-box", creation_config=SimpleNamespace(_box_policy={}))
+        for host in (True, False):
+            scope = self.register_scope({"agent": "claude", "workspace": runtime.workspace_identity(workspace), "host": host}, old)
+            previous = {"key": old, "scope": scope, "native_policy": old_policy,
+                        "admitted_access": herdr.admitted_access(config), "effective_policy": herdr.policy(config)}
+            token = herdr._replacing.set(previous)
+            try:
+                with (self.subTest(host=host),
+                      mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+                      mock.patch.object(runtime, "apply_box_policy", side_effect=lambda config, _: config),
+                      mock.patch.object(herdr, "box_runtime_package", return_value=self.root / "isolated-package" / "agent_box"),
+                      mock.patch.object(herdr.subprocess, "run", side_effect=boxed_policy) as boxed,
+                      mock.patch.object(paths, "public_launcher", return_value=Path("/usr/bin/agent-box")),
+                      self.assertRaisesRegex(AgentBoxError, "original account could not be verified") as refusal):
+                    herdr.start_record(new, "claude", workspace, config, LaunchOptions(host=host), [], "",
+                                       created_ms=123, spec=None if host else spec, route_env=environment)
+                self.assertIn(herdr.launcher_command(host, str(project), "claude", "--resume"), str(refusal.exception))
+                self.assertEqual(boxed.call_count, int(not host))
+                self.assertEqual(original_receipt.read_bytes(), b"{}")
+                self.assertFalse((herdr.private_root() / new).exists())
+            finally:
+                herdr._replacing.reset(token)
 
     def test_recovery_checks_box_creation_grants_before_runtime_or_credential_seeding(self):
         """A session that joined a box without GitLab access must never recreate it with host credentials."""

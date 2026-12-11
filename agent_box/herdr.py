@@ -272,10 +272,20 @@ def launcher_hint(host, workspace, *args):
     return launcher_command(host, workspace, *args)
 
 
+def resume_hint(host, workspace, agent):
+    return launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
+
+
+def manual_recovery_error(host, workspace, agent, reason):
+    command = resume_hint(host, workspace, agent)
+    return AgentBoxError(f"Herdr recovery: {reason}. In the original worktree and provider environment, "
+                         f"use {command} and select the original conversation.")
+
+
 def direct_notice(agent, host, api_provider="", workspace=""):
     if api_provider:
         return "Herdr direct terminal: this external provider does not support cold recovery"
-    route = launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
+    route = resume_hint(host, workspace, agent)
     return f"Herdr direct terminal: after process loss, select the original conversation with {route}"
 
 
@@ -1279,8 +1289,8 @@ def box_running(container):
 
 
 def native_account(codex, home, environment):
-    # Token renewal preserves the OAuth account. Without an account identifier,
-    # a credential change conservatively requires manual recovery.
+    # Codex supplies an account ID in the current credential entry. Claude's
+    # cached profile cannot establish which account owns a changed token.
     name, filename = ("CODEX_AUTH_PATH", "auth.json") if codex else ("CLAUDE_CREDENTIALS_PATH", ".credentials.json")
     try:
         fd = os.open(paths.env_path(name, home / filename, environment), os.O_RDONLY | os.O_NONBLOCK)
@@ -1435,13 +1445,17 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                  spec=None, workflow_dirs=(), route_env=None, telegram=False):
     from . import runtime
     previous = _replacing.get()
+
+    def manual(reason):
+        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason)
+
     check_recovery_admission()
     check_admitted_access(config)
     creation_policy = box_creation_policy(spec) if spec else None
     effective = runtime.apply_box_policy(copy.deepcopy(config), creation_policy) if spec else config
     effective_policy = policy(effective)
     if previous and effective_policy != previous["effective_policy"]:
-        raise AgentBoxError("Herdr recovery: effective launch settings changed; resume manually")
+        raise manual("effective launch settings changed")
     container = None
     package = None
     admitted = {}
@@ -1475,22 +1489,22 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 raise AgentBoxError("Herdr workspace launcher changed before admission")
             native = None if api_provider else native_policy(agent, workspace, route_env or {}, container)
             if previous and (not native or native != previous["native_policy"]):
-                raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
+                raise manual("native provider settings changed or the original account could not be verified")
             if previous and agent == "codex":
                 actual = native_policy(agent, workspace, route_env or {}, container, confirmed=True)
                 if not actual or actual != previous["binding_policy"]:
-                    raise AgentBoxError("Herdr recovery: confirmed Codex project trust or settings changed; resume manually")
+                    raise manual("confirmed Codex project trust or settings changed")
             bot = telegram_binding(telegram, route_env or {})
             if previous and bot != previous["telegram"]:
-                raise AgentBoxError("Herdr recovery: the original Telegram channel is unavailable or changed; resume manually")
+                raise manual("the original Telegram channel is unavailable or changed")
             route_names = set(config.box.env.forward) | set(config.box.env.set)
             # Only the collector knows the box defaults that Podman adds to the provider environment.
             route = None if container else route_identity(route_env or {}, route_names)
             if previous and not container and route != previous["route"]:
-                raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
+                raise manual("provider routing changed")
             workflow_dirs = [str(directory) for directory in workflow_dirs]
             if previous and previous["workflow_dirs"] != workflow_dirs:
-                raise AgentBoxError("Herdr recovery: checkout workflow permissions changed; resume manually")
+                raise manual("checkout workflow permissions changed")
             socket_path, terminal_id = core_env()["HC_TERMINAL_SOCKET"], core_env()["HC_TERMINAL_ID"]
             # Fresh launches retain the accepted terminal even if Core restarts. A
             # cold replacement must still belong to that same terminal at admission.
@@ -1505,7 +1519,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             same_home = paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
             if not same_home and not api_provider:
                 if previous:
-                    raise AgentBoxError(f"Herdr recovery: {home_var} differs from the registered provider home; resume manually")
+                    raise manual(f"{home_var} differs from the registered provider home")
                 print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
                       f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
             cold = (same_home and native is not None
@@ -1660,7 +1674,7 @@ def admit_box_provider(collector, key, cwd):
             raise AgentBoxError("Herdr workspace launch was stopped before the provider started")
         route = admission[2].decode("ascii")
         if previous and route != previous["route"]:
-            raise AgentBoxError("Herdr recovery: provider routing changed; resume manually in the original environment")
+            raise manual_recovery_error(False, record["root"], record["agent"], "provider routing changed")
         record["route"] = route
         atomic_write_json(receipt, record, 0o600)
         observe(key, record)
@@ -2162,7 +2176,7 @@ def _restore_record(key, allow_cold, attachment):
             raise AgentBoxError("Herdr: this agent already exited")
         if policy(config) != record["policy"]:
             raise AgentBoxError(f"Herdr recovery: launch settings changed; inspect {attach} or resume manually")
-        manual = launcher_hint(options.host, options.workspace, agent, "resume" if agent == "codex" else "--resume")
+        manual = resume_hint(options.host, str(workspace.host_root), agent)
         try:
             identity, binding_policy, stamp = read_binding(agent, key)
         except OSError:
