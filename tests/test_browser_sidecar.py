@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_box import browser, config, config_menu, runtime
+from agent_box import browser, config, config_menu, herdr, paths, runtime
 from agent_box.errors import AgentBoxError
 from agent_box.mounts import MountSpec
 from agent_box.workspace import Workspace
@@ -100,6 +100,12 @@ class BrowserPolicyTests(unittest.TestCase):
 
     def test_browser_tmp_is_private_unless_explicitly_mounted(self):
         """Both browser types and launch modes must rely only on selected host mounts."""
+        self.enterContext(patch.object(herdr, 'core_sockets', return_value=set()))
+        self.enterContext(patch.object(herdr, 'private_root', return_value=Path('/state/herdr-desktop')))
+        self.enterContext(patch.object(runtime, 'HOST_SESSIONS_ROOT', Path('/state/host-sessions')))
+        self.enterContext(patch.object(paths, 'herdr_core_dirs', return_value={Path('/state/herdr-core')}))
+        self.enterContext(patch.object(paths, 'herdr_app_dir', return_value=Path('/state/herdr-app')))
+        self.enterContext(patch.object(paths, 'default_herdr_app_dir', return_value=Path('/state/herdr-app')))
         for container in ('', 'workspace'):
             for personal in (False, True):
                 with self.subTest(container=container, personal=personal):

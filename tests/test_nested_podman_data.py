@@ -19,6 +19,7 @@ class FakeVolumes:
     def __init__(self):
         self.volumes: dict[str, dict[str, str]] = {}
         self.calls: list[list[str]] = []
+        self.storage = Path("/var/lib/containers/storage/volumes")
 
     def __call__(self, argv, **_):
         args = argv[1:]
@@ -27,6 +28,8 @@ class FakeVolumes:
         match args:
             case ["volume", "exists", name]:
                 return ok() if name in self.volumes else CompletedProcess(argv, 1, "", "")
+            case ["volume", "inspect", "--format", "{{.Mountpoint}}", name]:
+                return ok(str(self.storage / name / "_data") + "\n")
             case ["volume", "inspect", "--format", template, name]:
                 label = template.split('"')[1]
                 return ok(self.volumes[name].get(label, "") + "\n")
@@ -137,6 +140,13 @@ class BoxCreationTests(NestedPodmanDataTestCase):
              mock.patch.object(runtime, "prepare_container_lifetime_state"):
             runtime.ensure_workspace_container(spec)
         return spec
+
+    def test_nested_volume_mount_cannot_cover_host_recovery_state(self):
+        """Volume labels alone must not authorize mounting a private host path."""
+        self.podman.storage = runtime.HOST_SESSIONS_ROOT
+        with self.assertRaisesRegex(AgentBoxError, "private host state"):
+            self.create_box(self.config())
+        self.assertFalse(any(call[0] == "create" for call in self.podman.calls))
 
     def test_a_new_box_starts_without_the_data_a_gone_box_left(self):
         """A box that ended on its own leaves its volume; disposable means the next box never sees it."""
