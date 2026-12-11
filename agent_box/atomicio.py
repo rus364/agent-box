@@ -20,7 +20,7 @@ def read_json(path: Path) -> Any:
         return json.load(f)
 
 
-def read_shared_file(path, *, allow_link=False):
+def read_shared_file(path, *, allow_link=False, preserve_special=False):
     """Read a pinned regular settings file and distinguish conflict from initial absence."""
     try:
         before = path.lstat()
@@ -28,6 +28,8 @@ def read_shared_file(path, *, allow_link=False):
         return None, None
     linked = allow_link and stat.S_ISLNK(before.st_mode)
     if not linked and not stat.S_ISREG(before.st_mode):
+        if preserve_special:
+            return None, before
         raise ValueError(f"non-regular settings file {path}")
     conflict = f"{path} changed during apply; retry"
     try:

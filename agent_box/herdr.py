@@ -72,10 +72,16 @@ def defer_registration():
         _registration_deferred.set(True)
 
 
+def core_sockets():
+    environment = core_env()
+    return tuple(path for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET")
+                 if (path := Path(environment.get(name, ""))).is_absolute())
+
+
 def protect_mounts(binds):
     from . import runtime
-    environment = core_env()
-    endpoints = [Path(environment[name]).resolve() for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET") if environment.get(name)]
+    sockets = core_sockets()
+    endpoints = {*sockets, *(socket.resolve() for socket in sockets)}
     protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve(),
                  runtime.HOST_SESSIONS_ROOT.resolve()]
     # A relative menu setting cannot identify the App's home from the terminal's cwd.
@@ -102,6 +108,11 @@ def protect_mounts(binds):
         if holder or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
             raise AgentBoxError(f"Herdr Desktop: workspace mount {source} overlaps private host state; "
                                 "choose a narrower project or mount")
+
+
+def protect_container_mounts(container):
+    protect_mounts({item["Destination"]: (item["Source"], False)
+                    for item in container.get("Mounts", []) if item.get("Type") in {"bind", "volume"}})
 
 
 def _programs():
@@ -315,13 +326,8 @@ def reconcile_identity_hooks(settings, enabled, path, report):
     return changed
 
 
-def codex_hook_block(codex_home):
-    """Identify a preserved entry without reading a symlink target or special file."""
-    try:
-        entry = (codex_home / "hooks.json").lstat()
-    except FileNotFoundError:
-        return None
-    if stat.S_ISREG(entry.st_mode):
+def blocked_hook_entry(entry):
+    if entry is None or stat.S_ISREG(entry.st_mode):
         return None
     return [entry.st_dev, entry.st_ino, entry.st_mode, entry.st_mtime_ns, entry.st_ctime_ns]
 
@@ -331,12 +337,14 @@ def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
     path = codex_home / "hooks.json"
     report = []
     try:
-        if codex_hook_block(codex_home) is not None:
+        snapshot = read_shared_file(path, preserve_special=True)
+        blocked = blocked_hook_entry(snapshot[1])
+        if blocked is not None:
             message = f"Herdr Desktop: preserved non-regular hook file {path}"
             if cleanup_errors is not None:
                 cleanup_errors.append(message)
-            return [message] if enabled else []
-        if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
+            return ([message] if enabled else []), blocked
+        if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report, snapshot=snapshot):
             report.append(f"updated Herdr session identity hooks in {path}")
     except SharedFileConflict:
         raise
@@ -348,7 +356,7 @@ def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
             report.append(message + "; repair the file and retry to finish cleanup")
         else:
             cleanup_errors.append(message)
-    return report
+    return report, None
 
 
 def identity_path(agent, key):
@@ -737,7 +745,7 @@ def profile_ready(marker, codex_home, claude_home):
         return False
     if state.get("codex_hooks") is not None:
         try:
-            blocked = codex_hook_block(codex_home)
+            blocked = blocked_hook_entry(codex_file.lstat())
         except OSError:
             return False
         if blocked is None or state["codex_hooks"] != blocked:
@@ -798,9 +806,7 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         current = runtime.inspect_workspace_container(container)
         if not current or current.get("Id") != container:
             raise AgentBoxError("Herdr attachment does not match the admitted box")
-        binds = {item["Destination"]: (item["Source"], False)
-                 for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
-        protect_mounts(binds)
+        protect_container_mounts(current)
     if config_problem:
         return without_transfer(config_problem)
     agent, key = name.split("-", 1)
@@ -1015,7 +1021,7 @@ def _stop_killed_pane(key, record):
     host_root = paths.HOST_SESSIONS_ROOT / record["workspace"] if record["host"] else None
     name = agent + "-" + key
     cmd = tmux_argv("kill-session", "-t", "=" + name, host_root=host_root, desktop=True)
-    retire(agent, key)
+    retire(agent, key, scope=recovery_scope(record, key))
     if record["host"]:
         try:
             if not subprocess.run(cmd, env=host_tmux_env(), timeout=8).returncode:
@@ -1085,6 +1091,8 @@ def publish(key, cwd):
     try:
         public = paths.public_launcher()
         record = read_receipt(private_root() / key)
+        if not recovery_scope(record, key).is_file():
+            return False
         launch = [public] if record.get("host") is True else record.get("box_resume_launcher")
         if not launch:
             return False
@@ -1112,8 +1120,12 @@ def require_recovery_terminal():
 
 def check_recovery_admission():
     previous = _replacing.get()
-    if previous and not (private_root() / previous["key"]).is_file():
+    if previous and not replacement_available(previous):
         raise AgentBoxError("Herdr recovery was stopped before the launch")
+
+
+def replacement_available(previous):
+    return previous["scope"].is_file() and (private_root() / previous["key"]).is_file()
 
 
 def codex_storage_args(args):
@@ -1528,7 +1540,7 @@ def admit_box_provider(collector, key, cwd):
         collector.stdin.write(b"1")
         collector.stdin.flush()
     except BaseException as exc:
-        if previous and (private_root() / previous["key"]).exists():
+        if previous and replacement_available(previous):
             publish(previous["key"], cwd)
         if isinstance(exc, BrokenPipeError):
             raise box_admission_error(previous) from exc
@@ -1580,13 +1592,13 @@ def admit_host_replacement(process, agent, key, workspace):
     with runtime.host_k3s.admission_lock(), runtime.workspace_transition_lock(workspace):
         try:
             check_recovery_admission()
-            if not (private_root() / key).is_file():
+            if not previous["scope"].with_name(f"{agent}-{key}").is_file() or not (private_root() / key).is_file():
                 raise AgentBoxError("Herdr replacement was stopped before the provider started")
             if not publish(key, workspace.cwd):
                 raise AgentBoxError("Herdr could not register the replacement pane; retry the original recovery")
             identity.with_suffix(".grant").touch(mode=0o600, exist_ok=False)
         except BaseException:
-            if (private_root() / previous["key"]).is_file():
+            if replacement_available(previous):
                 publish(previous["key"], workspace.cwd)
             raise
 
@@ -1594,7 +1606,7 @@ def admit_host_replacement(process, agent, key, workspace):
 def confirmed_start(agent, rollback):
     rollback.pop_all()
     if previous := _replacing.get():
-        retire(agent, previous["key"])
+        retire(agent, previous["key"], scope=previous["scope"])
         previous["release_status"]()
 
 
@@ -1603,13 +1615,19 @@ def retire(agent, key, *, scope=None):
     if scope is None:
         with suppress(OSError, ValueError, AgentBoxError, RecursionError):
             scope = recovery_scope(read_receipt(receipt), key)
-    receipt.unlink(missing_ok=True)
-    identity = identity_path(agent, key)
-    identity.unlink(missing_ok=True)
-    identity.with_suffix(".grant").unlink(missing_ok=True)
-    (private_root() / (key + ".terminal")).unlink(missing_ok=True)
     if scope is not None:
         scope.unlink(missing_ok=True)
+    identity = identity_path(agent, key)
+    failures = []
+    for path in (receipt, identity, identity.with_suffix(".grant"), private_root() / (key + ".terminal")):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            if scope is None:
+                raise
+            failures.append(f"{path.name} ({exc.strerror or exc})")
+    if failures:
+        print(f"agent-box: Herdr recovery revoked; could not clean {receipt.parent}: {', '.join(failures)}", file=sys.stderr)
 
 
 def read_receipt(path):
@@ -1770,7 +1788,8 @@ def restore(key, *, allow_cold=True):
                 or info.st_mode & 0o077 or not os.path.samestat(info, path.lstat())):
             raise AgentBoxError("Herdr recovery record is unavailable or unsafe")
         record = json.load(handle)
-        if not recovery_scope(record, key).is_file():
+        scope = recovery_scope(record, key)
+        if not scope.is_file():
             raise AgentBoxError("Herdr recovery scope is unavailable; attach to the live pane or resume manually")
         record.update(attachment_owner(key, record))
         if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
@@ -1787,7 +1806,7 @@ def restore(key, *, allow_cold=True):
                 or record["location"] != [location.st_dev, location.st_ino]):
             raise AgentBoxError("Herdr recovery: original worktree unavailable; select the correct folder manually")
         with runtime.host_k3s.admission_lock():
-            if not path.exists():
+            if not scope.is_file() or not path.exists():
                 raise AgentBoxError("Herdr recovery was stopped")
         # Recovery verifies the saved policies without applying shared files.
         config = runtime.launch_config(options)
@@ -1824,7 +1843,7 @@ def restore(key, *, allow_cold=True):
 
         def discard_retired_status(opened):
             # Keep the exact inode pinned through admission. A refused launch keeps its evidence.
-            if not path.exists():
+            if not scope.is_file() or not path.exists():
                 try:
                     discard_status(status_file, opened, host=options.host)
                 except (AgentBoxError, OSError) as exc:
@@ -1878,9 +1897,10 @@ def restore(key, *, allow_cold=True):
             publish(key, workspace.cwd)
             for retry in range(4):
                 try:
-                    rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
+                    rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True,
+                                                    recovery_scope=scope)
                           if options.host else runtime.attach_main([name], options.workspace, observe_desktop=False,
-                                                                  container_id=box))
+                                                                  container_id=box, recovery_scope=scope))
                 except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))
@@ -1890,7 +1910,7 @@ def restore(key, *, allow_cold=True):
                 ended = checked_exit(finish=True)
                 if ended == 0:
                     return 0
-                if not path.exists():
+                if not scope.is_file() or not path.exists():
                     # A detached observer can retire the plan after the first status read.
                     if ended is None:
                         ended = checked_exit(finish=True)
@@ -1945,7 +1965,8 @@ def restore(key, *, allow_cold=True):
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
         resume_args = ["resume" if agent == "codex" else "--resume", identity]
-        previous = _replacing.set({**record, "key": key, "binding_policy": binding_policy, "release_status": recorder.close})
+        previous = _replacing.set({**record, "key": key, "scope": scope, "binding_policy": binding_policy,
+                                   "release_status": recorder.close})
         try:
             if options.host:
                 return runtime.host_main(agent, resume_args, options)

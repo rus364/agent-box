@@ -134,6 +134,7 @@ def reconcile_hook_entries(
     protecting: bytes = b"",
     herdr_desktop: bool | None = None,
     report: list[str] | None = None,
+    snapshot: tuple[bytes | None, os.stat_result | None] | None = None,
 ) -> bool:
     """Reconcile everything agent-box manages, with at most one file write.
 
@@ -144,7 +145,7 @@ def reconcile_hook_entries(
     alone entirely, which is what a caller that only owns hooks wants.
     """
     creates_file = bool(entries) or statusline is True or herdr_desktop is True
-    original, original_stat = read_hook_file(settings_path)
+    original, original_stat = read_hook_file(settings_path) if snapshot is None else snapshot
     if original is None and not creates_file:
         return False
     shared = shared or bool(protecting and original and protecting in original)

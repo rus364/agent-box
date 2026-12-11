@@ -2814,7 +2814,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         record_workspace_path(spec.workspace_id, spec.workspace_path)
         if spec.creation_config.box.tools.groups["podman"]:
             ensure_nested_podman_volume(spec.workspace_id, spec.workspace_path)
-            if spec.desktop:
+            if spec.desktop or herdr.core_sockets():
                 volume = nested_podman_volume(spec.workspace_id)
                 info = subprocess.run(["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", volume],
                                       text=True, capture_output=True)
@@ -3707,6 +3707,8 @@ def _runtime_main(
     desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
     # A retry without a receipt still runs in the verified terminal and must protect its sockets.
     herdr_terminal = bool(desktop_created) or not desktop_recovery
+    # A batch, shell or disabled launch can inherit a socket without using Desktop features.
+    guard_desktop_mounts = herdr_terminal or bool(herdr.core_sockets())
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
@@ -3795,7 +3797,7 @@ def _runtime_main(
             bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
             # The sidecar port enters the box identity, but its bind plan is already final.
             binds = None
-            if herdr_terminal:
+            if guard_desktop_mounts:
                 binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
                 herdr.protect_mounts(binds)
             prepared_desktop_k3s = bool(herdr_key and config.box.k3s.enabled and config.box.k3s.lifetime == "box")
@@ -3804,7 +3806,7 @@ def _runtime_main(
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds, desktop=herdr_terminal)
         else:
             spec = existing
-            if herdr_terminal:
+            if guard_desktop_mounts:
                 herdr.protect_mounts(spec.binds)
         if herdr_terminal:
             herdr.validate_shape(spec)
@@ -3833,8 +3835,7 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
-            if agent in {"codex", "claude"}:
-                invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
+            invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
                 invocation.append("TERM_PROGRAM=ghostty")
             if claude_safe_mode_invocation(agent, rest):
@@ -3976,7 +3977,8 @@ def choose_session(sessions: list[str], wanted: str | None, *, location: str = "
     raise AgentBoxError(f"{location} holds several sessions; name one:\n" + listing)
 
 
-def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=True, container_id=None) -> int:
+def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=True, container_id=None,
+                recovery_scope=None) -> int:
     """``agent-box attach [session]``: take back a session from a dead terminal."""
     if len(args) > 1:
         raise AgentBoxError("usage: agent-box attach [session]")
@@ -4001,12 +4003,19 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
     command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
     bridge = not inside_box() and session.startswith(("claude-", "codex-"))
     with ExitStack() as attachment:
-        with workspace_transition_lock(workspace):
-            if observe_desktop and desktop_session(session):
+        with (host_k3s.admission_lock() if recovery_scope is not None else nullcontext()), workspace_transition_lock(workspace):
+            if recovery_scope is not None and not recovery_scope.is_file():
+                raise AgentBoxError("Herdr recovery was stopped before attachment")
+            guard_desktop_mounts = bool(herdr.core_sockets())
+            if guard_desktop_mounts or (observe_desktop and desktop_session(session)):
                 actual = inspect_workspace_container(name)
                 require_workspace_launchable(actual)
                 if workspace_box_recreatable(actual) or not actual.get("Id"):
                     raise AgentBoxError("workspace box disappeared before attachment")
+                if container_id and actual["Id"] != container_id:
+                    raise AgentBoxError("workspace box changed before attachment")
+                if guard_desktop_mounts:
+                    herdr.protect_container_mounts(actual)
                 container_id = actual["Id"]
                 name = container_id
             if container_id:
@@ -4255,8 +4264,7 @@ def apply_desktop_settings(config, *, first_use=False):
         if registration_problem is not None:
             raise registration_problem
         if manage:
-            blocked_hooks = herdr.codex_hook_block(CODEX_HOME) if enabled else None
-            hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
+            hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
             report.extend(herdr.reconcile(enabled, removing=registered or bool(hooks), cleanup_errors=cleanup_errors))
             report.extend(hooks)
             if cleanup_errors:
@@ -4382,7 +4390,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     from . import codex_settings
     done.extend(herdr.reconcile(False, removing=True, cleanup_errors=cleanup_errors))
-    done.extend(herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=cleanup_errors))
+    hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=cleanup_errors)
+    done.extend(hooks)
     herdr.activation_marker(CODEX_HOME, CLAUDE_HOME).unlink(missing_ok=True)
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
@@ -4810,7 +4819,8 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
     return names
 
 
-def host_session_main(args: list[str], *, stop: bool = False, workspace_root: str = "", preserve_status=False) -> int:
+def host_session_main(args: list[str], *, stop: bool = False, workspace_root: str = "", preserve_status=False,
+                      recovery_scope=None) -> int:
     command = "stop" if stop else "attach"
     if (stop and args) or len(args) > 1:
         raise AgentBoxError(f"usage: agent-box --host {command}" + ("" if stop else " [session]"))
@@ -4842,6 +4852,12 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root)
     if not preserve_status and desktop_session(name):
         process = herdr.start_attachment(subprocess.Popen, argv, name, root.name, host=True, env=host_tmux_env())
+        rc = process.wait()
+    elif recovery_scope is not None:
+        with host_k3s.admission_lock(), workspace_transition_lock(workspace):
+            if not recovery_scope.is_file():
+                raise AgentBoxError("Herdr recovery was stopped before attachment")
+            process = subprocess.Popen(argv, env=host_tmux_env())
         rc = process.wait()
     else:
         rc = subprocess.call(argv, env=host_tmux_env())

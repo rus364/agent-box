@@ -37,8 +37,10 @@ admission, including the project's mount and network policy. To turn off automat
 **Status.** The provider reports working, waiting for permission or an answer,
 and done or ready for input. Child reports have separate IDs. The box receives
 terminal capabilities per launch. The signing token, Core socket and host
-recovery commands stay on the host. A workspace mount that would include the
-Core state, socket or private recovery directory needs a narrower path. Box
+recovery commands stay on the host. A workspace or browser mount that would
+include the Core state, socket or private recovery directory needs a narrower
+path. The mount check also applies when a piped command or a launch with
+Herdr integration disabled inherits a Core socket address. Box
 recovery uses the box’s own IPC namespace and reserves
 `/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.
 Noninteractive commands, other terminals and workflow delegates use their

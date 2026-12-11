@@ -490,7 +490,7 @@ class HerdrTests(unittest.TestCase):
         path.symlink_to(target)
         self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
         marker = herdr.activation_marker(codex, claude)
-        self.assertEqual(herdr.registration_state(marker)["codex_hooks"], herdr.codex_hook_block(codex))
+        self.assertEqual(herdr.registration_state(marker)["codex_hooks"], herdr.blocked_hook_entry(path.lstat()))
         initial = marker.stat().st_ino
         warn.assert_called_once()
         for agent in ("codex", "claude"):
@@ -664,6 +664,27 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(conflict.read_bytes(), contents)
                 self.assertEqual(conflict.stat().st_ino, editor_inode)
                 self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in remaining], original)
+
+    def test_codex_hooks_moved_after_lookup_are_not_recreated(self):
+        """The same file observed by the Codex hook check must be the one read and updated."""
+        from agent_box.errors import SharedFileConflict
+        hooks = self.root / "hooks.json"
+        moved = self.root / "editor-backup.json"
+        original = b'{"personal":true}\n'
+        hooks.write_bytes(original)
+        lstat = Path.lstat
+
+        def editor_save(path, *args, **kwargs):
+            observed = lstat(path, *args, **kwargs)
+            if path == hooks and not moved.exists():
+                hooks.rename(moved)
+            return observed
+
+        with (mock.patch.object(Path, "lstat", editor_save),
+              self.assertRaisesRegex(SharedFileConflict, "changed during apply")):
+            herdr.reconcile_codex_hooks(True, self.root)
+        self.assertFalse(hooks.exists())
+        self.assertEqual(moved.read_bytes(), original)
 
     def test_disable_keeps_unreadable_settings_and_cleans_independent_entries(self):
         """A transient read failure in Claude must not leave the App and Codex registrations installed."""
@@ -895,7 +916,10 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         config = Config()
         config.box.k3s.enabled = True
-        token = herdr._replacing.set({"key": "f" * 32})
+        key = "f" * 32
+        herdr.private_root().mkdir()
+        (herdr.private_root() / key).touch()
+        token = herdr._replacing.set({"key": key, "scope": self.root / "revoked"})
         try:
             with mock.patch.object(runtime.k3s, "ensure") as start, self.assertRaisesRegex(AgentBoxError, "stopped"):
                 runtime.prepare_k3s(config, workspace, runtime.workspace_runtime_state(workspace))
@@ -990,7 +1014,8 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         herdr.private_root().mkdir()
         (herdr.private_root() / old).touch()
-        token = herdr._replacing.set({"key": old})
+        scope = self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": False}, old)
+        token = herdr._replacing.set({"key": old, "scope": scope})
         self.addCleanup(herdr._replacing.reset, token)
         gate = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO())
         with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
@@ -1035,7 +1060,9 @@ class HerdrTests(unittest.TestCase):
         key = "a" * 32
         receipt = herdr.private_root() / key
         receipt.parent.mkdir(parents=True)
-        receipt.write_text(json.dumps({"host": False, "box_resume_launcher": launch}))
+        record = {"agent": "codex", "workspace": "1" * 16, "host": False, "box_resume_launcher": launch}
+        receipt.write_text(json.dumps(record))
+        self.register_scope(record, key)
         with mock.patch("os.write", side_effect=lambda fd, content: len(content)) as write:
             self.assertTrue(herdr.publish(key, writable))
             wire = write.call_args.args[1]
@@ -1174,7 +1201,8 @@ class HerdrTests(unittest.TestCase):
         changed_route = herdr.route_identity(environment | {"https_proxy": "http://different.invalid:8080"},
                                             {"MY_ENDPOINT"})
         self.assertNotEqual(route, herdr.route_identity(environment | {"MY_ENDPOINT": "different"}, {"MY_ENDPOINT"}))
-        token = herdr._replacing.set({"key": old, "agent": "codex", "route": route})
+        scope = self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": False}, old)
+        token = herdr._replacing.set({"key": old, "scope": scope, "agent": "codex", "route": route})
         self.addCleanup(herdr._replacing.reset, token)
         gate = SimpleNamespace(stdin=mock.Mock(), stderr=BytesIO(f"ready 42/123 {changed_route}\n".encode()))
         with (mock.patch("select.select", return_value=([gate.stderr], [], [])),
@@ -1406,7 +1434,8 @@ class HerdrTests(unittest.TestCase):
         key = "a" * 32
         herdr.private_root().mkdir()
         (herdr.private_root() / key).touch()
-        token = herdr._replacing.set({"key": key, "admitted_access": herdr.admitted_access(config)})
+        scope = self.register_scope({"agent": "codex", "workspace": runtime.workspace_identity(workspace), "host": True}, key)
+        token = herdr._replacing.set({"key": key, "scope": scope, "admitted_access": herdr.admitted_access(config)})
         try:
             with (mock.patch.object(runtime.host_k3s, "inherit"),
                   mock.patch.object(runtime.host_k3s, "box_policy", return_value={"k3s": {"enabled": True}}),
@@ -1602,7 +1631,8 @@ class HerdrTests(unittest.TestCase):
               mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"state=working", b"")),
               mock.patch("agent_box.runtime.host_session_main", return_value=7) as attach):
             self.assertEqual(herdr.restore(key), 7)
-            attach.assert_called_once_with(["codex-" + key], workspace_root="", preserve_status=True)
+            attach.assert_called_once_with(["codex-" + key], workspace_root="", preserve_status=True,
+                                           recovery_scope=herdr.recovery_scope(herdr.read_receipt(receipt), key))
         with (mock.patch("agent_box.sessions.tmux_sessions", return_value=["codex-" + key]),
               mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live", "pid": 42}),
               mock.patch("time.sleep"), mock.patch.object(runtime, "host_session_main", side_effect=[137, 137, 0]) as attach):
@@ -1722,13 +1752,13 @@ class HerdrTests(unittest.TestCase):
         claude.mkdir()
         hookfile = codex / "hooks.json"
         hookfile.write_text("{invalid")
-        self.assertIn(f"preserved {hookfile}", herdr.reconcile_codex_hooks(False, codex)[0])
+        self.assertIn(f"preserved {hookfile}", herdr.reconcile_codex_hooks(False, codex)[0][0])
         self.assertEqual(hookfile.read_text(), "{invalid")
         user = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "original"}]}]}}
         hookfile.write_text(json.dumps(user))
         herdr.reconcile_codex_hooks(True, codex)
         before = hookfile.stat().st_ino
-        self.assertEqual(herdr.reconcile_codex_hooks(True, codex), [])
+        self.assertEqual(herdr.reconcile_codex_hooks(True, codex), ([], None))
         self.assertEqual(before, hookfile.stat().st_ino)
         hookfile.write_text(hookfile.read_text().replace("agent-box _herdr-identity", r"agent-box\u0020_herdr-identity"))
         herdr.reconcile_codex_hooks(False, codex)
@@ -1749,14 +1779,14 @@ class HerdrTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SessionStart must be a list"):
                     claude_settings.reconcile_claude_settings(path, notifications=False, statusline=None, herdr_desktop=False)
             else:
-                self.assertIn("SessionStart must be a list", herdr.reconcile_codex_hooks(False, self.root)[0])
+                self.assertIn("SessionStart must be a list", herdr.reconcile_codex_hooks(False, self.root)[0][0])
             self.assertEqual(path.read_bytes(), malformed)
             path.write_text(json.dumps({"hooks": events}))
             if provider == "claude":
                 report = []
                 claude_settings.reconcile_claude_settings(path, notifications=False, statusline=None, herdr_desktop=False, report=report)
             else:
-                report = herdr.reconcile_codex_hooks(False, self.root)
+                report, _ = herdr.reconcile_codex_hooks(False, self.root)
             self.assertEqual(json.loads(path.read_bytes())["hooks"], {"SessionStart": [*custom, {"hooks": [other]}]})
             self.assertTrue(any("preserved customized SessionStart" in line and str(path) in line for line in report))
 
@@ -1878,7 +1908,7 @@ class HerdrTests(unittest.TestCase):
                 receipt.chmod(0o600)
                 with self.assertRaisesRegex(AgentBoxError, "recovery scope is unavailable"):
                     herdr.restore(key)
-                self.register_scope(herdr.read_receipt(receipt), key)
+                scope = self.register_scope(herdr.read_receipt(receipt), key)
 
                 def attached(*args, **kwargs):
                     status.write_text(str(result))
@@ -1890,7 +1920,7 @@ class HerdrTests(unittest.TestCase):
                     self.assertEqual(herdr.restore(key), result)
                 if not mode:
                     self.assertEqual(discover.call_args.args[0], "original")
-                    attach.assert_called_once_with([name], "", observe_desktop=False, container_id="original")
+                    attach.assert_called_once_with([name], "", observe_desktop=False, container_id="original", recovery_scope=scope)
                 self.assertFalse(receipt.exists())
                 self.assertFalse(status.exists())
                 if result:
@@ -1918,19 +1948,28 @@ class HerdrTests(unittest.TestCase):
 
     def test_host_recovery_grant_is_serialized_with_stop(self):
         """A replacement already waiting for a grant cannot start after stop revoked it."""
-        from contextlib import contextmanager, nullcontext
+        from contextlib import contextmanager, nullcontext, redirect_stderr
+        from io import StringIO
         from agent_box.workspace import Workspace
         workspace = Workspace(self.root, self.root)
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
         directory = herdr.private_root()
         directory.mkdir()
         old, new = "1" * 32, "2" * 32
         identity = herdr.identity_path("codex", new)
         grant = identity.with_suffix(".grant")
         process = mock.Mock(poll=mock.Mock(return_value=None))
-        token = herdr._replacing.set({"key": old})
-        self.addCleanup(herdr._replacing.reset, token)
         record = {"agent": "codex", "host": True, "workspace": runtime.workspace_identity(workspace)}
+        token = herdr._replacing.set({"key": old, "scope": herdr.recovery_scope(record, old)})
+        self.addCleanup(herdr._replacing.reset, token)
+        unlink = Path.unlink
+
+        def inaccessible(path, *args, **kwargs):
+            if path.parent == directory:
+                raise PermissionError("receipt storage unavailable")
+            return unlink(path, *args, **kwargs)
+
         for stopped in (False, True):
             for key in (old, new):
                 (directory / key).write_text(json.dumps(record))
@@ -1943,7 +1982,10 @@ class HerdrTests(unittest.TestCase):
             def workspace_lock(requested):
                 self.assertEqual(requested, workspace)
                 if stopped:
-                    herdr.retire_records(record["workspace"], host=True)
+                    with mock.patch.object(Path, "unlink", inaccessible), redirect_stderr(StringIO()):
+                        herdr.retire_records(record["workspace"], host=True)
+                    self.assertTrue((directory / old).is_file())
+                    self.assertFalse(herdr.recovery_scope(record, old).exists())
                 held.append(True)
                 try:
                     yield

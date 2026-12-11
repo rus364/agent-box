@@ -149,6 +149,20 @@ class BrowserMcpArgvTests(unittest.TestCase):
         self.assertEqual(args, ["python3", "/state/browser/claude-1/client.py",
                                 "/state/browser/claude-1/mcp.sock"])
 
+    def test_browser_mounts_cannot_expose_a_core_socket_from_the_host(self):
+        """A companion browser must honor the same socket boundary as a workspace box."""
+        from agent_box.errors import AgentBoxError
+        from agent_box.mounts import MountSpec
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, core = root / "project", root / "core"
+            project.mkdir()
+            core.mkdir()
+            with mock.patch.dict(os.environ, {"HC_SOCKET": str(core / "core.sock")}):
+                with self.assertRaisesRegex(AgentBoxError, "overlaps private host state"):
+                    browser.container_command(root / "browser", project, project, [MountSpec(core, True)])
+                self.assertTrue(browser.container_command(root / "browser", project, project, []))
+
 
 class CodexBrowserInjectionTests(IsolatedRuntimeTest):
     def setUp(self):

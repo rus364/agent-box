@@ -132,6 +132,30 @@ class AgentProxyTests(IsolatedRuntimeTest):
             runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT)
         self.assertEqual(result.exception.code, 0)
 
+    def test_noninteractive_box_launch_rejects_a_bind_containing_a_core_socket(self):
+        """Socket isolation applies before boxed execution, including shell and disabled Desktop launches."""
+        self.config.host.herdr_desktop = False
+        endpoint = self.workspace.host_root / "core.sock"
+        binds = {self.workspace.host_root: (self.workspace.host_root, True)}
+        self.existing.binds = binds
+        with (mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": str(endpoint)}),
+              mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=self.config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "tmux_enabled", return_value=False),
+              mock.patch.object(runtime, "ensure_workspace_image"),
+              mock.patch.object(runtime.runtime_bundle, "prepare"),
+              mock.patch.object(runtime, "workspace_binds", return_value=binds),
+              mock.patch.object(runtime, "prepare_k3s") as prepare_k3s,
+              mock.patch.object(runtime, "launch_in_workspace_container") as launch):
+            for existing, args in ((None, ["codex", "exec"]), (self.existing, ["shell"])):
+                with (self.subTest(existing=existing is not None),
+                      mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
+                      self.assertRaisesRegex(AgentBoxError, "overlaps private host state")):
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT)
+            prepare_k3s.assert_not_called()
+            launch.assert_not_called()
+
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})
