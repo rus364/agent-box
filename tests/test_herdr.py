@@ -480,8 +480,8 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
         self.assertEqual(json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes()), {})
 
-    def test_broken_menu_does_not_block_startup_or_overwrite_user_edits(self):
-        """An optional menu cannot make a first provider launch depend on valid App JSON."""
+    def test_broken_menu_does_not_block_launch_or_recovery(self):
+        """A kept conversation can recover while first-use menu registration is pending."""
         from agent_box import upgrades
         config = Config()
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
@@ -498,7 +498,14 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(runtime.desktop_launch(config, "claude", []))
             self.assertIn(str(self.path), warning.call_args.args[0])
         self.assertEqual(self.path.read_text(), "broken")
-        self.assertNotEqual(herdr.registration_state(herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)), "ready")
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        self.assertEqual(herdr.registration_state(marker), "pending")
+        with (mock.patch.object(herdr, "recovering", return_value=True),
+              mock.patch.object(herdr, "registration_deferred", return_value=False),
+              mock.patch.object(runtime, "apply_config", side_effect=AssertionError("recovery retried menu registration"))):
+            self.assertEqual(runtime.desktop_launch(config, "claude", ["--resume", "original"]), 123)
+        self.assertEqual(herdr.registration_state(marker), "pending")
+        self.assertEqual(self.path.read_text(), "broken")
         self.path.write_text("{}")
         self.assertTrue(runtime.desktop_launch(config, "claude", []))
         self.assertIn("agent-box-claude-box", self.path.read_text())

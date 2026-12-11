@@ -4045,7 +4045,9 @@ def desktop_launch(config, agent, rest) -> int | None:
             or not (created_ms := herdr.terminal_created(on_unavailable=unavailable))):
         herdr.require_recovery_terminal()
         return None
-    if herdr.registration_deferred():
+    # Recovery uses the original provider policy and confirmed identity.
+    # Optional menu reconciliation belongs to a fresh launch or config apply.
+    if herdr.recovering() or herdr.registration_deferred():
         return created_ms
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
@@ -4054,15 +4056,12 @@ def desktop_launch(config, agent, rest) -> int | None:
     with host_k3s.admission_lock(), upgrades.apply_lock():
         saved = load_config()
         if not saved.host.herdr_desktop:
-            herdr.require_recovery_terminal()
             return None
         if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
             try:
                 report = apply_config(saved, desktop_first_use=True)
             except HerdrApplyError as exc:
                 herdr.defer_registration()
-                if herdr.recovering():
-                    raise
                 warn(str(exc))
             else:
                 for line in report:
