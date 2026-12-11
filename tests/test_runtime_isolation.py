@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from run_suite import ROOT
+
 
 class RuntimeApplyIsolationTests(unittest.TestCase):
     """Notification tests must never reconcile profiles outside their fixture."""
@@ -14,14 +16,6 @@ class RuntimeApplyIsolationTests(unittest.TestCase):
     def test_owned_codex_profile_survives_notification_tests_in_both_orders(self):
         notification = "test_runtime.ClaudeNotifyHookLifecycleTests"
         reload_test = "test_host_home.PasswdHomeTests.test_host_home_ignores_env_home"
-        runner = (
-            "import sys, unittest; "
-            "sys.path.insert(0, 'tests'); "
-            "loader = unittest.defaultTestLoader; "
-            "suite = unittest.TestSuite(loader.loadTestsFromName(name) for name in sys.argv[1:]); "
-            "result = unittest.TextTestRunner().run(suite); "
-            "raise SystemExit(not result.wasSuccessful())"
-        )
 
         for order in ((notification, reload_test), (reload_test, notification)):
             with self.subTest(order=order), tempfile.TemporaryDirectory() as tmp:
@@ -45,8 +39,8 @@ class RuntimeApplyIsolationTests(unittest.TestCase):
                 })
                 env.pop("AGENT_BOX_RUNTIME_CONFIG", None)
                 result = subprocess.run(
-                    [sys.executable, "-c", runner, *order],
-                    cwd=Path(__file__).parent.parent,
+                    [sys.executable, str(ROOT / "tests/run_suite.py"), "--child", *order],
+                    cwd=ROOT,
                     env=env,
                     text=True,
                     capture_output=True,

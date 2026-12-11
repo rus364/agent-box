@@ -48,10 +48,7 @@ def reload_test_paths():
         paths.HOST_LOCK_ROOT = lock_root
 
 
-def run_child(arguments):
-    import unittest
-
-    sys.path.insert(0, str(ROOT))
+def isolate_fixed_paths():
     from agent_box import links, paths
 
     # These defaults deliberately use passwd home in production, not env paths.
@@ -59,6 +56,13 @@ def run_child(arguments):
     links.LINKS_RUNTIME_DIR = directory / "links"
     paths.HOST_PRIVATE_STATE_ROOT = directory / "private-host-state"
     paths.HOST_LOCK_ROOT = directory / "host-locks"
+
+
+def run_child(arguments):
+    import unittest
+
+    sys.path.insert(0, str(ROOT))
+    isolate_fixed_paths()
     unittest.main(module=None, argv=[sys.argv[0], *arguments])
 
 

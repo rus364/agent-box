@@ -397,6 +397,16 @@ class SharedPolicyTests(K3sRuntimeTest):
 
 
 class RealOwnerTests(K3sRuntimeTest):
+    def start_fixture(self, code, *arguments, **kwargs):
+        # The real child must take the same coordination locks as the test parent.
+        bootstrap = (f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+                     "from run_suite import isolate_fixed_paths\nisolate_fixed_paths()\n")
+        return subprocess.Popen([sys.executable, "-c", bootstrap + code, *arguments], **kwargs)
+
+    def start_host_session(self, *command, **kwargs):
+        code = "import runpy\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')"
+        return self.start_fixture(code, str(runtime.HOST_SESSION_RUNNER), "--direct", *command, **kwargs)
+
     def test_surviving_external_and_remote_agents_keep_ownership_when_their_wrapper_dies(self):
         """Owned wrappers are not the agent; their death must not hide surviving consumers."""
         from test_external_config import external_config
@@ -424,9 +434,8 @@ class RealOwnerTests(K3sRuntimeTest):
                 env["AGENT_BOX_RUNTIME_CONFIG"] = str(runtime.session_runtime(external_config(), container=False))
                 args = (["_external", "deepseek", "codex", str(executable), "--model", "external-small"]
                         if mode == "external" else ["_session", "claude", str(executable), "--remote-control"])
-                runner = subprocess.Popen([sys.executable, str(runtime.HOST_SESSION_RUNNER), "--direct",
-                                           sys.executable, str(runtime.HOST_LAUNCHER), *args],
-                                          env=env, stderr=subprocess.PIPE, text=True)
+                runner = self.start_host_session(sys.executable, str(runtime.HOST_LAUNCHER), *args,
+                                                 env=env, stderr=subprocess.PIPE, text=True)
                 payload = None
                 owner = None
                 try:
@@ -484,7 +493,7 @@ host_k3s.save = interrupted_save
 child_code = "from pathlib import Path; import time; Path(%r).write_text('started'); time.sleep(60)" % sys.argv[1]
 host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
 """
-        runner = subprocess.Popen([sys.executable, "-c", code, str(marker), str(child_record)], env=env)
+        runner = self.start_fixture(code, str(marker), str(child_record), env=env)
         child = None
         try:
             self.assertEqual(runner.wait(timeout=10), -signal.SIGKILL)
@@ -534,8 +543,7 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
         env = dict(os.environ)
         env[host_k3s.ENV] = json.dumps([str(root), reservation[1]])
         code = "import pathlib,time; pathlib.Path(%r).write_text('ready'); time.sleep(60)" % str(marker)
-        runner = subprocess.Popen([sys.executable, str(runtime.HOST_SESSION_RUNNER), "--direct",
-                                   sys.executable, "-c", code], env=env)
+        runner = self.start_host_session(sys.executable, "-c", code, env=env)
         try:
             deadline = time.monotonic() + 5
             while not marker.exists() and time.monotonic() < deadline:
@@ -558,8 +566,7 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
         env = dict(os.environ)
         env[host_k3s.ENV] = json.dumps([str(root), reservation[1]])
         child_code = "import pathlib,time; pathlib.Path(%r).write_text('ready'); time.sleep(60)" % str(marker)
-        runner = subprocess.Popen([sys.executable, str(runtime.HOST_SESSION_RUNNER), "--direct",
-                                   sys.executable, "-c", child_code], env=env)
+        runner = self.start_host_session(sys.executable, "-c", child_code, env=env)
         child = None
         try:
             deadline = time.monotonic() + 5
