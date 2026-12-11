@@ -28,6 +28,10 @@ If an apply is interrupted during conflict recovery, check the sibling
 agent-box preserves a linked Claude `settings.json` and can still register the
 menu and Codex hooks. Claude's automatic recovery requires its identity hooks.
 Use a regular file and run `agent-box config apply` to apply Claude changes.
+Disabling the integration or uninstalling removes unchanged agent-box entries
+from its remembered App profiles. If cleanup fails or a profile was registered
+with different provider directories, agent-box keeps the registration and
+reports what is needed to retry.
 
 Install Herdr Desktop separately and make the public `agent-box` launcher
 available on the desktop login shell's PATH. The first Desktop launch can find

@@ -771,15 +771,59 @@ def registration_app_dir(codex_home, claude_home, *, discover_running=False):
                 running.add(path.resolve())
         if running:
             return next(iter(running)) if len(running) == 1 else configured
-    known = set()
-    for marker in activation_marker(codex_home, claude_home, app_dir=configured).parent.glob("registration-*"):
-        with suppress(HerdrApplyError, OSError, ValueError):
-            state = registration_state(marker)
-            if isinstance(state, dict) and isinstance(state.get("app_dir"), str):
-                directory = Path(state["app_dir"])
-                if directory.is_absolute() and marker == activation_marker(codex_home, claude_home, app_dir=directory):
-                    known.add(directory)
+    known = remembered_registrations(codex_home, claude_home)
     return next(iter(known)) if len(known) == 1 else configured
+
+
+def remembered_registrations(codex_home, claude_home, *, cleanup_errors=None):
+    root = activation_marker(codex_home, claude_home).parent
+    known = {}
+    try:
+        markers = sorted(marker for marker in root.iterdir() if marker.name.startswith("registration-"))
+    except FileNotFoundError:
+        return known
+    except OSError as exc:
+        if cleanup_errors is not None:
+            cleanup_errors.append(str(registration_problem(root, exc)))
+        return known
+    for marker in markers:
+        try:
+            state = registration_state(marker)
+            if not isinstance(state, dict) or not isinstance(state.get("app_dir"), str):
+                raise registration_problem(marker, "missing App profile directory")
+            directory = Path(state["app_dir"])
+            if not directory.is_absolute():
+                raise registration_problem(marker, "expected an absolute App profile directory")
+            if marker != activation_marker(codex_home, claude_home, app_dir=directory):
+                raise HerdrApplyError(f"Herdr Desktop: cannot verify registration {marker} for the current "
+                                      "provider homes. Rerun with the Codex and Claude homes used to register it.")
+        except (HerdrApplyError, OSError, ValueError) as exc:
+            if cleanup_errors is not None:
+                cleanup_errors.append(str(exc))
+        else:
+            known[directory] = marker
+    return known
+
+
+def remove_registrations(codex_home, claude_home, app_dir, *, cleanup_errors):
+    """Forget menu locations only after the menus and shared provider hooks are clean."""
+    try:
+        paths.herdr_programs(app_dir)
+    except AgentBoxError as exc:
+        cleanup_errors.append(str(exc))
+        return []
+    profiles = remembered_registrations(codex_home, claude_home, cleanup_errors=cleanup_errors)
+    profiles.setdefault(app_dir, activation_marker(codex_home, claude_home, app_dir=app_dir))
+    report = []
+    for directory in profiles:
+        report.extend(reconcile(False, app_dir=directory, removing=True, cleanup_errors=cleanup_errors))
+    if not cleanup_errors:
+        for marker in profiles.values():
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                cleanup_errors.append(f"could not remove {marker} ({exc})")
+    return report
 
 
 def registration_problem(marker, detail):
@@ -1648,7 +1692,7 @@ def admit_host_replacement(process, agent, key, workspace):
         try:
             _, _, stamp = read_binding(agent, key)
         except FileNotFoundError:
-            break
+            raise AgentBoxError("Herdr replacement identity was removed before the provider started") from None
         if stamp:
             break
         time.sleep(0.05)

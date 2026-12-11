@@ -597,8 +597,8 @@ class HerdrTests(unittest.TestCase):
                     herdr.reconcile(True)
                 self.assertEqual(self.path.read_bytes(), latest)
 
-    def test_profile_readiness_follows_the_shared_hook_files(self):
-        """A separate App profile can remove the same provider hooks during disable."""
+    def test_disable_removes_shared_registrations_and_reactivation_rechecks_hooks(self):
+        """Every registered App profile must be eligible for fresh setup after disable."""
         from agent_box import upgrades
         codex, claude = self.root / "codex", self.root / "claude"
         cfg = Config()
@@ -621,7 +621,7 @@ class HerdrTests(unittest.TestCase):
         runtime.apply_desktop_settings(cfg)
         with mock.patch.dict(os.environ, other):
             marker = herdr.activation_marker(codex, claude)
-            self.assertIsNone(herdr.registration_state(marker)["codex_hooks"])
+            self.assertIsNone(herdr.registration_state(marker))
             self.assertFalse(herdr.profile_ready(marker, codex, claude))
             self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
@@ -2448,6 +2448,23 @@ class HerdrTests(unittest.TestCase):
                     announce.assert_called_once_with(new, workspace.cwd)
             self.assertEqual(grant.exists(), not stopped)
             herdr.retire_records(record["workspace"], host=True)
+
+    def test_stopping_before_the_first_host_replacement_poll_cannot_authorize_it(self):
+        """The scope can be revoked after pane creation and before its first identity read."""
+        from agent_box.workspace import Workspace
+
+        key = "a" * 32
+        workspace = Workspace(self.root, self.root)
+        identity = herdr.identity_path("codex", key)
+        identity.parent.mkdir(parents=True)
+        identity.touch()
+        identity.unlink()
+        process = mock.Mock(poll=mock.Mock(return_value=None))
+        with mock.patch.object(herdr, "publish") as publish, \
+             self.assertRaisesRegex(AgentBoxError, "identity was removed before the provider started"):
+            herdr.admit_host_replacement(process, "codex", key, workspace)
+        publish.assert_not_called()
+        self.assertFalse(identity.with_suffix(".grant").exists())
 
     def test_unreadable_settings_allow_manual_attachment_in_both_modes(self):
         """An unreadable config disables ownership transfer without stranding the pane."""

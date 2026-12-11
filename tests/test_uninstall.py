@@ -503,6 +503,50 @@ Path(sys.argv[4]).write_text(str(root))
                 self.assertEqual(json.loads(menu.read_bytes())["programs"], {})
                 self.assertFalse(marker.exists())
 
+    def test_purge_cleans_every_remembered_app_and_keeps_failed_cleanup_retryable(self):
+        """Ambiguous automatic selection must not forget profiles that still have owned entries."""
+        herdr = runtime.herdr
+        self._installed_state()
+        applications = [self.root / name for name in ("first-app", "second-app")]
+        menus = [herdr.paths.herdr_programs(app) for app in applications]
+        user_entry = {"name": "User program", "run": ["my-tool"]}
+        for app, menu in zip(applications, menus):
+            app.mkdir()
+            menu.write_text(json.dumps({"programs": {"user-program": user_entry}}))
+            runtime.apply_desktop_settings(Config(), first_use=True, app_dir=app)
+        markers = [herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=app) for app in applications]
+        saved = menus[1].read_bytes()
+        menus[1].write_bytes(b"{")
+        with mock.patch.dict(os.environ, {"HERDR_APP_HOME": ""}):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertEqual(json.loads(menus[0].read_bytes())["programs"], {"user-program": user_entry})
+            self.assertTrue(all(marker.is_file() for marker in markers))
+            menus[1].write_bytes(saved)
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        for menu in menus:
+            self.assertEqual(json.loads(menu.read_bytes())["programs"], {"user-program": user_entry})
+        self.assertTrue(all(not marker.exists() for marker in markers))
+
+    def test_purge_preserves_an_app_registration_from_unavailable_provider_homes(self):
+        """Cleanup must not lose the only record of another profile's menu and hooks."""
+        herdr = runtime.herdr
+        self._installed_state()
+        app = self.root / "other-app"
+        codex = self.root / "other-codex-home"
+        with mock.patch.object(runtime, "CODEX_HOME", codex):
+            runtime.apply_desktop_settings(Config(), first_use=True, app_dir=app)
+        marker = herdr.activation_marker(codex, runtime.CLAUDE_HOME, app_dir=app)
+        menu = herdr.paths.herdr_programs(app)
+        before = menu.read_bytes()
+        with mock.patch.dict(os.environ, {"HERDR_APP_HOME": ""}):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertTrue(marker.is_file())
+            self.assertEqual(menu.read_bytes(), before)
+            with mock.patch.object(runtime, "CODEX_HOME", codex):
+                self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(menu.read_bytes())["programs"], {})
+
     def test_relative_app_override_reports_failed_cleanup_and_keeps_the_remembered_profile(self):
         """A bad override must not let purge forget a registered menu it never opened."""
         from contextlib import redirect_stdout
@@ -540,7 +584,7 @@ Path(sys.argv[4]).write_text(str(root))
         self._installed_state()
         marker = runtime.herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
         marker.parent.mkdir(parents=True)
-        marker.touch()
+        marker.write_text(json.dumps({"app_dir": str(runtime.herdr.paths.herdr_app_dir())}))
         unlink = Path.unlink
 
         def inaccessible(path, **kwargs):

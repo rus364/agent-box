@@ -4439,17 +4439,16 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None):
             raise registration_problem
         if manage:
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
-            report.extend(herdr.reconcile(enabled, app_dir=app_dir, removing=registered or bool(hooks),
-                                         cleanup_errors=cleanup_errors))
-            report.extend(hooks)
-            if cleanup_errors:
-                raise AgentBoxError("; ".join(cleanup_errors))
             if enabled:
+                report.extend(herdr.reconcile(True, app_dir=app_dir))
                 state = {"package": runtime_bundle.identity(PACKAGE_ROOT), "codex_hooks": blocked_hooks, "app_dir": str(app_dir)}
                 if previous != state:
                     atomic_write_json(marker, state, 0o600)
-            if not enabled:
-                marker.unlink(missing_ok=True)
+            else:
+                report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=cleanup_errors))
+                if cleanup_errors:
+                    raise AgentBoxError("; ".join(cleanup_errors))
+            report.extend(hooks)
     except HerdrApplyError:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
@@ -4578,15 +4577,9 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     from . import codex_settings
     app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
-    done.extend(herdr.reconcile(False, app_dir=app_dir, removing=True, cleanup_errors=profile_errors))
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
     done.extend(hooks)
-    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
-    if not profile_errors:
-        try:
-            marker.unlink(missing_ok=True)
-        except OSError as exc:
-            profile_errors.append(f"could not remove {marker} ({exc})")
+    done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
     cleanup_errors.extend(profile_errors)
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
