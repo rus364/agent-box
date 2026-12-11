@@ -170,6 +170,7 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
         state = runtime.STATE_ROOT
         root = state / "host-sessions"
         workspace = Workspace(state, state)
+        host_root = root / runtime.workspace_identity(workspace)
         key = "a" * 32
         order = []
 
@@ -180,7 +181,6 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
         def launch(argv, **kwargs):
             if "new-session" in argv:
                 self.assertEqual(order, ["admitted"])
-                host_root = root / runtime.workspace_identity(workspace)
                 self.assertEqual(Path(argv[argv.index("-S") + 1]), paths.private_host_tmux_socket(host_root))
                 directory = paths.private_host_launch_root() / runtime.workspace_identity(workspace)
                 handoff, = directory.glob("*.env.json")
@@ -189,13 +189,14 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
                 self.assertEqual(handoff.stat().st_mode & 0o777, 0o600)
                 self.assertFalse(list(state.rglob("*.env.json")))
                 order.append("created")
+            if "attach-session" in argv:
+                (host_root / f"codex-{key}.status").write_bytes(b"0")
             return 0
 
         with (mock.patch.object(paths, "STATE_ROOT", state),
               mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", state.parent / "private"),
               mock.patch.object(runtime, "HOST_SESSIONS_ROOT", root),
               mock.patch.object(runtime, "tmux_sessions", return_value=[]),
-              mock.patch.object(runtime.herdr, "recorded_exit", return_value=0),
               mock.patch.object(runtime.subprocess, "call", side_effect=launch)):
             rc = runtime.host_tmux_launch(workspace, "codex", ["/bin/true"], {"TOKEN": "fixture"},
                                           "/usr/bin/tmux", herdr_key=key, before_start=admit,

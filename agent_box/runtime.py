@@ -3108,7 +3108,22 @@ class TmuxSession:
 
     def finish(self, container: str | None, rc: int, *, host_root: Path | None = None, workspace_root: str = "") -> int:
         """Translate the tmux client's exit into the launch's own exit."""
-        recorded = self.recorded_status(host=host_root is not None, workspace_root=workspace_root)
+        host, desktop = host_root is not None, desktop_session(self.name)
+        recorded = self.recorded_status(host=host, workspace_root=workspace_root)
+        exists = False
+        if recorded is None:
+            if rc in {126, 127}:
+                warn("tmux could not start on the host" if host else
+                     "this workspace image has no tmux; run 'agent-box build'")
+                return rc
+            exists = (tmux_session_exists(container, self.name, host_root=host_root) if host else
+                      tmux_session_exists(container, self.name))
+            if desktop and not exists:
+                # The recorder can finish between the first read and the pane lookup.
+                recorded = self.recorded_status(host=host, workspace_root=workspace_root)
+                if recorded is None and rc == 0:
+                    warn(f"could not determine the exit status for Desktop session '{self.name}'")
+                    return 1
         if recorded is not None:
             if recorded:
                 # The pane dies with its session and the terminal is restored,
@@ -3121,18 +3136,12 @@ class TmuxSession:
                     file=sys.stderr,
                 )
             return recorded
-        if rc in {126, 127}:
-            warn("tmux could not start on the host" if host_root is not None else
-                 "this workspace image has no tmux; run 'agent-box build'")
-            return rc
-        exists = (tmux_session_exists(container, self.name) if host_root is None else
-                  tmux_session_exists(container, self.name, host_root=host_root))
         if exists:
-            location = "on the host" if host_root is not None else "in this workspace's box"
-            if desktop_session(self.name):
-                attach = herdr.launcher_hint(host_root is not None, workspace_root, "attach", self.name)
+            location = "on the host" if host else "in this workspace's box"
+            if desktop:
+                attach = herdr.launcher_hint(host, workspace_root, "attach", self.name)
             else:
-                attach = "agent-box --host attach" if host_root is not None else "agent-box attach"
+                attach = "agent-box --host attach" if host else "agent-box attach"
             print(
                 f"agent-box: session '{self.name}' is still running {location}. "
                 f"Return to it using {attach}.",

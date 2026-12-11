@@ -172,6 +172,38 @@ class TmuxSessionCommandTests(unittest.TestCase):
         with mock.patch.object(runtime, "tmux_session_exists", return_value=True):
             self.assertEqual(session.finish("box", 0), 0)
 
+    def test_desktop_exit_without_a_result_cannot_look_like_a_successful_detach(self):
+        """A lost exit code is an error once neither a recorded result nor a pane can be found."""
+        session = runtime.tmux_session("codex", self.state, key="a" * 32)
+        for container, host_root in (("box", None), (None, self.state.root)):
+            with self.subTest(host=host_root is not None):
+                session.status_path.touch()
+                with mock.patch.object(runtime, "tmux_session_exists", return_value=True):
+                    self.assertEqual(session.finish(container, 0, host_root=host_root), 0)
+                with (mock.patch.object(runtime, "tmux_session_exists", return_value=False),
+                      contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    self.assertEqual(session.finish(container, 0, host_root=host_root), 1)
+                    self.assertEqual(session.finish(container, 5, host_root=host_root), 5)
+                    self.assertIn("could not determine the exit status", stderr.getvalue())
+                session.status_path.unlink()
+
+    def test_desktop_exit_reads_a_result_saved_during_the_pane_lookup(self):
+        """The last pane can exit after the first status read, with a real result ready to use."""
+        directory = self.state.root / "sessions"
+        directory.mkdir()
+        session = runtime.TmuxSession("codex-" + "b" * 32, directory / "session.status")
+
+        def pane_exited(*args, **kwargs):
+            session.status_path.write_bytes(b"0")
+            return False
+
+        with (mock.patch.object(runtime, "tmux_session_exists", side_effect=pane_exited),
+              mock.patch.object(herdr, "retire_after_exit", return_value=True),
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(session.finish("box", 0), 0)
+        self.assertFalse(session.status_path.exists())
+        self.assertEqual(stderr.getvalue(), "")
+
     def test_image_without_tmux_is_named_as_the_problem(self):
         session = runtime.tmux_session("claude", self.state)
         with mock.patch.object(runtime, "warn") as warn:
