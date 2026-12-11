@@ -165,6 +165,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   launches, new Desktop sessions and verified recovery can continue while
   registration awaits repair. Fix JSON that cannot be safely rewritten or
   restore access to the reported file, then run `agent-box config apply`.
+  Stop any recoverable sessions in other state profiles before uninstalling.
 
 The lowest versions verified together on Linux are Herdr App 0.1.21,
 herdr-core 0.1.23, Codex CLI 0.175.0, Claude Code 2.1.340, tmux 3.8a and

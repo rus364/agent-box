@@ -19,6 +19,7 @@ class HerdrTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp.name}, clear=True))
+        self.enterContext(mock.patch.object(runtime.host_podman, "mount_inspector", return_value="podman"))
         self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
         self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"))
         self.enterContext(mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"))
@@ -318,7 +319,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps([box]))))
         for target in (runtime.WORKSPACE_CONTAINER_LABEL, browser.LABEL):
             with (self.subTest(target=target), mock.patch.object(runtime, "managed_container_names", side_effect=
-                  lambda *, label, strict, timeout: ["existing"] if label == target else []),
+                  lambda *, label, strict, timeout, executable: ["existing"] if label == target else []),
                   self.assertRaisesRegex(HerdrStateUnavailable, "existing.*overlaps private host state")):
                 herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), settings,
                                    LaunchOptions(host=True), [], "", created_ms=123)
@@ -363,6 +364,20 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(herdr.private_root().exists())
         with runtime.mount_admission_lock(shared=False, timeout=0):
             pass
+
+    def test_missing_podman_refuses_to_publish_a_recovery_scope(self):
+        """A login shell without Podman cannot prove that another shell did not mount the state parent."""
+        from agent_box.errors import HerdrStateUnavailable
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        with (mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None),
+              mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t1"}),
+              self.assertRaisesRegex(HerdrStateUnavailable, "Podman is unavailable")):
+            herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), config,
+                               LaunchOptions(host=True), [], "external", created_ms=123)
+        self.assertFalse(paths.HOST_PRIVATE_STATE_ROOT.exists())
 
     def test_missing_public_launcher_keeps_initial_sessions_available_for_attachment(self):
         """An absolute or module invocation can run even without an installed command on PATH."""
@@ -2304,7 +2319,9 @@ class HerdrTests(unittest.TestCase):
         env = os.environ | {runtime.host_k3s.ENV: json.dumps([str(state), token])}
         with subprocess.Popen([sys.executable, "-c", "from agent_box.herdr_pane import record; import sys; "
                                "record(sys.argv[1], sys.argv[2:])", str(status), sys.executable, "-c",
-                               "from agent_box.host_k3s import run; import os, sys; raise SystemExit(run(sys.argv[1:], dict(os.environ)))",
+                               "from pathlib import Path; from agent_box import paths; from agent_box.host_k3s import run; "
+                               "import os, sys; paths.HOST_PRIVATE_STATE_ROOT = Path(sys.argv[1]); "
+                               "raise SystemExit(run(sys.argv[2:], dict(os.environ)))", str(paths.HOST_PRIVATE_STATE_ROOT),
                                sys.executable, "-c", "import signal, sys, time; "
                                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); time.sleep(10)"],
                               env=env, stdout=subprocess.PIPE) as recorder:

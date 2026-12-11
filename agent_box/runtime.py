@@ -1978,7 +1978,7 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
     do not create the sidecar twice.
     """
     kubeconfigs.validate(config)
-    with (host_k3s.admission_lock() if herdr.recovering() else nullcontext()), workspace_transition_lock(workspace):
+    with host_k3s.admission_lock(), workspace_transition_lock(workspace):
         herdr.check_recovery_admission()
         host_k3s.verify(config, runtime_state.root)
         if config.box.k3s.enabled:
@@ -2406,17 +2406,15 @@ def workspace_container_spec(
     )
 
 
-@contextmanager
 def workspace_transition_lock(workspace: Workspace):
-    """Short advisory lock for create/exec/idle-delete transition windows.
+    return workspace_transition_at(workspace_runtime_state(workspace).root)
 
-    The keeper and host flock separate open file descriptions of the same
-    lock inode.  An accidental unlink does not release either already-held
-    flock, although a trusted workspace peer that replaces the pathname can defeat future lock
-    acquisition.  Workspace-box processes are trusted peers; preserving the
-    simple shared lock is preferable to adding a second lifecycle mechanism.
-    """
-    with transition_lock_at(workspace_lock_path(workspace)):
+
+@contextmanager
+def workspace_transition_at(root: Path):
+    """Serialize host resource changes across profiles and keep the box's keeper excluded."""
+    from .paths import shared_workspace_lock_path
+    with transition_lock_at(shared_workspace_lock_path(root.name)), transition_lock_at(root / WORKSPACE_LOCK_FILE):
         yield
 
 
@@ -2478,31 +2476,33 @@ def protect_container_mounts(container):
 def private_host_state():
     """Keep a newly created host path outside existing and concurrent container binds."""
     from .paths import HOST_PRIVATE_STATE_ROOT
+    executable = host_podman.mount_inspector()
+    if not executable:
+        raise AgentBoxError("could not verify existing container mounts: Podman is unavailable")
     with mount_admission_lock(shared=False, timeout=5):
-        if shutil.which("podman"):
-            deadline = time.monotonic() + 5
-            try:
-                names = [name for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL)
-                         for name in managed_container_names(label=label, strict=True,
-                                                             timeout=max(0, deadline - time.monotonic()))]
-                if names:
-                    result = subprocess.run(["podman", "container", "inspect", *names],
-                                            capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
-                    if result.returncode:
-                        raise AgentBoxError(f"could not verify existing container mounts: {result.stderr.strip()}")
-                    containers = json.loads(result.stdout)
-                    if not isinstance(containers, list) or len(containers) != len(names):
-                        raise AgentBoxError("could not verify existing container mounts: unexpected response from Podman")
-                    for name, current in zip(names, containers):
-                        try:
-                            check_mount_boundaries(inspected_bind_mounts(current),
-                                                   protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=())
-                        except MountError as exc:
-                            raise AgentBoxError(f"container {name}: {exc}") from exc
-            except subprocess.TimeoutExpired as exc:
-                raise AgentBoxError("timed out checking existing container mounts") from exc
-            except (ValueError, AttributeError, TypeError) as exc:
-                raise AgentBoxError("could not verify existing container mounts: invalid response from Podman") from exc
+        deadline = time.monotonic() + 5
+        try:
+            names = [name for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL)
+                     for name in managed_container_names(label=label, strict=True, executable=executable,
+                                                         timeout=max(0, deadline - time.monotonic()))]
+            if names:
+                result = subprocess.run([executable, "container", "inspect", *names],
+                                        capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+                if result.returncode:
+                    raise AgentBoxError(f"could not verify existing container mounts: {result.stderr.strip()}")
+                containers = json.loads(result.stdout)
+                if not isinstance(containers, list) or len(containers) != len(names):
+                    raise AgentBoxError("could not verify existing container mounts: unexpected response from Podman")
+                for name, current in zip(names, containers):
+                    try:
+                        check_mount_boundaries(inspected_bind_mounts(current),
+                                               protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=())
+                    except MountError as exc:
+                        raise AgentBoxError(f"container {name}: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AgentBoxError("timed out checking existing container mounts") from exc
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise AgentBoxError("could not verify existing container mounts: invalid response from Podman") from exc
         yield
 
 
@@ -3328,7 +3328,7 @@ def launch_in_workspace_container(
 
     # Per-invocation terminal eligibility, never a saved configuration choice.
     with ExitStack() as cleanup, ExitStack() as handoffs, ExitStack() as client:
-        with (host_k3s.admission_lock() if on_started else nullcontext()), workspace_transition_lock(workspace):
+        with host_k3s.admission_lock(), workspace_transition_lock(workspace):
             if on_started:
                 herdr.check_recovery_admission()
             host_k3s.verify(spec.creation_config, spec.runtime_state.root)
@@ -4401,10 +4401,10 @@ def apply_desktop_settings(config, *, first_use=False):
     return report
 
 
-def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False, timeout=None) -> list[str]:
+def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False, timeout=None, executable="podman") -> list[str]:
     """Every container with the given agent-box label, across all projects."""
     command = [
-        "podman", "ps", "--all", "--filter", f"label={label}=true",
+        executable, "ps", "--all", "--filter", f"label={label}=true",
         "--format", "{{.Names}}",
     ]
     try:
@@ -4455,16 +4455,17 @@ def uninstall_main(args: list[str]) -> int:
 
     if inside_box() or os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         raise AgentBoxError("Run agent-box uninstall from a host terminal outside an agent-box session")
-    with host_k3s.admission_lock(exclusive=True):
-        try:
+    try:
+        with host_k3s.admission_lock(exclusive=True), mount_admission_lock(shared=False, timeout=5):
             return _uninstall(purge, assume_yes)
-        except SharedFileConflict as exc:
-            print(f"agent-box: {exc}; rerun agent-box uninstall")
-            return 1
+    except (SharedFileConflict, TimeoutError) as exc:
+        print(f"agent-box: {exc}; rerun agent-box uninstall")
+        return 1
 
 
 def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
+    herdr.require_no_foreign_recovery()
     for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
         if root.is_dir():
             host_k3s.refuse_owners(root)
@@ -4573,11 +4574,10 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                     done.append(f"deleted the nested Podman data of {len(podman_data)} workspace(s)")
             shutil.rmtree(CONFIG_ROOT, ignore_errors=True)
             try:
-                with mount_admission_lock(timeout=5):
-                    with suppress(FileNotFoundError):
-                        shutil.rmtree(private)
-                    with suppress(OSError):
-                        private.parent.rmdir()
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(private)
+                with suppress(OSError):
+                    private.parent.rmdir()
             except OSError as exc:
                 cleanup_errors.append(f"could not remove {private} ({exc})")
             else:

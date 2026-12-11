@@ -558,5 +558,32 @@ class TmuxConfigTests(unittest.TestCase):
         self.assertIn("escape-time 0", config)
 
 
+class WorkspaceTransitionTests(unittest.TestCase):
+    def test_other_profile_waits_for_the_same_workspace_but_not_unrelated_workspaces(self):
+        """Shared Podman resources need one host transition window even with different state roots."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first" / "workspace"
+            second = root / "second" / "workspace"
+            requested, entered = Event(), Event()
+
+            def launch():
+                requested.set()
+                with runtime.workspace_transition_at(second):
+                    entered.set()
+
+            with mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", root / "private"), ThreadPoolExecutor(1) as pool:
+                with runtime.workspace_transition_at(first):
+                    pending = pool.submit(launch)
+                    self.assertTrue(requested.wait(2))
+                    self.assertFalse(entered.wait(0.1))
+                    with runtime.workspace_transition_at(root / "second" / "unrelated"):
+                        self.assertFalse(entered.is_set())
+                pending.result(timeout=2)
+                self.assertTrue(entered.is_set())
+
+
 if __name__ == "__main__":
     unittest.main()

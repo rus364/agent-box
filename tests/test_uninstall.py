@@ -39,6 +39,7 @@ class UninstallTestCase(unittest.TestCase):
         self.shipped = self.root / "shipped"
         self.state = self.root / "state"
         self.enterContext(mock.patch.object(runtime.herdr.paths, "STATE_ROOT", self.state))
+        self.enterContext(mock.patch.object(runtime.herdr.paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private-host-state"))
         self.config_root = self.root / "config"
         self.credentials = self.state / "runtime/tracker"
         self.notify_credentials = self.state / "runtime/notify.json"
@@ -202,6 +203,21 @@ class UninstallTests(UninstallTestCase):
             self._uninstall(podman="/bin/true")
         stop.assert_called_once_with("box")
 
+    def test_uninstall_refuses_foreign_parked_recovery_even_without_a_container(self):
+        """A different profile's kept panes must not stay armed after package cleanup appears successful."""
+        from agent_box import paths
+        settings = self._installed_state()
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"))
+        with mock.patch.object(paths, "STATE_ROOT", self.root / "foreign"):
+            scope = runtime.herdr.recovery_scope({"agent": "codex", "host": False, "workspace": "a" * 16}, "b" * 32)
+            scope.parent.mkdir(parents=True)
+            scope.touch()
+        with self.assertRaisesRegex(AgentBoxError, "another agent-box state profile"):
+            self._uninstall()
+        self.assertTrue(scope.is_file())
+        self.assertTrue(self.notify_credentials.is_file())
+        self.assertIn("statusLine", json.loads(settings.read_text()))
+
     def test_host_admission_waits_until_uninstall_and_purge_finish(self):
         """A host cannot join after preflight and lose its cluster or record to uninstall."""
         self._installed_state()
@@ -213,13 +229,14 @@ class UninstallTests(UninstallTestCase):
 import fcntl, sys
 from pathlib import Path
 from unittest import mock
-from agent_box import host_k3s, runtime
+from agent_box import host_k3s, paths, runtime
 from agent_box.config import Config
 from agent_box.launch_options import LaunchOptions
 from agent_box.paths import host_admission_lock
 from agent_box.workspace import Workspace
 runtime.STATE_ROOT = Path(sys.argv[1])
-lock = host_admission_lock(runtime.STATE_ROOT)
+paths.HOST_PRIVATE_STATE_ROOT = Path(sys.argv[5])
+lock = host_admission_lock()
 with lock.open('r') as fd:
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -237,8 +254,10 @@ Path(sys.argv[4]).write_text(str(root))
 
         def launch_after_preflight():
             nonlocal child
-            child = subprocess.Popen([sys.executable, "-c", code, str(self.state), str(project),
-                                      str(waiting), str(admitted)], stderr=subprocess.PIPE, text=True)
+            from agent_box import paths
+            child = subprocess.Popen([sys.executable, "-c", code, str(self.root / "other-state"), str(project),
+                                      str(waiting), str(admitted), str(paths.HOST_PRIVATE_STATE_ROOT)],
+                                     stderr=subprocess.PIPE, text=True)
             deadline = time.monotonic() + 5
             while not waiting.exists() and child.poll() is None and time.monotonic() < deadline:
                 time.sleep(.01)
@@ -253,7 +272,7 @@ Path(sys.argv[4]).write_text(str(root))
             result = real_rmtree(path, **kwargs)
             if path == self.state:
                 from agent_box.paths import host_admission_lock
-                self.assertEqual(str(host_admission_lock(self.state).stat().st_ino), waiting.read_text())
+                self.assertEqual(str(host_admission_lock().stat().st_ino), waiting.read_text())
             return result
 
         try:

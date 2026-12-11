@@ -196,7 +196,7 @@ def reserve(config, options, workspace):
 def admission_lock(*, exclusive=False):
     """Uninstall excludes new owners; unrelated workspace starts can overlap."""
     from . import runtime
-    with runtime.transition_lock_at(host_admission_lock(runtime.STATE_ROOT), shared=not exclusive):
+    with runtime.transition_lock_at(host_admission_lock(), shared=not exclusive):
         yield
 
 
@@ -261,7 +261,7 @@ def _reserve(config, options, workspace):
 
 def release(root, token, *, pending=False):
     from . import runtime
-    with runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE):
+    with runtime.workspace_transition_at(root):
         data = load(root)
         if not data:
             return
@@ -426,7 +426,7 @@ def stop(root):
                     os.close(fd)
     deadline = time.monotonic() + 10
     while True:
-        with runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE):
+        with runtime.workspace_transition_at(root):
             data = load(root)
             if not data or not data["owners"]:
                 if data:

@@ -25,6 +25,13 @@ from .errors import AgentBoxError
 #: without a cluster; distributions that ship 4.x get the upstream guide.
 MIN_VERSION = (5, 0)
 INSTALL_GUIDE = "https://podman.io/docs/installation"
+
+
+def mount_inspector() -> str | None:
+    """A desktop login may omit the executable path used by the rootless box launcher."""
+    return shutil.which("podman") or shutil.which("podman", path=os.defpath)
+
+
 #: The project directory a per-workspace resource (box, cluster, nested
 #: Podman volume) was created for: its workspace id is a hash that cannot be
 #: turned back into a path, so ``agent-box workspaces`` reads this instead.

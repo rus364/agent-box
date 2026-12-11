@@ -164,7 +164,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     left = []
     boxes = []
     def lock():
-        return runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE)
+        return runtime.workspace_transition_at(root)
 
     def removable():
         nonlocal boxes

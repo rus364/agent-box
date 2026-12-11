@@ -224,13 +224,17 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
     return state_root / "runtime/host-browser-output" / workspace_id
 
 
-def host_admission_lock(state_root: Path) -> Path:
+def host_admission_lock() -> Path:
     """Keep admission serialized even while uninstall purges the state tree."""
-    return state_root.with_name(f".{state_root.name}-host-admission.lock")
+    return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-host-admission.lock")
 
 
 def mount_admission_lock_path() -> Path:
     return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-mount-admission.lock")
+
+
+def shared_workspace_lock_path(workspace_id: str) -> Path:
+    return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-workspace-locks") / (workspace_id + ".lock")
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent

@@ -1689,11 +1689,9 @@ def retire_after_exit(agent, key, status, *, host=None, scope=None):
     return True
 
 
-def retire_records(workspace_id=None, *, host=None):
-    """Revoke parked and live plans for a workspace, or every plan during uninstall."""
+def recovery_entries(base, workspace_id=None, *, host=None):
     if workspace_id is not None and not re.fullmatch(r"[0-9a-f]{16}", workspace_id):
         raise AgentBoxError("Invalid Herdr workspace scope")
-    base = paths.herdr_scope_root()
     workspaces = (base / workspace_id,) if workspace_id is not None else base.glob("*")
     modes = ("host", "box") if host is None else ("host" if host else "box",)
     for workspace in workspaces:
@@ -1709,28 +1707,37 @@ def retire_records(workspace_id=None, *, host=None):
                 raise AgentBoxError(f"Could not list this workspace's Herdr recovery scopes: {exc}") from exc
             for entry in entries:
                 if desktop_session(entry.name):
-                    agent, key = entry.name.split("-", 1)
-                    retire(agent, key, scope=entry)
+                    yield entry
+
+
+def retire_records(workspace_id=None, *, host=None):
+    """Revoke parked and live plans for a workspace, or every plan during uninstall."""
+    for entry in recovery_entries(paths.herdr_scope_root(), workspace_id, host=host):
+        agent, key = entry.name.split("-", 1)
+        retire(agent, key, scope=entry)
+
+
+def other_recovery_profiles():
+    local = paths.host_private_state()
+    for profile in local.parent.glob("[0-9a-f]*"):
+        if profile != local and re.fullmatch(r"[0-9a-f]{64}", profile.name):
+            yield profile / "herdr-scopes"
 
 
 def require_box_recovery_profile(workspace_id):
     """A missing Podman box can still have a parked recovery plan in its profile."""
-    def parked(profile):
-        directory = profile / "herdr-scopes" / workspace_id / "box"
-        try:
-            return any(desktop_session(entry.name) for entry in directory.iterdir())
-        except FileNotFoundError:
-            return False
-        except OSError as exc:
-            raise AgentBoxError(f"could not check this workspace's recovery profile: {exc}") from exc
-
-    local = paths.host_private_state()
-    if parked(local):
+    if any(recovery_entries(paths.herdr_scope_root(), workspace_id, host=False)):
         return
-    for profile in local.parent.glob("[0-9a-f]*"):
-        if profile != local and re.fullmatch(r"[0-9a-f]{64}", profile.name) and parked(profile):
+    for base in other_recovery_profiles():
+        if any(recovery_entries(base, workspace_id, host=False)):
             raise AgentBoxError("this workspace has Desktop recovery in another state profile; "
                                 "run this command with the original AGENT_BOX_STATE_DIR")
+
+
+def require_no_foreign_recovery():
+    if any(any(recovery_entries(base)) for base in other_recovery_profiles()):
+        raise AgentBoxError("another agent-box state profile has Desktop sessions that can still recover; "
+                            "stop them from their original profiles before uninstalling")
 
 
 def recorded_exit(status_file, *, strict=False):
