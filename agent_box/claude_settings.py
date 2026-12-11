@@ -25,6 +25,10 @@ from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError
 
 
+class LinkedHookFile(ValueError):
+    """A valid linked settings file would require a write to apply the changes."""
+
+
 def uses_command(entry: Any, command: str) -> bool:
     return isinstance(entry, dict) and isinstance(entry.get("hooks"), list) and any(
         isinstance(h, dict) and h.get("type") == "command" and h.get("command") == command
@@ -180,7 +184,7 @@ def reconcile_hook_entries(
     if changed:
         if shared:
             if original is not None and not stat.S_ISREG(mode):
-                raise ValueError(f"non-regular hook file {settings_path}")
+                raise LinkedHookFile(f"non-regular hook file {settings_path}")
             write_shared_json(settings_path, settings, original, mode)
         else:
             atomic_write_json(settings_path, settings)
@@ -277,6 +281,8 @@ def reconcile_claude_settings(
     try:
         return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=shared or herdr_desktop is not None,
                                       herdr_desktop=herdr_desktop, report=report, protecting=b"agent-box _herdr-identity")
+    except LinkedHookFile:
+        raise
     except (AgentBoxError, OSError, ValueError) as exc:
         if not herdr_desktop:
             raise

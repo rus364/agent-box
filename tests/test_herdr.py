@@ -472,6 +472,51 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_bytes())["programs"], {})
         self.assertEqual(json.loads(files[1].read_bytes()), {})
 
+    def test_linked_claude_settings_preserve_independent_desktop_registration(self):
+        """A valid link can omit Claude recovery while Codex and the App are ready."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        cfg = Config()
+        codex, claude = self.root / "codex", self.root / "claude"
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", codex))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", claude))
+        claude.mkdir()
+        settings, target = claude / "settings.json", self.root / "managed.json"
+        original = b'{"model":"personal"}\n'
+        target.write_bytes(original)
+        settings.symlink_to(target)
+        marker = herdr.activation_marker(codex, claude)
+        self.assertIn(f"preserved linked {settings}", "\n".join(runtime.apply_desktop_settings(cfg)))
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.path.exists())
+        for first_use in (True, False):
+            report = runtime.apply_desktop_settings(cfg, first_use=first_use)
+            self.assertIn(f"preserved linked {settings}", "\n".join(report))
+            self.assertEqual(len(json.loads(self.path.read_bytes())["programs"]), 4)
+            self.assertTrue(herdr.profile_ready(marker, codex, claude))
+        installed = json.loads((codex / "hooks.json").read_bytes())["hooks"]
+        self.assertEqual(installed["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(target.read_bytes(), original)
+        with (mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t2"}),
+              mock.patch.object(runtime, "launch_config", return_value=cfg),
+              mock.patch.object(herdr, "native_policy", return_value="f" * 64),
+              mock.patch.object(herdr, "observe"), mock.patch.object(herdr, "publish", return_value=True)):
+            for agent in ("claude", "codex"):
+                key = {"claude": "c", "codex": "d"}[agent] * 32
+                herdr.start_record(key, agent, Workspace(self.root, self.root), cfg, LaunchOptions(host=True),
+                                   [], "", created_ms=123)
+                self.assertEqual(herdr.read_receipt(herdr.private_root() / key)["cold"], agent == "codex")
+        settings.unlink()
+        settings.write_bytes(original)
+        self.assertFalse(herdr.profile_ready(marker, codex, claude))
+        runtime.apply_desktop_settings(cfg, first_use=True)
+        self.assertTrue(herdr.profile_ready(marker, codex, claude))
+        installed = json.loads(settings.read_bytes())["hooks"]
+        self.assertEqual(installed["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
+        self.assertEqual(target.read_bytes(), original)
+
     def test_disabling_with_linked_claude_settings_still_cleans_menu_and_codex(self):
         """One user-owned symlink cannot block cleanup of the other valid profile files."""
         from agent_box.errors import HerdrApplyError
@@ -1962,6 +2007,21 @@ class HerdrTests(unittest.TestCase):
             self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
         self.assertEqual(herdr.attachment_owner(key, record)["terminal"], "t1")
         observe.assert_not_called()
+        publish.assert_not_called()
+        from errno import ENOSPC
+        with (mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+              mock.patch.object(herdr, "atomic_write_json", side_effect=OSError(ENOSPC, "fixture full")),
+              mock.patch.object(runtime, "warn") as warn):
+            self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
+            self.assertIn("previous terminal still owns", warn.call_args.args[0])
+        self.assertEqual(herdr.attachment_owner(key, record)["terminal"], "t1")
+        publish.assert_not_called()
+        with (mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+              mock.patch.object(herdr, "observe", side_effect=OSError("fixture cannot start the observer")),
+              mock.patch.object(runtime, "warn") as warn):
+            self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)
+            self.assertIn("previous terminal still owns", warn.call_args.args[0])
+        self.assertEqual(herdr.attachment_owner(key, record)["terminal"], "t1")
         publish.assert_not_called()
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as acknowledged:
             self.assertIs(herdr.start_attachment(start, ["tmux", "attach"], "codex-" + key, workspace, host=True), process)

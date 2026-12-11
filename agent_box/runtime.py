@@ -4211,22 +4211,23 @@ def apply_desktop_settings(config, *, first_use=False):
             # Keep failed partial setup retryable through either a launch or config apply.
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_write_json(marker, "pending", 0o600)
-        if first_use:
-            try:
+        try:
+            if first_use:
                 claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
-            except (AgentBoxError, OSError, ValueError) as exc:
-                raise AgentBoxError(f"Herdr Desktop: preserved {settings} ({exc})") from exc
-        else:
-            statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
-            try:
+            else:
+                statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
                 claude_settings.reconcile_claude_settings(
                     settings, notifications=config.host.notifications.enabled, statusline=statusline,
                     herdr_desktop=enabled if manage else None, report=report, shared=True)
-            except (AgentBoxError, OSError, ValueError) as exc:
-                if cleanup_errors is None:
-                    raise
+        except (AgentBoxError, OSError, ValueError) as exc:
+            if enabled and isinstance(exc, claude_settings.LinkedHookFile):
+                report.append(f"Herdr Desktop: preserved linked {settings}; use a regular file to apply Claude changes")
+            elif cleanup_errors is not None:
                 cleanup_errors.append(f"preserved {settings} ({exc})")
             else:
+                raise AgentBoxError(f"Herdr Desktop: preserved {settings} ({exc})") from exc
+        else:
+            if not first_use:
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:

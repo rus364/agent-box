@@ -707,8 +707,26 @@ def registration_state(marker):
         raise registration_problem(marker, exc.strerror or str(exc)) from exc
 
 
+def identity_hooks_ready(contents, path):
+    data = parse_shared_json(contents)
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return not reconcile_identity_hooks(data, True, path, None)
+
+
+def linked_claude_hooks_missing(path):
+    from .claude_settings import read_hook_file
+    try:
+        if not path.is_symlink():
+            return False
+        contents, mode = read_hook_file(path)
+        return stat.S_ISLNK(mode) and not identity_hooks_ready(contents, path)
+    except (AgentBoxError, OSError, ValueError):
+        return True
+
+
 def profile_ready(marker, codex_home, claude_home):
-    from .claude_settings import read_hook_file, uses_command
+    from .claude_settings import read_hook_file
     state = registration_state(marker)
     codex_file = codex_home / "hooks.json"
     files = (codex_file, claude_home / "settings.json")
@@ -727,8 +745,9 @@ def profile_ready(marker, codex_home, claude_home):
             contents, mode = read_hook_file(path)
             if contents is None or (path == codex_file and not stat.S_ISREG(mode)):
                 return False
-            hooks = parse_shared_json(contents).get("hooks", {})
-            if not all(any(uses_command(item, HOOK) for item in hooks.get(event, [])) for event in EVENTS):
+            # The App and Codex can finish registration while a valid linked
+            # Claude file stays read-only. Recheck if it becomes a regular file.
+            if not identity_hooks_ready(contents, path) and not stat.S_ISLNK(mode):
                 return False
         except (OSError, TypeError, ValueError, AttributeError, AgentBoxError):
             return False
@@ -783,7 +802,8 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
                      for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
             protect_mounts(binds)
         owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
-        if owner != attachment_owner(key, record):
+        transfer = owner != attachment_owner(key, record)
+        if transfer:
             # tmux executes the next command only after the client has attached.
             channel = "agent-box-attached-" + os.urandom(16).hex()
             root = runtime.HOST_SESSIONS_ROOT / workspace_id if host else None
@@ -797,14 +817,24 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
                 print("agent-box: Herdr could not confirm the attachment; the previous terminal still owns the session",
                       file=sys.stderr)
                 return process
-            owner_file = path.with_suffix(".terminal")
-            atomic_write_json(owner_file, owner, 0o600)
-            if not path.is_file():
-                owner_file.unlink(missing_ok=True)
-                return process
         else:
             process = start(command, **kwargs)
-        observe(key, record)
+        try:
+            observe(key, record)
+            if transfer:
+                atomic_write_json(path.with_suffix(".terminal"), owner, 0o600)
+        except OSError as exc:
+            runtime.warn(f"Herdr could not update recovery for the attachment ({exc}); "
+                         "the previous terminal still owns the session")
+            return process
+        if transfer:
+            try:
+                if not path.is_file():
+                    path.with_suffix(".terminal").unlink(missing_ok=True)
+                    return process
+            except OSError as exc:
+                runtime.warn(f"Herdr could not verify recovery after attachment ({exc})")
+                return process
         if not publish(key, Path(record["cwd"])):
             print("agent-box: Herdr could not register recovery in this terminal", file=sys.stderr)
         return process
@@ -1282,6 +1312,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     cold = (same_home and native is not None and (not container or box_launcher is not None)
             and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
+    if cold and agent == "claude" and linked_claude_hooks_missing(registered_home / "settings.json"):
+        cold = False
+        print("agent-box: Herdr live reattachment only: linked Claude settings lack recovery hooks; "
+              "use a regular settings.json and run agent-box config apply", file=sys.stderr)
     if same_home and native is None:
         print("agent-box: Herdr live reattachment only: the native provider settings or account could not be verified",
               file=sys.stderr)
@@ -1291,7 +1325,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "workspace": runtime.workspace_identity(workspace),
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
               "policy": policy(runtime.launch_config(options)),
-              "effective_policy": effective_policy, "box_policy": spec.policy_id if spec else None, "container": container,
+              "effective_policy": effective_policy, "container": container,
               "admitted_access": admitted_access(config), "shared_policy": policy_digest(creation_policy) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "recovery_config_hash": spec.recovery_config_hash if spec else None,

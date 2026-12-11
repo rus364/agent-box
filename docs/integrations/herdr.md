@@ -23,8 +23,9 @@ still holds the old inode can write after the final check, even while agent-box
 finishes other files. Reopen the current file before editing it again.
 An interrupted apply may leave the displaced file in a sibling
 `.agent-box-edit-*` directory.
-A linked Claude `settings.json` is preserved when it already matches the
-configured settings. Use a regular file if agent-box needs to write changes.
+agent-box preserves a linked Claude `settings.json` and can still register the
+menu and Codex hooks. Claude's automatic recovery requires its identity hooks.
+Use a regular file and run `agent-box config apply` to apply Claude changes.
 
 Install Herdr Desktop separately and make the public `agent-box` launcher
 available on the desktop login shell's PATH. Set an absolute `HERDR_APP_HOME`
