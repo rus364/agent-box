@@ -336,13 +336,15 @@ class AttachAndStopTests(unittest.TestCase):
              mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]), \
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
              mock.patch.object(runtime.links, "reattach", side_effect=lambda *a: events.append("refresh")) as refresh, \
+             mock.patch.object(herdr, "terminal", return_value=True), \
+             mock.patch.object(herdr, "clear_status", side_effect=lambda: events.append("clear")), \
              mock.patch.object(runtime.clipboard, "launcher") as launcher:
             popen = launcher.return_value.__enter__.return_value
             popen.return_value = mock.Mock(wait=mock.Mock(return_value=0))
             popen.side_effect = lambda *a, **k: (events.append("attach"), popen.return_value)[1]
             self.assertEqual(runtime.attach_main([]), 0)
         launcher.assert_called_once_with(self.name)
-        self.assertEqual(events, ["refresh", "attach"])
+        self.assertEqual(events, ["refresh", "attach", "clear"])
         refresh.assert_called_once_with(runtime.workspace_runtime_state(self.workspace).root.name, self.name)
         argv = popen.call_args[0][0]
         self.assertEqual(argv[:2], ["podman", "exec"])

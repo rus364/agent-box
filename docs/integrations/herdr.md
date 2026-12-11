@@ -50,9 +50,11 @@ the new session uses ordinary tmux. Stop the container or narrow its mount to
 enable Desktop recovery. Mount checks also include the profile directories of
 running Herdr App processes. Keep new App profiles and Core sockets outside
 host directories you already shared.
-Saved recovery uses a protected copy of the launcher. While its recovery plan
-is active, other boxes cannot mount the launcher's executable dependencies
-writable. If that protection cannot be verified, use manual recovery.
+Saved recovery uses a protected copy of the launcher and keeps the host pane's
+launch environment in private host state until the pane consumes it. While the
+recovery plan is active, other boxes cannot mount either the saved launcher's
+executable dependencies or the boxed recovery helpers with write access. If
+that protection cannot be verified, use manual recovery.
 Box recovery uses the box’s own IPC namespace and reserves
 `/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.
 Noninteractive commands, other terminals and workflow delegates use their

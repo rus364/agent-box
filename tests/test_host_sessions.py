@@ -18,7 +18,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_box import runtime, sessions
+from agent_box import paths, runtime, sessions
 from agent_box.config import Config
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
@@ -116,6 +116,58 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
                                          ['/bin/false'], {'TOKEN': 'private test value',
                                                          'BYTE_VALUE': os.fsdecode(b'\xff')}, '/usr/bin/tmux')
             self.assertFalse(list(Path(tmp).rglob('*.env.json')))
+
+    def test_recovery_handoff_is_written_only_after_private_state_admission(self):
+        """A writable mount of ordinary workspace state must never contain the host launch handoff."""
+        state = runtime.STATE_ROOT
+        root = state / "host-sessions"
+        workspace = Workspace(state, state)
+        key = "a" * 32
+        order = []
+
+        def admit():
+            self.assertFalse(list(state.parent.rglob("*.env.json")))
+            order.append("admitted")
+
+        def launch(argv, **kwargs):
+            if "new-session" in argv:
+                self.assertEqual(order, ["admitted"])
+                directory = paths.private_host_launch_dir(runtime.workspace_identity(workspace))
+                handoff, = directory.glob("*.env.json")
+                self.assertIn(str(handoff), argv)
+                self.assertEqual(json.loads(handoff.read_text())["TOKEN"], "fixture")
+                self.assertEqual(handoff.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(list(state.rglob("*.env.json")))
+                order.append("created")
+            return 0
+
+        with (mock.patch.object(paths, "STATE_ROOT", state),
+              mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", state.parent / "private"),
+              mock.patch.object(runtime, "HOST_SESSIONS_ROOT", root),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+              mock.patch.object(runtime.herdr, "recorded_exit", return_value=0),
+              mock.patch.object(runtime.subprocess, "call", side_effect=launch)):
+            rc = runtime.host_tmux_launch(workspace, "codex", ["/bin/true"], {"TOKEN": "fixture"},
+                                          "/usr/bin/tmux", herdr_key=key, before_start=admit,
+                                          on_started=lambda: order.append("committed"))
+            self.assertEqual(rc, 0)
+            self.assertFalse(list(state.parent.rglob("*.env.json")))
+        self.assertEqual(order, ["admitted", "created", "committed"])
+
+    def test_attach_clears_desktop_status_after_detaching_an_ordinary_host_session(self):
+        """A status relay can be active when a launch had to fall back to ordinary tmux."""
+        workspace = Workspace(runtime.STATE_ROOT, runtime.STATE_ROOT)
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", runtime.STATE_ROOT / "host-sessions"),
+              mock.patch.object(runtime.shutil, "which", return_value="/usr/bin/tmux"),
+              mock.patch.object(runtime.sys, "stdin", mock.Mock(isatty=lambda: True)),
+              mock.patch.object(runtime.sys, "stdout", mock.Mock(isatty=lambda: True)),
+              mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "tmux_sessions", return_value=["codex-123456789abc"]),
+              mock.patch.object(runtime.subprocess, "call", return_value=0),
+              mock.patch.object(runtime.herdr, "terminal", return_value=True),
+              mock.patch.object(runtime.herdr, "clear_status") as clear):
+            self.assertEqual(runtime.host_session_main([]), 0)
+        clear.assert_called_once_with()
 
     def test_client_gets_the_launch_locale_but_no_secrets(self):
         """tmux renders through the client's locale; nothing else joins the sanitized env."""

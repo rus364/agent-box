@@ -109,6 +109,10 @@ def herdr_scope_root() -> Path:
     return host_private_state() / "herdr-scopes"
 
 
+def private_host_launch_dir(workspace_id: str) -> Path:
+    return host_private_state() / "host-launch-env" / workspace_id
+
+
 def default_herdr_app_dir(environ=None) -> Path:
     return env_path("XDG_CONFIG_HOME", HOST_HOME / ".config", environ) / "herdr-app"
 

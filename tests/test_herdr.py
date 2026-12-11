@@ -1416,11 +1416,13 @@ class HerdrTests(unittest.TestCase):
         from types import SimpleNamespace
         from agent_box.launch_options import LaunchOptions
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
-        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app"),
+                                                       "HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
         observe = self.enterContext(mock.patch.object(herdr, "observe"))
-        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=self.root))
+        package = self.root / "runtime/launcher/digest/agent_box"
+        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=package))
         self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
             "Id": "original", "HostConfig": {"IpcMode": "private"},
         }))
@@ -1449,6 +1451,10 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(data["effective_policy"], herdr.policy(joined))
             self.assertNotEqual(data["effective_policy"], herdr.policy(admitted))
             self.assertIsNone(data["route"])
+            self.assertIn(str(package.parent), json.loads(herdr.recovery_scope(data, key).read_bytes()))
+            runtime.protect_mounts({"/project": (package.parent, True)})
+            with self.assertRaisesRegex(AgentBoxError, "writable and overlaps"):
+                runtime.protect_mounts({"/project": (package.parent, False)})
             observe.assert_not_called()
             publish.assert_not_called()
             with mock.patch("select.select", return_value=([gate.stderr], [], [])):
@@ -1465,6 +1471,34 @@ class HerdrTests(unittest.TestCase):
                 stream.close.assert_called_once()
                 self.assertTrue(gate.stderr.closed)
             self.assertEqual(herdr.identity_path("codex", key).read_bytes(), b"")
+
+    def test_other_container_cannot_write_the_helper_used_for_box_recovery(self):
+        """Reject a writable helper before asking it for provider or process evidence."""
+        from types import SimpleNamespace
+        from agent_box.launch_options import LaunchOptions
+        package = self.root / "runtime/launcher/digest/agent_box"
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(herdr, "box_creation_policy", return_value={
+            "format_version": runtime.migrations.BOX_POLICY.version, "workflow_mount": False,
+        }))
+        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=package))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+            "Id": "original", "HostConfig": {"IpcMode": "private"},
+        }))
+        self.enterContext(mock.patch.object(runtime, "managed_container_names", side_effect=[["other-box"], []]))
+        inventory = [{"Mounts": [{"Type": "bind", "Source": str(package.parent),
+                                  "Destination": "/project", "RW": True}]}]
+        self.enterContext(mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(
+            returncode=0, stdout=json.dumps(inventory))))
+        policy_probe = self.enterContext(mock.patch.object(herdr, "native_policy"))
+        key = "a" * 32
+        workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
+        with self.assertRaisesRegex(herdr.HerdrStateUnavailable, "other-box: .*writable and overlaps"):
+            herdr.start_record(key, "codex", workspace, Config(), LaunchOptions(), [], "",
+                               created_ms=123, spec=SimpleNamespace(name="box"))
+        policy_probe.assert_not_called()
+        self.assertFalse((herdr.private_root() / key).exists())
+        self.assertFalse(herdr.identity_path("codex", key).exists())
 
     def test_external_panes_keep_live_receipts_without_reading_native_accounts(self):
         """Both routes must keep attach available without probing the provider's saved native login."""

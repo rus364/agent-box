@@ -2473,7 +2473,7 @@ def protect_container_mounts(container):
 
 
 @contextmanager
-def private_host_state():
+def private_host_state(*, protected_writable_sources=()):
     """Keep a newly created host path outside existing and concurrent container binds."""
     from .paths import HOST_PRIVATE_STATE_ROOT
     executable = host_podman.mount_inspector()
@@ -2497,7 +2497,8 @@ def private_host_state():
                 for name, current in zip(names, containers):
                     try:
                         check_mount_boundaries(inspected_bind_mounts(current),
-                                               protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=())
+                                               protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=(),
+                                               protected_writable_sources=protected_writable_sources)
                     except MountError as exc:
                         raise AgentBoxError(f"container {name}: {exc}") from exc
                     mounts.extend(current.get("Mounts", []))
@@ -4155,7 +4156,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             else:
                 process = start(argv)
         rc = process.wait()
-    if desktop_session(session) and herdr.terminal(True):
+    if herdr.terminal(True):
         herdr.clear_status()
     desktop_attach = observe_desktop and desktop_session(session) and not inside_box()
     if desktop_attach:
@@ -4767,7 +4768,11 @@ def _host_main(
                                 raise
                             warn(f"{exc}; starting an ordinary tmux session")
                             command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, "--status-only", *command]
-                return host_tmux_launch(workspace, agent, command, env, tmux)
+                try:
+                    return host_tmux_launch(workspace, agent, command, env, tmux)
+                finally:
+                    if herdr_terminal:
+                        herdr.clear_status()
             warn("tmux not found; starting directly without detach/attach support")
         herdr.require_recovery_terminal()
         if herdr_terminal:
@@ -4858,6 +4863,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None, on_started=None) -> int:
+    from .paths import private_host_launch_dir
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
@@ -4874,7 +4880,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     session = TmuxSession(name, root / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
-    env_path = session_environment_path(session, root)
+    env_path = session_environment_path(session, private_host_launch_dir(root.name) if on_started else root)
     wrapped = session.wrap([sys.executable, str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable
@@ -4892,7 +4898,6 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         environment = environment | {herdr.HELPERS_ENV: executable}
     if replacing:
         environment[herdr.HOST_ADMISSION_ENV] = f"{agent}/{herdr_key}"
-    write_session_environment(env_path, environment)
     launch_finished = False
     try:
         if on_started:
@@ -4903,6 +4908,10 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             wrapped.extend([";", "set-hook", "-t", "=" + name + ":", "client-attached", "wait-for -S " + channel])
             with host_k3s.admission_lock(), workspace_transition_lock(workspace):
                 before_start()
+                try:
+                    write_session_environment(env_path, environment)
+                except OSError as exc:
+                    raise herdr.state_unavailable(env_path.parent, exc) from exc
                 committed = False
                 try:
                     rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
@@ -4932,6 +4941,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             else:
                 rc = subprocess.call(attach, env=host_tmux_env())
         else:
+            write_session_environment(env_path, environment)
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         if herdr_key:
             herdr.clear_status()
@@ -4966,6 +4976,8 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
             (root / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
     retire_session_environments(root, stopped_sessions=names)
+    from .paths import private_host_launch_dir
+    retire_session_environments(private_host_launch_dir(root.name), stopped_sessions=names)
     return names
 
 
@@ -5011,7 +5023,7 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         rc = process.wait()
     else:
         rc = subprocess.call(argv, env=host_tmux_env())
-    if desktop_session(name) and herdr.terminal(True):
+    if herdr.terminal(True):
         herdr.clear_status()
     if preserve_status:
         return rc
