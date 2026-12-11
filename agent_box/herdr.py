@@ -276,10 +276,17 @@ def resume_hint(host, workspace, agent):
     return launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
 
 
+def manual_recovery_action(host, workspace, agent, api_provider=""):
+    if api_provider:
+        command = launcher_hint(host, workspace, "ext", api_provider, agent)
+        return f"start a new session with {command}"
+    return f"use {resume_hint(host, workspace, agent)} and select the original conversation"
+
+
 def manual_recovery_error(host, workspace, agent, reason):
-    command = resume_hint(host, workspace, agent)
+    action = manual_recovery_action(host, workspace, agent)
     return AgentBoxError(f"Herdr recovery: {reason}. In the original worktree and provider environment, "
-                         f"use {command} and select the original conversation.")
+                         f"{action}.")
 
 
 def direct_notice(agent, host, api_provider="", workspace=""):
@@ -552,7 +559,8 @@ def telegram_binding(enabled, environment):
 def check_admitted_access(config):
     previous = _replacing.get()
     if previous and admitted_access(config) != previous["admitted_access"]:
-        raise AgentBoxError("Herdr recovery: workspace credential access or sidecar settings changed; resume manually")
+        raise manual_recovery_error(previous["host"], previous["root"], previous["agent"],
+                                    "workspace credential access or sidecar settings changed")
 
 
 def box_creation_policy(spec):
@@ -573,7 +581,7 @@ def validate_shape(spec):
     proposed = spec.base_config_hash if original else spec.recovery_config_hash
     if (not proposed or proposed != expected or previous["box_shape"][1] != spec.extra_mounts_hash
             or previous["shared_policy"] != shared_policy(spec)):
-        raise AgentBoxError("Herdr recovery: original box settings differ; use agent-box to resume manually")
+        raise manual_recovery_error(False, previous["root"], previous["agent"], "original box settings differ")
 
 
 private_root = paths.herdr_state_root
@@ -1423,8 +1431,11 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False):
 
 
 def state_unavailable(directory, exc):
-    return HerdrStateUnavailable(f"Herdr recovery state is unavailable at {directory} ({exc.strerror or exc}); "
-                                 "restore access or resume manually")
+    reason = f"Herdr recovery state is unavailable at {directory} ({exc.strerror or exc})"
+    if previous := _replacing.get():
+        action = manual_recovery_action(previous["host"], previous["root"], previous["agent"])
+        return HerdrStateUnavailable(f"{reason}. Restore access or {action}.")
+    return HerdrStateUnavailable(f"{reason}. Restore access or use agent-box to resume from the original worktree.")
 
 
 def recovery_scope(record, key):
@@ -1509,7 +1520,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             # Fresh launches retain the accepted terminal even if Core restarts. A
             # cold replacement must still belong to that same terminal at admission.
             if previous and (created_ms != previous["created_ms"] or terminal_created() != created_ms):
-                raise AgentBoxError("Herdr terminal changed during recovery; select the original conversation manually")
+                raise manual("terminal changed during recovery")
             plain = not args or (len(args) == 1 and not args[0].startswith("-")
                                  and args[0] not in {"resume", "fork", "continue"})
             if len(args) == 2 and args[0] == "--":
@@ -1569,7 +1580,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 json.dump([*dependencies, *map(str, helper_paths)], handle)
             atomic_write_json(directory / key, record, 0o600)
     except AgentBoxError as exc:
-        raise HerdrStateUnavailable(f"Herdr recovery: {exc}") from exc
+        raise HerdrStateUnavailable(str(exc)) from exc
     except OSError as exc:
         if created_identity:
             with suppress(OSError):
@@ -2032,7 +2043,6 @@ def _restore_record(key, allow_cold, attachment):
         agent = record["agent"]
         identity_path(agent, key)
         options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "")
-        attach = launcher_hint(options.host, options.workspace, "attach")
         workspace = runtime.resolved_workspace(options.workspace)
         location = workspace.cwd.stat()
         if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)
@@ -2042,14 +2052,19 @@ def _restore_record(key, allow_cold, attachment):
             if not scope.is_file() or not path.exists():
                 raise AgentBoxError("Herdr recovery was stopped")
         name = f"{agent}-{key}"
-        manual_attach = launcher_hint(options.host, str(workspace.host_root), "attach", name)
+        original_root = str(workspace.host_root)
+        attach = launcher_hint(options.host, original_root, "attach")
+        manual_attach = launcher_hint(options.host, original_root, "attach", name)
+        manual_action = manual_recovery_action(options.host, original_root, agent, record["api_provider"])
+        after_exit = f"If the original process exited, {manual_action}."
         # Recovery verifies the saved policies without applying shared files.
         try:
             config = runtime.launch_config(options)
         except (AgentBoxError, OSError, ValueError) as exc:
-            raise AgentBoxError(f"Herdr recovery could not read launch settings ({exc}). Attach with {manual_attach}") from exc
+            raise AgentBoxError(f"Herdr recovery could not read launch settings ({exc}). Attach with {manual_attach}. "
+                                f"After repairing the settings and confirming the process exited, {manual_action}.") from exc
         if not config.host.herdr_desktop:
-            raise AgentBoxError(f"Herdr Desktop integration is disabled. Attach with {manual_attach} or resume manually")
+            raise AgentBoxError(f"Herdr Desktop integration is disabled. Attach with {manual_attach}. {after_exit}")
         host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
         status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
         status_file = status_dir / f"{name}.status"
@@ -2068,13 +2083,13 @@ def _restore_record(key, allow_cold, attachment):
                     status = recorded_exit(status_file, strict=True)
             except BlockingIOError:
                 if cold:
-                    raise AgentBoxError(f"Herdr is waiting for the original exit status; inspect {attach} before retrying") from None
+                    raise AgentBoxError(f"Herdr is waiting for the original exit status. Inspect {manual_attach} before retrying") from None
                 return None
             except (OSError, ValueError):
                 invalid_status = True
                 status = None
             if cold and invalid_status and status != 0:
-                raise AgentBoxError(f"Herdr could not verify the original exit status; inspect {manual_attach} or resume manually")
+                raise AgentBoxError(f"Herdr could not verify the original exit status. Inspect {manual_attach}. {after_exit}")
             return status
 
         def discard_retired_status(opened):
@@ -2142,7 +2157,7 @@ def _restore_record(key, allow_cold, attachment):
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))
                     if (not box or live) and name in live_sessions(box):
-                        raise AgentBoxError(f"Herdr could not reattach; use {attach} {name}: {exc}") from exc
+                        raise AgentBoxError(f"Herdr could not reattach ({exc}). Use {manual_attach}") from exc
                     rc = 1
                 ended = checked_exit(finish=True)
                 if ended == 0:
@@ -2174,26 +2189,25 @@ def _restore_record(key, allow_cold, attachment):
         if checked_exit() == 0:
             retire(agent, key, scope=scope)
             raise AgentBoxError("Herdr: this agent already exited")
+        if record["api_provider"]:
+            raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume. In the original worktree, "
+                                f"{manual_action}.")
         if policy(config) != record["policy"]:
-            raise AgentBoxError(f"Herdr recovery: launch settings changed; inspect {attach} or resume manually")
-        manual = resume_hint(options.host, str(workspace.host_root), agent)
+            raise manual_recovery_error(options.host, original_root, agent, "launch settings changed")
         try:
             identity, binding_policy, stamp = read_binding(agent, key)
         except OSError:
             identity, binding_policy, stamp = None, None, None
-        if record["api_provider"]:
-            external = launcher_hint(options.host, options.workspace, "ext", record["api_provider"], agent)
-            raise AgentBoxError(f"Herdr: the external provider has no automatic conversation resume; start a new session with {external}")
         if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
-            raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically; use {manual} "
-                                "and select the original conversation")
+            raise AgentBoxError(f"Herdr cannot safely restore this conversation automatically. In the original worktree, "
+                                f"{manual_action}.")
         if options.host or box_running(runtime.inspect_workspace_container(record["container"])):
             try:
                 exited = original_exited(stamp, record["container"])
             except (OSError, subprocess.SubprocessError):
                 exited = False
             if not exited:
-                raise AgentBoxError(f"Herdr cannot confirm the original provider exited; inspect {attach} before using {manual}")
+                raise AgentBoxError(f"Herdr cannot confirm the original provider exited. Inspect {manual_attach}. {after_exit}")
         # The process may have exited while we were verifying it. An active
         # recorder owns this lock until its final status is on disk.
         if checked_exit(cold=True) == 0:

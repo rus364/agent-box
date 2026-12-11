@@ -1875,7 +1875,8 @@ class HerdrTests(unittest.TestCase):
         spec = SimpleNamespace(admitted_id="id", base_config_hash="same", recovery_config_hash="stable",
                                extra_mounts_hash="same",
                                creation_config=SimpleNamespace(_box_policy={"credentials": {"gitlab": {"config": False}}}))
-        token = herdr._replacing.set({"admitted_access": herdr.admitted_access(original), "shared_policy": herdr.shared_policy(spec),
+        token = herdr._replacing.set({"agent": "codex", "host": False, "root": str(self.root),
+                                      "admitted_access": herdr.admitted_access(original), "shared_policy": herdr.shared_policy(spec),
                                       "container": "id", "box_shape": ["same", "same"], "recovery_config_hash": "stable"})
         try:
             herdr.check_admitted_access(original)
@@ -1905,7 +1906,8 @@ class HerdrTests(unittest.TestCase):
         herdr.private_root().mkdir(parents=True)
         (herdr.private_root() / key).touch()
         scope = self.register_scope({"agent": "codex", "workspace": runtime.workspace_identity(workspace), "host": True}, key)
-        token = herdr._replacing.set({"key": key, "scope": scope, "admitted_access": herdr.admitted_access(config)})
+        token = herdr._replacing.set({"key": key, "scope": scope, "admitted_access": herdr.admitted_access(config),
+                                      "agent": "codex", "host": True, "root": str(self.root)})
         try:
             with (mock.patch.object(runtime.host_k3s, "inherit"),
                   mock.patch.object(runtime.host_k3s, "box_policy", return_value={"k3s": {"enabled": True}}),
@@ -2398,7 +2400,7 @@ class HerdrTests(unittest.TestCase):
                 status = directory / (name + ".status")
                 location = self.root.stat()
                 receipt = herdr.private_root() / key
-                receipt.write_text(json.dumps(dict(agent="codex", host=mode, workspace_arg=False,
+                receipt.write_text(json.dumps(dict(agent="codex", host=mode, workspace_arg=False, api_provider="",
                                                    container=None if mode else "original",
                                                    workspace=workspace_id, cwd=str(self.root), root=str(self.root),
                                                    location=[location.st_dev, location.st_ino], box_shape=[None, None],
@@ -2573,7 +2575,7 @@ class HerdrTests(unittest.TestCase):
                     info = project.stat()
                     record = dict(agent="codex", host=host, workspace=runtime.workspace_identity(workspace),
                                   root=str(project), cwd=str(project), workspace_arg=False,
-                                  socket=endpoint, terminal="t1", created_ms=123,
+                                  socket=endpoint, terminal="t1", created_ms=123, api_provider="",
                                   location=[info.st_dev, info.st_ino])
                     receipt.write_text(json.dumps(record))
                     receipt.chmod(0o600)
@@ -2583,6 +2585,53 @@ class HerdrTests(unittest.TestCase):
                     name = "codex-" + key
                     self.assertIn("unreadable config.json", str(failed.exception))
                     self.assertIn(herdr.launcher_command(host, str(project), "attach", name), str(failed.exception))
+                    self.assertIn(herdr.launcher_command(host, str(project), "codex", "resume"), str(failed.exception))
+
+    def test_changed_launch_settings_after_exit_offer_resume_in_the_recorded_mode(self):
+        """Once the pane is gone a refused relaunch needs the original resume picker."""
+        from agent_box.workspace import Workspace
+
+        project = self.root / "project with spaces"
+        project.mkdir()
+        workspace = Workspace(project, project)
+        config = Config()
+        saved_policy = herdr.policy(config)
+        config.workflow.enabled = not config.workflow.enabled
+        location = project.stat()
+        key = "c" * 32
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core.sock", "HC_TERMINAL_ID": "t1"}),
+              mock.patch.object(herdr, "terminal", return_value=True),
+              mock.patch.object(herdr, "terminal_created", return_value=123),
+              mock.patch.object(paths, "public_launcher", return_value=Path("/usr/bin/agent-box")),
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "host_main") as host_launch,
+              mock.patch.object(runtime, "runtime_main") as box_launch,
+              mock.patch("agent_box.sessions.tmux_sessions", return_value=[]),
+              mock.patch.object(runtime.sys, "stdin", mock.Mock(isatty=lambda: True)),
+              mock.patch.object(runtime.sys, "stdout", mock.Mock(isatty=lambda: True))):
+            for host, agent, flag in ((True, "codex", "resume"), (False, "claude", "--resume")):
+                with self.subTest(host=host):
+                    record = dict(agent=agent, host=host, workspace=runtime.workspace_identity(workspace),
+                                  root=str(project), cwd=str(project), workspace_arg=False,
+                                  socket="/core.sock", terminal="t1", created_ms=123, api_provider="",
+                                  location=[location.st_dev, location.st_ino], container=None if host else "box",
+                                  policy=saved_policy)
+                    receipt.write_text(json.dumps(record))
+                    receipt.chmod(0o600)
+                    scope = self.register_scope(record, key)
+                    with self.assertRaisesRegex(AgentBoxError, "launch settings changed") as refusal:
+                        herdr.restore(key)
+                    self.assertIn(herdr.launcher_command(host, str(project), agent, flag), str(refusal.exception))
+                    self.assertNotIn("attach", str(refusal.exception))
+                    self.assertTrue(scope.is_file())
+            host_launch.assert_not_called()
+            box_launch.assert_not_called()
 
     def test_unreadable_recovery_metadata_leaves_manual_clients_and_box_checks_available(self):
         """A damaged receipt or owner must permit an ordinary client but cannot bypass mount admission."""

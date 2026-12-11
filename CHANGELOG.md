@@ -5,7 +5,9 @@
 - Run your usual Claude Code or Codex command in Herdr Desktop to get live
   status and session recovery automatically, on the host or in a rootless workspace.
   After updating, start a new host session or stop and relaunch the workspace
-  box to use the new runtime. [Herdr Desktop](docs/integrations/herdr.md)
+  box to use the new runtime. Narrow workspace and browser binds that cover
+  reserved host paths, including a bind of the entire home directory. This
+  restriction also applies with Herdr disabled. [Herdr Desktop](docs/integrations/herdr.md)
 
 - Native delegates receive their full role instructions once. The sync agent can read
   the tracker journal to recover an uncertain write.
