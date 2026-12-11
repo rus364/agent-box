@@ -2480,12 +2480,63 @@ def mount_admission_lock(*, shared=True, timeout=None):
     return host_coordination_lock(mount_admission_lock_path(), shared=shared, timeout=timeout)
 
 
+@contextmanager
+def keep_mount_reservations(read_sources):
+    """Keep existing writable-mount exclusions alive for an operation after revocation."""
+    from .paths import HOST_LOCK_ROOT
+    with ExitStack() as held:
+        with mount_admission_lock(shared=False, timeout=5):
+            sources = sorted(set(map(str, read_sources())))
+            if sources:
+                fd, name = tempfile.mkstemp(prefix=".mount-reservation-", dir=HOST_LOCK_ROOT)
+                staged = Path(name)
+                reservation = staged.with_name(staged.name[1:])
+                file = held.enter_context(os.fdopen(fd, "w"))
+                held.callback(staged.unlink, missing_ok=True)
+                fcntl.flock(file, fcntl.LOCK_EX)
+                json.dump(sources, file)
+                file.flush()
+                os.replace(staged, reservation)
+                held.callback(reservation.unlink, missing_ok=True)
+        yield
+
+
+def read_mount_reservation(stream):
+    values = json.loads(stream.read() or b"[]")
+    if not isinstance(values, list) or not all(
+            isinstance(value, str) and "\0" not in value and Path(value).is_absolute() for value in values):
+        raise ValueError("invalid dependency list")
+    return map(Path, values)
+
+
+def active_mount_reservations():
+    from .paths import HOST_LOCK_ROOT
+    for path in HOST_LOCK_ROOT.glob("mount-reservation-*"):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError("expected a regular reservation file")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield from read_mount_reservation(stream)
+                else:
+                    # A killed owner cannot remove its file, but no longer holds its lock.
+                    path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise AgentBoxError(f"could not verify mount reservation {path}: {exc}") from exc
+
+
 def protect_mounts(binds):
     from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
     sources, destinations = herdr.host_mount_boundaries()
     try:
         check_mount_boundaries(binds, protected_sources=sources.union((HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT)),
-                               reserved_destinations=destinations, protected_writable_sources=herdr.recovery_launch_dependencies())
+                               reserved_destinations=destinations, protected_writable_sources=(
+                                   *herdr.recovery_launch_dependencies(), *active_mount_reservations()))
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
 
@@ -4248,7 +4299,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     workspace_id = workspace_identity(workspace)
     runtime_state = workspace_runtime_state(workspace)
     config = effective_config(runtime_config_base())
-    with workspace_transition_lock(workspace):
+    with workspace_transition_lock(workspace), ExitStack() as reservations:
         current = inspect_workspace_container(name)
         require_workspace_state(current)
         foreign_recovery = herdr.has_foreign_recovery(workspace_id, host=False)
@@ -4267,6 +4318,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         else:
             # An unreadable creation policy cannot authorize deleting data.
             config.box.k3s = replace(config.box.k3s, persistent_data=True)
+        reservations.enter_context(herdr.keep_workspace_dependencies(workspace_id, host=False))
         herdr.retire_records(workspace_id, host=False)
         if current is not None:
             if current.get("State", {}).get("Status") == "running":
@@ -5058,12 +5110,13 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
             return workspace_transition_lock(workspace)
 
         # Revoke recovery and deliver stop markers before shared owner shutdown.
-        with lock():
-            recorded = herdr.request_host_recorder_stops(root)
-        herdr.wait_host_recorder_stops(root, recorded)
-        owned = host_k3s.stop(workspace_runtime_state(workspace).root)
-        with herdr.host_recorders_stopped(lock, root) as remaining:
-            names = stop_host_sessions(root, previously_stopped=[*recorded, *remaining])
+        with ExitStack() as reservations:
+            with lock():
+                recorded = herdr.request_host_recorder_stops(root, reservations)
+            herdr.wait_host_recorder_stops(root, recorded)
+            owned = host_k3s.stop(workspace_runtime_state(workspace).root)
+            with herdr.host_recorders_stopped(lock, root, reservations) as remaining:
+                names = stop_host_sessions(root, previously_stopped=[*recorded, *remaining])
         names = list(dict.fromkeys([*names, *owned]))
         if not names:
             print("agent-box: no host sessions for this project", file=sys.stderr)

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -179,9 +180,11 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
                 runtime.require_workspace_state(runtime.inspect_workspace_container(name))
         return True
 
-    with runtime.herdr.host_recorders_stopped(lock, sessions, preflight=removable) as stopped:
+    with (ExitStack() as reservations,
+          runtime.herdr.host_recorders_stopped(lock, sessions, reservations, preflight=removable) as stopped):
         if stopped is None:
             return None
+        reservations.enter_context(runtime.herdr.keep_workspace_dependencies(item.id, host=False))
         runtime.herdr.retire_records(item.id, host=False)
         for name in boxes:
             runtime.remove_workspace_container_then_confirm_absent(name)

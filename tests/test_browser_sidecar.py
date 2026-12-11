@@ -116,6 +116,7 @@ class BrowserPolicyTests(unittest.TestCase):
         self.enterContext(patch.object(herdr, 'core_sockets', return_value=set()))
         self.enterContext(patch.object(herdr, 'private_root', return_value=Path('/state/herdr-desktop')))
         self.enterContext(patch.object(paths, 'HOST_PRIVATE_STATE_ROOT', Path('/state/private-host-state')))
+        self.enterContext(patch.object(paths, 'HOST_LOCK_ROOT', Path('/state/host-locks')))
         self.enterContext(patch.object(runtime, 'HOST_SESSIONS_ROOT', Path('/state/host-sessions')))
         self.enterContext(patch.object(paths, 'herdr_core_dirs', return_value={Path('/state/herdr-core')}))
         self.enterContext(patch.object(paths, 'herdr_app_dir', return_value=Path('/state/herdr-app')))

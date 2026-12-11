@@ -206,7 +206,7 @@ def reconcile(enabled: bool, *, app_dir=None, removing=False, cleanup_errors=Non
         available = False
         for key in keys:
             value = programs[key]
-            if value == entry:
+            if isinstance(value, dict) and value.get("agent-box-owned") is True and value == entry:
                 available = True
                 if not enabled:
                     del programs[key]
@@ -669,10 +669,13 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
         return None
     if dependencies is not None:
         dependencies.update(path for path in code if not any(parent in code for parent in path.parents))
-    # Core can restore from the desktop's original environment, even when the
-    # first provider command selected another agent-box profile in its shell.
-    return [str(env_program), "PATH=" + search, "AGENT_BOX_STATE_DIR=" + str(state_dir),
-            "AGENT_BOX_CONFIG_DIR=" + str(config_dir),
+    # Core can restore from its startup environment after a shell selected
+    # different agent-box and provider homes. Preserve explicit unset values too.
+    homes = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+    unset = [f"--unset={name}" for name in homes if name not in os.environ]
+    selected = [f"{name}={os.environ[name]}" for name in homes if name in os.environ]
+    return [str(env_program), *unset, "PATH=" + search, "AGENT_BOX_STATE_DIR=" + str(state_dir),
+            "AGENT_BOX_CONFIG_DIR=" + str(config_dir), *selected,
             str(interpreter), *python_flags, str(entry)]
 
 
@@ -1032,11 +1035,12 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
             raise AgentBoxError("Herdr attachment does not match the recorded box")
         scope = recovery_scope(record, key)
         try:
+            locks.enter_context(keep_recovery_dependencies((scope,)))
             locks.enter_context(recovery_owner_lock(scope))
             previous_owner = attachment_owner(key, record)
         except FileNotFoundError:
             return start(command, **kwargs)
-        except (OSError, ValueError) as exc:
+        except (AgentBoxError, OSError, ValueError) as exc:
             return without_transfer(exc)
         owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
         transfer = owner != previous_owner
@@ -1077,8 +1081,9 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         return process
 
 
-def request_host_recorder_stops(directory):
+def request_host_recorder_stops(directory, reservations):
     """Revoke recovery before signaling any named pane."""
+    reservations.enter_context(keep_workspace_dependencies(directory.name, host=True))
     retire_records(directory.name, host=True)
     names = sorted(path.stem for path in directory.glob("*.status")
                    if desktop_session(path.stem) and recorder_active(path))
@@ -1104,7 +1109,7 @@ def wait_host_recorder_stops(directory, names, *, deadline=None):
 
 
 @contextmanager
-def host_recorders_stopped(lock, directory, *, preflight=None):
+def host_recorders_stopped(lock, directory, reservations, *, preflight=None):
     """Give the caller its workspace lock after recorders have acknowledged stop."""
     stopped = []
     deadline = time.monotonic() + 8
@@ -1113,7 +1118,7 @@ def host_recorders_stopped(lock, directory, *, preflight=None):
             if preflight is not None and not preflight():
                 yield None
                 return
-            pending = request_host_recorder_stops(directory)
+            pending = request_host_recorder_stops(directory, reservations)
             if not pending:
                 yield stopped
                 return
@@ -1181,9 +1186,7 @@ def watch_exit(key):
                 if not killed and not launcher_exited:
                     continue
                 try:
-                    # Revocation releases the executable reservations. Hold mount
-                    # admission closed until the stop helper has finished using them.
-                    with runtime.mount_admission_lock(shared=False, timeout=5) if killed else nullcontext():
+                    with keep_recovery_dependencies((scope,)) if killed else nullcontext():
                         with recovery_owner_lock(scope):
                             # Manual attachment may have transferred the pane to another terminal.
                             owner_unchanged = False
@@ -1902,20 +1905,30 @@ def require_no_foreign_recovery(workspace_id=None):
 
 
 def recovery_launch_dependencies():
-    """Retiring the authorization also releases its executable path reservations."""
     for base in (paths.herdr_scope_root(), *other_recovery_profiles()):
-        for scope in recovery_entries(base):
-            try:
-                dependencies = json.loads(scope.read_bytes() or b"[]")
-                if not isinstance(dependencies, list) or not all(
-                        isinstance(value, str) and "\0" not in value and Path(value).is_absolute()
-                        for value in dependencies):
-                    raise ValueError("invalid dependency list")
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError) as exc:
-                raise AgentBoxError(f"could not verify protected recovery dependencies in {scope}: {exc}") from exc
-            yield from map(Path, dependencies)
+        yield from recovery_dependencies(recovery_entries(base))
+
+
+def recovery_dependencies(scopes):
+    from .runtime import read_mount_reservation
+    for scope in scopes:
+        try:
+            with scope.open("rb") as stream:
+                yield from read_mount_reservation(stream)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise AgentBoxError(f"could not verify protected recovery dependencies in {scope}: {exc}") from exc
+
+
+def keep_recovery_dependencies(scopes):
+    from .runtime import keep_mount_reservations
+    return keep_mount_reservations(lambda: recovery_dependencies(scopes))
+
+
+def keep_workspace_dependencies(workspace_id, *, host):
+    scopes = tuple(recovery_entries(paths.herdr_scope_root(), workspace_id, host=host))
+    return keep_recovery_dependencies(scopes) if scopes else nullcontext()
 
 
 def recorded_exit(status_file, *, strict=False):
@@ -2028,7 +2041,7 @@ def _restore_record(key, allow_cold, attachment):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         raise recovery_record_error("recovery record expired") from None
-    with os.fdopen(fd, "rb") as handle, ExitStack() as recorder:
+    with os.fdopen(fd, "rb") as handle, ExitStack() as reservations, ExitStack() as recorder:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -2044,6 +2057,7 @@ def _restore_record(key, allow_cold, attachment):
             raise recovery_record_error(str(exc)) from None
         if attachment is not None and attachment != (scope, record.get("container")):
             raise recovery_record_error("the recovery record changed after attachment")
+        reservations.enter_context(keep_recovery_dependencies((scope,)))
         if not scope.is_file():
             raise recovery_record_error("recovery scope is unavailable")
         record.update(attachment_owner(key, record))

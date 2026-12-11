@@ -47,12 +47,14 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(data["programs"]["agent-box-claude-host-2"]["run"], ["agent-box", "--host", "claude"])
         self.assertEqual(data["programs"]["agent-box-claude-box"]["run"], ["agent-box", "claude"])
         data["programs"]["agent-box-codex-box"]["icon"] = "custom.svg"
+        data["programs"]["agent-box-codex-host"]["agent-box-owned"] = 1
         self.path.write_text(json.dumps(data))
         before = self.path.stat().st_ino
         herdr.reconcile(True)
         self.assertEqual(self.path.stat().st_ino, before)
         herdr.reconcile(False)
         original["programs"]["agent-box-codex-box"] = data["programs"]["agent-box-codex-box"]
+        original["programs"]["agent-box-codex-host"] = data["programs"]["agent-box-codex-host"]
         self.assertEqual(json.loads(self.path.read_text()), original)
 
     def test_registry_save_during_staging_preserves_the_editors_version(self):
@@ -1359,7 +1361,7 @@ class HerdrTests(unittest.TestCase):
                   {"Type": "bind", "RW": False, "Source": str(src.parent)}]
         container = {"Mounts": mounts}
         launch = herdr.isolated_box_launcher(container)
-        self.assertEqual(launch[1], f"PATH={bin_directory}")
+        self.assertIn(f"PATH={bin_directory}", launch)
         self.assertIn(f"AGENT_BOX_STATE_DIR={self.root / 'state'}", launch)
         self.assertEqual(launch[-3:], ["-I", "-S", str(entry)])
         mounts[1]["RW"] = True
@@ -1505,19 +1507,23 @@ class HerdrTests(unittest.TestCase):
         (package / "__init__.py").touch()
         (package / "cli.py").write_text(
             "import json, os, sys\ndef main():\n"
-            "    print(json.dumps([sys.path, os.environ['AGENT_BOX_STATE_DIR'], os.environ['AGENT_BOX_CONFIG_DIR']]))\n")
+            "    names = ('AGENT_BOX_STATE_DIR', 'AGENT_BOX_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR')\n"
+            "    print(json.dumps([sys.path, [os.environ.get(name) for name in names]]))\n")
         profile = self.root / "command scoped state"
         config = self.root / "command scoped config"
+        codex = self.root / "command scoped Codex"
         with (mock.patch.object(paths, "PACKAGE_ROOT", package), mock.patch.object(paths, "HOST_LAUNCHER", entry),
-              mock.patch.object(paths, "STATE_ROOT", profile), mock.patch.object(paths, "CONFIG_ROOT", config)):
+              mock.patch.object(paths, "STATE_ROOT", profile), mock.patch.object(paths, "CONFIG_ROOT", config),
+              mock.patch.dict(os.environ, {"CODEX_HOME": str(codex)})):
             command = herdr.isolated_box_launcher({"Mounts": []}, search=os.defpath)
             output = subprocess.check_output(command, cwd=host_root, text=True, timeout=5,
                                              env={**os.environ, "AGENT_BOX_STATE_DIR": str(self.root / "Core startup state"),
-                                                  "AGENT_BOX_CONFIG_DIR": str(self.root / "Core startup config")})
-        import_paths, actual_profile, actual_config = json.loads(output)
+                                                  "AGENT_BOX_CONFIG_DIR": str(self.root / "Core startup config"),
+                                                  "CODEX_HOME": str(self.root / "Core startup Codex"),
+                                                  "CLAUDE_CONFIG_DIR": str(self.root / "Core startup Claude")})
+        import_paths, values = json.loads(output)
         self.assertNotIn(str(host_root), import_paths)
-        self.assertEqual(actual_profile, str(profile))
-        self.assertEqual(actual_config, str(config))
+        self.assertEqual(values, [str(profile), str(config), str(codex), None])
 
     def test_identity_update_does_not_retry_a_missing_collector(self):
         """Once admitted, a provider must keep turning even after its identity collector exits."""
@@ -2244,6 +2250,49 @@ class HerdrTests(unittest.TestCase):
         with mock.patch("agent_box.upgrades.before_launch") as apply, self.assertRaisesRegex(AgentBoxError, "expired"):
             herdr.restore(key)
         apply.assert_not_called()
+
+    def test_close_during_recovery_keeps_helper_dependencies_reserved_until_return(self):
+        """Revoking the plan cannot expose a command directory still in use by recovery."""
+        from agent_box.workspace import Workspace
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app"),
+                                                     "HC_TERMINAL_SOCKET": "/core.sock", "HC_TERMINAL_ID": "t1"}))
+        key = "c" * 32
+        workspace = Workspace(self.root, self.root)
+        location = self.root.stat()
+        config = Config()
+        record = dict(agent="codex", host=True, workspace=runtime.workspace_identity(workspace),
+                      cwd=str(self.root), root=str(self.root), workspace_arg=False,
+                      location=[location.st_dev, location.st_ino], socket="/core.sock", terminal="t1",
+                      created_ms=123, api_provider="", policy=herdr.policy(config))
+        herdr.private_root().mkdir(parents=True)
+        receipt = herdr.private_root() / key
+        receipt.write_text(json.dumps(record))
+        receipt.chmod(0o600)
+        scope = self.register_scope(record, key)
+        tools = self.root / "restore-tools"
+        scope.write_text(json.dumps([str(tools)]))
+        binds = {"/tools": (tools, False)}
+
+        def list_panes(*args, **kwargs):
+            herdr.retire("codex", key, scope=scope)
+            self.assertFalse(scope.exists())
+            with runtime.mount_admission_lock(timeout=0), self.assertRaisesRegex(
+                    AgentBoxError, "overlaps a host recovery executable"):
+                runtime.protect_mounts(binds)
+            raise AgentBoxError("original pane closed")
+
+        with (mock.patch.object(herdr, "terminal_created", return_value=123),
+              mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch("agent_box.sessions.tmux_sessions", side_effect=list_panes),
+              self.assertRaisesRegex(AgentBoxError, "original pane closed")):
+            herdr._restore_record(key, True, None)
+        with runtime.mount_admission_lock(timeout=0):
+            abandoned = paths.HOST_LOCK_ROOT / "mount-reservation-abandoned"
+            abandoned.write_text(json.dumps([str(tools)]))
+            runtime.protect_mounts(binds)
+            self.assertFalse(abandoned.exists())
 
     def test_hook_installation_preserves_sibling_handlers_and_disabled_invalid_files(self):
         """Shared native settings and an unrelated broken profile must survive a configuration apply."""
@@ -3141,6 +3190,7 @@ class HerdrTests(unittest.TestCase):
     def test_unresponsive_box_tmux_uses_the_existing_pane_stop_marker(self):
         """Signal the recorder and block new binds until the fallback command has finished."""
         key, workspace = "a" * 32, "1" * 16
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")}))
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
         directory = runtime.workspace_state_root(workspace) / "sessions"
@@ -3153,13 +3203,18 @@ class HerdrTests(unittest.TestCase):
                       created_ms=1, socket="/unused", container="original")
         receipt.write_text(json.dumps(record))
         scope = self.register_scope(record, key)
+        tools = self.root / "stop-tools"
+        scope.write_text(json.dumps([str(tools)]))
+        binds = {"/tools": (tools, False)}
 
         def blocked(argv, **kwargs):
             self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
             self.assertEqual(argv[:3], ["podman", "exec", "original"])
             self.assertFalse(scope.exists())
-            with self.assertRaises(TimeoutError), runtime.mount_admission_lock(timeout=0):
-                self.fail("a new bind could reach the stop helper before it returned")
+            with runtime.mount_admission_lock(timeout=0):
+                runtime.protect_mounts({"/project": (self.root / "project", False)})
+                with self.assertRaisesRegex(AgentBoxError, "overlaps a host recovery executable"):
+                    runtime.protect_mounts(binds)
             raise subprocess.TimeoutExpired("tmux", kwargs["timeout"])
 
         with (mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
@@ -3169,7 +3224,7 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(receipt.exists())
         self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
         with runtime.mount_admission_lock(timeout=0):
-            pass
+            runtime.protect_mounts(binds)
 
     def test_pane_stop_marker_is_not_resolved_through_a_link(self):
         """An existing reserved marker still stops the pane when its target is missing."""
