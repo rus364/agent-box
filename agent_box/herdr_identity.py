@@ -109,6 +109,8 @@ def collect(agent, key, initial, environment, route_names):
         target = "=" + agent + "-" + key + ":"
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
+            if select.select([sys.stdin.buffer], [], [], 0)[0]:
+                return
             query = subprocess.run(tmux_argv("display-message", "-p", "-t", target, "#{session_name} #{pane_pid}", desktop=True),
                                    capture_output=True, timeout=2, env=os.environ | {"PATH": os.defpath})
             fields = query.stdout.split()
@@ -125,8 +127,9 @@ def collect(agent, key, initial, environment, route_names):
         awaiting_start = True
         lifetimes = [life]
         while True:
-            ready = select.select([server, *lifetimes], [], [])[0]
-            if any(fd in ready for fd in lifetimes):
+            pending = [sys.stdin.buffer] if awaiting_start else []
+            ready = select.select([server, *lifetimes, *pending], [], [])[0]
+            if any(fd in ready for fd in (*lifetimes, *pending)):
                 return
             peer, _ = server.accept()
             with peer, contextlib.suppress(OSError, ValueError, IndexError):

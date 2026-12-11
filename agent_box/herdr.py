@@ -1272,6 +1272,12 @@ def close_gate(collector):
         collector.stderr.close()
 
 
+def cancel_box_start(collector):
+    close_gate(collector)
+    with suppress(OSError, subprocess.TimeoutExpired):
+        collector.wait(timeout=5)
+
+
 def box_admission_error(previous):
     if previous:
         return AgentBoxError("Herdr replacement pane did not start. Retry the original recovery.")

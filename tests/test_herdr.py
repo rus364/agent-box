@@ -776,6 +776,20 @@ class HerdrTests(unittest.TestCase):
             write.assert_not_called()
         self.assertTrue(receipt.exists())
 
+    def test_isolated_direct_launcher_does_not_import_from_the_package_parent(self):
+        """The checked package directory is the only added source of Python modules."""
+        host_root = self.root / "host"
+        package = host_root / "agent_box"
+        package.mkdir(parents=True)
+        entry = package / "__main__.py"
+        entry.write_bytes(paths.HOST_LAUNCHER.read_bytes())
+        (package / "__init__.py").touch()
+        (package / "cli.py").write_text("import json, sys\ndef main():\n    print(json.dumps(sys.path))\n")
+        with mock.patch.object(paths, "PACKAGE_ROOT", package), mock.patch.object(paths, "HOST_LAUNCHER", entry):
+            command = herdr.isolated_box_launcher({"Mounts": []}, search=os.defpath)
+            output = subprocess.check_output(command, cwd=host_root, text=True, timeout=5)
+        self.assertNotIn(str(host_root), json.loads(output))
+
     def test_identity_update_does_not_retry_a_missing_collector(self):
         """Once admitted, a provider must keep turning even after its identity collector exits."""
         from agent_box import herdr_identity

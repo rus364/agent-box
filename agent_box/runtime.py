@@ -3124,11 +3124,38 @@ def launch_in_workspace_container(
     spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str] | None = None, extra_env: list[str] | None = None,
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
-    shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None,
+    shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
+    process = None
+
+    def finish_launch(error_type, _error, _traceback):
+        if error_type is not None:
+            if cancel_start is None:
+                return
+            # Drop the pending provider grant before checking for an idle box.
+            # Both the collector and the tmux startup client are workloads.
+            try:
+                cancel_start()
+            except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+                warn(f"could not cancel workspace pane startup: {exc}")
+            # The clipboard launcher has already closed and reaped its child.
+            if process is not None and not clipboard_input:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.wait(timeout=5)
+        try:
+            with workspace_transition_lock(workspace):
+                gone = cleanup_workspace_container_if_idle(spec.name, spec.runtime_state)
+                if gone and pane_env is not None:
+                    pane_env[0].unlink(missing_ok=True)
+                release_k3s(workspace, spec.creation_config, spec.runtime_state)
+                release_nested_podman(workspace, spec.creation_config)
+        except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+            # Preserve the provider status or admission error on best-effort cleanup.
+            warn(f"could not clean up workspace container: {exc}")
+
     # Per-invocation terminal eligibility, never a saved configuration choice.
-    with ExitStack() as handoffs, clipboard.launcher(spec.name if clipboard_input else "") as start:
+    with ExitStack() as cleanup, ExitStack() as handoffs, clipboard.launcher(spec.name if clipboard_input else "") as start:
         with (host_k3s.admission_lock() if on_started else nullcontext()), workspace_transition_lock(workspace):
             if on_started:
                 herdr.check_recovery_admission()
@@ -3136,6 +3163,7 @@ def launch_in_workspace_container(
             if not spec.admitted_id:
                 confirm_k3s(spec)
             ensure_workspace_container(spec)
+            cleanup.push(finish_launch)
             host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.admitted_id and spec.creation_config.box.links.enabled:
                 try:
@@ -3185,18 +3213,6 @@ def launch_in_workspace_container(
                     break
                 time.sleep(0.01)
         rc = process.wait()
-    try:
-        with workspace_transition_lock(workspace):
-            gone = cleanup_workspace_container_if_idle(spec.name, spec.runtime_state)
-            if gone and pane_env is not None:
-                pane_env[0].unlink(missing_ok=True)
-            release_k3s(workspace, spec.creation_config, spec.runtime_state)
-            release_nested_podman(workspace, spec.creation_config)
-    except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
-        # The agent command's status is more meaningful than a best-effort
-        # post-exit cleanup problem. A later launch will recover stale
-        # stopped/idle containers automatically.
-        warn(f"could not clean up workspace container: {exc}")
     # Never retry an exec command: after Popen starts, its provider command
     # may already have performed side effects even if Podman returns 125.
     return rc
@@ -3671,6 +3687,7 @@ def _runtime_main(
     scoped_git = fresh_codex and config.workflow.enabled
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
     herdr_rollback = ExitStack()
+    prepared_desktop_k3s = False
     shell_proxy = None
     if agent == "shell" and proxy:
         path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
@@ -3715,6 +3732,7 @@ def _runtime_main(
             if herdr_terminal:
                 binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
                 herdr.protect_mounts(binds)
+            prepared_desktop_k3s = bool(herdr_key and config.box.k3s.enabled and config.box.k3s.lifetime == "box")
             prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds, desktop=herdr_terminal)
@@ -3777,7 +3795,7 @@ def _runtime_main(
                                                        created_ms=desktop_created, spec=spec,
                                                        workflow_dirs=roots if not codex_remote else (),
                                                        route_env=route_env, telegram=bool(channel))
-                    herdr_rollback.callback(herdr.close_gate, provider_gate)
+                    herdr_rollback.callback(herdr.cancel_box_start, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
                     command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
@@ -3812,6 +3830,7 @@ def _runtime_main(
                 if not herdr.recovering():
                     herdr.publish_initial(herdr_key, agent, workspace, options)
             launch_args["on_started"] = box_started
+            launch_args["cancel_start"] = herdr_rollback.close
         if shell_proxy is not None:
             launch_args["shell_proxy"] = shell_proxy
         if fresh_codex and not scoped_git:
@@ -3838,6 +3857,14 @@ def _runtime_main(
             rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root))
     except BaseException as exc:
         herdr_rollback.close()
+        if prepared_desktop_k3s:
+            # Planning can refuse a replacement after the port and sidecar
+            # were prepared, before there is a box for exec cleanup to own.
+            try:
+                with workspace_transition_lock(workspace):
+                    release_k3s(workspace, config, runtime_state)
+            except (AgentBoxError, OSError, subprocess.SubprocessError) as cleanup_error:
+                warn(f"could not release the workspace cluster: {cleanup_error}")
         # The lock names this PID and would go stale the moment we exit, but
         # releasing it explicitly means a failed launch never leaves a record
         # that `agent-box config check` would report as an active session.

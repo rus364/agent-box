@@ -972,6 +972,68 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["mutating-command"], []), 125)
         popen.assert_called_once()
 
+    def test_refused_pane_releases_startup_before_cleanup_and_keeps_a_live_sibling(self):
+        """Failed Desktop admission must release its resources after its client exits."""
+        from contextlib import contextmanager
+        for sibling, clipboard_input in ((False, False), (False, True), (True, True)):
+            active = []
+            events = []
+            container = self._container()
+
+            @contextmanager
+            def lock(_workspace):
+                self.assertFalse(active)
+                active.append("transition")
+                try:
+                    yield
+                finally:
+                    active.pop()
+
+            def cancel():
+                self.assertFalse(active)
+                self.assertEqual(events, ["close"] if clipboard_input else [])
+                events.append("cancel")
+
+            def wait(*, timeout):
+                self.assertFalse(active)
+                self.assertEqual(events, ["cancel"])
+                events.append("wait")
+                return 1
+
+            def scan(_name):
+                self.assertEqual(active, ["transition"])
+                self.assertEqual(events, ["close", "cancel"] if clipboard_input else ["cancel", "wait"])
+                return sibling
+
+            process = mock.Mock()
+            process.wait.side_effect = wait
+
+            @contextmanager
+            def launcher(container):
+                self.assertEqual(bool(container), clipboard_input)
+                try:
+                    yield mock.Mock(return_value=process)
+                finally:
+                    if clipboard_input:
+                        events.append("close")
+
+            with (self.subTest(sibling=sibling, clipboard_input=clipboard_input),
+                  mock.patch.object(runtime, "workspace_transition_lock", side_effect=lock),
+                  mock.patch.object(runtime.host_k3s, "admission_lock", side_effect=nullcontext),
+                  mock.patch.object(runtime, "ensure_workspace_container"),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  mock.patch.object(runtime.clipboard, "launcher", side_effect=launcher),
+                  mock.patch.object(runtime, "container_has_workloads", side_effect=scan),
+                  mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove,
+                  mock.patch.object(runtime, "release_k3s") as release,
+                  self.assertRaisesRegex(AgentBoxError, "provider routing changed")):
+                runtime.launch_in_workspace_container(
+                    self.spec, self.workspace, ["codex"], [], clipboard_input=clipboard_input,
+                    on_started=mock.Mock(side_effect=AgentBoxError("provider routing changed")), cancel_start=cancel,
+                )
+            self.assertEqual(remove.call_count, int(not sibling))
+            release.assert_called_once_with(self.workspace, self.spec.creation_config, self.spec.runtime_state)
+
     def test_clipboard_proxy_preserves_admission_barrier_and_closes_on_failure(self):
         """The PTY relay starts after workload admission and is owned on every exit path."""
         from contextlib import contextmanager
