@@ -2263,6 +2263,35 @@ class HerdrTests(unittest.TestCase):
                                                     host_root=self.root if mode else None, workspace_root=root), 0)
                 self.assertIn(herdr.launcher_command(mode, root, "attach", name), output.getvalue())
 
+    def test_an_unrelated_pane_exit_cannot_consume_a_matching_receipt_name(self):
+        """A boxed status file must only finalize the plan for its own workspace and mode."""
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
+        key, workspace_id = "a" * 32, "1" * 16
+        record = {"agent": "codex", "workspace": workspace_id, "host": True, "cold": True}
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps(record))
+        identity = herdr.identity_path("codex", key)
+        identity.write_bytes(b"original")
+        owner = receipt.with_suffix(".terminal")
+        owner.write_bytes(b"original")
+        scope = self.register_scope(record, key)
+        for selected, host in ((workspace_id, False), ("2" * 16, True)):
+            status_file = self.root / "workspaces" / selected / "sessions" / f"codex-{key}.status"
+            status_file.parent.mkdir(parents=True)
+            session = runtime.TmuxSession("codex-" + key, status_file, selected)
+            for status in (0, 7):
+                with self.subTest(selected=selected, host=host, status=status):
+                    status_file.write_text(str(status))
+                    with mock.patch.object(herdr, "read_receipt", side_effect=AssertionError("read another receipt")):
+                        self.assertEqual(session.recorded_status(host=host), status)
+                    self.assertFalse(status_file.exists())
+                    self.assertTrue(scope.is_file())
+                    self.assertEqual(json.loads(receipt.read_text()), record)
+                    self.assertEqual(identity.read_bytes(), b"original")
+                    self.assertEqual(owner.read_bytes(), b"original")
+
     def test_observer_retires_a_failed_session_even_with_a_known_manual_only_identity(self):
         """An identity alone cannot keep a record whose launch permanently excludes cold recovery."""
         key, workspace = "a" * 32, "1" * 16
@@ -2306,6 +2335,7 @@ class HerdrTests(unittest.TestCase):
         receipt = herdr.private_root() / key
         receipt.write_text(json.dumps(record))
         receipt.chmod(0o600)
+        self.register_scope(record, key)
         process = mock.Mock()
         start = mock.Mock(return_value=process)
         config.host.herdr_desktop = False

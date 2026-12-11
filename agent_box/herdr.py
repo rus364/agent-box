@@ -1666,7 +1666,10 @@ def retire(agent, key, *, scope=None):
             scope = recovery_scope(read_receipt(receipt), key)
     if scope is not None:
         try:
-            scope.unlink(missing_ok=True)
+            scope.unlink()
+        except FileNotFoundError:
+            # A pane name from an untrusted workspace can match another receipt.
+            return
         except OSError as exc:
             raise AgentBoxError(f"Could not revoke Herdr recovery scope {scope}: {exc}") from exc
     identity = identity_path(agent, key)
@@ -1694,6 +1697,13 @@ def read_receipt(path):
 def retire_after_exit(agent, key, status, *, host=None, scope=None):
     """A known exit can only be recovered if we have a conversation to resume."""
     if status:
+        if scope is not None:
+            try:
+                scope.lstat()
+            except FileNotFoundError:
+                return True
+            except OSError as exc:
+                raise AgentBoxError(f"Could not verify Herdr recovery scope {scope}: {exc}") from exc
         try:
             record = read_receipt(private_root() / key)
         except (OSError, ValueError, RecursionError):
