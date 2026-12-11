@@ -140,6 +140,23 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertNotIn("MAVIS_DATA_DIR", env)
                 self.assertEqual(env.get(mcode.PROFILE_DIR_ENV), expected if not extra else None)
 
+    def test_invalid_profile_starts_no_workspace_resources(self):
+        """A rejected launch has no consumer to release a box-scoped cluster."""
+        self.config.box.k3s.enabled = True
+        self.config.box.k3s.lifetime = "box"
+        for args in (["mcode", "--profile", "../outside"], []):
+            self.config.box.env.forward = [] if args else ["MINIMAX_PROFILE"]
+            with (self.subTest(args=args), mock.patch.dict(os.environ, MINIMAX_PROFILE="../outside"),
+                  mock.patch.object(runtime, "workspace_container_spec"),
+                  mock.patch.object(runtime, "prepare_network") as network,
+                  mock.patch.object(runtime, "prepare_k3s") as cluster):
+                with self.assertRaisesRegex(AgentBoxError, "Invalid MiniMax Code profile"):
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT)
+                cluster.assert_not_called()
+                network.assert_not_called()
+                runtime.ensure_workspace_image.assert_not_called()
+                self.launch.assert_not_called()
+
     def test_profile_cannot_escape_the_workspace(self):
         """Profile names become state directories before the CLI validates them."""
         for name in ("../outside", "/etc", "x/y", ".", "foo..bar", "CON", "a" * 65):

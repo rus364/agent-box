@@ -3927,11 +3927,16 @@ def _runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in BOX_COMMANDS:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected {', '.join(LAUNCH_AGENTS)}")
+    runtime_state = workspace_runtime_state(workspace)
     if agent == "mcode":
         mcode.check_bundled_command(rest)
+        # Reject invalid profiles before preparing any box-scoped resources.
+        literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
+        settings = forwarded_user_values(config, os.environ) | literals
+        data = mcode.workspace_environment(runtime_state.root / "mcode", rest, settings)
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
-        host_k3s.inherit(config, options, workspace_runtime_state(workspace).root)
+        host_k3s.inherit(config, options, runtime_state.root)
         herdr.check_admitted_access(config)
     nested = list(dict.fromkeys(requested + withhold_from_nested_box(config)))
     errors = config.box.validate()
@@ -3947,7 +3952,6 @@ def _runtime_main(
         selected_model(config, api_provider, agent, rest)
 
     # Reserve private host paths even before Desktop or a sibling container starts.
-    runtime_state = workspace_runtime_state(workspace)
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
         binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
@@ -4095,9 +4099,6 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             pane_settings = {}
             if agent == "mcode":
-                literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
-                settings = forwarded_user_values(config, process_env) | literals
-                data = mcode.workspace_environment(runtime_state.root / "mcode", rest, settings)
                 invocation = [item for item in invocation if item not in data]
                 if session:
                     # The first client seeds a shared tmux server. Deliver the
