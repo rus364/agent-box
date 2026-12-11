@@ -2790,6 +2790,21 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(identity.exists())
         self.assertEqual(status.read_text(), "7")
 
+    def test_host_pane_exits_when_the_initial_tmux_client_never_attaches(self):
+        """The recorder must see a failure when a detached pane loses its startup client."""
+        from agent_box import herdr_pane
+
+        key = "a" * 32
+        command = ["/real/tmux", "wait-for", "agent-box-ready-" + key]
+        environment = {"TMUX_PANE": "%2", herdr.RUN_ENV: f"codex/{key}", herdr.HELPERS_ENV: "/real/tmux"}
+        with (mock.patch.dict(os.environ, environment), mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(herdr_pane.subprocess, "run", side_effect=subprocess.TimeoutExpired(command, 15)) as run,
+              mock.patch.object(herdr_pane, "TerminalProxy") as proxy,
+              self.assertRaisesRegex(AgentBoxError, "lost its tmux client before startup.*Relaunch")):
+            herdr_pane.run("codex", ["/real/codex"])
+        run.assert_called_once_with(command, timeout=15)
+        proxy.assert_not_called()
+
     def test_manual_attachment_only_transfers_ownership_after_tmux_acknowledges_the_client(self):
         """A failed connection must leave the previous terminal responsible for the session."""
         key, workspace = "a" * 32, "1" * 16

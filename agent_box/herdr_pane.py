@@ -198,9 +198,14 @@ def run(agent, command):
         key = marker.split("/")[1]
         tmux, launcher = env.pop(herdr.HELPERS_ENV), paths.HOST_LAUNCHER
         # Detached admission lets stop serialize with creation. Delay provider
-        # output until the initial client can see even a single startup question.
-        if subprocess.run([tmux, "wait-for", "agent-box-ready-" + key]).returncode:
-            raise AgentBoxError("Herdr host pane lost its tmux client before startup")
+        # output until a client can see the first startup question. A lost
+        # launcher must leave an exit record rather than a detached waiter.
+        try:
+            ready = subprocess.run([tmux, "wait-for", "agent-box-ready-" + key], timeout=15).returncode == 0
+        except subprocess.TimeoutExpired:
+            ready = False
+        if not ready:
+            raise AgentBoxError("Herdr host pane lost its tmux client before startup. Relaunch from the original workspace.")
         subprocess.run([tmux, "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
     command = [sys.executable, "-I", "-S", str(launcher), "_herdr-provider", *command]
     option = [tmux, "set-option", "-p", "-t", pane]
