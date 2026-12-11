@@ -3841,7 +3841,8 @@ def _runtime_main(
                     process_env = {**process_env, **selected_git}
                     invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
                 if herdr_key:
-                    invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
+                    if not api_provider:
+                        invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
                     route_env = {}
                     for item in invocation:
                         key, sep, val = item.partition("=")

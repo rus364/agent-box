@@ -16,6 +16,15 @@ from test_runtime import IsolatedRuntimeTest
 
 
 class ExternalProcessTests(unittest.TestCase):
+    def test_external_provider_does_not_inherit_native_desktop_identity_hooks(self):
+        """An external child must not bind a native account through its configured hooks."""
+        from agent_box.herdr import IDENTITY_ENV
+        inherited = {key: 'native-pane-only' for key in IDENTITY_ENV}
+        for agent in ('codex', 'claude'):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as temp:
+                _, env = ext.prepare([agent], 'deepseek', agent, external_config(), temp, inherited)
+                self.assertTrue(IDENTITY_ENV.isdisjoint(env))
+
     def test_desktop_external_codex_probes_the_provider_executable_after_path_override(self):
         """The provider's PATH may pick an older binary than the caller's PATH."""
         config = external_config()

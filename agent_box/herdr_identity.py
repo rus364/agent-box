@@ -10,7 +10,7 @@ import sys
 import time
 
 from .errors import AgentBoxError
-from .herdr import confirmed_identity, conversation, environment_frame, identity_path, process_stamp, read_environment, root_hook, route_identity
+from .herdr import RUN_ENV, confirmed_identity, conversation, environment_frame, identity_path, process_stamp, read_environment, root_hook, route_identity
 from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
 
@@ -98,6 +98,7 @@ def collect(agent, key, initial, environment, route_names):
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
     if initial and not conversation(initial):
         return
+    bind_identity = environment.get(RUN_ENV) == f"{agent}/{key}"
     route = route_identity(environment, route_names).encode("ascii")
     CONTAINER_HERDR_IPC.mkdir(mode=0o700, exist_ok=True)
     address = endpoint(key)
@@ -162,7 +163,7 @@ def collect(agent, key, initial, environment, route_names):
                         return
                     peer.sendall(b"1")
                     awaiting_start = False
-                elif not awaiting_start and conversation(value) and provider_report(pid, pane, agent):
+                elif bind_identity and not awaiting_start and conversation(value) and provider_report(pid, pane, agent):
                     if initial and value != initial:
                         os.write(1, b"!")
                         return

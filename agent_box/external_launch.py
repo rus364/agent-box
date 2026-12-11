@@ -279,6 +279,9 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         raise AgentBoxError(error)
     default_effort = model_default_effort(endpoint, settings, cli)
     original = builtin_environment(environment)
+    from .herdr import IDENTITY_ENV
+    for key in IDENTITY_ENV:
+        original.pop(key, None)
     custom_env = {**endpoint.env, **settings['env']}
     if original.get(AGENT_PROXY_ACTIVE) == "1":
         for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):

@@ -258,7 +258,8 @@ BOX_HOOK_ENV = "AGENT_BOX_HERDR_BOX_HOOK"
 ROOT_PID_ENV = "AGENT_BOX_HERDR_PROVIDER_PID"
 HELPERS_ENV = "AGENT_BOX_HERDR_HELPERS"
 HOST_ADMISSION_ENV = "AGENT_BOX_HERDR_HOST_ADMISSION"
-PRIVATE_ENV = CORE_ENV | {RUN_ENV, BOX_HOOK_ENV, ROOT_PID_ENV, HELPERS_ENV, HOST_ADMISSION_ENV}
+IDENTITY_ENV = {RUN_ENV, BOX_HOOK_ENV, ROOT_PID_ENV}
+PRIVATE_ENV = CORE_ENV | IDENTITY_ENV | {HELPERS_ENV, HOST_ADMISSION_ENV}
 TOKEN = "OSC7577_TOKEN"
 HOOK = (
     'test -z "${AGENT_BOX_HERDR_RUN:-}" || '
@@ -755,10 +756,17 @@ def profile_ready(marker, codex_home, claude_home):
 
 
 def attachment_owner(key, record):
+    names = ("socket", "terminal", "created_ms")
     try:
-        return json.loads((private_root() / (key + ".terminal")).read_bytes())
+        owner = read_receipt(private_root() / (key + ".terminal"))
     except FileNotFoundError:
-        return {name: record[name] for name in ("socket", "terminal", "created_ms")}
+        owner = record
+    except RecursionError:
+        raise ValueError("Herdr terminal owner is invalid") from None
+    if (not all(isinstance(owner.get(name), str) and owner[name] for name in ("socket", "terminal"))
+            or type(owner.get("created_ms")) is not int or owner["created_ms"] <= 0):
+        raise ValueError("Herdr terminal owner is invalid")
+    return {name: owner[name] for name in names}
 
 
 def start_attachment(start, command, name, workspace_id, *, host, container=None, **kwargs):
@@ -769,40 +777,65 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
     created = terminal_created()
     if not created:
         return start(command, **kwargs)
+
+    def without_transfer(exc):
+        runtime.warn(f"Herdr ownership transfer is unavailable ({exc})")
+        return start(command, **kwargs)
+
+    config_problem = None
     try:
         enabled = runtime.load_config().host.herdr_desktop
     except AgentBoxError as exc:
-        runtime.warn(f"Herdr ownership transfer is unavailable ({exc})")
-        return start(command, **kwargs)
+        config_problem = exc
+        enabled = True
     if not enabled:
         return start(command, **kwargs)
+    if not host:
+        current = runtime.inspect_workspace_container(container)
+        if not current or current.get("Id") != container:
+            raise AgentBoxError("Herdr attachment does not match the admitted box")
+        binds = {item["Destination"]: (item["Source"], False)
+                 for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
+        protect_mounts(binds)
+    if config_problem:
+        return without_transfer(config_problem)
     agent, key = name.split("-", 1)
     path = private_root() / key
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return start(command, **kwargs)
+    except OSError as exc:
+        return without_transfer(exc)
     with os.fdopen(fd, "rb") as receipt:
         try:
             fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise AgentBoxError("Herdr recovery is using this session; detach from its current terminal and retry") from None
-        stat_info = os.fstat(fd)
-        if (not stat.S_ISREG(stat_info.st_mode) or stat_info.st_uid != os.getuid() or stat_info.st_nlink != 1
-                or stat_info.st_mode & 0o077 or not path.is_file() or not os.path.samestat(stat_info, path.stat())):
-            raise AgentBoxError("Herdr attachment record is unavailable")
-        record = json.load(receipt)
-        if (record["host"] != host or record["workspace"] != workspace_id or record["agent"] != agent):
+        except OSError as exc:
+            return without_transfer(exc)
+        try:
+            stat_info = os.fstat(fd)
+            if (not stat.S_ISREG(stat_info.st_mode) or stat_info.st_uid != os.getuid() or stat_info.st_nlink != 1
+                    or stat_info.st_mode & 0o077 or not os.path.samestat(stat_info, path.lstat())):
+                raise ValueError("Herdr attachment record is unavailable")
+            record = json.load(receipt)
+            if (not isinstance(record, dict) or not {"host", "workspace", "agent"} <= record.keys()
+                    or not isinstance(record.get("cwd"), str) or not record["cwd"]
+                    or not host and not isinstance(record.get("container"), str)):
+                raise ValueError("Herdr attachment record is invalid")
+        except (OSError, ValueError, RecursionError) as exc:
+            return without_transfer(exc)
+        if (record["host"] is not host or record["workspace"] != workspace_id or record["agent"] != agent):
             raise AgentBoxError("Herdr attachment does not match the recorded workspace")
-        if not host:
-            current = runtime.inspect_workspace_container(container)
-            if not current or current.get("Id") != record["container"]:
-                raise AgentBoxError("Herdr attachment does not match the recorded box")
-            binds = {item["Destination"]: (item["Source"], False)
-                     for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
-            protect_mounts(binds)
+        if not host and container != record["container"]:
+            raise AgentBoxError("Herdr attachment does not match the recorded box")
+        try:
+            previous_owner = attachment_owner(key, record)
+        except (OSError, ValueError) as exc:
+            return without_transfer(exc)
         owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
-        transfer = owner != attachment_owner(key, record)
+        transfer = owner != previous_owner
         if transfer:
             # tmux executes the next command only after the client has attached.
             channel = "agent-box-attached-" + os.urandom(16).hex()
@@ -942,8 +975,10 @@ def watch_exit(key):
         while receipt.is_file():
             if (rc := recorded_exit(status)) is not None and retire_after_exit(agent, key, rc):
                 return
-            owner = attachment_owner(key, record)
-            info = terminal_info(owner["socket"], owner["terminal"])
+            owner = None
+            with suppress(OSError, ValueError):
+                owner = attachment_owner(key, record)
+            info = terminal_info(owner["socket"], owner["terminal"]) if owner else None
             if info and (info.get("created_ms") != owner["created_ms"] or info.get("reason")):
                 # An attach can transfer ownership while the socket request is
                 # in flight. Recheck under the receipt lock before acting.
@@ -953,7 +988,10 @@ def watch_exit(key):
                     pass
                 else:
                     try:
-                        if receipt.is_file() and attachment_owner(key, record) == owner:
+                        owner_unchanged = False
+                        with suppress(OSError, ValueError):
+                            owner_unchanged = receipt.is_file() and attachment_owner(key, record) == owner
+                        if owner_unchanged:
                             if info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed":
                                 _stop_killed_pane(key, record)
                             return
@@ -1271,7 +1309,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         box_launcher = isolated_box_launcher(admitted)
         if box_launcher is None:
             observer_launcher = box_observer_launcher(admitted, package)
-    native = native_policy(agent, workspace, route_env or {}, container)
+    native = None if api_provider else native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
     if previous and agent == "codex":
@@ -1304,7 +1342,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
              and conversation(args[1]))
     same_home = paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
-    if not same_home:
+    if not same_home and not api_provider:
         if previous:
             raise AgentBoxError(f"Herdr recovery: {home_var} differs from the registered provider home; resume manually")
         print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
@@ -1316,7 +1354,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         cold = False
         print("agent-box: Herdr live reattachment only: linked Claude settings lack recovery hooks; "
               "use a regular settings.json and run agent-box config apply", file=sys.stderr)
-    if same_home and native is None:
+    if same_home and native is None and not api_provider:
         print("agent-box: Herdr live reattachment only: the native provider settings or account could not be verified",
               file=sys.stderr)
     location = workspace.cwd.stat()
@@ -1615,9 +1653,11 @@ def recover_attachment(name, rc):
         return rc
     _, key = name.split("-", 1)
     try:
-        record = json.loads((private_root() / key).read_bytes())
+        record = read_receipt(private_root() / key)
+        if not isinstance(record.get("cwd"), str):
+            return rc
         owner = attachment_owner(key, record)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return rc
     if owner["socket"] == core_env()["HC_TERMINAL_SOCKET"] and owner["terminal"] == core_env()["HC_TERMINAL_ID"]:
         # A manual client may be in a different folder of the same worktree.

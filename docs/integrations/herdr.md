@@ -108,7 +108,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   `agent-box --host attach` to find a live session. If the agent ended, use
   the original mode with `codex resume` or `claude --resume` and select the
   conversation. If agent-box settings are unreadable, manual attachment can
-  still open the live pane with its previous Desktop owner. A moved worktree
+  still open the live pane with its previous Desktop owner. An unreadable
+  recovery record also leaves ownership with the previous terminal. A moved worktree
   or changed launch policy requires manual selection. Restore the original
   API endpoint and proxy environment when
   routing changed. A paused box keeps its panes and local k3s data. Unpause
@@ -131,6 +132,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   Automatic cold recovery is limited to ordinary launches whose settings
   agent-box can reproduce. Start a new `agent-box [--host] ext NAME PROVIDER`
   session if its process ended. External providers have their own access policy.
+  Herdr skips native sign-in inspection for `ext`.
 - Host image paste uses the CLI's desktop clipboard. The box uses the
   [Ctrl+V image bridge](clipboard.md). A terminal shortcut that consumes Ctrl+V
   must allow the keystroke to reach the focused prompt.

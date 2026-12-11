@@ -1121,6 +1121,38 @@ class HerdrTests(unittest.TestCase):
                 self.assertTrue(gate.stderr.closed)
             self.assertEqual(herdr.identity_path("codex", key).read_bytes(), b"")
 
+    def test_external_panes_keep_live_receipts_without_reading_native_accounts(self):
+        """Both routes must keep attach available without probing the provider's saved native login."""
+        from types import SimpleNamespace
+        from agent_box.launch_options import LaunchOptions
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        self.enterContext(mock.patch.object(herdr, "native_policy", side_effect=AssertionError("read the native account")))
+        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=self.root))
+        self.enterContext(mock.patch.object(herdr, "isolated_box_launcher", return_value=["agent-box"]))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+            "Id": "original", "HostConfig": {"IpcMode": "private"},
+        }))
+        config = Config()
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.object(herdr, "box_creation_policy", return_value={
+            "format_version": runtime.migrations.BOX_POLICY.version, "box": {}, "workflow_mount": True,
+        }))
+        self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
+        workspace = SimpleNamespace(cwd=self.root, host_root=self.root, container_cwd="/work")
+        spec = SimpleNamespace(name="box", base_config_hash="shape", recovery_config_hash="stable",
+                               extra_mounts_hash=runtime.explicit_mounts_hash([]))
+        for host, key in ((True, "a" * 32), (False, "b" * 32)):
+            with mock.patch.object(herdr.subprocess, "Popen") as collector:
+                herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=host), [], "external",
+                                   created_ms=123, spec=None if host else spec)
+                self.assertEqual(collector.called, not host)
+            record = herdr.read_receipt(herdr.private_root() / key)
+            self.assertIsNone(record["native_policy"])
+            self.assertIs(record["cold"], False)
+            self.assertEqual(record["api_provider"], "external")
+
     def test_box_pane_acknowledges_its_environment_before_waiting_for_permission_to_exec(self):
         """A delivered environment alone cannot start a replacement whose host admission was lost."""
         from concurrent.futures import ThreadPoolExecutor
@@ -1814,14 +1846,61 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(herdr, "terminal", return_value=True),
               mock.patch.object(herdr, "terminal_created", return_value=123),
               mock.patch.object(runtime, "load_config", side_effect=AgentBoxError("invalid config.json")),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": "original"}),
               mock.patch.object(herdr, "observe") as observe,
               mock.patch.object(herdr, "publish") as publish, redirect_stderr(output)):
             self.assertIs(herdr.start_attachment(signal, command, name, "workspace", host=True), signal.return_value)
-            self.assertIs(herdr.start_attachment(signal, command, name, "workspace", host=False), signal.return_value)
+            self.assertIs(herdr.start_attachment(signal, command, name, "workspace", host=False, container="original"),
+                          signal.return_value)
         self.assertEqual(signal.call_args_list, [mock.call(command), mock.call(command)])
         self.assertIn("invalid config.json", output.getvalue())
         observe.assert_not_called()
         publish.assert_not_called()
+
+    def test_unreadable_recovery_metadata_leaves_manual_clients_and_box_checks_available(self):
+        """A damaged receipt or owner must permit an ordinary client but cannot bypass mount admission."""
+        key, workspace = "a" * 32, "1" * 16
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=Config()))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t2"}))
+        inspect = self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": "original"}))
+        publish = self.enterContext(mock.patch.object(herdr, "publish"))
+        self.enterContext(mock.patch.object(herdr, "observe", side_effect=AssertionError("transferred ownership")))
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir()
+        owner_file = receipt.with_suffix(".terminal")
+        owner = {"socket": "/core/socket", "terminal": "t1", "created_ms": 10}
+        owner_file.write_text(json.dumps(owner))
+        command = ["tmux", "attach"]
+        real_open = os.open
+        for host in (True, False):
+            record = {**owner, "host": host, "agent": "codex", "workspace": workspace,
+                      "cwd": str(self.root), "container": None if host else "original"}
+            receipt.write_text(json.dumps(record))
+            receipt.chmod(0o600)
+            for inaccessible in (receipt, owner_file):
+                def open_file(path, *args, **kwargs):
+                    if path == inaccessible:
+                        raise PermissionError("fixture cannot read metadata")
+                    return real_open(path, *args, **kwargs)
+
+                start = mock.Mock()
+                with (self.subTest(host=host, inaccessible=inaccessible.suffix),
+                      mock.patch.object(os, "open", side_effect=open_file), mock.patch.object(runtime, "warn") as warn):
+                    self.assertIs(herdr.start_attachment(start, command, "codex-" + key, workspace,
+                                                         host=host, container=record["container"]), start.return_value)
+                start.assert_called_once_with(command)
+                self.assertIn("ownership transfer is unavailable", warn.call_args.args[0])
+                self.assertEqual(json.loads(owner_file.read_bytes()), owner)
+        publish.assert_not_called()
+        inspect.return_value["Mounts"] = [{"Type": "bind", "Destination": "/mnt", "Source": "/core"}]
+        start = mock.Mock()
+        with self.assertRaisesRegex(AgentBoxError, "private host state"):
+            herdr.start_attachment(start, command, "codex-" + key, workspace, host=False, container="original")
+        start.assert_not_called()
 
     def test_host_creation_and_stop_share_admission_until_tmux_acknowledges_the_pane(self):
         """Stop must observe an admitted pane, including before the original client attaches."""
@@ -2057,6 +2136,26 @@ class HerdrTests(unittest.TestCase):
             herdr.watch_exit(key)
             self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
             self.assertFalse(path.exists())
+
+    def test_watcher_retries_unreadable_owner_and_never_guesses_from_original_receipt(self):
+        """The original tab must not be killed when a recorded transfer cannot be read yet."""
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        key = "a" * 32
+        path = herdr.private_root() / key
+        path.parent.mkdir()
+        record = dict(agent="codex", host=True, cwd=str(self.root), workspace="1" * 16,
+                      created_ms=10, socket="/old", terminal="t1")
+        path.write_text(json.dumps(record))
+        owner = {"socket": "/new", "terminal": "t2", "created_ms": 20}
+        with (mock.patch("select.poll"), mock.patch("time.sleep"),
+              mock.patch.object(herdr, "recorded_exit", return_value=None),
+              mock.patch.object(herdr, "attachment_owner", side_effect=[PermissionError(), owner, owner]),
+              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 20, "reason": "killed"}) as info,
+              mock.patch.object(herdr, "_stop_killed_pane") as stop):
+            herdr.watch_exit(key)
+        info.assert_called_once_with("/new", "t2")
+        stop.assert_called_once_with(key, record)
 
     def test_kill_waits_for_the_original_paused_container_to_resume(self):
         """Cancel the parked plan immediately, then terminate only its still-live pane on unpause."""
