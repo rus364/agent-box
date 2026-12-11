@@ -144,12 +144,16 @@ def record(path, command):
     with os.fdopen(fd, "wb", buffering=0) as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         stop = Path(path).with_suffix(".stop")
+        status = 1
         try:
             rc = 0 if os.path.lexists(stop) else wait_for_provider(command, stop)
+            status = 128 - rc if rc < 0 else rc
         finally:
-            stop.unlink(missing_ok=True)
-        status = 128 - rc if rc < 0 else rc
-        stream.write(str(status).encode("ascii"))
+            try:
+                # An exception still has to cross the tmux client, which may exit zero.
+                stream.write(str(status).encode("ascii"))
+            finally:
+                stop.unlink(missing_ok=True)
         return status
 
 

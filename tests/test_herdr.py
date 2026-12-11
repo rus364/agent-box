@@ -3237,6 +3237,28 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(herdr_pane.record(status, ["/bin/false"]), 0)
         self.assertFalse(marker.is_symlink())
 
+    def test_pane_recorder_keeps_startup_failure_when_tmux_returns_success(self):
+        """A failed spawn must cross the recorder boundary as a nonzero launcher exit."""
+        from errno import EAGAIN
+        from agent_box import herdr_pane
+        key = "d" * 32
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        for host in (False, True):
+            with self.subTest(host=host):
+                root = self.root / ("host" if host else "box") / "sessions"
+                root.mkdir(parents=True)
+                status = root / f"codex-{key}.status"
+                session = runtime.TmuxSession(f"codex-{key}", status, "1" * 16)
+                with (mock.patch("subprocess.Popen", side_effect=BlockingIOError(EAGAIN, "process limit")),
+                      self.assertRaisesRegex(BlockingIOError, "process limit")):
+                    herdr_pane.record(status, ["/bin/false"])
+                self.assertEqual(herdr.recorded_exit(status), 1)
+                with mock.patch.object(runtime, "tmux_session_exists") as active:
+                    rc = session.finish(None if host else "box", 0, host_root=root if host else None)
+                self.assertEqual(rc, 1)
+                self.assertEqual(herdr.recover_crash(key, rc), 1)
+                active.assert_not_called()
+
     def test_oversized_unterminated_record_is_dropped_through_split_terminator(self):
         """Untrusted status bytes cannot turn into terminal text or consume the next valid report."""
         from agent_box.herdr_pane import Reports, END, OPEN
