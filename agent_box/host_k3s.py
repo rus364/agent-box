@@ -115,8 +115,10 @@ def box_policy(root, workspace):
     if not any(root.glob("box-*.json")):
         return None
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
-    if (box or {}).get("State", {}).get("Status") != "running":
+    if runtime.workspace_box_inactive(box):
         return None
+    if box.get("State", {}).get("Status") != "paused":
+        runtime.require_workspace_launchable(box)
     labels = box.get("Config", {}).get("Labels") or {}
     if (labels.get(runtime.WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(PACKAGE_ROOT)
             or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != root.name
@@ -293,7 +295,7 @@ def cleanup(root, data, *, explicit=False):
     local_podman()
     workspace = Workspace(Path(data["project"]), Path(data["project"]))
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
-    if (box or {}).get("State", {}).get("Status") == "running":
+    if not runtime.workspace_box_inactive(box):
         return
     if explicit or config.box.k3s.lifetime == "box":
         k3s.stop(root.name, config.box.k3s, root / "k3s")

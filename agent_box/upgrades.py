@@ -33,28 +33,42 @@ def reconcile(*, force=False):
     never trigger host application: their older runtime and partial settings
     must not downgrade integrations or turn off omitted host settings.
     """
-    if not force and (in_session() or not config.CONFIG_FILE.is_file()):
+    if not force and in_session():
         return []
-    from . import runtime
+    from . import herdr, runtime
+    desktop_marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+    if not force and not (config.CONFIG_FILE.is_file() or desktop_marker.is_file()):
+        return []
     if runtime.inside_box():
         raise AgentBoxError("Host integration settings must be applied on the host")
     try:
         with runtime.host_k3s.admission_lock(), apply_lock():
-            if not force and not config.CONFIG_FILE.is_file():
+            has_saved = config.CONFIG_FILE.is_file()
+            registered = desktop_marker.is_file()
+            if not force and not (has_saved or registered):
                 return []
             identity = runtime_bundle.identity(PACKAGE_ROOT)
-            try:
-                previous = migrations.read(APPLIED_PACKAGE, migrations.APPLIED_PACKAGE)
-            except FileNotFoundError:
-                previous = {}
-            if not force and previous.get("package") == identity:
-                return []
-            config.migrate_config()
+            refresh_host = force
+            if has_saved and not force:
+                try:
+                    previous = migrations.read(APPLIED_PACKAGE, migrations.APPLIED_PACKAGE)
+                except FileNotFoundError:
+                    previous = {}
+                refresh_host = previous.get("package") != identity
+            if not refresh_host:
+                profile = herdr.registration_state(desktop_marker) if registered else None
+                if not registered or (isinstance(profile, dict) and profile.get("package") == identity):
+                    return []
+            if refresh_host:
+                config.migrate_config()
             saved = config.load_config()
             if problem := saved.workflow.review.final_selection_error():
                 raise AgentBoxError(problem)
-            report = runtime.apply_config(saved)
-            migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
+            if refresh_host:
+                report = runtime.apply_config(saved)
+                migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
+            else:
+                report = runtime.apply_config(saved, desktop_only=True, desktop_first_use=not has_saved)
             return (["applied updated agent-box package"] if not force else []) + report
     except (OSError, ValueError) as exc:
         detail = (f": {exc.strerror}" if isinstance(exc, OSError) and exc.strerror

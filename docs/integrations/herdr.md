@@ -4,7 +4,8 @@ Open a terminal in Herdr Desktop and run your usual command in the project folde
 The first interactive launch verifies the current terminal against the Core process and sets up status and
 conversation recovery automatically. It also adds these optional shortcuts to the
 new-terminal menu. In an ordinary terminal, agent-box starts as usual, including
-on machines without Herdr installed.
+on machines without Herdr installed. The first launch after a package update
+refreshes a registered Desktop profile, including one using default settings.
 
 | Menu choice | Command |
 | --- | --- |
@@ -104,8 +105,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   the original mode with `codex resume` or `claude --resume` and select the
   conversation. A moved worktree or changed launch policy requires manual
   selection. Restore the original API endpoint and proxy environment when
-  routing changed. A paused box keeps its panes. Resume the box before
-  reattaching. Closing a paused pane cancels recovery immediately and ends
+  routing changed. A paused box keeps its panes and local k3s data. Unpause
+  the box before starting or reattaching a pane. Closing a paused pane cancels recovery immediately and ends
   its agent on unpause. If the tmux socket disappears while its agent is still running,
   agent-box refuses to start a duplicate. Restore the socket or end the original
   process before resuming. An unverifiable process lifetime requires manual recovery. A changed history directory, native account or unverifiable Codex keyring requires

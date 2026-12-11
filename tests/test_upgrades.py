@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_box import cli, config, migrations, runtime, upgrades
+from agent_box import cli, config, herdr, migrations, runtime, upgrades
 from agent_box.errors import AgentBoxError
 
 
@@ -64,6 +64,46 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.apply.side_effect = None
         self.assertTrue(upgrades.reconcile())
         self.assertNotEqual(self.marker.read_bytes(), original)
+
+    def test_registered_default_profiles_refresh_independently_without_saving_config(self):
+        """Each registration owns its package identity even without a global config file."""
+        self.file.unlink()
+        first, second = self.root / "first", self.root / "second"
+        with patch.object(herdr, "activation_marker", return_value=first):
+            self.assertEqual(upgrades.reconcile(), [])
+        identity = upgrades.runtime_bundle.identity(self.package)
+        for marker in (first, second):
+            marker.write_text(json.dumps({"package": identity, "codex_hooks": None}))
+        with patch.object(herdr, "activation_marker", return_value=first):
+            self.assertEqual(upgrades.reconcile(), [])
+        (self.package / "__init__.py").write_text('"""release two"""\n')
+        for marker in (first, second):
+            def apply(saved, *, desktop_first_use, desktop_only):
+                self.assertTrue(desktop_first_use)
+                self.assertTrue(desktop_only)
+                self.assertTrue(saved.host.herdr_desktop)
+                marker.write_text(json.dumps({"package": upgrades.runtime_bundle.identity(self.package),
+                                              "codex_hooks": None}))
+                return []
+
+            self.apply.side_effect = apply
+            with patch.object(herdr, "activation_marker", return_value=marker):
+                self.assertTrue(upgrades.reconcile())
+                self.assertEqual(upgrades.reconcile(), [])
+        self.assertEqual(self.apply.call_count, 2)
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.file.exists())
+
+    def test_stale_desktop_profile_refresh_does_not_reapply_current_host_package(self):
+        """A different App profile can be stale even after the shared settings have refreshed."""
+        upgrades.reconcile()
+        original = self.marker.read_bytes()
+        profile = self.root / "desktop"
+        profile.write_text(json.dumps({"package": "old", "codex_hooks": None}))
+        with patch.object(herdr, "activation_marker", return_value=profile):
+            self.assertTrue(upgrades.reconcile())
+        self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
+        self.assertEqual(self.marker.read_bytes(), original)
 
     def test_optional_desktop_failure_preserves_standalone_launch_and_retries_refresh(self):
         """A malformed programs registry cannot prevent an ordinary launch or acknowledge a partial update."""

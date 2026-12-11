@@ -150,6 +150,17 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "different agent-box runtime.*agent-box stop"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions())
 
+    def test_existing_and_last_minute_paused_boxes_refuse_admission_without_removal(self):
+        """A paused box still owns its panes and the admitted creation policy."""
+        box = self._container(state="paused")
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove):
+            with self.assertRaisesRegex(AgentBoxError, "box is paused"):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+            with self.assertRaisesRegex(AgentBoxError, "box is paused"):
+                runtime.ensure_workspace_container(self.spec)
+        remove.assert_not_called()
+
     def test_join_retains_nested_podman_with_rootless_device_binding(self):
         """The owned box's policy must survive a rootless inspection that omits its device."""
         config = runtime.Config()

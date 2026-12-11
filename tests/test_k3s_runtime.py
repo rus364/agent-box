@@ -191,6 +191,15 @@ class ReleaseTests(K3sRuntimeTest):
         self.release(k3s_config(lifetime="box"), box={"State": {"Status": "exited"}})
         runtime.k3s.stop.assert_called_once()
 
+    def test_paused_or_transitioning_workspace_still_owns_its_disposable_cluster(self):
+        """A failed attach cannot authorize removal of a paused box's cluster volume."""
+        self.started_once()
+        for status in ("paused", "stopping", "restarting", None):
+            with self.subTest(status=status):
+                self.release(k3s_config(lifetime="box", persistent_data=False),
+                             box={"State": {"Status": status}})
+        runtime.k3s.stop.assert_not_called()
+
     def test_a_start_that_timed_out_still_stops_once_switched_off(self):
         """A readiness timeout leaves a running sidecar and no kubeconfig."""
         self.state.mkdir(parents=True)

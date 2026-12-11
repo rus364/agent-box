@@ -669,7 +669,7 @@ def activation_marker(codex_home, claude_home):
 def registration_state(marker):
     try:
         return json.loads(marker.read_bytes())
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return None
 
 
@@ -678,12 +678,14 @@ def profile_ready(marker, codex_home, claude_home):
     state = registration_state(marker)
     codex_file = codex_home / "hooks.json"
     files = (codex_file, claude_home / "settings.json")
-    if state != "ready":
+    if not isinstance(state, dict):
+        return False
+    if state.get("codex_hooks") is not None:
         try:
             blocked = codex_hook_block(codex_home)
         except OSError:
             return False
-        if blocked is None or state != {"codex_hooks": blocked}:
+        if blocked is None or state["codex_hooks"] != blocked:
             return False
         files = (claude_home / "settings.json",)
     for path in files:
@@ -732,15 +734,15 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         record = json.load(receipt)
         if (record["host"] != host or record["workspace"] != workspace_id or record["agent"] != agent):
             raise AgentBoxError("Herdr attachment does not match the recorded workspace")
+        if not host:
+            current = runtime.inspect_workspace_container(container)
+            if not current or current.get("Id") != record["container"]:
+                raise AgentBoxError("Herdr attachment does not match the recorded box")
+            binds = {item["Destination"]: (item["Source"], False)
+                     for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
+            protect_mounts(binds)
         owner = {"socket": core_env()["HC_TERMINAL_SOCKET"], "terminal": core_env()["HC_TERMINAL_ID"], "created_ms": created}
         if owner != attachment_owner(key, record):
-            if not host:
-                current = runtime.inspect_workspace_container(container)
-                if not current or current.get("Id") != record["container"]:
-                    raise AgentBoxError("Herdr attachment does not match the recorded box")
-                binds = {item["Destination"]: (item["Source"], False)
-                         for item in current.get("Mounts", []) if item.get("Type") in {"bind", "volume"}}
-                protect_mounts(binds)
             # tmux executes the next command only after the client has attached.
             channel = "agent-box-attached-" + os.urandom(16).hex()
             root = runtime.HOST_SESSIONS_ROOT / workspace_id if host else None
@@ -1021,11 +1023,10 @@ def route_identity(environment, configured_names):
 
 def box_running(container):
     """A paused or transitioning box may still own the original processes."""
-    if container is None:
+    from . import runtime
+    if runtime.workspace_box_inactive(container):
         return False
     state = container.get("State", {}).get("Status")
-    if state in {"exited", "stopped"}:
-        return False
     if state != "running":
         raise AgentBoxError(f"Herdr: workspace box state is {state or 'unknown'}; return to the original box when running")
     return True
@@ -1674,8 +1675,8 @@ def restore(key, *, allow_cold=True):
             names = live_sessions(None)
         else:
             runtime.host_podman.require()
-            box = runtime.workspace_container_name(workspace)
-            current = runtime.inspect_workspace_container(box)
+            box = record["container"]
+            current = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
             live = box_running(current)
             if live:
                 labels = current.get("Config", {}).get("Labels", {})
@@ -1685,14 +1686,17 @@ def restore(key, *, allow_cold=True):
                         or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != runtime.workspace_identity(workspace)
                         or shape != record["box_shape"]):
                     raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
-            names = live_sessions(box) if live else []
+            # A compatible replacement can satisfy cold launch settings, but
+            # only the original container can still own this pane.
+            names = live_sessions(box) if live and current.get("Id") == box else []
         if name in names:
             observe(key, record)
             publish(key, workspace.cwd)
             for retry in range(4):
                 try:
                     rc = (runtime.host_session_main([name], workspace_root=options.workspace, preserve_status=True)
-                          if options.host else runtime.attach_main([name], options.workspace, observe_desktop=False))
+                          if options.host else runtime.attach_main([name], options.workspace, observe_desktop=False,
+                                                                  container_id=box))
                 except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                     if box:
                         live = box_running(runtime.inspect_workspace_container(box))

@@ -1980,19 +1980,18 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
         if config.box.k3s.enabled:
             workspace_id, state_dir = workspace_identity(workspace), k3s_state_dir(runtime_state)
             box = inspect_workspace_container(workspace_container_name(workspace))
-            box_running = (box or {}).get("State", {}).get("Status") == "running"
+            require_workspace_launchable(box)
             # Only the creation path calls this: a box found now won the
             # race and owns its cluster policy, even when its hash matches.
-            if box_running:
+            if not workspace_box_inactive(box):
                 raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
-            if not box_running:
-                # A box-bound cluster whose box ended on its own is noticed
-                # only now, and the new box must not inherit it.
-                retained = host_k3s.load(runtime_state.root)
-                if retained and not retained["owners"]:
-                    host_k3s.cleanup(runtime_state.root, retained)
-                else:
-                    release_k3s(workspace, config, runtime_state)
+            # A box-bound cluster whose box ended on its own is noticed
+            # only now, and the new box must not inherit it.
+            retained = host_k3s.load(runtime_state.root)
+            if retained and not retained["owners"]:
+                host_k3s.cleanup(runtime_state.root, retained)
+            else:
+                release_k3s(workspace, config, runtime_state)
             k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
         else:
             release_k3s(workspace, config, runtime_state)
@@ -2035,7 +2034,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         host_k3s.local_podman()
     # An exited box, as a reboot leaves one despite --rm, uses no cluster.
     box = inspect_workspace_container(workspace_container_name(workspace))
-    if (box or {}).get("State", {}).get("Status") == "running":
+    if not workspace_box_inactive(box):
         return
     if k3s.stop(workspace_identity(workspace), settings, state_dir):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
@@ -2423,6 +2422,18 @@ def workspace_lock_path(workspace: Workspace) -> Path:
     return workspace_runtime_state(workspace).root / WORKSPACE_LOCK_FILE
 
 
+def workspace_box_inactive(box):
+    """Only a confirmed absent, exited or stopped box has released its sidecars."""
+    return box is None or box.get("State", {}).get("Status") in {"exited", "stopped"}
+
+
+def require_workspace_launchable(box):
+    if not workspace_box_inactive(box):
+        state = box.get("State", {}).get("Status")
+        if state != "running":
+            raise AgentBoxError(f"workspace box is {state or 'in an unknown state'}; resume it or wait before retrying")
+
+
 def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     """Persist only shared choices, never an agent's workflow or credential values."""
     config = spec.creation_config
@@ -2467,7 +2478,8 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         if not owned:
             raise AgentBoxError("workspace container name is occupied by a foreign container; resolve the name collision first")
         current = _wait_for_exiting_keeper(name, current)
-        if current is None or current.get("State", {}).get("Status") != "running":
+        require_workspace_launchable(current)
+        if workspace_box_inactive(current):
             return None
         if labels.get(WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(package):
             raise AgentBoxError("running workspace box uses a different agent-box runtime; end it with agent-box stop and rerun")
@@ -2706,8 +2718,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
     current = inspect_workspace_container(spec.name)
     if current is not None:
         current = _wait_for_exiting_keeper(spec.name, current)
-    if herdr.recovering():
-        herdr.box_running(current)
+    require_workspace_launchable(current)
     if spec.admitted_id:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
@@ -3887,10 +3898,11 @@ def resolved_workspace(override: str = "") -> Workspace:
         raise AgentBoxError(str(exc)) from exc
 
 
-def running_workspace_container(workspace: Workspace) -> str:
-    name = workspace_container_name(workspace)
+def running_workspace_container(workspace: Workspace, *, container_id=None) -> str:
+    name = container_id or workspace_container_name(workspace)
     current = inspect_workspace_container(name)
-    if current is None or current.get("State", {}).get("Status") != "running":
+    require_workspace_launchable(current)
+    if workspace_box_inactive(current) or (container_id and current.get("Id") != container_id):
         raise AgentBoxError("no running agent-box container for this workspace")
     return name
 
@@ -3908,7 +3920,7 @@ def choose_session(sessions: list[str], wanted: str | None, *, location: str = "
     raise AgentBoxError(f"{location} holds several sessions; name one:\n" + listing)
 
 
-def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=True) -> int:
+def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=True, container_id=None) -> int:
     """``agent-box attach [session]``: take back a session from a dead terminal."""
     if len(args) > 1:
         raise AgentBoxError("usage: agent-box attach [session]")
@@ -3917,7 +3929,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         raise AgentBoxError("agent-box attach needs a terminal")
     workspace = resolved_workspace(workspace_root)
     try:
-        name = running_workspace_container(workspace)
+        name = running_workspace_container(workspace, container_id=container_id)
     except AgentBoxError:
         # No box to attach to: a sidecar bound to the box it outlived stops now.
         with workspace_transition_lock(workspace):
@@ -3933,6 +3945,12 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
     bridge = not inside_box() and session.startswith(("claude-", "codex-"))
     with clipboard.launcher(name if bridge else "") as start:
         with workspace_transition_lock(workspace):
+            if observe_desktop and desktop_session(session):
+                actual = inspect_workspace_container(name)
+                require_workspace_launchable(actual)
+                if workspace_box_inactive(actual) or not actual.get("Id"):
+                    raise AgentBoxError("workspace box disappeared before attachment")
+                name = actual["Id"]
             try:
                 links.reattach(workspace_runtime_state(workspace).root.name, name)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -3956,9 +3974,12 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         rc = TmuxSession(session, status).finish(name, rc, workspace_root=str(workspace.host_root))
     try:
         with workspace_transition_lock(workspace):
-            cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
-            release_k3s(workspace)
-            release_nested_podman(workspace)
+            workspace_name = workspace_container_name(workspace)
+            current = inspect_workspace_container(workspace_name) if name != workspace_name else None
+            if current is None or current.get("Id") == name:
+                cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
+                release_k3s(workspace)
+                release_nested_podman(workspace)
     except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
         warn(f"could not clean up workspace container: {exc}")
     return herdr.recover_attachment(session, rc) if desktop_attach and crashed else rc
@@ -4070,7 +4091,7 @@ def desktop_launch(config, agent, rest) -> int | None:
     return created_ms
 
 
-def apply_config(config: Config, *, session=False, desktop_first_use=False) -> list[str]:
+def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -4094,8 +4115,8 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False) -> l
     renders the same report instead of each narrating its own.
     """
     report: list[str] = []
-    if desktop_first_use:
-        return apply_desktop_settings(config, first_use=True)
+    if desktop_first_use or desktop_only:
+        return apply_desktop_settings(config, first_use=desktop_first_use)
 
     ensure_state_dirs()
     if not session:
@@ -4161,7 +4182,7 @@ def apply_desktop_settings(config, *, first_use=False):
             if cleanup_errors:
                 raise AgentBoxError("; ".join(cleanup_errors))
             if enabled:
-                state = {"codex_hooks": blocked_hooks} if blocked_hooks is not None else "ready"
+                state = {"package": runtime_bundle.identity(PACKAGE_ROOT), "codex_hooks": blocked_hooks}
                 if herdr.registration_state(marker) != state:
                     atomic_write_json(marker, state, 0o600)
             if not enabled:

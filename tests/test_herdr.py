@@ -312,7 +312,7 @@ class HerdrTests(unittest.TestCase):
         runtime.apply_desktop_settings(cfg)
         with mock.patch.dict(os.environ, other):
             marker = herdr.activation_marker(codex, claude)
-            self.assertEqual(herdr.registration_state(marker), "ready")
+            self.assertIsNone(herdr.registration_state(marker)["codex_hooks"])
             self.assertFalse(herdr.profile_ready(marker, codex, claude))
             self.assertTrue(runtime.desktop_launch(cfg, "claude", []))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
@@ -344,7 +344,7 @@ class HerdrTests(unittest.TestCase):
         path.symlink_to(target)
         self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
         marker = herdr.activation_marker(codex, claude)
-        self.assertEqual(herdr.registration_state(marker), {"codex_hooks": herdr.codex_hook_block(codex)})
+        self.assertEqual(herdr.registration_state(marker)["codex_hooks"], herdr.codex_hook_block(codex))
         initial = marker.stat().st_ino
         warn.assert_called_once()
         for agent in ("codex", "claude"):
@@ -356,7 +356,7 @@ class HerdrTests(unittest.TestCase):
         path.unlink()
         path.write_text("{}\n")
         self.assertTrue(runtime.desktop_launch(cfg, "codex", []))
-        self.assertEqual(herdr.registration_state(marker), "ready")
+        self.assertIsNone(herdr.registration_state(marker)["codex_hooks"])
         hooks = json.loads(path.read_bytes())["hooks"]
         self.assertEqual(hooks["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
         self.assertEqual(target.read_text(), "{}\n")
@@ -1486,6 +1486,16 @@ class HerdrTests(unittest.TestCase):
                     with self.assertRaisesRegex(AgentBoxError, "could not verify the live pane"):
                         herdr.restore(key)
                     launch.assert_not_called()
+        replacement = {**running, "Id": "replacement"}
+        with (mock.patch.object(runtime, "inspect_workspace_container", side_effect=[replacement, None]),
+              mock.patch.object(sessions, "tmux_sessions", return_value=["codex-" + key]) as discover,
+              mock.patch.object(runtime, "attach_main") as attach,
+              mock.patch.object(runtime, "runtime_main", side_effect=SystemExit(0)) as launch,
+              self.assertRaises(SystemExit)):
+            herdr.restore(key)
+        discover.assert_not_called()
+        attach.assert_not_called()
+        self.assertEqual(launch.call_args.args[0], ["codex", "resume", conversation])
 
     def test_hot_reattachment_returns_the_provider_exit_even_after_retiring_the_plan(self):
         """Without an identity hook a nonzero exit is final, even when tmux returns zero."""
@@ -1511,6 +1521,7 @@ class HerdrTests(unittest.TestCase):
         for stream in ("stdin", "stdout"):
             self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
         self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+            "Id": "original",
             "State": {"Status": "running"}, "Config": {"Labels": {
                 runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: workspace_id,
                 runtime.WORKSPACE_CONTAINER_LABEL: "true",
@@ -1527,6 +1538,7 @@ class HerdrTests(unittest.TestCase):
                 location = self.root.stat()
                 receipt = herdr.private_root() / key
                 receipt.write_text(json.dumps(dict(agent="codex", host=mode, workspace_arg=False,
+                                                   container=None if mode else "original",
                                                    workspace=workspace_id, cwd=str(self.root), root=str(self.root),
                                                    location=[location.st_dev, location.st_ino], box_shape=[None, None],
                                                    terminal="t1", socket="/core/socket", created_ms=123)))
@@ -1537,9 +1549,12 @@ class HerdrTests(unittest.TestCase):
                     return 0
 
                 method = "host_session_main" if mode else "attach_main"
-                with (mock.patch.object(sessions, "tmux_sessions", return_value=[name]),
-                      mock.patch.object(runtime, method, side_effect=attached), redirect_stderr(StringIO()) as output):
+                with (mock.patch.object(sessions, "tmux_sessions", return_value=[name]) as discover,
+                      mock.patch.object(runtime, method, side_effect=attached) as attach, redirect_stderr(StringIO()) as output):
                     self.assertEqual(herdr.restore(key), result)
+                if not mode:
+                    self.assertEqual(discover.call_args.args[0], "original")
+                    attach.assert_called_once_with([name], "", observe_desktop=False, container_id="original")
                 self.assertFalse(receipt.exists())
                 self.assertFalse(status.exists())
                 if result:
