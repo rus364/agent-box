@@ -250,6 +250,11 @@ def mount_admission_lock_path() -> Path:
     return HOST_LOCK_ROOT / "mount-admission.lock"
 
 
+def host_cluster_profile_path(workspace_id: str) -> Path:
+    """A live host owner's profile is shared across state roots until reboot."""
+    return HOST_LOCK_ROOT / f"k3s-owner-{workspace_id}"
+
+
 def shared_workspace_lock_path(workspace_id: str) -> Path:
     return HOST_LOCK_ROOT / f"workspace-{workspace_id}.lock"
 

@@ -178,6 +178,11 @@ sessions remain. End them with `agent-box --host stop` first. Workspace removal,
 prune and uninstall likewise refuse to remove resources beneath tracked host
 sessions. An exit of one session never stops a cluster used by another.
 
+The same project has one Podman cluster across `AGENT_BOX_STATE_DIR`
+profiles. While a host session uses that cluster, use its original state
+profile for other launches and stop commands. A different profile refuses
+conflicting launches or destructive operations until the owner exits.
+
 With `lifetime: box`, a box that ends on its own (its last detached session
 finished) is noticed at the next agent-box command for the project. An abruptly killed host runner is likewise recovered by the next project
 command; its surviving agent still counts as a consumer. Until

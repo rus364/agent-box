@@ -19,6 +19,43 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_concurrent_host_in_another_profile_protects_prepared_box_cluster(self):
+        """The other profile can join between the two holds of the box admission lock."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        config = k3s_config(lifetime="box", persistent_data=False)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", ""))):
+            started = runtime.prepare_k3s(config, self.workspace, state)
+            self.assertTrue(started.created_disposable)
+            with mock.patch.object(runtime, "STATE_ROOT", self.workspace.host_root.parent / "other-state"):
+                owner = host_k3s.reserve(copy.deepcopy(config), LaunchOptions(), self.workspace)
+                self.assertNotEqual(owner[0], state.root)
+            with runtime.workspace_transition_lock(self.workspace):
+                runtime.release_k3s(self.workspace, config, state, failed_start=started)
+                runtime.release_k3s(self.workspace, config, state)
+                host_k3s.cleanup(state.root, {"box": {"k3s": config.box.k3s.to_dict()},
+                                              "project": str(self.workspace.host_root)}, explicit=True)
+                for operation in (lambda: host_k3s.verify(config, state.root),
+                                  lambda: host_k3s.refuse_owners(state.root),
+                                  host_k3s.refuse_foreign_clusters):
+                    with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                        operation()
+            with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                host_k3s.reserve(copy.deepcopy(config), LaunchOptions(), self.workspace)
+            self.assertTrue(podman.container["running"])
+            self.assertEqual(podman.volumes, {k3s.name(podman.owner)})
+            self.assertFalse(podman.did("stop") or podman.did("volume", "rm"))
+            host_k3s.release(*owner)
+            self.assertFalse(host_k3s.foreign_cluster_in_use(state.root))
+            self.assertIsNone(host_k3s.cluster_profile(state.root))
+            self.assertEqual(len(podman.did("volume", "rm")), 1)
+            self.assertFalse(podman.volumes)
+
     def check_stop_after_failed_persistent_launch(self, *, host, retry=False):
         podman = FakePodman()
         root = self.state.parent

@@ -18,10 +18,10 @@ import time
 import uuid
 
 from . import channel, k3s, migrations, runtime_bundle
-from .atomicio import atomic_write_json
+from .atomicio import atomic_write_bytes, atomic_write_json
 from .config import Config
 from .errors import AgentBoxError
-from .paths import PACKAGE_ROOT, host_admission_lock
+from .paths import PACKAGE_ROOT, host_admission_lock, host_cluster_profile_path
 from .workspace import Workspace
 
 FILE = "host-cluster.json"
@@ -64,10 +64,12 @@ def children_alive(owner):
 
 def load(root):
     path = root / FILE
-    if not path.exists():
-        return None
     try:
-        data = SCHEMA.prepare(json.loads(path.read_bytes()))
+        try:
+            contents = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        data = SCHEMA.prepare(json.loads(contents))
         settings = Config.from_dict({"box": data["box"]})
         if (settings.box.k3s.validate() or not isinstance(data["owners"], dict)
                 or type(data["box"]["k3s"]["enabled"]) is not bool
@@ -99,8 +101,44 @@ def has_owners(root):
     return bool(data and data["owners"])
 
 
+def cluster_profile(root):
+    path = host_cluster_profile_path(root.name)
+    try:
+        other = Path(os.fsdecode(path.read_bytes()))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise AgentBoxError(f"cannot read host cluster profile at {path}: {exc}") from exc
+    if not other.is_absolute() or other.name != root.name or "\0" in str(other):
+        raise AgentBoxError(f"invalid host cluster profile at {path}")
+    return other
+
+
+def foreign_cluster_in_use(root):
+    """Follow the shared pointer under the workspace lock. Only live owners count."""
+    other = cluster_profile(root)
+    if other is None or other == root.resolve():
+        return False
+    data = load(other)
+    return bool(data and data["box"]["k3s"]["enabled"] and data["owners"])
+
+
+def require_cluster_profile(root):
+    if foreign_cluster_in_use(root):
+        raise AgentBoxError("host sessions in another state profile use this project's k3s cluster. "
+                            "Use the original AGENT_BOX_STATE_DIR or end those sessions first.")
+
+
+def refuse_foreign_clusters():
+    """Uninstall operates on the whole Podman engine, including projects absent locally."""
+    from . import paths, runtime
+    for path in paths.HOST_LOCK_ROOT.glob("k3s-owner-*"):
+        require_cluster_profile(runtime.workspace_state_root(path.name.removeprefix("k3s-owner-")))
+
+
 def refuse_owners(root):
     """Guard destructive workspace commands before their first mutation."""
+    require_cluster_profile(root)
     data = load(root)
     if data and data["owners"]:
         raise AgentBoxError("host sessions still use this project's environment; "
@@ -143,6 +181,7 @@ def apply(config, options, policy):
 
 def inherit(config, options, root):
     """Called under the workspace lock before a container's creation."""
+    require_cluster_profile(root)
     data = load(root)
     if data and data.get("stopping"):
         raise AgentBoxError("host sessions are stopping; retry after agent-box --host stop finishes")
@@ -154,6 +193,7 @@ def inherit(config, options, root):
 
 
 def verify(config, root):
+    require_cluster_profile(root)
     data = load(root)
     if not data or not data["owners"]:
         return
@@ -221,6 +261,10 @@ def _reserve(config, options, workspace):
             raise AgentBoxError("host k3s requires kubectl on the host; install it before launching")
         if policy is not None:
             verify(config, root)
+        elif config.box.k3s.enabled and not runtime.workspace_box_recreatable(
+                runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))):
+            raise AgentBoxError("running box has no creation policy in this state profile. "
+                                "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
         elif needs_cleanup:
             # A detached box may have ended without a launcher to clean up.
             # Both modes must apply its recorded policy before creating a new one.
@@ -262,6 +306,10 @@ def _reserve(config, options, workspace):
             config._cluster_policy = config.box.k3s.to_dict()
             data["owners"][token] = {"process": identity(), "pending": True}
             runtime.record_workspace_path(root.name, str(workspace.host_root))
+            if config.box.k3s.enabled:
+                # Index the authoritative owner record before publishing the first token.
+                # A failed save leaves only an inert pointer, never an invisible owner.
+                atomic_write_bytes(host_cluster_profile_path(root.name), os.fsencode(root.resolve()), 0o600)
             save(root, data)
         except BaseException:
             if started_cluster is not None:
@@ -304,7 +352,11 @@ def register_tmux(reservation, session, host_root):
 def cleanup(root, data, *, explicit=False):
     from . import runtime
     config = Config.from_dict({"box": data["box"]})
-    if not config.box.k3s.enabled or not (root / "k3s").is_dir():
+    if not config.box.k3s.enabled or foreign_cluster_in_use(root):
+        return
+    if not data.get("owners") and cluster_profile(root) == root.resolve():
+        host_cluster_profile_path(root.name).unlink(missing_ok=True)
+    if not (root / "k3s").is_dir():
         return
     local_podman()
     workspace = Workspace(Path(data["project"]), Path(data["project"]))

@@ -2027,7 +2027,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if not state_dir.is_dir():
         return
     retained = host_k3s.load(runtime_state.root)
-    if retained and retained["owners"]:
+    if (retained and retained["owners"]) or host_k3s.foreign_cluster_in_use(runtime_state.root):
         return
     recorded = (Config.from_dict({"box": retained["box"]}) if retained else
                 last_box_config(runtime_state, config))
@@ -4673,6 +4673,7 @@ def uninstall_main(args: list[str]) -> int:
 def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
+    host_k3s.refuse_foreign_clusters()
     for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
         if root.is_dir():
             host_k3s.refuse_owners(root)
