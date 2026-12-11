@@ -149,10 +149,11 @@ def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", s
     argv = container_command(directory, project, cwd, list(mounts), container=container, workspace=workspace, personal=bool(desktop))
     bundle = runtime_bundle.prepare(PACKAGE_ROOT, STATE_ROOT / "runtime/launcher", managed=True)
     # Keep the immutable package visible in argv after the broker changes cwd.
-    launcher = [str(Path(sys.executable).resolve()), str(bundle / "__main__.py"), "_browser"]
+    # The same bundle can be mounted as the box's verified Herdr runtime.
+    launcher = [str(Path(sys.executable).resolve()), "-B", str(bundle / "__main__.py"), "_browser"]
     if not container:
         # The absolute package runner survives an installer replacing its old tree.
-        command = [str(Path(sys.executable).resolve()), str(bundle / "__main__.py"), "_browser", "run", json.dumps(argv), json.dumps(desktop)]
+        command = [*launcher, "run", json.dumps(argv), json.dumps(desktop)]
     else:
         client = directory / "client.py"
         shutil.copyfile(PACKAGE_ROOT / "browser_client.py", client)

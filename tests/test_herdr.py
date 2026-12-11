@@ -288,6 +288,26 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(settings.read_bytes(), changed)
         self.assertFalse(self.path.exists())
 
+    def test_interrupted_exchange_retains_the_displaced_editor_save(self):
+        """An interrupt after the exchange must leave the editor's file recoverable."""
+        path = self.root / "shared.json"
+        original = b"{}\n"
+        changed = b'{"personal": true}\n'
+        path.write_bytes(original)
+        exchange = atomicio._exchange_files
+
+        def interrupt(staged, destination):
+            destination.write_bytes(changed)
+            exchange(staged, destination)
+            raise KeyboardInterrupt
+
+        with (mock.patch.object(atomicio, "_exchange_files", side_effect=interrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            atomicio.write_shared_json(path, {"owned": True}, original, path.stat().st_mode)
+        self.assertEqual(json.loads(path.read_bytes()), {"owned": True})
+        saved, = self.root.glob(".agent-box-edit-*/shared.json")
+        self.assertEqual(saved.read_bytes(), changed)
+
     def test_profile_readiness_follows_the_shared_hook_files(self):
         """A separate App profile can remove the same provider hooks during disable."""
         from agent_box import upgrades

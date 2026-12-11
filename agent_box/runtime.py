@@ -2660,11 +2660,14 @@ def inspect_workspace_container(name: str) -> dict | None:
     raise AgentBoxError("could not inspect workspace container: unexpected response from podman")
 
 
-def remove_workspace_container_then_confirm_absent(name: str) -> None:
-    """Remove a stale box and establish that its bind mounts are no longer live."""
-    workspace_id = name.rsplit("-", 1)[-1]
+def stop_workspace_browser(workspace_id: str) -> None:
     if re.fullmatch(r"[0-9a-f]{16}", workspace_id) and (workspace_state_root(workspace_id) / "browser").exists():
         browser.stop(workspace_id, "workspace")
+
+
+def remove_workspace_container_then_confirm_absent(name: str, *, workspace_id=None) -> None:
+    """Remove a stale box and establish that its bind mounts are no longer live."""
+    stop_workspace_browser(workspace_id or name.rsplit("-", 1)[-1])
     command = ["podman", "rm", "-f", name]
     try:
         result = subprocess.run(command, text=True, capture_output=True)
@@ -3131,7 +3134,9 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
         state = current.get("State", {}).get("Status")
         if state not in {"exited", "stopped"} and (state != "running" or container_has_workloads(name) is not False):
             return False
-        remove_workspace_container_then_confirm_absent(name)
+        remove_workspace_container_then_confirm_absent(name, workspace_id=runtime_state.root.name)
+    else:
+        stop_workspace_browser(runtime_state.root.name)
     retire_workspace_launch_files(runtime_state)
     return True
 
@@ -3144,6 +3149,7 @@ def launch_in_workspace_container(
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
+    target = spec.name
 
     def finish_launch(error_type, _error, _traceback):
         if error_type is not None:
@@ -3159,9 +3165,14 @@ def launch_in_workspace_container(
             if process is not None and not clipboard_input:
                 with suppress(OSError, subprocess.TimeoutExpired):
                     process.wait(timeout=5)
+        if target is None:
+            return
         try:
             with workspace_transition_lock(workspace):
-                gone = cleanup_workspace_container_if_idle(spec.name, spec.runtime_state)
+                original = inspect_workspace_container(spec.name) if target != spec.name else None
+                if original is not None and original.get("Id") != target:
+                    return
+                gone = cleanup_workspace_container_if_idle(target, spec.runtime_state)
                 if gone and pane_env is not None:
                     pane_env[0].unlink(missing_ok=True)
                 release_k3s(workspace, spec.creation_config, spec.runtime_state)
@@ -3171,7 +3182,7 @@ def launch_in_workspace_container(
             warn(f"could not clean up workspace container: {exc}")
 
     # Per-invocation terminal eligibility, never a saved configuration choice.
-    with ExitStack() as cleanup, ExitStack() as handoffs, clipboard.launcher(spec.name if clipboard_input else "") as start:
+    with ExitStack() as cleanup, ExitStack() as handoffs, ExitStack() as client:
         with (host_k3s.admission_lock() if on_started else nullcontext()), workspace_transition_lock(workspace):
             if on_started:
                 herdr.check_recovery_admission()
@@ -3180,6 +3191,17 @@ def launch_in_workspace_container(
                 confirm_k3s(spec)
             ensure_workspace_container(spec)
             cleanup.push(finish_launch)
+            if clipboard_input:
+                target = None
+                admitted = inspect_workspace_container(spec.name)
+                require_workspace_launchable(admitted)
+                if workspace_box_recreatable(admitted) or not admitted.get("Id"):
+                    raise AgentBoxError("workspace box disappeared before clipboard access")
+                if not _container_belongs_to_workspace(admitted, spec) or (
+                        spec.admitted_id and admitted["Id"] != spec.admitted_id):
+                    raise AgentBoxError("workspace box changed before clipboard access")
+                _confirm_creation_policy(admitted, spec)
+                target = admitted["Id"]
             host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.admitted_id and spec.creation_config.box.links.enabled:
                 try:
@@ -3202,7 +3224,8 @@ def launch_in_workspace_container(
                 warn(problem)
             if prepare_invocation is not None:
                 command, extra_env, process_env, pane_env = prepare_invocation()
-            argv = exec_argv(spec.name, workspace, command, extra_env)
+            argv = exec_argv(target, workspace, command, extra_env)
+            start = client.enter_context(clipboard.launcher(target if clipboard_input else ""))
             written = []
             try:
                 if shell_proxy is not None:
@@ -3225,7 +3248,7 @@ def launch_in_workspace_container(
             # idle-to-exit decision. Holding it until a real non-keeper process is
             # visible makes admission and shutdown mutually exclusive.
             while process.poll() is None:
-                if container_has_workloads(spec.name) is True:
+                if container_has_workloads(target) is True:
                     break
                 time.sleep(0.01)
         rc = process.wait()

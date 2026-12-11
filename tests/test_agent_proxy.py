@@ -395,7 +395,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
                                                            pane_env=(path, session, self.proxy.environment()),
                                                            shell_proxy=(shell_path, self.proxy.environment()))
         self.assertEqual(result, 125)
-        remove.assert_called_once_with('box')
+        remove.assert_called_once_with('box', workspace_id=spec.runtime_state.root.name)
         self.assertFalse(path.exists())
         self.assertFalse(shell_path.exists())
 

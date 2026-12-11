@@ -582,6 +582,23 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 runtime.cleanup_workspace_container_if_idle(self.spec.name, self.spec.runtime_state)
         run.assert_not_called()
 
+    def test_idle_cleanup_stops_the_browser_for_an_exact_container_id(self):
+        """A browser broker that exited early can leave a workspace-owned browser to collect."""
+        box_id = "a" * 64
+        state = self.spec.runtime_state
+        (state.root / "browser").mkdir(parents=True)
+        for box in (self._container("exited"), None):
+            with (self.subTest(box_present=bool(box)),
+                  mock.patch.object(runtime, "inspect_workspace_container", side_effect=[box, None]),
+                  mock.patch.object(runtime.browser, "stop") as stop,
+                  mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)) as remove):
+                self.assertTrue(runtime.cleanup_workspace_container_if_idle(box_id, state))
+            stop.assert_called_once_with(self.spec.workspace_id, "workspace")
+            if box:
+                remove.assert_called_once_with(["podman", "rm", "-f", box_id], text=True, capture_output=True)
+            else:
+                remove.assert_not_called()
+
     def test_stale_container_must_be_confirmed_absent_before_snapshot_reseed(self):
         stale = self._container("exited")
         with mock.patch.object(runtime, "inspect_workspace_container", side_effect=[stale, stale]), \
@@ -994,7 +1011,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         for sibling, clipboard_input in ((False, False), (False, True), (True, True)):
             active = []
             events = []
-            container = self._container()
+            container = {**self._container(), "Id": "admitted"}
 
             @contextmanager
             def lock(_workspace):
@@ -1026,7 +1043,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
 
             @contextmanager
             def launcher(container):
-                self.assertEqual(bool(container), clipboard_input)
+                self.assertEqual(container, "admitted" if clipboard_input else "")
                 try:
                     yield mock.Mock(return_value=process)
                 finally:
@@ -1053,6 +1070,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
     def test_clipboard_proxy_preserves_admission_barrier_and_closes_on_failure(self):
         """The PTY relay starts after workload admission and is owned on every exit path."""
         from contextlib import contextmanager
+        container = {**self._container(), "Id": "admitted"}
         for fail in (False, True):
             events, held = [], []
             process = mock.Mock()
@@ -1069,13 +1087,14 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                     yield
                 finally:
                     held.pop()
-            def start(*args, **kwargs):
+            def start(argv, **kwargs):
                 self.assertTrue(held)
+                self.assertIn(container["Id"], argv)
                 events.append("start")
                 return process
             @contextmanager
             def launcher(name):
-                self.assertEqual(name, self.spec.name)
+                self.assertEqual(name, container["Id"])
                 try:
                     yield start
                 finally:
@@ -1089,6 +1108,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.subTest(fail=fail), \
                  mock.patch.object(runtime, "workspace_transition_lock", side_effect=lock), \
                  mock.patch.object(runtime, "ensure_workspace_container"), \
+                 mock.patch.object(runtime, "inspect_workspace_container", return_value=container), \
                  mock.patch.object(runtime.clipboard, "launcher", side_effect=launcher), \
                  mock.patch.object(runtime, "container_has_workloads", side_effect=ready), \
                  mock.patch.object(runtime, "cleanup_workspace_container_if_idle"):

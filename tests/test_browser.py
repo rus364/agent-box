@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -51,6 +52,16 @@ class BrowserSessionStateTests(IsolatedRuntimeTest):
     def _session(self, config: Config, agent: str = "claude", container=None):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
             return runtime.browser_session(config, self.workspace, self.runtime_state, agent)
+
+    def test_host_browser_runner_keeps_the_shared_runtime_free_of_bytecode(self):
+        """Browser startup must not write cache files into the box's immutable runtime."""
+        with (mock.patch.object(browser, "STATE_ROOT", self.root / "state"),
+              mock.patch.object(browser, "ensure_image")):
+            command = browser.prepare(self.root / "browser", self.root, self.root)
+        runner = Path(command[command.index("_browser") - 1])
+        subprocess.run([*command[:command.index("_browser") + 1], "--help"], check=True, timeout=10,
+                       capture_output=True)
+        self.assertFalse(list(runner.parent.rglob("*.pyc")))
 
     def test_disabled_creates_no_state_at_all(self):
         self.assertIsNone(self._session(browser_config(False)))

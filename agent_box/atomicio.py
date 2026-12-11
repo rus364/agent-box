@@ -147,16 +147,20 @@ def write_shared_json(path, data, original, mode):
         atomic_write_json(staged, data, stat.S_IMODE(mode))
         candidate = staged.stat()
         proposed = staged.read_bytes()
+        # Once publication may have happened, an interrupt must leave both
+        # names available until the file behind the staging name is verified.
+        disposable = False
         if original is None:
             try:
                 os.link(staged, path)
             except FileExistsError:
+                disposable = True
                 raise AgentBoxError(conflict) from None
             if not os.path.samestat(path.lstat(), candidate) or path.read_bytes() != proposed:
-                raise AgentBoxError(conflict)
+                raise AgentBoxError(f"{conflict}; concurrent file preserved at {staged}")
+            disposable = True
             return
         _exchange_files(staged, path)
-        disposable = False
         # Inspect exactly the file displaced by the exchange, even if the
         # editor saved after our staging write had already been flushed.
         previous = staged.lstat()

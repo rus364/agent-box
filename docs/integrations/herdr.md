@@ -21,6 +21,8 @@ reconciliation and agent-box detects the conflict, it stops and reports the
 file. These checks compare the displaced and installed files. An editor that
 still holds the old inode can write after the final check, even while agent-box
 finishes other files. Reopen the current file before editing it again.
+An interrupted apply may leave the displaced file in a sibling
+`.agent-box-edit-*` directory.
 A linked Claude `settings.json` is preserved when it already matches the
 configured settings. Use a regular file if agent-box needs to write changes.
 
