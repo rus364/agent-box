@@ -50,6 +50,9 @@ the new session uses ordinary tmux. Stop the container or narrow its mount to
 enable Desktop recovery. Mount checks also include the profile directories of
 running Herdr App processes. Keep new App profiles and Core sockets outside
 host directories you already shared.
+Saved recovery uses a protected copy of the launcher. While its recovery plan
+is active, other boxes cannot mount the launcher's executable dependencies
+writable. If that protection cannot be verified, use manual recovery.
 Box recovery uses the box’s own IPC namespace and reserves
 `/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.
 Noninteractive commands, other terminals and workflow delegates use their
@@ -93,7 +96,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   and the terminal survives, the same launch can continue. Use the manual
   attach or resume commands below if automatic recovery is unavailable.
   If the private recovery state cannot be written before startup, a new
-  session can still launch with ordinary tmux and manual attach.
+  session can still launch with ordinary tmux, Desktop status and manual attach.
   If the box cannot admit its identity collector, rerun the original command
   with `--no-tmux` as its first option to start a direct session.
 - If the public `agent-box` command is absent from `PATH`, an absolute or

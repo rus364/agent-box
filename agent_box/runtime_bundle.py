@@ -8,11 +8,26 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
 
 RETENTION_MARKER = ".retention-v1"
+
+
+def system_bootstrap(*programs: Path) -> bool:
+    """Persisted commands can still enter Python after their authorization has expired."""
+    try:
+        paths = [path.resolve() for path in (*programs, Path(sys.base_prefix), Path(sys.base_exec_prefix))]
+        checked = {entry for path in paths for entry in (path, *path.parents)}
+        for entry in checked:
+            info = entry.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+    except (OSError, RuntimeError):
+        return False
+    return True
 
 
 def _live_references(proc: Path = Path("/proc")):

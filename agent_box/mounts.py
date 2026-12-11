@@ -89,17 +89,20 @@ def podman_bind_mounts(argv):
 
 def inspected_bind_mounts(container):
     # Named volumes can resolve to host paths as well.
-    return {item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None, False)
+    return {item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None,
+                                  item.get("RW") is False)
             for item in container.get("Mounts", []) if item.get("Destination")}
 
 
-def check_mount_boundaries(binds, *, protected_sources, reserved_destinations):
+def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, protected_writable_sources=()):
     """Check both directions of a bind overlap, including resolved aliases."""
     protected = set(protected_sources)
-    for source in tuple(protected):
-        with suppress(OSError, RuntimeError):
-            protected.add(source.resolve())
-    for destination, (source, _) in binds.items():
+    executable = set(protected_writable_sources)
+    for sources in (protected, executable):
+        for source in tuple(sources):
+            with suppress(OSError, RuntimeError):
+                sources.add(source.resolve())
+    for destination, (source, read_only) in binds.items():
         target = Path(destination)
         if any(_is_within(path, target) or _is_within(target, path) for path in reserved_destinations):
             raise MountError(f"mount {target} overlaps private container IPC")
@@ -111,6 +114,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations):
             raise MountError(f"could not verify mount source {source}: {exc}") from exc
         if any(_is_within(path, source) or _is_within(source, path) for path in protected):
             raise MountError(f"workspace mount {source} overlaps private host state; choose a narrower project or mount")
+        if not read_only and any(_is_within(path, source) or _is_within(source, path) for path in executable):
+            raise MountError(f"workspace mount {source} is writable and overlaps a host recovery executable or dependency")
 
 
 def plan_mounts(specs: list[MountSpec]) -> list[MountSpec]:

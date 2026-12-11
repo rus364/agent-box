@@ -20,6 +20,7 @@ class HerdrTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp.name}, clear=True))
         self.enterContext(mock.patch.object(runtime.host_podman, "mount_inspector", return_value="podman"))
+        self.enterContext(mock.patch.object(runtime.runtime_bundle, "system_bootstrap", return_value=True))
         self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
         self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"))
         self.enterContext(mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"))
@@ -1204,7 +1205,7 @@ class HerdrTests(unittest.TestCase):
         key = "a" * 32
         receipt = herdr.private_root() / key
         receipt.parent.mkdir(parents=True)
-        record = {"agent": "codex", "workspace": "1" * 16, "host": False, "box_resume_launcher": launch}
+        record = {"agent": "codex", "workspace": "1" * 16, "host": False, "resume_launcher": launch}
         receipt.write_text(json.dumps(record))
         self.register_scope(record, key)
         with mock.patch("os.write", side_effect=lambda fd, content: len(content)) as write:
@@ -1241,6 +1242,55 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.args[0], [*observer, "_herdr-watch", key])
             write.assert_not_called()
         self.assertTrue(receipt.exists())
+
+    def test_recovery_bundle_and_executable_dependencies_are_protected_for_the_scope_lifetime(self):
+        """An unrelated writable mount must not be able to change a saved Core command."""
+        checkout = self.root / "checkout"
+        source = checkout / "agent_box"
+        source.mkdir(parents=True)
+        entry = source / "__main__.py"
+        entry.write_text("original\n")
+        tools = self.root / "tools"
+        tools.mkdir()
+        with (mock.patch.object(paths, "PACKAGE_ROOT", source),
+              mock.patch.dict(os.environ, {"PATH": str(tools), "HERDR_APP_HOME": str(self.root / "app")})):
+            exposed = {"Type": "bind", "RW": True, "Source": str(checkout)}
+            self.assertEqual(herdr.protected_launchers([exposed], None), (None, None, []))
+            launcher, _, dependencies = herdr.protected_launchers([], None)
+            protected_entry = Path(launcher[-1])
+            self.assertTrue(protected_entry.is_relative_to(paths.host_private_state()))
+            self.assertIn(str(tools), dependencies)
+            entry.write_text("edited\n")
+            self.assertEqual(protected_entry.read_text(), "original\n")
+            replacement, _, _ = herdr.protected_launchers([exposed], None, previous_launcher=launcher)
+            self.assertEqual(replacement, launcher)
+            record = {"agent": "codex", "workspace": "1" * 16, "host": True}
+            scope = self.register_scope(record, "a" * 32)
+            scope.write_text(json.dumps(dependencies))
+            runtime.protect_mounts({"/project": (checkout, False), "/tools": (tools, True)})
+            with self.assertRaisesRegex(AgentBoxError, "overlaps a host recovery executable"):
+                runtime.protect_mounts({"/tools": (tools, False)})
+            scope.unlink()
+            runtime.protect_mounts({"/tools": (tools, False)})
+
+    def test_status_only_pane_reuses_the_relay_without_recovery_admission(self):
+        """A lost recovery store must leave OSC status available in the ordinary tmux pane."""
+        from agent_box import herdr_identity, herdr_pane
+        self.enterContext(mock.patch.dict(os.environ, {"TMUX_PANE": "%7", "FIXTURE_LAUNCH_VALUE": "available"}))
+        self.enterContext(mock.patch.object(herdr_identity, "pane_environment", side_effect=AssertionError("requested a grant")))
+        for boxed in (False, True):
+            with (self.subTest(boxed=boxed), mock.patch.object(runtime, "inside_box", return_value=boxed),
+                  mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+                  mock.patch.object(herdr_pane, "TerminalProxy") as relay):
+                relay.return_value.wait.return_value = 0
+                self.assertEqual(herdr_pane.run("codex", ["--status-only", "codex"]), 0)
+                command, = relay.return_value.start.call_args.args
+                self.assertEqual(command[-2:], ["_herdr-provider", "codex"])
+                env = relay.return_value.start.call_args.kwargs["env"]
+                self.assertEqual(env["TERM_PROGRAM"], "ghostty")
+                self.assertEqual(env["FIXTURE_LAUNCH_VALUE"], "available")
+                self.assertIn(b"state=working", relay.call_args.kwargs["output_filter"](
+                    b"\x1b]7501;state=working\x1b\\", bytearray()))
 
     def test_box_runtime_requires_an_intact_bundle_without_writable_aliases(self):
         """A read-only collector bind cannot protect code reachable through another mount."""
@@ -1771,7 +1821,10 @@ class HerdrTests(unittest.TestCase):
         body, mac = wire.removeprefix("\x1b]7577;").removesuffix("\x1b\\").rsplit(":mac=", 1)
         self.assertEqual(mac, hashlib.sha256((body + ":" + os.environ[herdr.TOKEN]).encode()).hexdigest())
         argv = body.split(":argv=")[1].split(":cwd=")[0].split(",")
-        self.assertEqual([base64.b64decode(x).decode() for x in argv], ["/bin/agent-box", "_herdr-restore", key])
+        argv = [base64.b64decode(x).decode() for x in argv]
+        saved = herdr.read_receipt(herdr.private_root() / key)
+        self.assertEqual(argv, [*saved["resume_launcher"], "_herdr-restore", key])
+        self.assertTrue(Path(argv[-3]).is_relative_to(paths.host_private_state()))
         (runtime.CODEX_HOME / f".agent-box-herdr-{key}").write_text(session)
         self.assertNotEqual(herdr.identity_path("codex", key).parent, runtime.CODEX_HOME)
         with self.assertRaisesRegex(AgentBoxError, "select the original conversation"):

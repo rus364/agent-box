@@ -609,7 +609,7 @@ def owns_terminal(pid):
         return False
 
 
-def isolated_box_launcher(container, package=None, *, search=None):
+def isolated_box_launcher(container, package=None, *, search=None, dependencies=None):
     """Use an isolated host package entry only when the admitted box cannot write it."""
     python_flags = ["-I", "-S"] if package is None else ["-B", "-I", "-S"]
     try:
@@ -638,17 +638,19 @@ def isolated_box_launcher(container, package=None, *, search=None):
             return any(source.is_relative_to(path) or path.is_relative_to(source) for source in writable)
 
         command_dirs = {path.resolve() for path in directories}
-        code = {package, interpreter, env_program, Path(sys.base_prefix).resolve(), Path(sys.base_exec_prefix).resolve(),
+        code = {interpreter, env_program, Path(sys.base_prefix).resolve(), Path(sys.base_exec_prefix).resolve(),
                 Path("/lib").resolve(), Path("/lib64").resolve(), Path("/etc"), *directories, *command_dirs}
-        if any(exposed(path) for path in code):
-            return None
         if any(path.is_symlink() and exposed(path.resolve()) for path in package.rglob("*")):
             return None
         for directory in command_dirs:
-            if directory.is_dir() and any(path.is_symlink() and exposed(path.resolve()) for path in directory.iterdir()):
-                return None
+            if directory.is_dir():
+                code.update(path.resolve() for path in directory.iterdir() if path.is_symlink())
+        if exposed(package) or any(exposed(path) for path in code):
+            return None
     except (KeyError, OSError, TypeError, ValueError, RuntimeError):
         return None
+    if dependencies is not None:
+        dependencies.update(path for path in code if not any(parent in code for parent in path.parents))
     return [str(env_program), "PATH=" + search, str(interpreter), *python_flags, str(entry)]
 
 
@@ -695,13 +697,40 @@ def box_runtime_package(container):
     return None
 
 
-def box_observer_launcher(container, package):
+def box_observer_launcher(container, package, *, dependencies=None):
     # Use the verified copy for watching when the host entry cannot be signed.
     podman = shutil.which("podman")
     if podman is None:
         return None
     search = str(Path(podman).parent) + os.pathsep + os.defpath
-    return isolated_box_launcher(container, package, search=search)
+    return isolated_box_launcher(container, package, search=search, dependencies=dependencies)
+
+
+def protected_launchers(mounts, box_package, *, previous_launcher=None):
+    """Copy verified code and reserve the external dependencies of any saved command."""
+    from . import runtime_bundle
+    if not runtime_bundle.system_bootstrap(Path("/usr/bin/env"), Path(getattr(sys, "_base_executable", sys.executable))):
+        return None, None, []
+    inventory = {"Mounts": mounts}
+    dependencies = set()
+    destination = paths.host_private_state() / "launcher"
+    previous = None
+    if previous_launcher:
+        entry = Path(previous_launcher[-1]).resolve()
+        if entry.name == "__main__.py" and entry.is_relative_to(destination.resolve()):
+            previous = entry.parent
+    for source in dict.fromkeys((previous, paths.PACKAGE_ROOT, box_package)):
+        if source is None:
+            continue
+        launcher = isolated_box_launcher(inventory, source, dependencies=dependencies)
+        observer = None if launcher or box_package is None else box_observer_launcher(
+            inventory, source, dependencies=dependencies)
+        if launcher or observer:
+            bundle = runtime_bundle.prepare(source, destination)
+            entry = str(bundle / "__main__.py")
+            return ([*launcher[:-1], entry] if launcher else None,
+                    [*observer[:-1], entry] if observer else None, sorted(map(str, dependencies)))
+    return None, None, []
 
 
 def terminal_created(*, on_unavailable=None):
@@ -1058,12 +1087,9 @@ def watch_exit(key):
 def observe(key, record):
     if not record.get("created_ms"):
         return
-    if record.get("host") is False:
-        launcher = record.get("box_resume_launcher") or record.get("box_observer_launcher")
-        if not launcher:
-            return
-    else:
-        launcher = [sys.executable, str(paths.HOST_LAUNCHER)]
+    launcher = record.get("resume_launcher") or record.get("box_observer_launcher")
+    if not launcher:
+        return
     # The launch owns the write end until its process exits, even on SIGHUP or SIGKILL.
     reader, writer = os.pipe()
     try:
@@ -1089,11 +1115,11 @@ def publish(key, cwd):
             raise ValueError("Core resume argument contains a control character")
         return base64.b64encode(arg.encode("utf-8")).decode("ascii")
     try:
-        public = paths.public_launcher()
+        paths.public_launcher()
         record = read_receipt(private_root() / key)
         if not recovery_scope(record, key).is_file():
             return False
-        launch = [public] if record.get("host") is True else record.get("box_resume_launcher")
+        launch = record.get("resume_launcher")
         if not launch:
             return False
         argv = ",".join(map(encode, (*launch, "_herdr-restore", key)))
@@ -1322,8 +1348,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     if previous and effective_policy != previous["effective_policy"]:
         raise AgentBoxError("Herdr recovery: effective launch settings changed; resume manually")
     container = None
-    box_launcher = None
-    observer_launcher = None
+    package = None
+    admitted = {}
     home_var = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
     registered_home = runtime.CODEX_HOME if agent == "codex" else runtime.CLAUDE_HOME
     inherited_home = registered_home
@@ -1342,9 +1368,6 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         if package is None:
             raise AgentBoxError("Herdr Desktop requires an unchanged, read-only workspace launcher. Remove the "
                                 "conflicting mount or use --no-tmux as the first option and resume manually.")
-        box_launcher = isolated_box_launcher(admitted)
-        if box_launcher is None:
-            observer_launcher = box_observer_launcher(admitted, package)
     native = None if api_provider else native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
@@ -1382,7 +1405,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError(f"Herdr recovery: {home_var} differs from the registered provider home; resume manually")
         print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
               f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
-    cold = (same_home and native is not None and (not container or box_launcher is not None)
+    cold = (same_home and native is not None
             and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
             and all(option.name in {"host", "workspace"} for option in options.given()))
     if cold and agent == "claude" and linked_claude_hooks_missing(registered_home / "settings.json"):
@@ -1404,15 +1427,19 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "recovery_config_hash": spec.recovery_config_hash if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
-    if box_launcher is not None:
-        record["box_resume_launcher"] = box_launcher
-    if observer_launcher is not None:
-        record["box_observer_launcher"] = observer_launcher
     scope = recovery_scope(record, key)
     created_identity = created_scope = False
     try:
-        with runtime.private_host_state():
+        with runtime.private_host_state() as mounts:
             paths.HOST_PRIVATE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+            launcher, observer_launcher, dependencies = protected_launchers(
+                [*mounts, *admitted.get("Mounts", [])], package,
+                previous_launcher=previous.get("resume_launcher") if previous else None)
+            record["cold"] = bool(cold and launcher)
+            if launcher:
+                record["resume_launcher"] = launcher
+            if observer_launcher:
+                record["box_observer_launcher"] = observer_launcher
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             with identity.open("xb") as handle:
                 created_identity = True
@@ -1422,8 +1449,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                     handle.write(identity_bytes(args[1], previous["binding_policy"]))
             # A stop can revoke its own receipt without reading the recovery policy.
             scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            scope.touch(mode=0o600, exist_ok=False)
-            created_scope = True
+            with scope.open("x", encoding="utf-8") as handle:
+                created_scope = True
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(dependencies, handle)
             atomic_write_json(directory / key, record, 0o600)
     except AgentBoxError as exc:
         raise HerdrStateUnavailable(f"Herdr recovery: {exc}") from exc
@@ -1475,7 +1504,7 @@ def publish_initial(key, agent, workspace, options):
     if not options.host:
         with suppress(OSError, ValueError):
             record = read_receipt(private_root() / key)
-            if not record.get("box_resume_launcher"):
+            if not record.get("resume_launcher"):
                 notice = "Herdr could not isolate the host recovery launcher from the workspace box."
                 if not record.get("box_observer_launcher"):
                     retire(agent, key)
@@ -1738,6 +1767,23 @@ def require_no_foreign_recovery():
     if any(any(recovery_entries(base)) for base in other_recovery_profiles()):
         raise AgentBoxError("another agent-box state profile has Desktop sessions that can still recover; "
                             "stop them from their original profiles before uninstalling")
+
+
+def recovery_launch_dependencies():
+    """Retiring the authorization also releases its executable path reservations."""
+    for base in (paths.herdr_scope_root(), *other_recovery_profiles()):
+        for scope in recovery_entries(base):
+            try:
+                dependencies = json.loads(scope.read_bytes() or b"[]")
+                if not isinstance(dependencies, list) or not all(
+                        isinstance(value, str) and "\0" not in value and Path(value).is_absolute()
+                        for value in dependencies):
+                    raise ValueError("invalid dependency list")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as exc:
+                raise AgentBoxError(f"could not verify protected recovery dependencies in {scope}: {exc}") from exc
+            yield from map(Path, dependencies)
 
 
 def recorded_exit(status_file, *, strict=False):

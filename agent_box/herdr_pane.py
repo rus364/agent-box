@@ -171,13 +171,20 @@ def exec_provider(command):
 
 
 def run(agent, command):
+    status_only = command[:1] == ["--status-only"]
+    if status_only:
+        command = command[1:]
     if agent not in {"codex", "claude"} or not command:
         raise AgentBoxError("Herdr pane needs a provider command")
     pane = os.environ.get("TMUX_PANE", "")
     if not re.fullmatch(r"%\d+", pane):
         raise AgentBoxError("Herdr pane needs an agent-box tmux pane")
     from . import herdr, paths, runtime
-    if runtime.inside_box():
+    if status_only:
+        env = dict(os.environ)
+        launcher = paths.CONTAINER_LAUNCHER if runtime.inside_box() else paths.HOST_LAUNCHER
+        tmux = "tmux"
+    elif runtime.inside_box():
         from .herdr_identity import pane_environment
         key, *command = command
         env = pane_environment(agent, key)

@@ -369,6 +369,8 @@ def run(command, environment):
     if (len(command) > 4 and command[1:3] == [str(runtime.HOST_LAUNCHER), "_herdr-pane"]
             and command[3] in {"claude", "codex"}):
         supervisor = command[4:]
+        if supervisor[:1] == ["--status-only"]:
+            supervisor = supervisor[1:]
     if (len(supervisor) > 2 and supervisor[1] == str(runtime.HOST_LAUNCHER)
             and supervisor[2] in {"_external", "_session"}):
         environment[CHILD_ENV] = json.dumps([root_text, token])

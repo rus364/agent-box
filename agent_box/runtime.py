@@ -2463,7 +2463,7 @@ def protect_mounts(binds):
     sources, destinations = herdr.host_mount_boundaries()
     try:
         check_mount_boundaries(binds, protected_sources=sources.union(protected_host_state()),
-                               reserved_destinations=destinations)
+                               reserved_destinations=destinations, protected_writable_sources=herdr.recovery_launch_dependencies())
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
 
@@ -2481,6 +2481,7 @@ def private_host_state():
         raise AgentBoxError("could not verify existing container mounts: Podman is unavailable")
     with mount_admission_lock(shared=False, timeout=5):
         deadline = time.monotonic() + 5
+        mounts = []
         try:
             names = [name for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL)
                      for name in managed_container_names(label=label, strict=True, executable=executable,
@@ -2499,11 +2500,12 @@ def private_host_state():
                                                protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=())
                     except MountError as exc:
                         raise AgentBoxError(f"container {name}: {exc}") from exc
+                    mounts.extend(current.get("Mounts", []))
         except subprocess.TimeoutExpired as exc:
             raise AgentBoxError("timed out checking existing container mounts") from exc
         except (ValueError, AttributeError, TypeError) as exc:
             raise AgentBoxError("could not verify existing container mounts: invalid response from Podman") from exc
-        yield
+        yield mounts
 
 
 WORKSPACE_LOCK_FILE = "lifecycle.lock"
@@ -3978,6 +3980,9 @@ def _runtime_main(
                     selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
                     process_env = {**process_env, **selected_git}
                     invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
+                if herdr_terminal and not herdr_key:
+                    command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-pane", agent,
+                               "--status-only", *command]
                 if herdr_key:
                     if not api_provider:
                         invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
@@ -4761,6 +4766,7 @@ def _host_main(
                             if herdr.recovering():
                                 raise
                             warn(f"{exc}; starting an ordinary tmux session")
+                            command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, "--status-only", *command]
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
         herdr.require_recovery_terminal()
