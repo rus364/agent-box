@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Launch MiniMax Code with `agent-box mcode` or use your installed CLI with
+  `agent-box --host mcode`. Workspaces keep separate profiles and sign-in data.
+  Run `agent-box build` for the bundled CLI. Save active work, run
+  `agent-box stop` in each existing workspace and relaunch to use the new image.
+  [Launch and account setup](docs/usage.md#starting-agents)
+
 - Coordinators verify affected entry points before review and reassess the
   affected flow when findings recur. Each role uses one maintained set of
   instructions. Remove any `workflow.behavior_version` override from
@@ -23,7 +29,7 @@
   breakdown by model.
 
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
-  Claude Code and Codex in workspace and host mode. Existing sessions keep
+  Claude Code, Codex and MiniMax Code in workspace and host mode. Existing sessions keep
   their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-claude-codex-and-minimax-code)
 - Review results identify the answering reviewer in `route`.
   `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.

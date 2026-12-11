@@ -4852,7 +4852,8 @@ def _host_main(
     if api_provider:
         selected_model(config, api_provider, agent, rest)
     reservation = None
-    if host_interactive_invocation(agent, rest, batch=True):
+    # The bundled CLI is already a workload of the box that owns the cluster.
+    if not mcode_root and host_interactive_invocation(agent, rest, batch=True):
         reservation = host_k3s.reserve(config, options, workspace)
     try:
         # Global integrations were applied by the package hook; only launch state follows.
@@ -4868,7 +4869,8 @@ def _host_main(
             data = mcode.workspace_environment(Path(mcode_root), rest, env)
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
-            for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV):
+            for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV,
+                        host_k3s.ENV, host_k3s.CHILD_ENV):
                 env.pop(key, None)
             env.update(data)
         env.update(proxy)

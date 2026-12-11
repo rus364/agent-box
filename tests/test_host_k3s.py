@@ -166,6 +166,23 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.reserve()
         self.assertTrue(host_k3s.has_owners(self.root))
 
+    def test_failed_host_admission_cannot_make_a_retained_volume_disposable_on_retry(self):
+        """A rejected lifetime change must not let the next reservation delete existing data."""
+        self.reserve(k3s_config(lifetime="persistent", persistent_data=True))
+        data = host_k3s.load(self.root)
+        data["owners"] = {}
+        host_k3s.save(self.root, data)
+        original = (self.root / host_k3s.FILE).read_bytes()
+        self.sidecar = None
+        with (mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down")),
+              self.assertRaisesRegex(AgentBoxError, "host cannot reach")):
+            self.reserve(k3s_config(lifetime="box", persistent_data=False))
+        after_failure = (self.root / host_k3s.FILE).read_bytes()
+        self.reserve(k3s_config(lifetime="persistent", persistent_data=True))
+        self.assertTrue(all(call.args[1].persistent_data for call in k3s.stop.call_args_list))
+        k3s.stop.assert_called_once()
+        self.assertEqual(original, after_failure)
+
     def test_host_probe_timeout_stops_its_start_without_claiming_the_volume(self):
         """A timeout before the token is returned cannot rely on the caller to release it."""
         with (mock.patch.object(host_k3s.subprocess, "run", side_effect=subprocess.TimeoutExpired("kubectl", 15)),

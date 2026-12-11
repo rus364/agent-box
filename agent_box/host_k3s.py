@@ -233,8 +233,8 @@ def _reserve(config, options, workspace):
             data = {"box": {"k3s": config.box.k3s.to_dict()},
                     "runtime": runtime_bundle.identity(PACKAGE_ROOT), "owners": {},
                     "project": str(workspace.host_root)}
-            # A failed readiness check must retain the creation-time cleanup policy.
-            save(root, data)
+            # Publish the new retention policy atomically with the first owner.
+            # A failed probe must not make a previous volume disposable on retry.
         if config.box.k3s.enabled:
             sidecar = k3s.inspect(root.name)
             if policy is not None or data and data["owners"]:

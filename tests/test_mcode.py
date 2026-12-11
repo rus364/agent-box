@@ -217,6 +217,23 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(call.call_args.args[0], ["/bin/mcode", "provider", "list"])
         self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], "/native")
 
+    def test_nested_resume_and_batch_use_the_box_cluster_without_host_ownership(self):
+        """Inside a workspace the existing box owns its sidecar and already has a kubeconfig."""
+        self.config.box.k3s.enabled = True
+        source = {mcode.WORKSPACE_ENV: "/profiles", "KUBECONFIG": "/box/k3s.yaml"}
+        for args in (["--profile", "work", "--continue"], ["exec", "prompt"]):
+            with (self.subTest(args=args), mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
+                  mock.patch.dict(os.environ, source, clear=True),
+                  mock.patch.object(runtime.host_k3s, "reserve", return_value=None) as reserve,
+                  mock.patch.object(runtime, "tmux_enabled", return_value=False),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                runtime.host_main("mcode", args)
+                reserve.assert_not_called()
+                self.assertEqual(call.call_args.args[0], [mcode.BINARY, *args])
+                self.assertEqual(call.call_args.kwargs["env"]["KUBECONFIG"], source["KUBECONFIG"])
+                self.assertNotIn(runtime.host_k3s.ENV, call.call_args.kwargs["env"])
+
     def test_box_shell_host_launch_reuses_profile_and_rejects_self_update(self):
         """An in-box --host launch must find the same persistent account after a restart."""
         with (mock.patch.object(runtime, "inside_box", return_value=True),
