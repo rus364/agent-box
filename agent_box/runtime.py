@@ -2004,7 +2004,7 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
                 host_k3s.cleanup(runtime_state.root, retained)
             else:
                 release_k3s(workspace, config, runtime_state)
-            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
+            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root, defer_admission=True)
         else:
             release_k3s(workspace, config, runtime_state)
 
@@ -2037,7 +2037,8 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if failed_start is not None:
         # A failed plan may predate publication of its own box policy. It
         # owns this start, never the prior volume or a replacement cluster.
-        if k3s.running_instance(workspace_identity(workspace)) != failed_start.instance:
+        workspace_id = workspace_identity(workspace)
+        if not failed_start.still_pending(workspace_id) or k3s.running_instance(workspace_id) != failed_start.instance:
             return
         settings = replace(settings, enabled=True, lifetime="box", persistent_data=not failed_start.created_disposable)
     if config is not None and not config.box.k3s.enabled:
@@ -2056,6 +2057,8 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         return
     if k3s.stop(workspace_identity(workspace), settings, state_dir):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
+    if failed_start is not None and failed_start.pending:
+        k3s.retire_pending_start(workspace_identity(workspace))
 
 
 def last_box_config(runtime_state: WorkspaceRuntimeState, current: Config | None = None,
@@ -2116,6 +2119,8 @@ def confirm_k3s(spec: WorkspaceContainerSpec) -> None:
     config = spec.creation_config
     if not config.box.k3s.enabled:
         return
+    if spec.cluster_start and not spec.cluster_start.still_pending(spec.workspace_id):
+        raise AgentBoxError("another launch took over the k3s cluster; run the command again")
     sidecar = k3s.inspect(spec.workspace_id)
     running = (sidecar or {}).get("State", {}).get("Status") == "running"
     expected = network_arguments(config, int(k3s.api_port(spec.workspace_id))) if running else []
@@ -2339,6 +2344,7 @@ class WorkspaceContainerSpec:
     binds: dict = field(default_factory=dict, repr=False)
     workflow_seed: Path | None = None
     recovery_config_hash: str = ""
+    cluster_start: k3s.ClusterStart | None = field(default=None, repr=False, compare=False)
 
 
 def explicit_mounts_hash(mounts):
@@ -4087,6 +4093,8 @@ def _runtime_main(
             started_cluster = prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds)
+            if started_cluster is not None:
+                spec = replace(spec, cluster_start=started_cluster)
         else:
             spec = existing
         if herdr_terminal:

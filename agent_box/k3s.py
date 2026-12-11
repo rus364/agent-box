@@ -31,7 +31,7 @@ from .config import K3sConfig
 from .errors import AgentBoxError
 from .host_podman import WORKSPACE_PATH_LABEL
 from . import networking
-from .paths import k3s_disposal_path
+from .paths import k3s_disposal_path, pending_cluster_start_path
 
 IMAGE = "docker.io/rancher/k3s"
 #: The stable channel's release when last updated; pinned by its multi-arch
@@ -318,9 +318,25 @@ class ClusterStart:
     """The failed launch owns only this start and any disposable volume it created."""
     instance: tuple[str, str]
     created_disposable: bool
+    pending: str | None = None
+
+    def still_pending(self, workspace_id: str) -> bool:
+        # Host probes never release the lock between start and rollback.
+        if self.pending is None:
+            return True
+        try:
+            return pending_cluster_start_path(workspace_id).read_bytes() == self.pending.encode()
+        except FileNotFoundError:
+            return False
 
 
-def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> ClusterStart | None:
+def retire_pending_start(workspace_id: str) -> None:
+    """An admitted owner can exit before a failed planner reacquires the shared lock."""
+    pending_cluster_start_path(workspace_id).unlink(missing_ok=True)
+
+
+def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path, *,
+           defer_admission: bool = False) -> ClusterStart | None:
     """Bring the cluster up and return any new box-scoped start for rollback.
 
     A container whose definition changed (version, components, limits,
@@ -382,7 +398,11 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
             instance = running_instance(workspace_id)
             if instance is None:
                 raise AgentBoxError("k3s: cluster stopped during startup")
-            return ClusterStart(instance, created_disposable)
+            pending = None
+            if defer_admission:
+                pending = uuid.uuid4().hex
+                atomic_write_text(pending_cluster_start_path(workspace_id), pending, 0o600)
+            return ClusterStart(instance, created_disposable, pending)
         return None
     except BaseException:
         # Both callers hold the workspace lock here. The previous box policy

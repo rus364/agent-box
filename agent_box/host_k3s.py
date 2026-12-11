@@ -310,6 +310,7 @@ def _reserve(config, options, workspace):
                 # Index the authoritative owner record before publishing the first token.
                 # A failed save leaves only an inert pointer, never an invisible owner.
                 atomic_write_bytes(host_cluster_profile_path(root.name), os.fsencode(root.resolve()), 0o600)
+                k3s.retire_pending_start(root.name)
             save(root, data)
         except BaseException:
             if started_cluster is not None:
@@ -369,6 +370,8 @@ def cleanup(root, data, *, explicit=False):
 
 def record_box(config, root):
     """Keep a former host environment's cleanup policy current after box creation."""
+    if config.box.k3s.enabled:
+        k3s.retire_pending_start(root.name)
     data = load(root)
     if data and not data["owners"]:
         data["box"] = {"k3s": config.box.k3s.to_dict()}

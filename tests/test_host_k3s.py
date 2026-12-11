@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from unittest import mock
 
 from agent_box import host_k3s, k3s, runtime
@@ -19,6 +20,71 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def check_adoption_before_rollback(self, *, other_profile=False, probe_ok=True, box=False):
+        state = runtime.workspace_runtime_state(self.workspace)
+        config = k3s_config(lifetime="box", persistent_data=False)
+        persistent = k3s_config(lifetime="persistent", persistent_data=False)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        profile = self.workspace.host_root.parent / "other-state" if other_profile else runtime.STATE_ROOT
+        probe = subprocess.CompletedProcess([], 0 if probe_ok else 1, "ok", "")
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=probe)):
+            started = runtime.prepare_k3s(config, self.workspace, state)
+            self.assertTrue(started.created_disposable)
+            spec = replace(runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config),
+                           cluster_start=started)
+            runtime.confirm_k3s(spec)
+            with mock.patch.object(runtime, "STATE_ROOT", profile):
+                if box:
+                    self.assertIsNone(runtime.prepare_k3s(persistent, self.workspace, state))
+                    with runtime.workspace_transition_lock(self.workspace):
+                        self.record_box(persistent)
+                        host_k3s.record_box(persistent, state.root)
+                        runtime.release_k3s(self.workspace, persistent, state)
+                elif probe_ok:
+                    owner = host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
+                    self.assertEqual(owner[0] != state.root, other_profile)
+                    host_k3s.release(*owner)
+                else:
+                    with self.assertRaisesRegex(AgentBoxError, "host cannot reach"):
+                        host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
+            with runtime.workspace_transition_lock(self.workspace):
+                self.assertEqual(k3s.running_instance(podman.owner), started.instance)
+                if probe_ok:
+                    with self.assertRaisesRegex(AgentBoxError, "another launch"):
+                        runtime.confirm_k3s(spec)
+                else:
+                    runtime.confirm_k3s(spec)
+                runtime.release_k3s(self.workspace, config, state, failed_start=started)
+            if probe_ok:
+                self.assertFalse(podman.did("stop") or podman.did("volume", "rm"))
+                self.assertTrue(podman.container["running"])
+                self.assertTrue(podman.volumes)
+                if box:
+                    return
+                host_k3s.stop(owner[0])
+            self.assertFalse(podman.volumes)
+
+    def test_exited_host_keeps_its_persistent_cluster_after_box_rollback(self):
+        """No live owners remain to witness the transfer of the very same sidecar."""
+        self.check_adoption_before_rollback()
+
+    def test_exited_foreign_host_keeps_its_persistent_cluster_after_box_rollback(self):
+        """Retiring a foreign profile pointer cannot restore the original launch's authority."""
+        self.check_adoption_before_rollback(other_profile=True)
+
+    def test_exited_box_keeps_its_persistent_cluster_after_earlier_box_rollback(self):
+        """A later workspace can also adopt the cluster while the first launch is planning."""
+        self.check_adoption_before_rollback(box=True)
+
+    def test_failed_host_probe_does_not_adopt_the_prepared_cluster(self):
+        """Probing readiness alone must not strand a disposable sidecar on cancellation."""
+        self.check_adoption_before_rollback(probe_ok=False)
+
     def test_concurrent_host_in_another_profile_protects_prepared_box_cluster(self):
         """The other profile can join between the two holds of the box admission lock."""
         state = runtime.workspace_runtime_state(self.workspace)
@@ -179,7 +245,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def ensure(self, workspace_id, settings, state, project):
+    def ensure(self, workspace_id, settings, state, project, *, defer_admission=False):
         started = self.sidecar is None
         self.sidecar = {"Id": "cluster", "State": {"Status": "running", "StartedAt": "now"}, "Config": {"Labels": {
             k3s.SPEC_LABEL: k3s.spec_hash(workspace_id, settings, state, project)}}}

@@ -155,7 +155,9 @@ To start over, first save any data you need and end the project's sessions.
 The next launch can create a fresh disposable volume.
 
 Before a box is created, a failed start of a box-lifetime cluster rolls
-back only the new sidecar start and any new disposable storage. Once the
+back only the new sidecar start and any new disposable storage. If another
+session takes over that start, the original launch must retry and cannot
+undo the new session's policy, even after that session exits. Once the
 box is created, its recorded policy applies when it ends, even if the CLI
 fails to start. A persistent-lifetime cluster can outlive a failed host
 readiness check. Both stop commands use its recorded storage policy.
