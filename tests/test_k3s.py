@@ -324,6 +324,29 @@ class EnsureTests(SidecarTestCase):
         self.assertNotIn("default", text)
         self.assertIn("client-certificate-data: Q0VSVA==", text)
 
+    def test_failed_box_start_rolls_back_only_its_own_start_and_preserves_prior_data(self):
+        """Readiness precedes the new box policy, so an old persistent policy cannot own this start."""
+        persistent = K3sConfig(enabled=True)
+        requested = K3sConfig(enabled=True, lifetime="box", persistent_data=False)
+        k3s.ensure(WID, persistent, self.state, self.root)
+        k3s.stop(WID, persistent, self.state)
+        with mock.patch.object(k3s, "wait_ready", side_effect=AgentBoxError("readiness failed")):
+            with self.assertRaisesRegex(AgentBoxError, "readiness failed"):
+                k3s.ensure(WID, requested, self.state, self.root)
+        self.assertEqual(k3s.status(WID), "stopped")
+        self.assertEqual(self.podman.volumes, {NAME})
+        self.assertTrue(k3s.kubeconfig_path(self.state).exists())
+
+    def test_reused_and_persistent_clusters_survive_failed_launch(self):
+        """Another consumer's running cluster and an intentionally persistent start must stay up."""
+        for lifetime in ("persistent", "box"):
+            with (self.subTest(lifetime=lifetime), mock.patch.object(k3s, "render_kubeconfig",
+                  side_effect=OSError("write failed")), self.assertRaisesRegex(OSError, "write failed")):
+                k3s.ensure(WID, K3sConfig(enabled=True, lifetime=lifetime), self.state, self.root)
+            self.assertEqual(k3s.status(WID), "ready")
+        self.assertEqual(len(self.podman.did("start")), 1)
+        self.assertFalse(self.podman.did("stop"))
+
     def test_a_running_cluster_is_reused(self):
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
         self.podman.calls.clear()

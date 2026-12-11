@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from .atomicio import atomic_write_text
@@ -305,13 +306,24 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
             atomic_write_text(state_dir / REGISTRIES_FILE, registries, 0o644)
         _checked("create", f"--name={resource}", f"--label={LABEL}={workspace_id}", path_label,
                  f"--label={SPEC_LABEL}={wanted}", *container_args(workspace_id, k3s, state_dir, project_root))
-    if not _running(container):
+    started = not _running(container)
+    if started:
         _say(f"starting the k3s cluster {resource}")
         _checked("start", resource)
-    wait_ready(workspace_id, k3s.ready_timeout)
-    port = api_port(workspace_id)
-    render_kubeconfig(workspace_id, port, state_dir)
-    return port
+    try:
+        wait_ready(workspace_id, k3s.ready_timeout)
+        port = api_port(workspace_id)
+        render_kubeconfig(workspace_id, port, state_dir)
+        return port
+    except BaseException:
+        # Both callers hold the workspace lock here. The previous box policy
+        # may still own the volume, but it cannot describe this new start.
+        if started and k3s.lifetime == "box":
+            try:
+                stop(workspace_id, replace(k3s, persistent_data=True), state_dir)
+            except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+                _say(f"could not stop the failed k3s startup: {exc}")
+        raise
 
 
 def wait_ready(workspace_id: str, timeout: float) -> None:
