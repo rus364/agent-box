@@ -2261,6 +2261,7 @@ def base_podman_args(
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = legacy_runtime_state(workspace)
     binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications)
+    herdr.protect_mounts(binds)
     prepare_container_lifetime_state(
         config, mount_notifications=mount_notifications, runtime_state=runtime_state,
         workflow_seed=box_workflow_seed(binds, workspace, config),
@@ -2318,7 +2319,6 @@ class WorkspaceContainerSpec:
     browser_mounts: list[MountSpec] = field(default_factory=list)
     binds: dict = field(default_factory=dict, repr=False)
     workflow_seed: Path | None = None
-    desktop: bool = False
     recovery_config_hash: str = ""
 
 
@@ -2330,7 +2330,7 @@ def explicit_mounts_hash(mounts):
 
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
-    kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None, desktop=False,
+    kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
 ) -> WorkspaceContainerSpec:
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
@@ -2399,7 +2399,6 @@ def workspace_container_spec(
         policy_id=policy_id,
         image=image,
         workspace_path=str(workspace.host_root.resolve()),
-        desktop=desktop,
         recovery_config_hash=recovery_config_hash,
     )
 
@@ -2744,6 +2743,8 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
     if current is not None:
         current = _wait_for_exiting_keeper(spec.name, current)
     require_workspace_launchable(current)
+    if current and current.get("State", {}).get("Status") == "running":
+        herdr.protect_container_mounts(current)
     if spec.admitted_id:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
@@ -2798,6 +2799,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         # This is the safety boundary: do not reseed live Git/GH bind roots.
         # The gone box's record is replaced below, so its disposal policy is
         # applied first; a disposable new box starts empty as well.
+        herdr.protect_mounts(spec.binds)
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
@@ -2814,14 +2816,13 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         record_workspace_path(spec.workspace_id, spec.workspace_path)
         if spec.creation_config.box.tools.groups["podman"]:
             ensure_nested_podman_volume(spec.workspace_id, spec.workspace_path)
-            if spec.desktop or herdr.core_sockets():
-                volume = nested_podman_volume(spec.workspace_id)
-                info = subprocess.run(["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", volume],
-                                      text=True, capture_output=True)
-                source = Path(info.stdout.strip())
-                if info.returncode or not source.is_absolute():
-                    raise AgentBoxError("Herdr could not verify the nested Podman volume mount")
-                herdr.protect_mounts({HOST_HOME / ".local/share/containers": (source, False)})
+            volume = nested_podman_volume(spec.workspace_id)
+            info = subprocess.run(["podman", "volume", "inspect", "--format", "{{.Mountpoint}}", volume],
+                                  text=True, capture_output=True)
+            source = Path(info.stdout.strip())
+            if info.returncode or not source.is_absolute():
+                raise AgentBoxError("Could not verify the nested Podman volume mount")
+            herdr.protect_mounts({HOST_HOME / ".local/share/containers": (source, False)})
         created = subprocess.run(spec.create_argv, text=True, capture_output=True)
         if created.returncode:
             # Podman's name uniqueness is the final arbiter when two first
@@ -2832,6 +2833,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                 raise AgentBoxError(detail)
             _confirm_creation_policy(winner, spec)
             if winner.get("State", {}).get("Status") == "running":
+                herdr.protect_container_mounts(winner)
                 return
     started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
     if started.returncode:
@@ -3686,6 +3688,14 @@ def _runtime_main(
         from .external_launch import selected_model
         selected_model(config, api_provider, agent, rest)
 
+    # Reserve private host paths even before Desktop or a sibling container starts.
+    runtime_state = workspace_runtime_state(workspace)
+    if existing is None:
+        bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
+        binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
+        herdr.protect_mounts(binds)
+    else:
+        herdr.protect_mounts(existing.binds)
     # Joining a running workspace never consults or replaces its image.
     selected_image = existing.image if existing is not None else ensure_workspace_image(script_dir, config)
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
@@ -3703,12 +3713,9 @@ def _runtime_main(
     # launch. This layer only reads the choices and prepares runtime state.
 
     # Decided before the channel is claimed, because the claim records it.
-    runtime_state = workspace_runtime_state(workspace)
     desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
-    # A retry without a receipt still runs in the verified terminal and must protect its sockets.
+    # A retry without a receipt still relays status to the verified terminal.
     herdr_terminal = bool(desktop_created) or not desktop_recovery
-    # A batch, shell or disabled launch can inherit a socket without using Desktop features.
-    guard_desktop_mounts = herdr_terminal or bool(herdr.core_sockets())
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
@@ -3794,20 +3801,13 @@ def _runtime_main(
                 personal_dir, server_name=personal_browser.SERVER) for arg in ("-c", override)]
         if existing is None:
             prepare_network(config)
-            bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
             # The sidecar port enters the box identity, but its bind plan is already final.
-            binds = None
-            if guard_desktop_mounts:
-                binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
-                herdr.protect_mounts(binds)
             prepared_desktop_k3s = bool(herdr_key and config.box.k3s.enabled and config.box.k3s.lifetime == "box")
             prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
-                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds, desktop=herdr_terminal)
+                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds)
         else:
             spec = existing
-            if guard_desktop_mounts:
-                herdr.protect_mounts(spec.binds)
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
@@ -3959,9 +3959,9 @@ def running_workspace_container(workspace: Workspace, *, container_id=None) -> s
     name = container_id or workspace_container_name(workspace)
     current = inspect_workspace_container(name)
     require_workspace_launchable(current)
-    if workspace_box_recreatable(current) or (container_id and current.get("Id") != container_id):
+    if workspace_box_recreatable(current) or not current.get("Id") or (container_id and current["Id"] != container_id):
         raise AgentBoxError("no running agent-box container for this workspace")
-    return name
+    return current["Id"]
 
 
 def choose_session(sessions: list[str], wanted: str | None, *, location: str = "this workspace's box") -> str:
@@ -3995,34 +3995,20 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             release_k3s(workspace)
             release_nested_podman(workspace)
         raise
-    available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
-    session = choose_session(available, args[0] if args else None)
-    # ``-d`` evicts whichever client still holds the session. After a closed
-    # terminal that client is a ghost: conmon keeps its pty open, so it never
-    # reads EOF and would otherwise keep the session to itself forever.
-    command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
-    bridge = not inside_box() and session.startswith(("claude-", "codex-"))
     with ExitStack() as attachment:
         with (host_k3s.admission_lock() if recovery_scope is not None else nullcontext()), workspace_transition_lock(workspace):
             if recovery_scope is not None and not recovery_scope.is_file():
                 raise AgentBoxError("Herdr recovery was stopped before attachment")
-            guard_desktop_mounts = bool(herdr.core_sockets())
-            if guard_desktop_mounts or (observe_desktop and desktop_session(session)):
-                actual = inspect_workspace_container(name)
-                require_workspace_launchable(actual)
-                if workspace_box_recreatable(actual) or not actual.get("Id"):
-                    raise AgentBoxError("workspace box disappeared before attachment")
-                if container_id and actual["Id"] != container_id:
-                    raise AgentBoxError("workspace box changed before attachment")
-                if guard_desktop_mounts:
-                    herdr.protect_container_mounts(actual)
-                container_id = actual["Id"]
-                name = container_id
-            if container_id:
-                current = inspect_workspace_container(workspace_name)
-                require_workspace_launchable(current)
-                if workspace_box_recreatable(current) or current.get("Id") != container_id:
-                    raise AgentBoxError("workspace box changed before attachment")
+            current = inspect_workspace_container(workspace_name)
+            require_workspace_launchable(current)
+            if workspace_box_recreatable(current) or current.get("Id") != name:
+                raise AgentBoxError("workspace box changed before attachment")
+            herdr.protect_container_mounts(current)
+            available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
+            session = choose_session(available, args[0] if args else None)
+            # The old client can still hold the pane because conmon keeps its PTY open.
+            command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
+            bridge = not inside_box() and session.startswith(("claude-", "codex-"))
             try:
                 links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -4047,8 +4033,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         rc = TmuxSession(session, status).finish(name, rc, workspace_root=str(workspace.host_root))
     try:
         with workspace_transition_lock(workspace):
-            current = inspect_workspace_container(workspace_name) if container_id else None
-            if current is None or current.get("Id") == container_id:
+            current = inspect_workspace_container(workspace_name)
+            if current is None or current.get("Id") == name:
                 cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
                 release_k3s(workspace)
                 release_nested_podman(workspace)

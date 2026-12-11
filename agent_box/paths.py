@@ -125,6 +125,19 @@ def glab_config_dir() -> Path:
 # for the same reason HOST_HOME ignores $HOME: its sockets become bind mounts.
 HOST_RUNTIME_DIR = Path("/run/user") / str(os.getuid())
 
+
+def herdr_core_dirs():
+    return {directory / "herdr-core" for directory in (
+        HOST_RUNTIME_DIR, env_path("XDG_RUNTIME_DIR", HOST_RUNTIME_DIR),
+        XDG_STATE_HOME, HOST_HOME / ".local/state",
+    ) if directory.is_absolute()} | herdr_core_config_dirs()
+
+
+def herdr_core_config_dirs():
+    return {directory / "herdr-core" for directory in (XDG_CONFIG_HOME, HOST_HOME / ".config")
+            if directory.is_absolute()}
+
+
 def browser_user_data_dir(executable: str) -> Path | None:
     """Match native Linux Chrome/Chromium lookup without guessing other wrappers."""
     name = Path(executable).name

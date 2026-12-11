@@ -138,7 +138,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         endpoint = self.workspace.host_root / "core.sock"
         binds = {self.workspace.host_root: (self.workspace.host_root, True)}
         self.existing.binds = binds
-        with (mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": str(endpoint)}),
+        with (mock.patch.object(runtime.herdr.paths, "HOST_RUNTIME_DIR", self.workspace.host_root),
               mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
               mock.patch.object(runtime, "launch_config", return_value=self.config),
               mock.patch.object(runtime.host_podman, "require"),
@@ -150,6 +150,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "launch_in_workspace_container") as launch):
             for existing, args in ((None, ["codex", "exec"]), (self.existing, ["shell"])):
                 with (self.subTest(existing=existing is not None),
+                      mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "" if existing is None else str(endpoint)}),
                       mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
                       self.assertRaisesRegex(AgentBoxError, "overlaps private host state")):
                     runtime.runtime_main(args, runtime.PACKAGE_ROOT)
@@ -438,7 +439,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_sessions', return_value=['shell-123']),
               mock.patch.object(runtime, 'workspace_transition_lock', side_effect=lambda _ws: nullcontext()),
               mock.patch.object(runtime.links, 'reattach'),
-              mock.patch.object(runtime, 'inspect_workspace_container', return_value=None),
+              mock.patch.object(runtime, 'inspect_workspace_container', side_effect=[{'Id': 'box', 'State': {'Status': 'running'}}, None, None]),
               mock.patch.object(runtime, 'release_k3s'),
               mock.patch.object(runtime, 'release_nested_podman'),
               mock.patch.object(runtime.subprocess, 'Popen', return_value=process)):

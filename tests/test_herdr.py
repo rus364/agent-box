@@ -970,6 +970,34 @@ class HerdrTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
                 herdr.protect_mounts({str(paths.CONTAINER_HERDR_IPC): (project, False)})
 
+    def test_shell_without_core_environment_protects_default_configured_and_live_addresses(self):
+        """Future default sockets and an unrelated Core's custom listener remain host-only."""
+        proc = self.root / "proc"
+        process = proc / "123"
+        (process / "fd").mkdir(parents=True)
+        (process / "net").mkdir()
+        (process / "exe").symlink_to("/usr/bin/herdr-core")
+        (process / "cwd").symlink_to(self.root)
+        (process / "fd/7").symlink_to("socket:[1234]")
+        (process / "net/unix").write_text(
+            "0: 2 0 00010000 0001 01 1234 relocated path/core.sock\n"
+            "0: 2 0 00010000 0001 01 5678 /other/socket\n")
+        runtime_dir, config_dir = self.root / "login", self.root / "config"
+        config = config_dir / "herdr-core"
+        config.mkdir(parents=True)
+        manual_socket = self.root / "configured" / "core.sock"
+        (config / "config.toml").write_text(f'socket = "{manual_socket}"\n')
+        endpoints = set(herdr.running_core_sockets(proc))
+        self.assertEqual(endpoints, {self.root / "relocated path/core.sock"})
+        with (mock.patch.object(paths, "HOST_RUNTIME_DIR", runtime_dir),
+              mock.patch.object(paths, "XDG_CONFIG_HOME", config_dir),
+              mock.patch.object(herdr, "running_core_sockets", return_value=endpoints)):
+            for path in (runtime_dir / "herdr-core", config, manual_socket.parent,
+                         self.root / "relocated path", herdr.private_root(), runtime.HOST_SESSIONS_ROOT):
+                with self.subTest(path=path), self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    herdr.protect_mounts({"/src": (path, True)})
+            herdr.protect_mounts({"/src": (self.root.parent / "ordinary-workspace", False)})
+
     def test_native_status_query_fragmentation_and_child_attribution(self):
         """Splitting an escape sequence at any byte must preserve state and ordinary terminal text."""
         from agent_box.herdr_pane import CAPABILITIES, END, OPEN, Reports
@@ -1565,6 +1593,30 @@ class HerdrTests(unittest.TestCase):
             owned.return_value = False
             self.assertFalse(herdr_identity.provider_report(hook, pane, "claude"))
 
+
+    def test_failed_receipt_read_suggests_both_manual_routes(self):
+        """Unreadable, malformed or missing metadata must not hide the route back to a live pane."""
+        key = "1" * 32
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        for stream in ("stdin", "stdout"):
+            self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir()
+        for raw in (None, b"{broken", b"{}", b"[true]"):
+            with self.subTest(raw=raw):
+                if raw is not None:
+                    receipt.write_bytes(raw)
+                    receipt.chmod(0o600)
+                with self.assertRaises(AgentBoxError) as failure:
+                    herdr.restore(key)
+                self.assertIn("agent-box attach", str(failure.exception))
+                self.assertIn("agent-box --host attach", str(failure.exception))
+        with (mock.patch.object(herdr.os, "open", side_effect=PermissionError("inaccessible receipt")),
+              self.assertRaisesRegex(AgentBoxError, "inaccessible receipt.*agent-box attach.*agent-box --host attach")):
+            herdr.restore(key)
 
     def test_recovery_signs_only_wrapper_and_resumes_exact_thread_through_original_mode(self):
         """A lost process may resume its own conversation, without replaying even a shell-shaped first prompt."""

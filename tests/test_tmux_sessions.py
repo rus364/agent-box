@@ -332,7 +332,7 @@ class AttachAndStopTests(unittest.TestCase):
         events = []
         # The host bridge is under test; a suite run inside a box must not turn it off.
         with mock.patch.object(runtime, "inside_box", return_value=False), \
-             mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}), \
+             mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}), \
              mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]), \
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
              mock.patch.object(runtime.links, "reattach", side_effect=lambda *a: events.append("refresh")) as refresh, \
@@ -358,6 +358,17 @@ class AttachAndStopTests(unittest.TestCase):
             with self.assertRaises(AgentBoxError):
                 runtime.attach_main([])
 
+    def test_attach_checks_the_box_mounts_before_listing_sessions(self):
+        """A plain terminal must refuse a live box whose binds reach host-only recovery state."""
+        state = runtime.HOST_SESSIONS_ROOT
+        container = {"Id": self.name, "State": {"Status": "running"},
+                     "Mounts": [{"Type": "bind", "Source": str(state), "Destination": "/project"}]}
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "tmux_sessions") as discover,
+              self.assertRaisesRegex(AgentBoxError, "private host state")):
+            runtime.attach_main([])
+        discover.assert_not_called()
+
     def test_desktop_attach_pins_tmux_and_clipboard_to_the_container_id(self):
         """Both client channels use the exact box while the link broker keeps its creation name."""
         original = "a" * 64
@@ -376,7 +387,7 @@ class AttachAndStopTests(unittest.TestCase):
                   mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(start)) as proxy):
                 self.assertEqual(runtime.attach_main([session], observe_desktop=manual,
                                                      container_id=None if manual else original), 0)
-            discover.assert_called_once_with(self.name if manual else original, desktop=True)
+            discover.assert_called_once_with(original, desktop=True)
             broker.assert_called_once_with(runtime.workspace_identity(self.workspace), self.name)
             proxy.assert_called_once_with(original)
             argv = start.call_args.args[0]
@@ -395,7 +406,7 @@ class AttachAndStopTests(unittest.TestCase):
             with self.subTest(session=session, nested=nested), \
                  mock.patch.object(runtime, "inside_box", return_value=nested), \
                  mock.patch.object(runtime, "load_config", return_value=runtime.Config()), \
-                 mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}), \
+                 mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}), \
                  mock.patch.object(runtime, "tmux_sessions", return_value=[session]), \
                  mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
                  mock.patch.object(runtime.links, "reattach"), \

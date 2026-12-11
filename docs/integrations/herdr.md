@@ -39,8 +39,11 @@ and done or ready for input. Child reports have separate IDs. The box receives
 terminal capabilities per launch. The signing token, Core socket and host
 recovery commands stay on the host. A workspace or browser mount that would
 include the Core state, socket or private recovery directory needs a narrower
-path. The mount check also applies when a piped command or a launch with
-Herdr integration disabled inherits a Core socket address. Box
+path. The check covers ordinary terminals, pipes and launches with Herdr
+integration disabled. It checks the standard Core locations, configured
+socket paths and visible running Core listeners. If you choose a new custom
+socket path after starting a box, keep it outside the box's existing mounts.
+Box
 recovery uses the box’s own IPC namespace and reserves
 `/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.
 Noninteractive commands, other terminals and workflow delegates use their

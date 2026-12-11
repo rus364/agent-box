@@ -49,8 +49,7 @@ def container_command(directory, project, cwd, mounts, *, container="", workspac
     selected = plan_mounts([MountSpec(Path(project), False, "project"), *mounts,
                             MountSpec(Path(directory) / "output", False, "browser output")])
     from . import herdr
-    if herdr.core_sockets():
-        herdr.protect_mounts({mount.path: (mount.path, mount.read_only) for mount in selected})
+    herdr.protect_mounts({mount.path: (mount.path, mount.read_only) for mount in selected})
     for mount in selected:
         if "," in str(mount.path):
             raise AgentBoxError("browser bind paths containing commas are unsupported")

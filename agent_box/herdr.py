@@ -72,29 +72,61 @@ def defer_registration():
         _registration_deferred.set(True)
 
 
+def running_core_sockets(proc=Path("/proc")):
+    """Find pathname listeners from cores started with a separate environment."""
+    with suppress(OSError):
+        for process in proc.iterdir():
+            if not process.name.isdecimal():
+                continue
+            with suppress(OSError):
+                if (process.stat().st_uid != os.getuid()
+                        or (process / "exe").readlink().name.removesuffix(" (deleted)") not in {"hc", "herdr-core"}):
+                    continue
+                sockets = set()
+                for fd in (process / "fd").iterdir():
+                    with suppress(OSError):
+                        if match := re.fullmatch(r"socket:\[(\d+)\]", os.readlink(fd)):
+                            sockets.add(match[1])
+                for line in os.fsdecode((process / "net/unix").read_bytes()).splitlines():
+                    fields = line.split(maxsplit=7)
+                    if len(fields) == 8 and fields[3] == "00010000" and fields[6] in sockets:
+                        endpoint = Path(fields[7])
+                        if not fields[7].startswith("@"):
+                            yield endpoint if endpoint.is_absolute() else (process / "cwd").readlink() / endpoint
+
+
 def core_sockets():
+    import tomllib
     environment = core_env()
-    return tuple(path for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET")
-                 if (path := Path(environment.get(name, ""))).is_absolute())
+    sockets = {path for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET")
+               if (path := Path(environment.get(name, ""))).is_absolute()}
+    for directory in paths.herdr_core_config_dirs():
+        with suppress(AgentBoxError, OSError, ValueError):
+            contents, _ = read_shared_file(directory / "config.toml", allow_link=True)
+            if contents:
+                socket = tomllib.loads(contents.decode("utf-8")).get("socket")
+                if isinstance(socket, str) and (endpoint := Path(socket)).is_absolute():
+                    sockets.add(endpoint)
+    return sockets.union(running_core_sockets())
 
 
 def protect_mounts(binds):
     from . import runtime
-    sockets = core_sockets()
-    endpoints = {*sockets, *(socket.resolve() for socket in sockets)}
-    protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve(),
-                 runtime.HOST_SESSIONS_ROOT.resolve()]
+    endpoints = core_sockets()
+    for endpoint in tuple(endpoints):
+        with suppress(OSError, RuntimeError):
+            endpoints.add(endpoint.resolve())
+    protected = {*paths.herdr_core_dirs(), private_root(), runtime.HOST_SESSIONS_ROOT}
     # A relative menu setting cannot identify the App's home from the terminal's cwd.
     # Protect the known default without making registration a prerequisite for Core isolation.
-    app_dir = paths.herdr_app_dir()
-    if not app_dir.is_absolute():
-        app_dir = paths.default_herdr_app_dir()
-    if app_dir.is_absolute():
-        with suppress(OSError, RuntimeError):
-            app_dir = app_dir.resolve()
-        protected.append(app_dir)
+    protected.update(directory for directory in (paths.herdr_app_dir(), paths.default_herdr_app_dir(),
+                                                   paths.HOST_HOME / ".config/herdr-app") if directory.is_absolute())
     for endpoint in endpoints:
-        protected.extend((endpoint, endpoint.with_suffix(".holder.sock")))
+        if endpoint.name:
+            protected.update((endpoint, endpoint.with_suffix(".holder.sock")))
+    for directory in tuple(protected):
+        with suppress(OSError, RuntimeError):
+            protected.add(directory.resolve())
     for destination, (source, _) in binds.items():
         target = Path(destination)
         if any(p.is_relative_to(target) or target.is_relative_to(p)
@@ -111,8 +143,8 @@ def protect_mounts(binds):
 
 
 def protect_container_mounts(container):
-    protect_mounts({item["Destination"]: (item["Source"], False)
-                    for item in container.get("Mounts", []) if item.get("Type") in {"bind", "volume"}})
+    protect_mounts({item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None, False)
+                    for item in container.get("Mounts", []) if item.get("Destination")})
 
 
 def _programs():
@@ -1766,18 +1798,34 @@ def read_binding(agent, key):
 
 def restore(key, *, allow_cold=True):
     from . import runtime
-    from .launch_options import LaunchOptions
-    from .sessions import tmux_sessions
 
     if (not re.fullmatch(r"[0-9a-f]{32}", key) or not sys.stdin.isatty() or not sys.stdout.isatty()
             or runtime.inside_box() or not terminal(True)):
         raise AgentBoxError("Herdr recovery needs the original host Desktop terminal")
+    try:
+        return _restore_record(key, allow_cold)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
+        raise recovery_record_error(f"could not verify the recovery record ({exc})") from None
+
+
+def recovery_record_error(reason):
+    box_attach = launcher_hint(False, "", "attach")
+    host_attach = launcher_hint(True, "", "attach")
+    return AgentBoxError(f"Herdr: {reason}. In the original workspace run {box_attach} for a box "
+                         f"or {host_attach} for a host launch. If the pane ended, select the original "
+                         "conversation with your provider's resume command through agent-box.")
+
+
+def _restore_record(key, allow_cold):
+    from . import runtime
+    from .launch_options import LaunchOptions
+    from .sessions import tmux_sessions
+
     path = private_root() / key
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        raise AgentBoxError("Herdr recovery record expired. Use attach with the original launcher and mode "
-                            "or select the original conversation.") from None
+        raise recovery_record_error("recovery record expired") from None
     with os.fdopen(fd, "rb") as handle, ExitStack() as recorder:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1786,11 +1834,14 @@ def restore(key, *, allow_cold=True):
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                 or info.st_mode & 0o077 or not os.path.samestat(info, path.lstat())):
-            raise AgentBoxError("Herdr recovery record is unavailable or unsafe")
+            raise recovery_record_error("recovery record is unavailable or unsafe")
         record = json.load(handle)
-        scope = recovery_scope(record, key)
+        try:
+            scope = recovery_scope(record, key)
+        except AgentBoxError as exc:
+            raise recovery_record_error(str(exc)) from None
         if not scope.is_file():
-            raise AgentBoxError("Herdr recovery scope is unavailable; attach to the live pane or resume manually")
+            raise recovery_record_error("recovery scope is unavailable")
         record.update(attachment_owner(key, record))
         if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
                 or type(record.get("created_ms")) is not int or record["created_ms"] <= 0
@@ -1889,6 +1940,7 @@ def restore(key, *, allow_cold=True):
                         or labels.get(base_label) != expected
                         or labels.get(runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL) != record["box_shape"][1]):
                     raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
+                protect_container_mounts(current)
             # A compatible replacement can satisfy cold launch settings, but
             # only the original container can still own this pane.
             names = live_sessions(box) if live and current.get("Id") == box else []
