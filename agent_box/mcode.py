@@ -68,7 +68,8 @@ def interactive(args, *, batch=False):
 def workspace_environment(root, args, environment, *, explicit=()):
     """Use the workspace's state unless the user explicitly forwards a root."""
     inherited = environment.get(PROFILE_DIR_ENV)
-    for name in (DATA_ENV, "MAVIS_DATA_DIR"):
+    names = (DATA_ENV, "MAVIS_DATA_DIR")
+    for name in sorted(names, key=lambda key: key not in explicit):
         value = environment.get(name, "").strip()
         if value and (name in explicit or value != inherited):
             return {DATA_ENV: str(expand_user(value))}

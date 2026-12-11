@@ -8,13 +8,24 @@ import sys
 def main():
     if sys.argv[1] == "--gate":
         fd = int(sys.argv[2])
-        try:
-            admitted = os.read(fd, 1) == b"1"
-        finally:
-            os.close(fd)
-        if admitted:
-            os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
-        return
+        with os.fdopen(fd, "r+b", buffering=0) as gate:
+            request = gate.read(1)
+            if request not in (b"1", b"2"):
+                return
+            # A successful exec closes this descriptor. A failed exec must
+            # signal the error before the runner itself closes it.
+            os.set_inheritable(fd, False)
+            if request == b"2":
+                gate.write(b"1")
+            try:
+                os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
+            except BaseException as exc:
+                if request == b"2":
+                    gate.write(b"0")
+                if isinstance(exc, OSError):
+                    print(f"agent-box: cannot start {sys.argv[3]}: {exc.strerror}", file=sys.stderr)
+                    raise SystemExit(127 if isinstance(exc, FileNotFoundError) else 126) from None
+                raise
     overlay = sys.argv[1] in ("--overlay", "--overlay-git", "--overlay-direct")
     source, *command = sys.argv[2:] if overlay else sys.argv[1:]
     if source == "--direct":

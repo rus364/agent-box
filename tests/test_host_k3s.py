@@ -126,11 +126,52 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
         k3s.ensure.assert_not_called()
 
+    def run_reserved(self, reservation):
+        root, token = reservation
+        env = {host_k3s.ENV: json.dumps([str(root), token])}
+        self.assertEqual(host_k3s.run([sys.executable, "-c", "pass"], env), 0)
+
+    def test_failed_pending_handoff_keeps_prior_volume_through_retry(self):
+        """A reservation can fail before the tmux pane claims it or while the runner starts."""
+        self.record_box(k3s_config(lifetime="persistent", persistent_data=True))
+        for stage in ("handoff", "spawn"):
+            with self.subTest(stage=stage):
+                reservation = self.reserve(k3s_config(lifetime="box", persistent_data=False))
+                if stage == "handoff":
+                    host_k3s.release(*reservation, pending=True)
+                else:
+                    with (mock.patch.object(host_k3s.subprocess, "Popen", side_effect=OSError("spawn failed")),
+                          self.assertRaisesRegex(OSError, "spawn failed")):
+                        self.run_reserved(reservation)
+                self.assertFalse(host_k3s.has_owners(self.root))
+                runtime.release_k3s(self.workspace, Config())
+                self.assertTrue(k3s.stop.called)
+                self.assertTrue(all(call.args[1].persistent_data for call in k3s.stop.call_args_list))
+
+    def test_failed_exec_after_gate_does_not_commit_disposal(self):
+        """A missing program can fail after its Python runner has a registered PID."""
+        root, token = self.reserve(k3s_config(lifetime="box", persistent_data=False))
+        env = {host_k3s.ENV: json.dumps([str(root), token])}
+        self.assertEqual(host_k3s.run([str(root / "missing-agent")], env), 127)
+        k3s.stop.assert_called_once()
+        self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
+
+    def test_workspace_start_can_confirm_pending_host_disposal(self):
+        """The box may start before the host client that requested the shared policy."""
+        reservation = self.reserve(k3s_config(lifetime="box", persistent_data=False))
+        config = Config()
+        host_k3s.inherit(config, LaunchOptions(), self.root)
+        self.assertFalse(config.box.k3s.persistent_data)
+        host_k3s.verify(config, self.root)
+        host_k3s.record_box(config, self.root)
+        host_k3s.release(*reservation, pending=True)
+        self.assertFalse(k3s.stop.call_args.args[1].persistent_data)
+
     def test_last_consumer_controls_box_lifetime_and_retention(self):
         """One exit cannot stop another consumer or use changed data-retention defaults."""
         first = self.reserve(k3s_config(lifetime="box", persistent_data=False))
         second = self.reserve()
-        host_k3s.release(*first)
+        self.run_reserved(first)
         runtime.release_k3s(self.workspace, Config())
         k3s.stop.assert_not_called()
         host_k3s.release(*second)
@@ -459,10 +500,9 @@ class SharedPolicyTests(K3sRuntimeTest):
 
     def test_retained_host_policy_discards_an_idle_disposable_cluster_after_failed_box_start(self):
         """The previous shared cluster is disposable once its last host owner has left."""
-        self.reserve(k3s_config(lifetime="box", persistent_data=False))
-        data = host_k3s.load(self.root)
-        data["owners"] = {}
-        host_k3s.save(self.root, data)
+        reservation = self.reserve(k3s_config(lifetime="box", persistent_data=False))
+        self.run_reserved(reservation)
+        k3s.stop.reset_mock()
         runtime.inspect_workspace_container.return_value = {"State": {"Status": "initialized"}}
         config = k3s_config(lifetime="box", persistent_data=True)
         runtime.prepare_k3s(config, self.workspace, runtime.workspace_runtime_state(self.workspace))

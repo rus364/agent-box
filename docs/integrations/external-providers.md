@@ -132,15 +132,16 @@ URLs or keys. Cancel leaves the saved configuration unchanged.
 ## Launch
 
 ```bash
-agent-box ext deepseek                 # the default agent (agents.default)
+agent-box ext deepseek                 # when the default is Claude or Codex
 agent-box ext deepseek codex
 agent-box ext deepseek claude --model your-model-id
 agent-box --host ext deepseek codex exec 'Inspect this repository'
 agent-box --host ext deepseek claude -p 'Inspect this repository'
 ```
 
-Without `codex` or `claude` the default agent starts, chosen as for a plain
-launch; the connection must configure an endpoint for that CLI.
+If `agents.default` is `claude` or `codex`, you can omit the CLI name.
+With `mcode` as the default, specify `claude` or `codex` explicitly.
+The connection must configure an endpoint for the selected CLI.
 
 The selected CLI's `default_model` starts the session unless `--model` selects
 another ID. An empty default uses the first entry; choose a default explicitly

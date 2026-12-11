@@ -180,6 +180,19 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     self.assertEqual(env[mcode.DATA_ENV], "/profiles/personal")
                     self.assertNotIn(mcode.PROFILE_DIR_ENV, env)
 
+    def test_nested_explicit_alias_overrides_inherited_custom_account(self):
+        """A management command must not update the parent's account when the alias changes."""
+        parent = {mcode.WORKSPACE_ENV: "/profiles", mcode.DATA_ENV: "/a", "MAVIS_DATA_DIR": "/a"}
+        for name in ("MAVIS_DATA_DIR", mcode.DATA_ENV):
+            self.config.box.env.set = {name: "/b"}
+            with (self.subTest(name=name), mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(mcode, "check_image"), mock.patch.dict(os.environ, parent, clear=True),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                runtime.host_main("mcode", ["logout"], runtime.LaunchOptions(env=[(name, "/b")]))
+                env = call.call_args.kwargs["env"]
+                self.assertEqual(env[mcode.DATA_ENV], "/b")
+                self.assertNotIn("MAVIS_DATA_DIR", env)
+
     def test_invalid_profile_starts_no_workspace_resources(self):
         """A rejected launch has no consumer to release a box-scoped cluster."""
         self.config.box.k3s.enabled = True

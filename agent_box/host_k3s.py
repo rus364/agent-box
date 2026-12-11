@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -141,6 +142,19 @@ def apply(config, options, policy):
     config._cluster_policy = shared.box.k3s.to_dict()
 
 
+def requested_box(data):
+    """Concurrent admissions inherit the requested policy while cleanup stays conservative."""
+    if data.get("pending_disposal") is True:
+        return {"k3s": {**data["box"]["k3s"], "persistent_data": False}}
+    return data["box"]
+
+
+def commit_disposal(root, data):
+    if data.pop("pending_disposal", None) is True:
+        data["box"]["k3s"]["persistent_data"] = False
+        save(root, data)
+
+
 def inherit(config, options, root):
     """Called under the workspace lock before a container's creation."""
     data = load(root)
@@ -149,7 +163,7 @@ def inherit(config, options, root):
     if data and data["owners"]:
         if data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT):
             raise AgentBoxError("host sessions use an incompatible runtime; end them and relaunch")
-        apply(config, options, data["box"])
+        apply(config, options, requested_box(data))
     return data
 
 
@@ -157,7 +171,7 @@ def verify(config, root):
     data = load(root)
     if not data or not data["owners"]:
         return
-    expected = Config.from_dict({"box": data["box"]})
+    expected = Config.from_dict({"box": requested_box(data)})
     if (data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT)
             or config.box.k3s.to_dict() != expected.box.k3s.to_dict()):
         raise AgentBoxError("project cluster policy changed during startup; retry the launch")
@@ -234,12 +248,14 @@ def _reserve(config, options, workspace):
             data = {"box": {"k3s": config.box.k3s.to_dict()},
                     "runtime": runtime_bundle.identity(PACKAGE_ROOT), "owners": {},
                     "project": str(workspace.host_root)}
+            if policy is None and config.box.k3s.enabled and not config.box.k3s.persistent_data:
+                # A pending launcher may still fail before handing off to an agent.
+                data["box"]["k3s"]["persistent_data"] = True
+                data["pending_disposal"] = True
             # A first persistent start must remain discoverable by --host stop
             # even if probing fails. Only a successful owner may opt into deletion.
             if policy is None and not prior_enabled and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent":
-                provisional = copy.deepcopy(data)
-                provisional["box"]["k3s"]["persistent_data"] = True
-                save(root, provisional)
+                save(root, data)
         if config.box.k3s.enabled:
             sidecar = k3s.inspect(root.name)
             if policy is not None or data and data["owners"]:
@@ -319,7 +335,10 @@ def cleanup(root, data, *, explicit=False):
 def record_box(config, root):
     """Keep a former host environment's cleanup policy current after box creation."""
     data = load(root)
+    if data and data["owners"] and not config.box.k3s.persistent_data:
+        commit_disposal(root, data)
     if data and not data["owners"]:
+        data.pop("pending_disposal", None)
         data["box"] = {"k3s": config.box.k3s.to_dict()}
         data["runtime"] = runtime_bundle.identity(PACKAGE_ROOT)
         save(root, data)
@@ -329,20 +348,27 @@ def _spawn(root, token, data, command, environment, *, descendant=False, **kwarg
     """Under the workspace lock, make ownership durable before allowing exec."""
     from . import runtime
     process = None
-    read_fd, write_fd = os.pipe()
+    parent, child = socket.socketpair()
     try:
         process = subprocess.Popen(
-            [sys.executable, str(runtime.HOST_SESSION_RUNNER), "--gate", str(read_fd), *command],
-            env=environment, pass_fds=(*kwargs.pop("pass_fds", ()), read_fd), **kwargs)
-        os.close(read_fd)
-        read_fd = None
+            [sys.executable, "-I", "-S", str(runtime.HOST_SESSION_RUNNER), "--gate", str(child.fileno()), *command],
+            env=environment, pass_fds=(*kwargs.pop("pass_fds", ()), child.fileno()), **kwargs)
+        child.close()
         owner = data["owners"][token]
         if descendant:
             owner.setdefault("descendants", []).append(identity(process.pid))
         else:
             owner["child"] = identity(process.pid)
         save(root, data)
-        os.write(write_fd, b"1")
+        # A registered runner can still fail exec. Only the actual agent
+        # (not its supervisor) can commit a pending disposal request.
+        if data.get("pending_disposal") is True and CHILD_ENV not in environment:
+            parent.settimeout(15)
+            parent.sendall(b"2")
+            if parent.recv(1) == b"1" and not parent.recv(1):
+                commit_disposal(root, data)
+        else:
+            parent.sendall(b"1")
         return process
     except BaseException:
         if process is not None:
@@ -350,9 +376,8 @@ def _spawn(root, token, data, command, environment, *, descendant=False, **kwarg
             process.wait()
         raise
     finally:
-        if read_fd is not None:
-            os.close(read_fd)
-        os.close(write_fd)
+        child.close()
+        parent.close()
 
 
 def popen(command, *, env=None, **kwargs):
