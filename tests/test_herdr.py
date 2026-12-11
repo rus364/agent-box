@@ -2472,6 +2472,41 @@ class HerdrTests(unittest.TestCase):
         observe.assert_not_called()
         publish.assert_not_called()
 
+    def test_unreadable_settings_in_automatic_recovery_name_the_actual_manual_attach_command(self):
+        """Even a launch without an explicit workspace option needs a complete manual command."""
+        from agent_box.workspace import Workspace
+        project = self.root / "project with spaces"
+        project.mkdir()
+        workspace = Workspace(project, project)
+        key = "b" * 32
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir(parents=True)
+        endpoint = "/core/socket"
+        with (mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": endpoint, "HC_TERMINAL_ID": "t1"}),
+              mock.patch.object(herdr, "terminal", return_value=True),
+              mock.patch.object(herdr, "terminal_created", return_value=123),
+              mock.patch.object(paths, "public_launcher", return_value=Path("/usr/bin/agent-box")),
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "launch_config", side_effect=AgentBoxError("unreadable config.json")),
+              mock.patch.object(runtime.sys, "stdin", mock.Mock(isatty=lambda: True)),
+              mock.patch.object(runtime.sys, "stdout", mock.Mock(isatty=lambda: True))):
+            for host in (True, False):
+                with self.subTest(host=host):
+                    info = project.stat()
+                    record = dict(agent="codex", host=host, workspace=runtime.workspace_identity(workspace),
+                                  root=str(project), cwd=str(project), workspace_arg=False,
+                                  socket=endpoint, terminal="t1", created_ms=123,
+                                  location=[info.st_dev, info.st_ino])
+                    receipt.write_text(json.dumps(record))
+                    receipt.chmod(0o600)
+                    self.register_scope(record, key)
+                    with self.assertRaises(AgentBoxError) as failed:
+                        herdr.restore(key)
+                    name = "codex-" + key
+                    self.assertIn("unreadable config.json", str(failed.exception))
+                    self.assertIn(herdr.launcher_command(host, str(project), "attach", name), str(failed.exception))
+
     def test_unreadable_recovery_metadata_leaves_manual_clients_and_box_checks_available(self):
         """A damaged receipt or owner must permit an ordinary client but cannot bypass mount admission."""
         key, workspace = "a" * 32, "1" * 16

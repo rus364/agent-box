@@ -492,6 +492,32 @@ Path(sys.argv[4]).write_text(str(root))
                 self.assertEqual(json.loads(menu.read_bytes())["programs"], {})
                 self.assertFalse(marker.exists())
 
+    def test_relative_app_override_reports_failed_cleanup_and_keeps_the_remembered_profile(self):
+        """A bad override must not let purge forget a registered menu it never opened."""
+        from contextlib import redirect_stdout
+
+        self._installed_state()
+        herdr = runtime.herdr
+        app = self.root / "remembered-app"
+        menu = herdr.paths.herdr_programs(app)
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=app)
+        runtime.apply_desktop_settings(Config(), first_use=True, app_dir=app)
+        before = menu.read_bytes()
+        with mock.patch.dict(os.environ, {"HERDR_APP_HOME": "relative"}):
+            settings = Config()
+            settings.host.herdr_desktop = False
+            with self.assertRaisesRegex(AgentBoxError, "absolute configuration directory"):
+                runtime.apply_desktop_settings(settings)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertIn("HERDR_APP_HOME", output.getvalue())
+        self.assertEqual(menu.read_bytes(), before)
+        self.assertTrue(marker.exists())
+        with mock.patch.dict(os.environ, {"HERDR_APP_HOME": ""}):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(menu.read_bytes())["programs"], {})
+
     def test_the_status_line_is_removed(self):
         settings = self._installed_state()
         self._uninstall()

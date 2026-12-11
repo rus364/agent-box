@@ -131,7 +131,7 @@ def herdr_programs(directory=None) -> Path:
     directory = directory if directory is not None else herdr_app_dir()
     if not directory.is_absolute():
         from .errors import AgentBoxError
-        raise AgentBoxError("Herdr Desktop needs an absolute configuration directory")
+        raise AgentBoxError("Herdr Desktop needs an absolute configuration directory. Correct HERDR_APP_HOME or XDG_CONFIG_HOME")
     return directory / "programs.json"
 
 

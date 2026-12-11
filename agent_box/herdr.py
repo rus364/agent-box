@@ -170,9 +170,13 @@ def _programs():
 def reconcile(enabled: bool, *, app_dir=None, removing=False, cleanup_errors=None) -> list[str]:
     try:
         path = paths.herdr_programs(app_dir)
-    except AgentBoxError:
+    except AgentBoxError as exc:
         if enabled:
             raise
+        if cleanup_errors is not None:
+            cleanup_errors.append(str(exc))
+        elif removing:
+            return [str(exc)]
         return []
     original = b""
     try:
@@ -1956,15 +1960,18 @@ def _restore_record(key, allow_cold, attachment):
         with runtime.host_k3s.admission_lock():
             if not scope.is_file() or not path.exists():
                 raise AgentBoxError("Herdr recovery was stopped")
-        # Recovery verifies the saved policies without applying shared files.
-        config = runtime.launch_config(options)
-        if not config.host.herdr_desktop:
-            raise AgentBoxError(f"Herdr Desktop integration is disabled; use {attach} or resume manually")
         name = f"{agent}-{key}"
+        manual_attach = launcher_hint(options.host, str(workspace.host_root), "attach", name)
+        # Recovery verifies the saved policies without applying shared files.
+        try:
+            config = runtime.launch_config(options)
+        except (AgentBoxError, OSError, ValueError) as exc:
+            raise AgentBoxError(f"Herdr recovery could not read launch settings ({exc}). Attach with {manual_attach}") from exc
+        if not config.host.herdr_desktop:
+            raise AgentBoxError(f"Herdr Desktop integration is disabled. Attach with {manual_attach} or resume manually")
         host_root = runtime.HOST_SESSIONS_ROOT / runtime.workspace_identity(workspace) if options.host else None
         status_dir = host_root if options.host else runtime.workspace_runtime_state(workspace).root / "sessions"
         status_file = status_dir / f"{name}.status"
-        manual_attach = launcher_hint(options.host, str(workspace.host_root), "attach", name)
         invalid_status = False
 
         def checked_exit(*, cold=False, finish=False):
