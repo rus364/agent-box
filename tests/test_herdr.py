@@ -230,6 +230,45 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(codex.exists())
         self.assertFalse(claude.exists())
 
+    def test_new_box_launch_retries_without_a_receipt_but_recovery_never_changes_modes(self):
+        """Only a fresh launch may fall back after a pre-admission storage failure."""
+        from agent_box.errors import HerdrStateUnavailable
+        from agent_box.launch_options import LaunchOptions
+        options = LaunchOptions()
+        denied = HerdrStateUnavailable("fixture recovery directory is read-only")
+        with (mock.patch.object(runtime, "_runtime_main", side_effect=[denied, SystemExit(0)]) as launch,
+              mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit) as exit_status):
+            runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, options)
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(launch.call_args.args, (["codex"], runtime.PACKAGE_ROOT, options))
+        self.assertFalse(launch.call_args.kwargs["desktop_recovery"])
+        self.assertFalse(launch.call_args.kwargs["apply_integrations"])
+        warn.assert_called_once()
+        with (mock.patch.object(runtime, "_runtime_main", side_effect=denied) as launch,
+              mock.patch.object(herdr, "recovering", return_value=True), self.assertRaises(HerdrStateUnavailable)):
+            runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, options)
+        launch.assert_called_once()
+
+    def test_failed_receipt_write_removes_the_unstarted_provider_identity(self):
+        """A later retry must not see a partial identity after a full disk interrupts storage."""
+        from errno import ENOSPC
+        from agent_box.errors import HerdrStateUnavailable
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        key = "a" * 32
+        with (mock.patch.object(paths, "STATE_ROOT", self.root),
+              mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t1"}),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(herdr, "native_policy", return_value="fixture"),
+              mock.patch.object(herdr, "atomic_write_json", side_effect=OSError(ENOSPC, "fixture full")),
+              mock.patch.object(herdr, "observe") as observe, self.assertRaisesRegex(HerdrStateUnavailable, "fixture full")):
+            herdr.start_record(key, "codex", Workspace(self.root, self.root), config, LaunchOptions(host=True),
+                               [], "", created_ms=123)
+        self.assertEqual(list((self.root / "herdr-desktop").iterdir()), [])
+        observe.assert_not_called()
+
     def test_missing_public_launcher_keeps_initial_sessions_available_for_attachment(self):
         """An absolute or module invocation can run even without an installed command on PATH."""
         from contextlib import redirect_stderr

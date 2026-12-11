@@ -62,6 +62,7 @@ When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
 launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID` or
 `claude --resume ID` in the original mode. The first prompt is never resent.
+Automatic recovery leaves the menu, hooks, and repository guidance alone.
 If the provider crashes while the launcher is attached, agent-box attempts
 one recovery. A second failure returns control. A normal provider exit,
 explicit stop, workspace removal or uninstall ends recovery. A restored Codex
@@ -76,6 +77,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   and launches in ordinary terminal mode. If Core restarts after verification
   and the terminal survives, the same launch can continue. Use the manual
   attach or resume commands below if automatic recovery is unavailable.
+  If the private recovery state cannot be written before startup, a new
+  session can still launch with ordinary tmux and manual attach.
   If the box cannot admit its identity collector, rerun the original command
   with `--no-tmux` as its first option to start a direct session.
 - If the public `agent-box` command is absent from `PATH`, an absolute or

@@ -44,7 +44,7 @@ from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, 
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import AgentBoxError, HerdrApplyError, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, WorkspaceAppeared
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -3626,13 +3626,20 @@ def separate_agent_proxy():
 def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | None = None,
                  *, api_provider: str = "", apply_integrations: bool = True) -> None:
     with separate_agent_proxy() as inherited_proxy:
-        _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                      apply_integrations=apply_integrations)
+        try:
+            _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
+                          apply_integrations=apply_integrations)
+        except HerdrStateUnavailable as exc:
+            if herdr.recovering():
+                raise
+            warn(f"{exc}; starting an ordinary tmux session")
+            _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
+                          apply_integrations=False, desktop_recovery=False)
 
 
 def _runtime_main(
     args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-    *, api_provider: str, inherited_proxy: dict[str, str], apply_integrations: bool,
+    *, api_provider: str, inherited_proxy: dict[str, str], apply_integrations: bool, desktop_recovery: bool = True,
 ) -> None:
     from .mounts import MountError, parse_mount_arg, plan_mounts
 
@@ -3697,11 +3704,12 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     runtime_state = workspace_runtime_state(workspace)
-    desktop_created = desktop_launch(config, agent, rest, register=apply_integrations)
-    herdr_terminal = bool(desktop_created)
+    desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
+    # A retry without a receipt still runs in the verified terminal and must protect its sockets.
+    herdr_terminal = bool(desktop_created) or not desktop_recovery
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
-    herdr_key = uuid.uuid4().hex if herdr_terminal and options.tmux else None
+    herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, options.tmux) else None
     if session is None:
         herdr.require_recovery_terminal()
@@ -4425,7 +4433,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
 def prepare_repository_guidance(config, workspace, agent, rest):
     """Carry per-project upgrade diagnostics to the session as well as the terminal."""
-    if (not config.workflow.enabled or agent not in {"claude", "codex"}
+    if (herdr.recovering() or not config.workflow.enabled or agent not in {"claude", "codex"}
             or not host_interactive_invocation(agent, rest, batch=True)):
         return
     from . import upgrades
@@ -4559,21 +4567,26 @@ def _host_main(
             if tmux is not None:
                 if herdr_terminal:
                     key = uuid.uuid4().hex
-                    env[herdr.RUN_ENV] = f"{agent}/{key}"
-                    command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
+                    desktop_env = env | {herdr.RUN_ENV: f"{agent}/{key}"}
+                    desktop_command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
                     with ExitStack() as rollback:
                         def prepare_recovery():
                             herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
                                                created_ms=desktop_created,
                                                workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else (),
-                                               route_env=env)
+                                               route_env=desktop_env)
                             rollback.callback(herdr.retire, agent, key)
 
                         def commit_recovery():
                             herdr.confirmed_start(agent, rollback)
 
-                        return host_tmux_launch(workspace, agent, command, env, tmux, herdr_key=key,
-                                                before_start=prepare_recovery, on_started=commit_recovery)
+                        try:
+                            return host_tmux_launch(workspace, agent, desktop_command, desktop_env, tmux, herdr_key=key,
+                                                    before_start=prepare_recovery, on_started=commit_recovery)
+                        except HerdrStateUnavailable as exc:
+                            if herdr.recovering():
+                                raise
+                            warn(f"{exc}; starting an ordinary tmux session")
                 return host_tmux_launch(workspace, agent, command, env, tmux)
             warn("tmux not found; starting directly without detach/attach support")
         herdr.require_recovery_terminal()

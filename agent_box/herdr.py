@@ -23,7 +23,7 @@ import unicodedata
 from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
-from .errors import AgentBoxError, HerdrApplyError, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, WorkspaceAppeared
 from . import paths
 from .sessions import desktop_session, discard_status, exit_status
 
@@ -1275,6 +1275,11 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False):
         return None
 
 
+def state_unavailable(directory, exc):
+    return HerdrStateUnavailable(f"Herdr recovery state is unavailable at {directory} ({exc.strerror or exc}); "
+                                 "restore access or resume manually")
+
+
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
                  spec=None, workflow_dirs=(), route_env=None, telegram=False):
     from . import runtime
@@ -1333,7 +1338,6 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     if previous and (created_ms != previous["created_ms"] or terminal_created() != created_ms):
         raise AgentBoxError("Herdr terminal changed during recovery; select the original conversation manually")
     directory = private_root()
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     identity = identity_path(agent, key)
     plain = not args or (len(args) == 1 and not args[0].startswith("-")
                          and args[0] not in {"resume", "fork", "continue"})
@@ -1373,18 +1377,30 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         record["box_resume_launcher"] = box_launcher
     if observer_launcher is not None:
         record["box_observer_launcher"] = observer_launcher
-    identity.parent.mkdir(parents=True, exist_ok=True)
-    with identity.open("xb") as handle:
-        os.fchmod(handle.fileno(), 0o600)
-        # Codex can restore a transcript before firing its next prompt hook.
-        if previous and exact:
-            handle.write(identity_bytes(args[1], previous["binding_policy"]))
+    created_identity = False
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with identity.open("xb") as handle:
+            created_identity = True
+            os.fchmod(handle.fileno(), 0o600)
+            # Codex can restore a transcript before firing its next prompt hook.
+            if previous and exact:
+                handle.write(identity_bytes(args[1], previous["binding_policy"]))
+        atomic_write_json(directory / key, record, 0o600)
+    except OSError as exc:
+        if created_identity:
+            with suppress(OSError):
+                identity.unlink(missing_ok=True)
+        raise state_unavailable(directory, exc) from exc
     gate = None
     try:
-        atomic_write_json(directory / key, record, 0o600)
         if container:
             initial = args[1] if previous and exact else ""
-            with identity.open("ab") as output:
+            try:
+                output = identity.open("ab")
+            except OSError as exc:
+                raise state_unavailable(directory, exc) from exc
+            with output:
                 command = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
                            container, "/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER), "_herdr-collect",
                            agent, key, initial]
@@ -1403,7 +1419,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     except BaseException:
         if gate is not None:
             close_gate(gate)
-        retire(agent, key)
+        with suppress(OSError):
+            retire(agent, key)
         raise
     return gate
 

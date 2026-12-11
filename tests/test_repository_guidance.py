@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_box import config, project_config, repo_binding, runtime, upgrades, workflow_behavior
+from agent_box import config, herdr, project_config, repo_binding, runtime, upgrades, workflow_behavior
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 
@@ -122,4 +122,12 @@ class RepositoryGuidanceTests(unittest.TestCase):
         with patch.object(upgrades, "repository_guidance") as refresh:
             for agent, rest in (("codex", ["--help"]), ("claude", ["--version"]), ("doctor", []), ("shell", [])):
                 runtime.prepare_repository_guidance(self.settings, Workspace(self.root, self.root), agent, rest)
+        refresh.assert_not_called()
+
+    def test_desktop_provider_recovery_does_not_apply_repository_guidance(self):
+        """An automatic replacement resumes its interaction even when setup was skipped initially."""
+        with (patch.object(herdr, "recovering", return_value=True),
+              patch.object(upgrades, "repository_guidance") as refresh):
+            runtime.prepare_repository_guidance(self.settings, Workspace(self.root, self.root), "codex",
+                                                ["resume", "12345678-abcd-1234-abcd-123456789012"])
         refresh.assert_not_called()
