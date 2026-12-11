@@ -1975,7 +1975,7 @@ def k3s_box_args(
             f"--env=KUBECONFIG={kubeconfigs.CONTAINER_K3S_KUBECONFIG}"]
 
 
-def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> tuple[str, str] | None:
+def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> k3s.ClusterStart | None:
     """Bring this workspace's cluster up, or release one a new box no longer needs.
 
     Before the box is specified, because the sidecar's published port is
@@ -2011,7 +2011,7 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
                 runtime_state: WorkspaceRuntimeState | None = None, *,
-                failed_start: tuple[str, str] | None = None) -> None:
+                failed_start: k3s.ClusterStart | None = None) -> None:
     """Stop the sidecar once no box uses it, unless the configuration keeps it.
 
     ``persistent`` keeps a running cluster between boxes. A cluster the
@@ -2037,9 +2037,9 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if failed_start is not None:
         # A failed plan may predate publication of its own box policy. It
         # owns this start, never the prior volume or a replacement cluster.
-        if k3s.running_instance(workspace_identity(workspace)) != failed_start:
+        if k3s.running_instance(workspace_identity(workspace)) != failed_start.instance:
             return
-        settings = replace(settings, lifetime="box", persistent_data=True)
+        settings = replace(settings, enabled=True, lifetime="box", persistent_data=not failed_start.created_disposable)
     if config is not None and not config.box.k3s.enabled:
         # Only an explicit new disabled environment withdraws access. An
         # attach/cleanup command's changed defaults cannot erase retained data.
@@ -3522,9 +3522,9 @@ def launch_in_workspace_container(
                     written_path.unlink(missing_ok=True)
                 raise
             if pane_env is not None:
-                if session is None:
-                    handoffs.callback(path.unlink, missing_ok=True)
-                else:
+                # After submission a direct exec may outlive its Podman client.
+                # The runner consumes its file; the idle keeper retires leftovers.
+                if session is not None:
                     handoffs.callback(retire_finished_handoff, path, session, spec.name, process=process)
             # The keeper takes this same advisory lock before it makes its final
             # idle-to-exit decision. Holding it until a real non-keeper process is

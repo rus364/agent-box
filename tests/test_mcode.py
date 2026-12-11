@@ -127,6 +127,26 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertNotEqual(values["AGENT_BOX_RUNTIME_CONFIG"], "/stale")
             self.assertEqual(values["HTTPS_PROXY"], proxy["HTTPS_PROXY"])
 
+    def test_interrupted_direct_client_leaves_its_handoff_for_the_admitted_exec(self):
+        """A Podman client interruption does not cancel a runner that has yet to read its file."""
+        self.config.box.env.set = {"EXAMPLE": "private"}
+        self.launch.side_effect = self.real_launch
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = KeyboardInterrupt
+        with (mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime, "container_has_workloads", return_value=True),
+              mock.patch.object(mcode, "check_image", return_value={}),
+              mock.patch.object(runtime.subprocess, "Popen", return_value=process),
+              self.assertRaises(KeyboardInterrupt)):
+            runtime.runtime_main(["mcode", "--help"], runtime.PACKAGE_ROOT)
+        path, session, _ = self.launch.call_args.kwargs["pane_env"]
+        self.assertIsNone(session)
+        output = subprocess.check_output([sys.executable, "-I", "-S", str(runtime.HOST_SESSION_RUNNER),
+                                          "--overlay-direct", str(path), "/bin/sh", "-c", 'echo "$EXAMPLE"'])
+        self.assertEqual(output, b"private\n")
+        self.assertFalse(path.exists())
+
     def test_idle_keeper_removes_abandoned_direct_environment(self):
         """The last launcher may die before the box process consumes the private file."""
         self.config.box.env.set = {"KEY": "private"}
@@ -259,7 +279,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             owners = {"owners": {"host": {}}} if case == "host" else None
             box = {"State": {"Status": "running"}} if case == "box" else None
             with (self.subTest(case=case), mock.patch.object(runtime, "prepare_k3s",
-                  return_value=None if case == "reused" else instance),
+                  return_value=None if case == "reused" else runtime.k3s.ClusterStart(instance, False)),
                   mock.patch.object(runtime, "workspace_container_spec", side_effect=AgentBoxError("mount refused")),
                   mock.patch.object(runtime, "last_box_config", return_value=None if case == "unreadable" else prior),
                   mock.patch.object(runtime.host_k3s, "inherit"),

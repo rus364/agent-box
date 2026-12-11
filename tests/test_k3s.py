@@ -334,8 +334,34 @@ class EnsureTests(SidecarTestCase):
     def test_only_the_launcher_starting_a_box_cluster_can_undo_it(self):
         """A second caller joining the running instance cannot claim the same rollback."""
         config = K3sConfig(enabled=True, lifetime="box")
-        self.assertEqual(k3s.ensure(WID, config, self.state, self.root), ("sidecar", "now"))
+        self.assertEqual(k3s.ensure(WID, config, self.state, self.root), k3s.ClusterStart(("sidecar", "now"), False))
         self.assertIsNone(k3s.ensure(WID, config, self.state, self.root))
+
+    def test_box_start_failure_removes_only_new_disposable_storage(self):
+        """Before admission there may be no owner record to clean up a failed start."""
+        requested = K3sConfig(enabled=True, lifetime="box", persistent_data=False)
+        for failure in ("create", "start", "exec"):
+            original = k3s._checked
+            def fail(*args, **kwargs):
+                if args[0] == failure:
+                    raise AgentBoxError("failed creation")
+                return original(*args, **kwargs)
+            with (self.subTest(failure=failure), mock.patch.object(k3s, "_checked", side_effect=fail),
+                  self.assertRaisesRegex(AgentBoxError, "failed creation")):
+                k3s.ensure(WID, requested, self.state, self.root)
+            self.assertFalse(self.podman.volumes or self.podman.networks or self.podman.container)
+            self.assertFalse(k3s.k3s_disposal_path(WID).exists())
+
+    def test_failed_retry_keeps_a_preexisting_disposable_volume(self):
+        """A new sidecar start and new storage are separate ownership decisions."""
+        config = K3sConfig(enabled=True, lifetime="box", persistent_data=False)
+        k3s.ensure(WID, config, self.state, self.root)
+        self.podman.container["running"] = False
+        with (mock.patch.object(k3s, "wait_ready", side_effect=AgentBoxError("not ready")),
+              self.assertRaisesRegex(AgentBoxError, "not ready")):
+            k3s.ensure(WID, config, self.state, self.root)
+        self.assertEqual(self.podman.volumes, {NAME})
+        self.assertEqual(k3s.status(WID), "stopped")
 
     def test_failed_box_start_rolls_back_only_its_own_start_and_preserves_prior_data(self):
         """Readiness precedes the new box policy, so an old persistent policy cannot own this start."""

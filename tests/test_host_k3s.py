@@ -19,6 +19,24 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_failed_first_host_probe_reclaims_fresh_box_storage(self):
+        """Both the in-cluster and the host readiness probes precede reservation publication."""
+        podman = FakePodman()
+        podman.owner = self.state.parent.name
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(host_k3s, "box_policy", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down"))):
+            for stage in ("sidecar", "host"):
+                failure = AgentBoxError("not ready") if stage == "sidecar" else None
+                with (self.subTest(stage=stage), mock.patch.object(k3s, "wait_ready", side_effect=failure),
+                      self.assertRaisesRegex(AgentBoxError, "not ready" if failure else "host cannot reach")):
+                    host_k3s.reserve(k3s_config(lifetime="box", persistent_data=False), LaunchOptions(), self.workspace)
+                self.assertFalse(podman.volumes or podman.networks or podman.container)
+                self.assertFalse(self.state.exists())
+
     def test_host_and_box_refuse_to_downgrade_before_starting_the_agent(self):
         """A missing Node preload cannot cost data even when there is no box policy to recover."""
         podman = FakePodman()
@@ -75,7 +93,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             k3s.SPEC_LABEL: k3s.spec_hash(workspace_id, settings, state, project)}}}
         state.mkdir(parents=True, exist_ok=True)
         (state / "kubeconfig").write_text("test managed kubeconfig")
-        return ("cluster", "now") if started and settings.lifetime == "box" else None
+        return k3s.ClusterStart(("cluster", "now"), False) if started and settings.lifetime == "box" else None
 
     def reserve(self, config=None, options=None):
         return host_k3s.reserve(config or k3s_config(), options or LaunchOptions(), self.workspace)

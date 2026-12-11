@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .atomicio import atomic_write_text
@@ -308,7 +308,14 @@ def running_instance(workspace_id: str) -> tuple[str, str] | None:
     return container["Id"], container["State"]["StartedAt"]
 
 
-def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> tuple[str, str] | None:
+@dataclass(frozen=True)
+class ClusterStart:
+    """The failed launch owns only this start and any disposable volume it created."""
+    instance: tuple[str, str]
+    created_disposable: bool
+
+
+def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> ClusterStart | None:
     """Bring the cluster up and return any new box-scoped start for rollback.
 
     A container whose definition changed (version, components, limits,
@@ -331,35 +338,38 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
     if container is not None and labels.get(SPEC_LABEL) != wanted:
         _remove_container(resource)
         container = None
-    if container is None:
-        check_host()
-        pull(k3s)
-        # The workspace's record that a sidecar may exist: release_k3s asks
-        # Podman nothing without it, and a start that fails later still
-        # leaves a sidecar to stop.
-        state_dir.mkdir(parents=True, exist_ok=True)
-        _ensure_labeled("network", workspace_id)
-        path_label = f"--label={WORKSPACE_PATH_LABEL}={project_root.resolve()}"
-        if not existing_volume:
-            # Podman labels cannot be revoked on promotion to persistent storage.
-            # A matching local token also protects a replacement at the same name.
-            token = None if k3s.persistent_data else uuid.uuid4().hex
-            extra = [f"--label={DISPOSABLE_LABEL}={token}"] if token else []
-            _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label, *extra, resource)
-            if token:
-                marker = k3s_disposal_path(workspace_id)
-                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                atomic_write_text(marker, token, 0o600)
-        registries = registries_yaml(k3s)
-        if registries:
-            atomic_write_text(state_dir / REGISTRIES_FILE, registries, 0o644)
-        _checked("create", f"--name={resource}", f"--label={LABEL}={workspace_id}", path_label,
-                 f"--label={SPEC_LABEL}={wanted}", *container_args(workspace_id, k3s, state_dir, project_root))
     started = not _running(container)
-    if started:
-        _say(f"starting the k3s cluster {resource}")
-        _checked("start", resource)
+    created_disposable = created_container = False
     try:
+        if container is None:
+            check_host()
+            pull(k3s)
+            # The workspace's record that a sidecar may exist: release_k3s asks
+            # Podman nothing without it, and a start that fails later still
+            # leaves a sidecar to stop.
+            state_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_labeled("network", workspace_id)
+            path_label = f"--label={WORKSPACE_PATH_LABEL}={project_root.resolve()}"
+            if not existing_volume:
+                # Podman labels cannot be revoked on promotion to persistent storage.
+                # A matching local token also protects a replacement at the same name.
+                token = None if k3s.persistent_data else uuid.uuid4().hex
+                extra = [f"--label={DISPOSABLE_LABEL}={token}"] if token else []
+                if token:
+                    marker = k3s_disposal_path(workspace_id)
+                    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    atomic_write_text(marker, token, 0o600)
+                _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label, *extra, resource)
+                created_disposable = token is not None
+            registries = registries_yaml(k3s)
+            if registries:
+                atomic_write_text(state_dir / REGISTRIES_FILE, registries, 0o644)
+            _checked("create", f"--name={resource}", f"--label={LABEL}={workspace_id}", path_label,
+                     f"--label={SPEC_LABEL}={wanted}", *container_args(workspace_id, k3s, state_dir, project_root))
+            created_container = True
+        if started:
+            _say(f"starting the k3s cluster {resource}")
+            _checked("start", resource)
         wait_ready(workspace_id, k3s.ready_timeout)
         port = api_port(workspace_id)
         render_kubeconfig(workspace_id, port, state_dir)
@@ -367,14 +377,14 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
             instance = running_instance(workspace_id)
             if instance is None:
                 raise AgentBoxError("k3s: cluster stopped during startup")
-            return instance
+            return ClusterStart(instance, created_disposable)
         return None
     except BaseException:
         # Both callers hold the workspace lock here. The previous box policy
         # may still own the volume, but it cannot describe this new start.
-        if started and k3s.lifetime == "box":
+        if started and k3s.lifetime == "box" and (container is not None or created_disposable or created_container):
             try:
-                stop(workspace_id, replace(k3s, persistent_data=True), state_dir)
+                stop(workspace_id, replace(k3s, persistent_data=not created_disposable), state_dir)
             except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                 _say(f"could not stop the failed k3s startup: {exc}")
         raise

@@ -119,9 +119,10 @@ current directory and your agent state; any other host path, credential or
 device only when you enable it.
 
 **Host mode.** `--host` runs your installed `claude`, `codex` or `mcode` directly, with
-your own environment and credentials. Tracker, workflow and model routing
-behave the same. Extra workspace mounts remain container-only. The optional
-isolated browser uses a separate Podman container in either mode.
+your own environment and credentials. Claude Code and Codex support workflow
+model routing and the optional isolated browser in both modes. MiniMax Code
+currently supports launch, account selection and session management.
+Extra workspace mounts remain container-only.
 
 **Configuration.** Built-in defaults, then your global
 `~/.config/agent-box/config.json`, then the repository's `.agent-box.json`.
