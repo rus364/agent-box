@@ -14,6 +14,7 @@ none of the validation logic saw.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,6 +71,40 @@ def parse_mount_arg(raw: str) -> MountSpec:
 
 def _is_within(inner: Path, outer: Path) -> bool:
     return inner == outer or outer in inner.parents
+
+
+def podman_bind_mounts(argv):
+    """Read the --mount pairs emitted by the container launchers."""
+    binds = {}
+    for index, option in enumerate(argv):
+        if option == "--mount":
+            try:
+                fields = dict(field.split("=", 1) for field in argv[index + 1].split(","))
+                if fields["type"] == "bind":
+                    binds[fields["dst"]] = (fields["src"], fields.get("ro") == "true")
+            except (IndexError, KeyError, ValueError) as exc:
+                raise MountError("invalid container mount specification") from exc
+    return binds
+
+
+def check_mount_boundaries(binds, *, protected_sources, reserved_destinations):
+    """Check both directions of a bind overlap, including resolved aliases."""
+    protected = set(protected_sources)
+    for source in tuple(protected):
+        with suppress(OSError, RuntimeError):
+            protected.add(source.resolve())
+    for destination, (source, _) in binds.items():
+        target = Path(destination)
+        if any(_is_within(path, target) or _is_within(target, path) for path in reserved_destinations):
+            raise MountError(f"mount {target} overlaps private container IPC")
+        if not source:
+            continue
+        try:
+            source = Path(source).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise MountError(f"could not verify mount source {source}: {exc}") from exc
+        if any(_is_within(path, source) or _is_within(source, path) for path in protected):
+            raise MountError(f"workspace mount {source} overlaps private host state; choose a narrower project or mount")
 
 
 def plan_mounts(specs: list[MountSpec]) -> list[MountSpec]:

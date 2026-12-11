@@ -943,10 +943,11 @@ class HerdrTests(unittest.TestCase):
             for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC), str(paths.CONTAINER_HERDR_TMUX)):
                 with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
                     herdr.protect_mounts({target: (self.root.parent / "project", False)})
+            (paths.XDG_STATE_HOME / "herdr-core").mkdir(parents=True, exist_ok=True)
             for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core",
                          runtime.HOST_SESSIONS_ROOT):
                 with self.subTest(path=path), self.assertRaises(AgentBoxError):
-                    herdr.protect_mounts({"/src": (path, True)})
+                    herdr.protect_mounts({"/src": (path, True)}, reserve_recovery=True)
         self.assertIn(herdr.TOKEN, os.environ)
 
     def test_relative_menu_profile_leaves_core_mount_checks_independent(self):
@@ -963,6 +964,8 @@ class HerdrTests(unittest.TestCase):
               herdr.publisher_environment()):
             with self.assertRaisesRegex(AgentBoxError, "absolute configuration directory"):
                 herdr.reconcile(True)
+            for directory in (config / "herdr-app", herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
+                directory.mkdir(parents=True)
             herdr.protect_mounts({"/src": (project, False)})
             for path in (core, control, endpoint, endpoint.with_suffix(".holder.sock"),
                          config / "herdr-app", herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
@@ -992,7 +995,12 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(endpoints, {self.root / "relocated path/core.sock"})
         with (mock.patch.object(paths, "HOST_RUNTIME_DIR", runtime_dir),
               mock.patch.object(paths, "XDG_CONFIG_HOME", config_dir),
+              mock.patch.object(paths, "STATE_ROOT", self.root / "agent-state"),
+              mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"),
               mock.patch.object(herdr, "running_core_sockets", return_value=endpoints)):
+            (runtime_dir / "herdr-core").mkdir(parents=True)
+            (runtime.HOST_SESSIONS_ROOT / ("1" * 16) / "herdr").mkdir(parents=True)
+            herdr.private_root().mkdir(parents=True)
             for path in (runtime_dir / "herdr-core", config, manual_socket.parent,
                          self.root / "relocated path", herdr.private_root(), runtime.HOST_SESSIONS_ROOT):
                 with self.subTest(path=path), self.assertRaisesRegex(AgentBoxError, "private host state"):
@@ -2242,7 +2250,8 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(herdr.recover_crash(key, 137), 137)
             finally:
                 herdr._replacing.reset(token)
-            self.assertEqual(restore.call_args_list, [mock.call(key, allow_cold=True), mock.call(key, allow_cold=False)])
+            self.assertEqual(restore.call_args_list, [mock.call(key, allow_cold=True, attachment=None),
+                                                     mock.call(key, allow_cold=False, attachment=None)])
         session.status_path.write_text("0")
         self.assertEqual(session.finish(None, 0, host_root=self.root), 0)
         self.assertFalse(receipt.exists())
@@ -2291,6 +2300,40 @@ class HerdrTests(unittest.TestCase):
                     self.assertEqual(json.loads(receipt.read_text()), record)
                     self.assertEqual(identity.read_bytes(), b"original")
                     self.assertEqual(owner.read_bytes(), b"original")
+
+    def test_attachment_only_recovers_the_selected_workspace_mode_and_container(self):
+        """Matching names or terminal owners cannot redirect a failed attach to another launch."""
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        os.environ.update(HC_TERMINAL_SOCKET="/core.sock", HC_TERMINAL_ID="t1")
+        key, workspace_id = "a" * 32, "1" * 16
+        name = f"codex-{key}"
+        record = {"agent": "codex", "workspace": workspace_id, "host": False, "container": "box-a",
+                  "cwd": str(self.root), "socket": "/core.sock", "terminal": "t1", "created_ms": 1}
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps(record))
+        scope = self.register_scope(record, key)
+        with mock.patch.object(herdr, "restore", return_value=0) as restore:
+            self.assertEqual(herdr.recover_attachment(name, 7, workspace_id=workspace_id, host=True), 7)
+            self.assertEqual(herdr.recover_attachment(name, 7, workspace_id="2" * 16, host=False, container="box-a"), 7)
+            self.assertEqual(herdr.recover_attachment(name, 7, workspace_id=workspace_id, host=False, container="box-b"), 7)
+            restore.assert_not_called()
+            self.assertEqual(herdr.recover_attachment(name, 7, workspace_id=workspace_id, host=False, container="box-a"), 0)
+        restore.assert_called_once_with(key, allow_cold=True, attachment=(scope, "box-a"))
+
+    def test_crash_with_inaccessible_receipt_preserves_the_providers_failure(self):
+        """Permission failures must give manual instructions and keep the original status."""
+        from contextlib import redirect_stderr
+        from io import StringIO
+        with (mock.patch.object(Path, "lstat", side_effect=PermissionError("receipt unavailable")),
+              mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")),
+              mock.patch.object(herdr, "restore") as restore, redirect_stderr(StringIO()) as stderr):
+            self.assertEqual(herdr.recover_crash("a" * 32, 17), 17)
+        restore.assert_not_called()
+        self.assertIn("agent-box attach", stderr.getvalue())
+        self.assertIn("agent-box --host attach", stderr.getvalue())
 
     def test_observer_retires_a_failed_session_even_with_a_known_manual_only_identity(self):
         """An identity alone cannot keep a record whose launch permanently excludes cold recovery."""

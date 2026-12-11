@@ -4045,7 +4045,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
                 release_nested_podman(workspace)
     except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
         warn(f"could not clean up workspace container: {exc}")
-    return herdr.recover_attachment(session, rc) if desktop_attach and crashed else rc
+    return herdr.recover_attachment(session, rc, workspace_id=workspace_identity(workspace), host=False,
+                                    container=name) if desktop_attach and crashed else rc
 
 
 def stop_main(args: list[str], workspace_root: str = "") -> int:
@@ -4864,5 +4865,5 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(None, name, host_root=root)
         rc = TmuxSession(name, status, root.name).finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
-        return herdr.recover_attachment(name, rc) if crashed else rc
+        return herdr.recover_attachment(name, rc, workspace_id=root.name, host=True) if crashed else rc
     return TmuxSession(name, status).finish(None, rc, host_root=root)

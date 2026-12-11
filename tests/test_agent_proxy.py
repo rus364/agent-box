@@ -136,6 +136,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         """Socket isolation applies before boxed execution, including shell and disabled Desktop launches."""
         self.config.host.herdr_desktop = False
         endpoint = self.workspace.host_root / "core.sock"
+        (self.workspace.host_root / "herdr-core").mkdir()
         binds = {self.workspace.host_root: (self.workspace.host_root, True)}
         self.existing.binds = binds
         with (mock.patch.object(runtime.herdr.paths, "HOST_RUNTIME_DIR", self.workspace.host_root),
@@ -156,6 +157,33 @@ class AgentProxyTests(IsolatedRuntimeTest):
                     runtime.runtime_main(args, runtime.PACKAGE_ROOT)
             prepare_k3s.assert_not_called()
             launch.assert_not_called()
+
+    def test_ordinary_home_workspace_does_not_reserve_nonexistent_desktop_paths(self):
+        """Keeping the tool cache permits a home bind in a plain login without Desktop state."""
+        self.config.host.herdr_desktop = False
+        self.config.box.persistent_cache = True
+        home = self.workspace.host_root
+        host_sessions = home / "host-sessions"
+        (host_sessions / "ordinary-session").mkdir(parents=True)
+        with (mock.patch.object(runtime.herdr, "core_sockets", return_value=set()),
+              mock.patch.object(runtime.herdr.paths, "herdr_core_dirs", return_value={home / ".config/herdr-core"}),
+              mock.patch.object(runtime.herdr.paths, "herdr_app_dir", return_value=home / ".config/herdr-app"),
+              mock.patch.object(runtime.herdr.paths, "default_herdr_app_dir", return_value=home / ".config/herdr-app"),
+              mock.patch.object(runtime.herdr, "private_root", return_value=home / "state/herdr-desktop"),
+              mock.patch.object(runtime, "HOST_SESSIONS_ROOT", host_sessions),
+              mock.patch.object(runtime, "XDG_CACHE_HOME", home / ".cache"),
+              mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=self.config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
+              mock.patch.object(runtime, "tmux_enabled", return_value=False),
+              mock.patch.object(runtime, "ensure_workspace_image", return_value=runtime.IMAGE),
+              mock.patch.object(runtime, "prepare_k3s"),
+              mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch,
+              self.assertRaises(SystemExit) as result):
+            runtime.runtime_main(["codex", "--version"], runtime.PACKAGE_ROOT)
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(launch.call_args.args[0].binds[home], (home, False))
 
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""

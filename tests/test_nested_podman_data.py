@@ -143,8 +143,11 @@ class BoxCreationTests(NestedPodmanDataTestCase):
 
     def test_nested_volume_mount_cannot_cover_host_recovery_state(self):
         """Volume labels alone must not authorize mounting a private host path."""
-        self.podman.storage = runtime.HOST_SESSIONS_ROOT
-        with self.assertRaisesRegex(AgentBoxError, "private host state"):
+        host_sessions = runtime.STATE_ROOT / "host-sessions"
+        self.podman.storage = host_sessions / self.id
+        (self.podman.storage / "herdr").mkdir(parents=True)
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", host_sessions),
+              self.assertRaisesRegex(AgentBoxError, "private host state")):
             self.create_box(self.config())
         self.assertFalse(any(call[0] == "create" for call in self.podman.calls))
 

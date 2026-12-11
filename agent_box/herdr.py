@@ -110,41 +110,44 @@ def core_sockets():
     return sockets.union(running_core_sockets())
 
 
-def protect_mounts(binds):
+def protect_mounts(binds, *, reserve_recovery=False):
+    from glob import escape
     from . import runtime
+    from .mounts import MountError, check_mount_boundaries
     endpoints = core_sockets()
     for endpoint in tuple(endpoints):
         with suppress(OSError, RuntimeError):
             endpoints.add(endpoint.resolve())
-    protected = {*paths.herdr_core_dirs(), private_root(), runtime.HOST_SESSIONS_ROOT}
-    # A relative menu setting cannot identify the App's home from the terminal's cwd.
-    # Protect the known default without making registration a prerequisite for Core isolation.
-    protected.update(directory for directory in (paths.herdr_app_dir(), paths.default_herdr_app_dir(),
-                                                   paths.HOST_HOME / ".config/herdr-app") if directory.is_absolute())
+    directories = {*paths.herdr_core_dirs(), private_root(), paths.herdr_app_dir(),
+                   paths.default_herdr_app_dir(), paths.HOST_HOME / ".config/herdr-app"}
+    protected = set()
+    for directory in directories:
+        if directory.is_absolute():
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            protected.add(directory)
+    # Ordinary host sessions inside a selected home directory do not create Desktop state.
+    if reserve_recovery:
+        protected.update((private_root(), runtime.HOST_SESSIONS_ROOT))
+    protected.update(directory.parent for directory in runtime.HOST_SESSIONS_ROOT.glob("*/herdr"))
     for endpoint in endpoints:
         if endpoint.name:
             protected.update((endpoint, endpoint.with_suffix(".holder.sock")))
-    for directory in tuple(protected):
-        with suppress(OSError, RuntimeError):
-            protected.add(directory.resolve())
-    for destination, (source, _) in binds.items():
-        target = Path(destination)
-        if any(p.is_relative_to(target) or target.is_relative_to(p)
-               for p in (paths.CONTAINER_HERDR_IPC, paths.CONTAINER_HERDR_TMUX)):
-            raise AgentBoxError(f"Herdr Desktop: mount {target} overlaps private container IPC")
-        if source is None:
-            continue
-        source = Path(source).resolve()
-        holder = any(source.parent == endpoint.parent and source.name.startswith(endpoint.stem + ".holder.")
-                     for endpoint in endpoints)
-        if holder or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
-            raise AgentBoxError(f"Herdr Desktop: workspace mount {source} overlaps private host state; "
-                                "choose a narrower project or mount")
+            protected.update(endpoint.parent.glob(escape(endpoint.stem) + ".holder.*.sock"))
+    try:
+        check_mount_boundaries(binds, protected_sources=protected,
+                               reserved_destinations=(paths.CONTAINER_HERDR_IPC, paths.CONTAINER_HERDR_TMUX))
+    except MountError as exc:
+        raise AgentBoxError(f"Herdr Desktop: {exc}") from exc
 
 
-def protect_container_mounts(container):
+def protect_container_mounts(container, *, reserve_recovery=False):
     protect_mounts({item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None, False)
-                    for item in container.get("Mounts", []) if item.get("Destination")})
+                    for item in container.get("Mounts", []) if item.get("Destination")}, reserve_recovery=reserve_recovery)
 
 
 def _programs():
@@ -1377,6 +1380,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     inherited_home = registered_home
     if spec:
         admitted = runtime.inspect_workspace_container(spec.name) or {}
+        try:
+            protect_container_mounts(admitted, reserve_recovery=True)
+        except AgentBoxError as exc:
+            raise HerdrStateUnavailable(str(exc)) from exc
         native_default = paths.DEFAULT_CODEX_HOME if agent == "codex" else paths.DEFAULT_CLAUDE_HOME
         inherited_home = paths.env_path(home_var, native_default, dict(
             item.split("=", 1) for item in admitted.get("Config", {}).get("Env", []) if item.startswith(home_var + "=")))
@@ -1772,40 +1779,47 @@ def clear_status():
             os.write(1, OPEN + b"state=clear" + END)
 
 
-def recover_crash(key, rc):
+def recover_crash(key, rc, *, attachment=None):
     """Core considers a returning launcher final. Recover once while its original PTY is attached."""
-    if not (private_root() / key).exists():
+    try:
+        (private_root() / key).lstat()
+    except FileNotFoundError:
+        return rc
+    except OSError as exc:
+        print(f"agent-box: {recovery_record_error(f'could not read the recovery record ({exc})')}", file=sys.stderr)
         return rc
     try:
-        return restore(key, allow_cold=_replacing.get() is None)
+        return restore(key, allow_cold=_replacing.get() is None, attachment=attachment)
     except (AgentBoxError, OSError, ValueError) as exc:
         print(f"agent-box: {exc}", file=sys.stderr)
     return rc
 
 
-def recover_attachment(name, rc):
+def recover_attachment(name, rc, *, workspace_id, host, container=None):
     """Only the verified terminal that owns a manual attachment can restart it."""
     if not terminal(True):
         return rc
     _, key = name.split("-", 1)
+    scope = workspace_recovery_scope(workspace_id, host, name)
     try:
+        if not stat.S_ISREG(scope.lstat().st_mode):
+            return rc
         record = read_receipt(private_root() / key)
-        if not isinstance(record.get("cwd"), str):
+        if recovery_scope(record, key) != scope or record.get("container") != container or not isinstance(record.get("cwd"), str):
             return rc
         owner = attachment_owner(key, record)
-    except (OSError, ValueError, RecursionError):
+    except FileNotFoundError:
+        return rc
+    except (AgentBoxError, OSError, ValueError, RecursionError) as exc:
+        print(f"agent-box: {recovery_record_error(f'could not verify the attached session ({exc})')}", file=sys.stderr)
         return rc
     if owner["socket"] == core_env()["HC_TERMINAL_SOCKET"] and owner["terminal"] == core_env()["HC_TERMINAL_ID"]:
         # A manual client may be in a different folder of the same worktree.
         try:
             with chdir(record["cwd"]):
-                return recover_crash(key, rc)
-        except OSError:
-            agent = record["agent"]
-            workspace = record["root"] if record["workspace_arg"] else ""
-            manual = launcher_hint(record["host"], workspace, agent, "resume" if agent == "codex" else "--resume")
-            print(f"agent-box: Herdr recovery: original launch folder {record['cwd']} unavailable; "
-                  f"use {manual} and select the original conversation", file=sys.stderr)
+                return recover_crash(key, rc, attachment=(scope, container))
+        except OSError as exc:
+            print(f"agent-box: {recovery_record_error(f'original launch folder unavailable ({exc})')}", file=sys.stderr)
     return rc
 
 
@@ -1823,14 +1837,14 @@ def read_binding(agent, key):
     return None, None, None
 
 
-def restore(key, *, allow_cold=True):
+def restore(key, *, allow_cold=True, attachment=None):
     from . import runtime
 
     if (not re.fullmatch(r"[0-9a-f]{32}", key) or not sys.stdin.isatty() or not sys.stdout.isatty()
             or runtime.inside_box() or not terminal(True)):
         raise AgentBoxError("Herdr recovery needs the original host Desktop terminal")
     try:
-        return _restore_record(key, allow_cold)
+        return _restore_record(key, allow_cold, attachment)
     except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
         raise recovery_record_error(f"could not verify the recovery record ({exc})") from None
 
@@ -1843,7 +1857,7 @@ def recovery_record_error(reason):
                          "conversation with your provider's resume command through agent-box.")
 
 
-def _restore_record(key, allow_cold):
+def _restore_record(key, allow_cold, attachment):
     from . import runtime
     from .launch_options import LaunchOptions
     from .sessions import tmux_sessions
@@ -1867,6 +1881,8 @@ def _restore_record(key, allow_cold):
             scope = recovery_scope(record, key)
         except AgentBoxError as exc:
             raise recovery_record_error(str(exc)) from None
+        if attachment is not None and attachment != (scope, record.get("container")):
+            raise recovery_record_error("the recovery record changed after attachment")
         if not scope.is_file():
             raise recovery_record_error("recovery scope is unavailable")
         record.update(attachment_owner(key, record))

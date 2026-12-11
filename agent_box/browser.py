@@ -70,6 +70,17 @@ def remove_container(argv):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
 
 
+def check_start_mounts(argv):
+    """A prepared browser command may outlive the socket layout it was checked against."""
+    from . import herdr
+    from .mounts import MountError, podman_bind_mounts
+    try:
+        binds = podman_bind_mounts(argv)
+    except MountError as exc:
+        raise AgentBoxError(str(exc)) from exc
+    herdr.protect_mounts(binds)
+
+
 def stop(workspace, mode):
     """Explicit workspace stop also recovers containers from a killed supervisor."""
     result = subprocess.run(["podman", "ps", "-aq", "--filter", f"label={LABEL}=true",
@@ -124,6 +135,11 @@ def serve(directory, argv, owner, desktop=()):
                 except socket.timeout:
                     continue
                 with connection, personal_browser.opener(argv, desktop) as actual:
+                    try:
+                        check_start_mounts(actual)
+                    except AgentBoxError as exc:
+                        print(f"agent-box: {exc}", file=sys.stderr)
+                        continue
                     process = subprocess.Popen(actual, stdin=connection, stdout=connection)
                     while process.poll() is None and owner_alive(owner):
                         time.sleep(.5)
@@ -190,7 +206,11 @@ def run(argv, desktop=()):
     signal.signal(signal.SIGTERM, stop)
     try:
         with personal_browser.opener(argv, desktop) as actual:
+            check_start_mounts(actual)
             return subprocess.call(actual)
+    except AgentBoxError as exc:
+        print(f"agent-box: {exc}", file=sys.stderr)
+        return 1
     finally:
         remove_container(argv)
 

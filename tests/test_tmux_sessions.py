@@ -360,10 +360,12 @@ class AttachAndStopTests(unittest.TestCase):
 
     def test_attach_checks_the_box_mounts_before_listing_sessions(self):
         """A plain terminal must refuse a live box whose binds reach host-only recovery state."""
-        state = runtime.HOST_SESSIONS_ROOT
+        state = runtime.STATE_ROOT / "host-sessions"
+        (state / runtime.workspace_identity(self.workspace) / "herdr").mkdir(parents=True)
         container = {"Id": self.name, "State": {"Status": "running"},
                      "Mounts": [{"Type": "bind", "Source": str(state), "Destination": "/project"}]}
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "HOST_SESSIONS_ROOT", state),
               mock.patch.object(runtime, "tmux_sessions") as discover,
               self.assertRaisesRegex(AgentBoxError, "private host state")):
             runtime.attach_main([])

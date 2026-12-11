@@ -1,6 +1,7 @@
 """Sibling browser boundaries, independent of installed Podman."""
 from pathlib import Path
 import json
+import tempfile
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
@@ -126,6 +127,38 @@ class BrowserPolicyTests(unittest.TestCase):
         self.assertIn('--network=host', args)
         self.assertEqual(args[-2:], ['--output-dir', '/state/a/output'])
         self.assertIn('--userns=keep-id:uid=1000,gid=1000', args)
+
+    def test_direct_runner_checks_for_new_core_listeners_before_starting(self):
+        """A previously prepared command cannot open a newly reachable host socket."""
+        with patch.object(herdr, 'core_sockets', return_value=set()):
+            args = browser.container_command('/state/session', '/project', '/project', [])
+        with (patch.object(herdr, 'core_sockets', return_value={Path('/project/late-core.sock')}),
+              patch.object(browser.signal, 'signal'), patch.object(browser, 'remove_container'),
+              patch.object(browser.subprocess, 'call') as start):
+            self.assertEqual(browser.run(args), 1)
+        start.assert_not_called()
+
+    def test_broker_rechecks_each_browser_start(self):
+        """A rejected MCP client must leave a later safe start available."""
+        with patch.object(herdr, 'core_sockets', return_value=set()):
+            args = browser.container_command('/state/session', '/project', '/project', [], container='workspace')
+        late_socket = Path('/project/late-core.sock')
+        with (patch.object(herdr, 'core_sockets', side_effect=[{late_socket}, set()]),
+              patch.object(browser.os, 'chdir'), patch.object(browser.os, 'chmod'),
+              patch.object(browser.socket, 'socket') as socket_factory,
+              patch.object(browser, 'owner_alive', side_effect=[True, True, False]),
+              patch.object(browser.signal, 'signal'), patch.object(browser, 'remove_container'),
+              patch.object(browser.subprocess, 'Popen', return_value=Mock(poll=Mock(return_value=0))) as start):
+            listener = socket_factory.return_value.__enter__.return_value
+            rejected, accepted = Mock(), Mock()
+            rejected.__enter__ = Mock(return_value=rejected)
+            rejected.__exit__ = Mock(return_value=False)
+            accepted.__enter__ = Mock(return_value=accepted)
+            accepted.__exit__ = Mock(return_value=False)
+            listener.accept.side_effect = [(rejected, None), (accepted, None)]
+            with tempfile.TemporaryDirectory() as directory:
+                browser.serve(directory, args, {})
+        start.assert_called_once_with(args, stdin=accepted, stdout=accepted)
 
     def test_image_storage_error_is_not_treated_as_permission_to_pull(self):
         """An unavailable Podman store must not trigger an unrelated network operation."""
