@@ -76,8 +76,16 @@ def defer_registration():
 def protect_mounts(binds):
     environment = core_env()
     endpoints = [Path(environment[name]).resolve() for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET") if environment.get(name)]
-    protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve(),
-                 paths.herdr_programs().parent.resolve()]
+    protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve()]
+    # A relative menu setting cannot identify the App's home from the terminal's cwd.
+    # Protect the known default without making registration a prerequisite for Core isolation.
+    app_dir = paths.herdr_app_dir()
+    if not app_dir.is_absolute():
+        app_dir = paths.default_herdr_app_dir()
+    if app_dir.is_absolute():
+        with suppress(OSError, RuntimeError):
+            app_dir = app_dir.resolve()
+        protected.append(app_dir)
     for endpoint in endpoints:
         protected.extend((endpoint, endpoint.with_suffix(".holder.sock")))
     for destination, (source, _) in binds.items():

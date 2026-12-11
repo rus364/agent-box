@@ -756,6 +756,28 @@ class HerdrTests(unittest.TestCase):
                     herdr.protect_mounts({"/src": (path, True)})
         self.assertIn(herdr.TOKEN, os.environ)
 
+    def test_relative_menu_profile_leaves_core_mount_checks_independent(self):
+        """A relative profile must leave clean projects usable without exposing Desktop state or sockets."""
+        core = self.root / "core"
+        config = self.root / "settings"
+        project = self.root / "workspace"
+        endpoint = core / "terminal.sock"
+        control = core / "control.sock"
+        with (mock.patch.dict(os.environ, {"HERDR_APP_HOME": ".", "XDG_CONFIG_HOME": str(config),
+                                          "HC_TERMINAL_SOCKET": str(endpoint), "HC_SOCKET": str(control)}),
+              mock.patch.object(paths, "STATE_ROOT", self.root / "agent-state"),
+              mock.patch.object(paths, "XDG_STATE_HOME", self.root / "state"),
+              herdr.publisher_environment()):
+            with self.assertRaisesRegex(AgentBoxError, "absolute configuration directory"):
+                herdr.reconcile(True)
+            herdr.protect_mounts({"/src": (project, False)})
+            for path in (core, control, endpoint, endpoint.with_suffix(".holder.sock"),
+                         config / "herdr-app", herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
+                with self.subTest(path=path), self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    herdr.protect_mounts({"/src": (path, True)})
+            with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
+                herdr.protect_mounts({str(paths.CONTAINER_HERDR_IPC): (project, False)})
+
     def test_native_status_query_fragmentation_and_child_attribution(self):
         """Splitting an escape sequence at any byte must preserve state and ordinary terminal text."""
         from agent_box.herdr_pane import CAPABILITIES, END, OPEN, Reports

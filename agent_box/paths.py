@@ -95,8 +95,12 @@ def herdr_state_root() -> Path:
     return STATE_ROOT / "herdr-desktop"
 
 
+def default_herdr_app_dir() -> Path:
+    return env_path("XDG_CONFIG_HOME", HOST_HOME / ".config") / "herdr-app"
+
+
 def herdr_app_dir() -> Path:
-    return env_path("HERDR_APP_HOME", env_path("XDG_CONFIG_HOME", HOST_HOME / ".config") / "herdr-app")
+    return env_path("HERDR_APP_HOME", default_herdr_app_dir())
 
 
 def herdr_programs() -> Path:
