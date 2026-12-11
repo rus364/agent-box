@@ -604,6 +604,7 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
     try:
         interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
         env_program = Path("/usr/bin/env").resolve()
+        state_dir = paths.STATE_ROOT.resolve()
         entry = (paths.HOST_LAUNCHER if package is None else package / "__main__.py").resolve()
         package = (paths.PACKAGE_ROOT if package is None else package).resolve()
         if not env_program.is_file() or not interpreter.is_file() or not entry.is_file() or not entry.is_relative_to(package):
@@ -640,7 +641,10 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
         return None
     if dependencies is not None:
         dependencies.update(path for path in code if not any(parent in code for parent in path.parents))
-    return [str(env_program), "PATH=" + search, str(interpreter), *python_flags, str(entry)]
+    # Core can restore from the desktop's original environment, even when the
+    # first provider command selected another state directory in its shell.
+    return [str(env_program), "PATH=" + search, "AGENT_BOX_STATE_DIR=" + str(state_dir),
+            str(interpreter), *python_flags, str(entry)]
 
 
 def box_runtime_package(container):

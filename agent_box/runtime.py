@@ -2478,6 +2478,7 @@ def private_host_state(*, protected_writable_sources=()):
     from .paths import HOST_PRIVATE_STATE_ROOT
     executable = host_podman.mount_inspector()
     if not executable:
+        # A launch from another shell may still have a live writable mount.
         raise AgentBoxError("could not verify existing container mounts: Podman is unavailable")
     with mount_admission_lock(shared=False, timeout=5):
         deadline = time.monotonic() + 5
@@ -3977,10 +3978,10 @@ def _runtime_main(
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
             prefix = []
             if api_provider:
-                prefix = external_command([], agent, api_provider, container=True, herdr_desktop=bool(herdr_key))
+                prefix = external_command([], agent, api_provider, container=True, herdr_desktop=herdr_terminal)
             elif remote:
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
-                                                herdr_desktop=bool(herdr_key))
+                                                herdr_desktop=herdr_terminal)
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,

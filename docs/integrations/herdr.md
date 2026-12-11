@@ -49,7 +49,10 @@ One host-private directory protects recovery files for all state profiles,
 including launches with different `AGENT_BOX_STATE_DIR` settings. If a container
 already shares that directory, or Podman cannot verify its mounts promptly,
 the new session uses ordinary tmux. Stop the container or narrow its mount to
-enable Desktop recovery. Mount checks also include the profile directories of
+enable Desktop recovery. A host launch can run without Podman and still relay
+Desktop status. Without a mount inspector, use manual attach or resume. This
+keeps automatic recovery disabled while earlier mounts cannot be checked.
+Mount checks also include the profile directories of
 running Herdr App processes. Keep new App profiles and Core sockets outside
 host directories you already shared.
 Saved recovery uses a protected copy of the launcher and keeps the host pane's
@@ -76,7 +79,8 @@ Git checkout. Once tmux confirms the
 attachment, the new terminal handles recovery and explicit close. You can close
 the previous terminal and continue in the new one. `agent-box attach` can
 still find a live pane in its box after the host recovery files are lost.
-Use the original `AGENT_BOX_STATE_DIR` for workspace attachment and stop.
+Automatic Core recovery retains the state directory used by the original launch.
+Use the original `AGENT_BOX_STATE_DIR` for manual workspace attachment and stop.
 Agent-box checks the box's state profile before either operation so that a
 different profile cannot change terminal ownership or leave recovery armed.
 

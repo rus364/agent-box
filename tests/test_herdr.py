@@ -1273,6 +1273,7 @@ class HerdrTests(unittest.TestCase):
         container = {"Mounts": mounts}
         launch = herdr.isolated_box_launcher(container)
         self.assertEqual(launch[1], f"PATH={bin_directory}")
+        self.assertIn(f"AGENT_BOX_STATE_DIR={self.root / 'state'}", launch)
         self.assertEqual(launch[-3:], ["-I", "-S", str(entry)])
         mounts[1]["RW"] = True
         self.assertIsNone(herdr.isolated_box_launcher(container))
@@ -1411,11 +1412,17 @@ class HerdrTests(unittest.TestCase):
         entry = package / "__main__.py"
         entry.write_bytes(paths.HOST_LAUNCHER.read_bytes())
         (package / "__init__.py").touch()
-        (package / "cli.py").write_text("import json, sys\ndef main():\n    print(json.dumps(sys.path))\n")
-        with mock.patch.object(paths, "PACKAGE_ROOT", package), mock.patch.object(paths, "HOST_LAUNCHER", entry):
+        (package / "cli.py").write_text(
+            "import json, os, sys\ndef main():\n    print(json.dumps([sys.path, os.environ['AGENT_BOX_STATE_DIR']]))\n")
+        profile = self.root / "command scoped state"
+        with (mock.patch.object(paths, "PACKAGE_ROOT", package), mock.patch.object(paths, "HOST_LAUNCHER", entry),
+              mock.patch.object(paths, "STATE_ROOT", profile)):
             command = herdr.isolated_box_launcher({"Mounts": []}, search=os.defpath)
-            output = subprocess.check_output(command, cwd=host_root, text=True, timeout=5)
-        self.assertNotIn(str(host_root), json.loads(output))
+            output = subprocess.check_output(command, cwd=host_root, text=True, timeout=5,
+                                             env={**os.environ, "AGENT_BOX_STATE_DIR": str(self.root / "Core startup state")})
+        import_paths, actual_profile = json.loads(output)
+        self.assertNotIn(str(host_root), import_paths)
+        self.assertEqual(actual_profile, str(profile))
 
     def test_identity_update_does_not_retry_a_missing_collector(self):
         """Once admitted, a provider must keep turning even after its identity collector exits."""

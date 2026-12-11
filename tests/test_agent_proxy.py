@@ -172,6 +172,36 @@ class AgentProxyTests(IsolatedRuntimeTest):
         for argv in help_calls:
             self.assertEqual(argv[-4:], ["--env=PATH=/fixture/bin:/usr/bin", "admitted", "codex", "--help"])
 
+    def test_direct_desktop_codex_checks_local_daemon_support_in_existing_wrappers(self):
+        """Both external Codex and Remote Control fallback honor the verified direct terminal."""
+        self.config.workflow.enabled = False
+        self.config.agents.codex.remote_control = True
+        commands = []
+
+        def launch(spec, workspace, command=None, *args, prepare_invocation=None, **kwargs):
+            if prepare_invocation is not None:
+                command, _, _, _ = prepare_invocation()
+            commands.append(command)
+            return 0
+
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=self.config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=self.existing),
+              mock.patch.object(runtime, "protect_mounts"),
+              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime, "tmux_enabled", return_value=False),
+              mock.patch("agent_box.external_launch.selected_model"),
+              mock.patch.object(runtime, "launch_in_workspace_container", side_effect=launch)):
+            for desktop in (False, True):
+                for api, flag in (("", "--herdr-fallback"), ("fixture", "--herdr-desktop")):
+                    with (self.subTest(desktop=desktop, api=api),
+                          mock.patch.object(runtime, "desktop_launch", return_value=123 if desktop else None),
+                          self.assertRaises(SystemExit) as exited):
+                        runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, LaunchOptions(tmux=False), api_provider=api)
+                    self.assertEqual(exited.exception.code, 0)
+                    self.assertEqual(flag in commands[-1], desktop)
+
     def test_noninteractive_box_launch_rejects_a_bind_containing_a_core_socket(self):
         """Socket isolation applies before boxed execution, including shell and disabled Desktop launches."""
         self.config.host.herdr_desktop = False
