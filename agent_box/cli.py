@@ -1107,11 +1107,11 @@ def main() -> None:
             raise SystemExit(runtime.stop_main(args[1:], options.workspace))
         if args and args[0] == "ext":
             if len(args) < 2:
-                die("usage: agent-box [--host] ext NAME [codex|claude] [CLI args]")
+                die(f"usage: agent-box [--host] ext NAME [{'|'.join(EXTERNAL_AGENTS)}] [CLI args]")
             from . import runtime
             name, rest = args[1], args[2:]
             if rest and rest[0] in {"shell", "doctor"}:
-                die(f"ext runs claude or codex; {rest[0]} does not use an API provider")
+                die(f"ext runs {' or '.join(EXTERNAL_AGENTS)}; {rest[0]} does not use an API provider")
             refused = unknown_command(rest, EXTERNAL_AGENTS, f"agent-box ext {name}")
             if refused:
                 die(refused)

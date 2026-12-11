@@ -41,6 +41,8 @@ its files.
 For a shared account, explicitly mount a dedicated directory on a filesystem
 that supports hard links and select it on each launch. Include the mount
 when creating the box. An explicit data directory overrides profile selection.
+Relative paths are anchored at the launch directory so a nested
+`agent-box --host mcode` keeps the selected account after changing directories.
 
 ```bash
 agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode

@@ -12,7 +12,7 @@ import tempfile
 import tomllib
 
 from .atomicio import atomic_write_json
-from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_VARIABLES
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_VARIABLES, EXTERNAL_AGENTS
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, CODEX_OWNED_CONFIG, codex_options, model_default_effort, model_effort_error,
                               model_settings, toml_string, valid_model, valid_name)
@@ -92,8 +92,10 @@ def builtin_environment(environment):
 
 
 def connection(config, name, cli):
-    if not valid_name(name) or cli not in {'codex', 'claude'}:
-        raise AgentBoxError('External launch requires a provider name and codex or claude')
+    if not valid_name(name):
+        raise AgentBoxError("External launch requires a valid provider name")
+    if cli not in EXTERNAL_AGENTS:
+        raise AgentBoxError(f"ext {name} does not support {cli}. Specify {' or '.join(EXTERNAL_AGENTS)} after the provider name.")
     spec = config.agents.external_apis.get(name)
     if spec is None or not spec.enabled:
         raise AgentBoxError(f'External provider {name} is missing or disabled; configure External API providers')

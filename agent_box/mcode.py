@@ -3,6 +3,8 @@
 import os
 import re
 import subprocess
+from pathlib import Path
+from typing import NamedTuple
 
 from .errors import AgentBoxError
 from .paths import expand_user
@@ -29,10 +31,17 @@ DATA_ENV = "MINIMAX_DATA_DIR"
 PROFILE_DIR_ENV = "AGENT_BOX_MCODE_PROFILE_DIR"
 
 
+class Invocation(NamedTuple):
+    command: str | None
+    profile: str | None
+    info: bool
+    json: bool
+
+
 def invocation(args):
     """Read launch metadata without taking ownership of the CLI's arguments."""
     command = profile = None
-    info = False
+    info = json_output = False
     index = 0
     while index < len(args):
         arg = args[index]
@@ -47,42 +56,51 @@ def invocation(args):
             index += 1
         if option == "--profile":
             profile = value
+        elif arg == "--json":
+            json_output = True
         elif arg in INFO_OPTIONS:
             info = True
         elif command is None and not arg.startswith("-"):
             command = arg
-    return command if command in COMMANDS else None, profile, info
+    return Invocation(command if command in COMMANDS else None, profile, info, json_output)
 
 
 def check_bundled_command(args):
-    command, _, info = invocation(args)
-    if command == "update" and not info:
+    call = invocation(args)
+    if call.command == "update" and not call.info:
         raise AgentBoxError("MiniMax Code is bundled with the workspace image. Run agent-box build and restart the box.")
 
 
 def interactive(args, *, batch=False):
-    command, _, info = invocation(args)
-    return not info and (command is None or batch and command in {"exec", "init"})
+    call = invocation(args)
+    return not call.info and (call.command is None or batch and call.command in {"exec", "init"})
 
 
-def account_path(value):
+def use_tty(args, *, stderr_terminal):
+    """A Podman PTY folds diagnostics into protocol and JSON output."""
+    call = invocation(args)
+    if call.json or call.command in {"exec", "acp", "app-server"}:
+        return False
+    return stderr_terminal or (call.command is None and not call.info)
+
+
+def account_path(value, cwd):
     """Protect significant edge spaces from the CLI's data directory trim."""
-    path = str(expand_user(value))
-    if path != path.lstrip():
-        path = "./" + path
+    # Descendants may change directories before a nested --host launch.
+    path = str(cwd / expand_user(value))
     return path + "/." if path != path.rstrip() else path
 
 
-def workspace_environment(root, args, environment, *, explicit=()):
+def workspace_environment(root, args, environment, *, cwd=None, explicit=()):
     """Use the workspace's state unless the user explicitly forwards a root."""
     inherited = environment.get(PROFILE_DIR_ENV)
     names = (DATA_ENV, "MAVIS_DATA_DIR")
     for name in sorted(names, key=lambda key: key not in explicit):
         value = environment.get(name, "")
         if value and (name in explicit or value != inherited):
-            return {DATA_ENV: account_path(value)}
+            return {DATA_ENV: account_path(value, cwd or Path.cwd())}
 
-    _, profile, _ = invocation(args)
+    profile = invocation(args).profile
     if profile is None:
         if inherited and environment.get(DATA_ENV) == inherited and "MINIMAX_PROFILE" not in explicit:
             return {DATA_ENV: inherited, PROFILE_DIR_ENV: inherited}

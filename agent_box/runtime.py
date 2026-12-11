@@ -42,7 +42,7 @@ from . import k3s, browser, host_k3s, mcode
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, EXTERNAL_AGENTS, LAUNCH_AGENTS
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
@@ -3944,13 +3944,16 @@ def _runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in BOX_COMMANDS:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected {', '.join(LAUNCH_AGENTS)}")
+    if api_provider:
+        from .external_launch import selected_model
+        selected_model(config, api_provider, agent, rest)
     runtime_state = workspace_runtime_state(workspace)
     if agent == "mcode":
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
-        data = mcode.workspace_environment(runtime_state.root / "mcode", rest, settings)
+        data = mcode.workspace_environment(runtime_state.root / "mcode", rest, settings, cwd=workspace.container_cwd)
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, runtime_state.root)
@@ -3962,12 +3965,6 @@ def _runtime_main(
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
     if apply_integrations:
         prepare_repository_guidance(config, workspace, agent, rest)
-    if api_provider:
-        if agent not in EXTERNAL_AGENTS:
-            raise AgentBoxError(f"ext {api_provider} runs claude or codex, not {agent}")
-        from .external_launch import selected_model
-        selected_model(config, api_provider, agent, rest)
-
     # Reserve private host paths even before Desktop or a sibling container starts.
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
@@ -4209,10 +4206,7 @@ def _runtime_main(
         launch_args = {"clipboard_input": True} if bridge else {}
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
-            # Podman's PTY folds diagnostic output into the protocol stream.
-            launch_args["tty"] = mcode.interactive(rest) or (
-                sys.stderr.isatty() and mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
-            )
+            launch_args["tty"] = mcode.use_tty(rest, stderr_terminal=sys.stderr.isatty())
         if herdr_key:
             def box_started(_process):
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
@@ -4853,6 +4847,9 @@ def _host_main(
     for problem in model_warnings(config):
         warn(problem)
     agent = agent or config.agents.default
+    from .external_launch import builtin_environment, selected_model
+    if api_provider:
+        selected_model(config, api_provider, agent, rest)
     mcode_root = os.environ.get(mcode.WORKSPACE_ENV) if agent == "mcode" and inside_box() else None
     if mcode_root:
         mcode.check_bundled_command(rest)
@@ -4861,9 +4858,6 @@ def _host_main(
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)
-    from .external_launch import builtin_environment, selected_model
-    if api_provider:
-        selected_model(config, api_provider, agent, rest)
     reservation = None
     # The bundled CLI is already a workload of the box that owns the cluster.
     if not mcode_root and host_interactive_invocation(agent, rest, batch=True):
@@ -4880,7 +4874,7 @@ def _host_main(
         env.update(config.box.env.set)
         if mcode_root:
             explicit = config.box.env.set.keys() | dict(options.env).keys()
-            data = mcode.workspace_environment(Path(mcode_root), rest, env, explicit=explicit)
+            data = mcode.workspace_environment(Path(mcode_root), rest, env, cwd=workspace.cwd, explicit=explicit)
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
             for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV,
@@ -4889,8 +4883,8 @@ def _host_main(
             env.update(data)
         elif agent == "mcode":
             for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
-                if env.get(name) and env[name] != env[name].strip():
-                    env[name] = mcode.account_path(env[name])
+                if env.get(name):
+                    env[name] = mcode.account_path(env[name], workspace.cwd)
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))

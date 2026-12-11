@@ -56,12 +56,14 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(mcode, "check_image", return_value={}),
               mock.patch.object(runtime.subprocess, "Popen", return_value=process) as popen):
             for command, terminal in (("exec", True), ("acp", True), ("app-server", True),
-                                      ("login", True), ("provider", False), ("login", False), (None, False)):
+                                      ("provider list --json", True), ("provider test p --json", True),
+                                      ("plugin list --json", True), ("login", True), ("provider", False),
+                                      ("login", False), (None, False)):
                 with (self.subTest(command=command, terminal=terminal), mock.patch("sys.stderr.isatty", return_value=terminal),
                       self.assertRaises(SystemExit)):
                     args = ["mcode", "--profile=work"]
                     if command:
-                        args.append(command)
+                        args.extend(command.split())
                     runtime.runtime_main(args, runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
                 argv = popen.call_args.args[0]
                 self.assertEqual(argv[:2], ["podman", "exec"])
@@ -313,7 +315,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
             for value in ("/srv/account ", " relative account ", "/srv/ordinary"):
                 selected = mcode.workspace_environment(Path("/state"), [], {name: value})
-                self.assertEqual(Path(selected[mcode.DATA_ENV].strip()), Path(value))
+                self.assertEqual(Path(selected[mcode.DATA_ENV].strip()), Path.cwd() / value)
 
     def test_native_exec_preserves_python_settings_only_for_the_agent(self):
         """The host reservation runner must start even if the selected Python home is for a tool."""
@@ -346,6 +348,41 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 mcode.workspace_environment(Path("/state"), ["--profile=" + name], {})
         self.assertEqual(mcode.workspace_environment(Path("/state"), [], {"MINIMAX_PROFILE": "dev"})[mcode.DATA_ENV], "/state/dev")
         self.assertEqual(mcode.workspace_environment(Path("/state"), [], {"MAVIS_DATA_DIR": "/custom"})[mcode.DATA_ENV], "/custom")
+
+    def test_relative_account_survives_a_nested_working_directory_change(self):
+        """The nested process should use the selected directory even from a different cwd."""
+        self.config.box.env.set = {"MAVIS_DATA_DIR": "./account"}
+        with self.assertRaises(SystemExit):
+            runtime.runtime_main(["mcode", "provider", "list"], runtime.PACKAGE_ROOT)
+        parent = self.launch.call_args.args[4]
+        expected = str(self.workspace.cwd / "account")
+        self.assertEqual(parent[mcode.DATA_ENV], expected)
+        self.config.box.env.set = {}
+        nested = Workspace(self.workspace.host_root, self.workspace.cwd / "src")
+        source = {mcode.WORKSPACE_ENV: "/profiles", mcode.DATA_ENV: parent[mcode.DATA_ENV]}
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=nested),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, source, clear=True), mock.patch.object(mcode, "check_image"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            runtime.host_main("mcode", ["provider", "list"])
+        self.assertEqual(call.call_args.kwargs["cwd"], str(nested.cwd))
+        self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], expected)
+
+    def test_default_external_agent_is_rejected_before_native_executable_lookup(self):
+        """Installing MiniMax cannot enable a provider connection it does not implement."""
+        with (mock.patch.object(runtime.shutil, "which", return_value=None),
+              self.assertRaisesRegex(AgentBoxError, "does not support mcode") as host):
+            runtime.host_main(None, [], api_provider="sample")
+        with self.assertRaises(AgentBoxError) as box:
+            runtime.runtime_main([], runtime.PACKAGE_ROOT, api_provider="sample")
+        self.assertEqual(str(host.exception), str(box.exception))
+        for cli in ("claude", "codex"):
+            self.assertIn(cli, str(host.exception))
+
+    def test_json_values_and_positional_prompts_do_not_disable_interactive_terminals(self):
+        """An option value or quoted prompt cannot request machine-readable output."""
+        for args in (["--model", "--json"], ["--", "--json"]):
+            self.assertTrue(mcode.use_tty(args, stderr_terminal=True))
 
     def test_management_and_protocol_commands_are_direct(self):
         """Protocol stdout and login prompts must reach the original terminal."""
