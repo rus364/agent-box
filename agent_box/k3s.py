@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from .config import K3sConfig
 from .errors import AgentBoxError
 from .host_podman import WORKSPACE_PATH_LABEL
 from . import networking
+from .paths import k3s_disposal_path
 
 IMAGE = "docker.io/rancher/k3s"
 #: The stable channel's release when last updated; pinned by its multi-arch
@@ -40,6 +42,7 @@ IMAGE_SIZE_HINT = "about 250 MB"
 
 LABEL = "io.agent-box.k3s"
 SPEC_LABEL = "io.agent-box.k3s.spec"
+DISPOSABLE_LABEL = "io.agent-box.k3s.disposable"
 API_PORT = "6443/tcp"
 DATA_DIR = "/var/lib/rancher/k3s"
 KUBECONFIG_SOURCE = "/etc/rancher/k3s/k3s.yaml"
@@ -259,6 +262,28 @@ def _ensure_labeled(kind: str, workspace_id: str, *labels: str) -> None:
         _checked(kind, "create", f"--label={LABEL}={workspace_id}", *labels, name(workspace_id))
 
 
+def _disposable(workspace_id: str) -> bool:
+    """Only the original disposable volume qualifies, until a persistent launch revokes it."""
+    try:
+        token = k3s_disposal_path(workspace_id).read_bytes()
+    except FileNotFoundError:
+        return False
+    if not re.fullmatch(rb"[a-f0-9]{32}", token):
+        return False
+    label = _checked("volume", "inspect", f'--format={{{{index .Labels "{DISPOSABLE_LABEL}"}}}}',
+                     name(workspace_id)).strip()
+    return label == token.decode("ascii")
+
+
+def confirm_retention(workspace_id: str, k3s: K3sConfig) -> None:
+    """Recheck under the creation lock in case another profile retained the volume."""
+    if k3s.persistent_data:
+        k3s_disposal_path(workspace_id).unlink(missing_ok=True)
+    elif not _disposable(workspace_id):
+        raise AgentBoxError("k3s: cannot make retained cluster data disposable. Keep persistent_data enabled. "
+                            "To permanently delete the cluster and its data, run agent-box stop --cluster-data.")
+
+
 def _log_tail(workspace_id: str) -> str:
     # Read after the deadline has passed, so it gets only a short grace.
     result = _podman("logs", "--tail=15", name(workspace_id), timeout=5)
@@ -297,6 +322,11 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
     resource = name(workspace_id)
     wanted = spec_hash(workspace_id, k3s, state_dir, project_root)
     container = inspect(workspace_id)
+    existing_volume = _owned_exists("volume", workspace_id)
+    if container is not None and not existing_volume:
+        raise AgentBoxError("k3s: the sidecar's data volume is missing")
+    if existing_volume:
+        confirm_retention(workspace_id, k3s)
     labels = (container or {}).get("Config", {}).get("Labels") or {}
     if container is not None and labels.get(SPEC_LABEL) != wanted:
         _remove_container(resource)
@@ -310,7 +340,16 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         state_dir.mkdir(parents=True, exist_ok=True)
         _ensure_labeled("network", workspace_id)
         path_label = f"--label={WORKSPACE_PATH_LABEL}={project_root.resolve()}"
-        _ensure_labeled("volume", workspace_id, path_label)
+        if not existing_volume:
+            # Podman labels cannot be revoked on promotion to persistent storage.
+            # A matching local token also protects a replacement at the same name.
+            token = None if k3s.persistent_data else uuid.uuid4().hex
+            extra = [f"--label={DISPOSABLE_LABEL}={token}"] if token else []
+            _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label, *extra, resource)
+            if token:
+                marker = k3s_disposal_path(workspace_id)
+                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                atomic_write_text(marker, token, 0o600)
         registries = registries_yaml(k3s)
         if registries:
             atomic_write_text(state_dir / REGISTRIES_FILE, registries, 0o644)
@@ -399,7 +438,11 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path) -> bool:
     if was_running:
         _checked("stop", "--time=10", name(workspace_id))
     if not k3s.persistent_data:
-        remove(workspace_id, state_dir, data=True)
+        # Recovery may see a stale policy or only the new launch defaults.
+        if _owned_exists("volume", workspace_id) and not _disposable(workspace_id):
+            _say("kept retained k3s data despite the disposable stop policy")
+        else:
+            remove(workspace_id, state_dir, data=True)
     return was_running
 
 
@@ -416,6 +459,7 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
     if data:
         if _owned_exists("volume", workspace_id):
             _checked("volume", "rm", resource)
+        k3s_disposal_path(workspace_id).unlink(missing_ok=True)
         if state_dir is not None:
             kubeconfig_path(state_dir).unlink(missing_ok=True)
             (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)

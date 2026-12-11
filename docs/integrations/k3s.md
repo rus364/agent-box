@@ -104,7 +104,7 @@ project port publications are restricted to loopback.
 | --- | --- | --- |
 | `enabled` | off | Run the shared cluster and select its kubeconfig in both launch modes |
 | `lifetime` | `persistent` | `persistent`: runs until `agent-box stop`, so deployments survive between sessions. `box`: stops after the box and last host session end |
-| `persistent_data` | on | Off deletes the cluster's data at every stop: each start is a clean cluster |
+| `persistent_data` | on | Off creates disposable data, deleted on stop. A retained volume blocks this choice |
 | `traefik` | off | k3s's ingress controller |
 | `servicelb` | on | Addresses for LoadBalancer services, Traefik's included |
 | `metrics_server` | off | `kubectl top` and HorizontalPodAutoscalers |
@@ -143,6 +143,16 @@ Cilium needs BPF privileges in the host's own user namespace, which no rootless
 container can hold.
 
 ## Lifetime and data
+
+Host and workspace sessions share the same volume. A new launch with
+`persistent_data: false` refuses to reuse retained data, including a volume
+whose disposable status cannot be verified. Keep `persistent_data: true`
+to use that data. Starting a disposable cluster with retention enabled
+makes its existing volume persistent. A later settings change cannot undo this.
+
+To start over, first save any data you need and end the project's sessions.
+**`agent-box stop --cluster-data` permanently deletes the cluster and its data.**
+The next launch can create a fresh disposable volume.
 
 | Event | Cluster | Data |
 | --- | --- | --- |

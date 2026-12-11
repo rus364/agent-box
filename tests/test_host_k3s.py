@@ -14,7 +14,39 @@ from agent_box import host_k3s, k3s, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
+from test_k3s import FakePodman
 from test_k3s_runtime import K3sRuntimeTest, k3s_config
+
+
+class RetainedVolumeTests(K3sRuntimeTest):
+    def test_host_and_box_refuse_to_downgrade_before_starting_the_agent(self):
+        """A missing Node preload cannot cost data even when there is no box policy to recover."""
+        podman = FakePodman()
+        podman.owner = self.state.parent.name
+        state = runtime.workspace_runtime_state(self.workspace)
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(host_k3s, "box_policy", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.dict(os.environ, NODE_OPTIONS="--require=/absent-preload.js")):
+            kept = k3s_config()
+            runtime.prepare_k3s(kept, self.workspace, state)
+            k3s.stop(podman.owner, kept.box.k3s, self.state)
+            original = k3s.kubeconfig_path(self.state).read_bytes()
+            podman.calls.clear()
+            for host in (False, True, False):
+                requested = k3s_config(lifetime="box", persistent_data=False)
+                with self.subTest(host=host), self.assertRaisesRegex(AgentBoxError, "retained"):
+                    if host:
+                        host_k3s.reserve(requested, LaunchOptions(), self.workspace)
+                    else:
+                        runtime.prepare_k3s(requested, self.workspace, state)
+                self.assertEqual(k3s.kubeconfig_path(self.state).read_bytes(), original)
+                self.assertEqual(podman.volumes, {k3s.name(podman.owner)})
+            self.assertFalse(podman.did("start") + podman.did("volume", "rm"))
+            runtime.prepare_k3s(kept, self.workspace, state)
+            self.assertTrue(podman.container["running"])
 
 
 class SharedPolicyTests(K3sRuntimeTest):
@@ -131,9 +163,8 @@ class SharedPolicyTests(K3sRuntimeTest):
         env = {host_k3s.ENV: json.dumps([str(root), token])}
         self.assertEqual(host_k3s.run([sys.executable, "-c", "pass"], env), 0)
 
-    def test_failed_pending_handoff_keeps_prior_volume_through_retry(self):
+    def test_failed_handoff_releases_a_fresh_disposable_cluster(self):
         """A reservation can fail before the tmux pane claims it or while the runner starts."""
-        self.record_box(k3s_config(lifetime="persistent", persistent_data=True))
         for stage in ("handoff", "spawn"):
             with self.subTest(stage=stage):
                 reservation = self.reserve(k3s_config(lifetime="box", persistent_data=False))
@@ -144,19 +175,19 @@ class SharedPolicyTests(K3sRuntimeTest):
                           self.assertRaisesRegex(OSError, "spawn failed")):
                         self.run_reserved(reservation)
                 self.assertFalse(host_k3s.has_owners(self.root))
+                self.assertFalse(k3s.stop.call_args.args[1].persistent_data)
                 runtime.release_k3s(self.workspace, Config())
-                self.assertTrue(k3s.stop.called)
-                self.assertTrue(all(call.args[1].persistent_data for call in k3s.stop.call_args_list))
+                self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
 
-    def test_failed_exec_after_gate_does_not_commit_disposal(self):
+    def test_failed_exec_after_gate_releases_a_fresh_disposable_cluster(self):
         """A missing program can fail after its Python runner has a registered PID."""
         root, token = self.reserve(k3s_config(lifetime="box", persistent_data=False))
         env = {host_k3s.ENV: json.dumps([str(root), token])}
         self.assertEqual(host_k3s.run([str(root / "missing-agent")], env), 127)
         k3s.stop.assert_called_once()
-        self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
+        self.assertFalse(k3s.stop.call_args.args[1].persistent_data)
 
-    def test_workspace_start_can_confirm_pending_host_disposal(self):
+    def test_workspace_start_inherits_a_disposable_host_cluster(self):
         """The box may start before the host client that requested the shared policy."""
         reservation = self.reserve(k3s_config(lifetime="box", persistent_data=False))
         config = Config()

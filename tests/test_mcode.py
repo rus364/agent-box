@@ -177,32 +177,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.host_main("mcode", ["provider", "list"], runtime.LaunchOptions(env=[("MINIMAX_PROFILE", "work")]))
                 self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], expected)
 
-    def test_direct_cluster_launch_distinguishes_failed_exec_from_fast_exit(self):
-        """An overlay runner can exit 1 without ever starting the requested command."""
-        cluster = self.config.box.k3s
-        cluster.enabled, cluster.persistent_data = True, False
-        for value in ("bad\0value", "valid", None):
-            self.config.box.env.set = {"EXAMPLE": value} if value else {}
-            with (self.subTest(value=value), mock.patch.object(runtime, "prepare_k3s", return_value=None),
-                  mock.patch.object(runtime.k3s, "api_port", return_value=6443),
-                  self.assertRaises(SystemExit)):
-                runtime.runtime_main(["mcode", "exec"], runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
-            command = self.launch.call_args.args[2]
-            marker = self.launch.call_args.kwargs["child_started"]
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            handoff = self.launch.call_args.kwargs.get("pane_env")
-            if handoff:
-                runtime.write_session_environment(handoff[0], handoff[2])
-            args = command[command.index("--confirm"):command.index(mcode.BINARY)]
-            result = subprocess.run([sys.executable, "-I", "-S", str(runtime.HOST_SESSION_RUNNER),
-                                     *args, "/bin/sh", "-c", "echo started; exit 1"], capture_output=True)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.stdout, b"" if value and "\0" in value else b"started\n")
-            self.assertEqual(marker.is_file(), bool(result.stdout))
-            if handoff:
-                self.assertFalse(handoff[0].exists())
-
-    def test_pane_confirms_exec_without_running_another_clients_shell_setup(self):
+    def test_pane_ignores_another_clients_shell_setup(self):
         """A shared server's startup script must not run before pane isolation takes effect."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -211,14 +186,13 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             pane = runtime.TmuxSession("mcode-123", root / "exit")
             for succeeds in (False, True):
                 envfile = root / "private"
-                marker = root / "started"
                 runtime.write_session_environment(envfile, {"HOME": directory})
                 program = [sys.executable, "-c", "import os; print(os.getcwd())"] if succeeds else [str(root / "absent")]
                 argv = pane.wrap([sys.executable, "-I", "-S", str(runtime.HOST_SESSION_RUNNER),
-                                  "--confirm", str(marker), str(envfile), *program])
+                                  str(envfile), *program])
                 result = subprocess.run(argv[argv.index("--") + 1:], cwd=root, capture_output=True, text=True,
                                         env={"BASH_ENV": str(script), "PATH": "/invalid"})
-                self.assertEqual(marker.exists(), succeeds)
+                self.assertEqual(pane.status_path.read_text() == "0", succeeds)
                 self.assertFalse(envfile.exists())
                 if succeeds:
                     self.assertEqual(result.stdout.strip(), directory)

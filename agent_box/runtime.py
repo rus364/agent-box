@@ -2119,6 +2119,7 @@ def confirm_k3s(spec: WorkspaceContainerSpec) -> None:
     if not running or any(arg not in spec.create_argv for arg in expected):
         raise AgentBoxError("the k3s cluster was stopped or recreated while this launch was starting; "
                             "run the command again")
+    k3s.confirm_retention(spec.workspace_id, config.box.k3s)
 
 
 def inside_box() -> bool:
@@ -3411,7 +3412,7 @@ def launch_in_workspace_container(
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession | None, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
-    image_probe=None, tty=True, child_started=None,
+    image_probe=None, tty=True,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
@@ -3457,16 +3458,8 @@ def launch_in_workspace_container(
             host_k3s.verify(spec.creation_config, spec.runtime_state.root)
             if not spec.admitted_id:
                 confirm_k3s(spec)
-            # Until the first client starts, a rejected image or failed exec
-            # cannot authorize deleting a volume kept by the previous box.
-            admission = spec
-            cluster = spec.creation_config.box.k3s
-            if not spec.admitted_id and cluster.enabled and not cluster.persistent_data:
-                provisional = copy.deepcopy(spec.creation_config)
-                provisional.box.k3s.persistent_data = True
-                admission = replace(spec, creation_config=provisional)
             with mount_admission_lock():
-                ensure_workspace_container(admission)
+                ensure_workspace_container(spec)
             cleanup.push(finish_launch)
             if clipboard_input:
                 target = None
@@ -3479,7 +3472,7 @@ def launch_in_workspace_container(
                     raise AgentBoxError("workspace box changed before clipboard access")
                 _confirm_creation_policy(admitted, spec)
                 target = admitted["Id"]
-            host_k3s.record_box(admission.creation_config, spec.runtime_state.root)
+            host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.admitted_id and spec.creation_config.box.links.enabled:
                 try:
                     links.reattach(spec.runtime_state.root.name, spec.name)
@@ -3507,8 +3500,6 @@ def launch_in_workspace_container(
                 if pane_env and pane_env[1] is not None:
                     path, session, settings = pane_env
                     pane_env = (path, session, baseline | settings)
-            if child_started is not None:
-                handoffs.callback(child_started.unlink, missing_ok=True)
             argv = exec_argv(target, workspace, command, extra_env, tty=tty)
             start = client.enter_context(clipboard.launcher(target if clipboard_input else ""))
             written = []
@@ -3535,26 +3526,10 @@ def launch_in_workspace_container(
             # The keeper takes this same advisory lock before it makes its final
             # idle-to-exit decision. Holding it until a real non-keeper process is
             # visible makes admission and shutdown mutually exclusive.
-            while (status := process.poll()) is None:
+            while process.poll() is None:
                 if container_has_workloads(target) is True:
                     break
                 time.sleep(0.01)
-            # Fast commands may elude podman top. Podman reserves 125–127
-            # for launch failures. A killed client also leaves startup unknown.
-            admitted = status is None or (status >= 0 and status not in (125, 126, 127))
-            if child_started is not None:
-                # Podman can observe tmux or the environment runner even if
-                # the CLI never starts. Keep retained data on timeout.
-                deadline = time.monotonic() + 10
-                while not child_started.exists() and process.poll() is None and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                admitted = child_started.is_file()
-            if admission is not spec and admitted:
-                policy_path = spec.runtime_state.root / f"box-{spec.policy_id}.json"
-                policy = migrations.read(policy_path, migrations.BOX_POLICY)
-                policy["box"]["k3s"] = cluster.to_dict()
-                migrations.write(policy_path, policy, migrations.BOX_POLICY)
-                host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
         rc = process.wait()
     # Never retry an exec command: after Popen starts, its provider command
     # may already have performed side effects even if Podman returns 125.
@@ -4119,12 +4094,6 @@ def _runtime_main(
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         provider_gate = None
-        child_started = None
-        if agent == "mcode" and not spec.admitted_id:
-            cluster = spec.creation_config.box.k3s
-            if cluster.enabled and not cluster.persistent_data:
-                child_started = runtime_state.root / f"mcode-{uuid.uuid4().hex}.started"
-        confirm = ["--confirm", str(child_started)] if child_started is not None else []
 
         def invocation_for(roots, command=command):
             nonlocal provider_gate
@@ -4162,11 +4131,8 @@ def _runtime_main(
                     if overlay:
                         path = session_environment_path(agent, runtime_state.root / "launch-env")
                         pane_env = (path, None, overlay)
-                    if overlay or confirm:
                         runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                        source = str(path) if overlay else "--direct"
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), *confirm,
-                                   "--overlay-direct", source, *command]
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay-direct", str(path), *command]
             # Channel/workflow values are invocation policy, not box identity.
             policy = [*extra_env, *pane_workflow]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
@@ -4225,7 +4191,7 @@ def _runtime_main(
                     pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                     if pane_settings:
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), *confirm, str(path), *command]
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), str(path), *command]
                     else:
                         mode = "--overlay-git" if pane_git else "--overlay"
                         command = ["python3", str(runner), mode, str(path), *command]
@@ -4240,8 +4206,6 @@ def _runtime_main(
         launch_args = {"clipboard_input": True} if bridge else {}
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
-            if child_started is not None:
-                launch_args["child_started"] = child_started
             # Podman's PTY folds diagnostic output into the protocol stream.
             launch_args["tty"] = mcode.interactive(rest) or (
                 sys.stderr.isatty() and mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
@@ -4478,7 +4442,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         # Only a workspace that ever created a sidecar asks Podman about one.
         elif k3s_state_dir(runtime_state).is_dir() and k3s.stop(workspace_id, config.box.k3s,
                                                                k3s_state_dir(runtime_state)):
-            kept = "" if config.box.k3s.persistent_data else " and deleted its data"
+            kept = "" if k3s_state_dir(runtime_state).exists() else " and deleted its data"
             print(f"agent-box: stopped the k3s cluster {sidecar}{kept}", file=sys.stderr)
         disposable = box_config is not None and not box_config.box.podman.persistent_data
         if (podman_data or disposable) and remove_nested_podman_volume(workspace_id):

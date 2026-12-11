@@ -610,8 +610,8 @@ class K3sConfig:
     ``lifetime`` ``persistent`` keeps the cluster until ``agent-box stop`` so
     deployments survive between sessions; ``box`` stops it after the box and
     last native host session end. Both modes use this same enabled setting.
-    ``persistent_data`` false deletes the cluster's volume whenever the sidecar
-    stops. An empty ``version`` is the release agent-box pins by digest.
+    ``persistent_data`` false deletes disposable volumes on stop and refuses
+    to reuse retained data. An empty ``version`` is the release agent-box pins by digest.
 
     Everything else shapes only the sidecar, which is why a project may set
     it too: ``ports`` publish on host loopback and never on the LAN, the

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Host and workspace launches now refuse to turn retained k3s data into
+  disposable storage. Existing volumes without proof of disposable creation
+  are protected too. Keep `box.k3s.persistent_data` enabled to reuse them.
+  See [cluster storage](docs/integrations/k3s.md#lifetime-and-data) before
+  choosing a fresh cluster.
+
 - Launch MiniMax Code with `agent-box mcode` or use your installed CLI with
   `agent-box --host mcode`. Workspaces keep separate profiles and sign-in data.
   Run `agent-box build` for the bundled CLI. Save active work, run

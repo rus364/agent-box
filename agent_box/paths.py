@@ -97,6 +97,11 @@ HOST_PRIVATE_STATE_ROOT = HOST_HOME / ".local/state/agent-box-private"
 HOST_LOCK_ROOT = Path("/dev/shm") / f"agent-box-locks-{os.getuid()}"
 
 
+def k3s_disposal_path(workspace_id: str) -> Path:
+    """All state profiles share the same Podman volume and its retention decision."""
+    return HOST_PRIVATE_STATE_ROOT / f"k3s-disposable-{workspace_id}"
+
+
 def host_private_state() -> Path:
     """Keep private files discoverable for mount checks across state profiles."""
     profile = hashlib.sha256(os.fsencode(STATE_ROOT.resolve())).hexdigest()

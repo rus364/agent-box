@@ -53,6 +53,7 @@ class FakePodman:
         self.calls = []
         self.controllers = ["cpuset", "cpu", "io", "memory", "pids"]
         self.owner = WID  # the io.agent-box.k3s label of every existing object
+        self.disposable = ""
         self.broken = False
         self.probe_hangs = False
         self.probe_timeouts = []
@@ -75,6 +76,8 @@ class FakePodman:
                                        "Status": "running" if self.container["running"] else "exited"},
                                        "Config": {"Labels": {k3s.LABEL: self.owner,
                                                              k3s.SPEC_LABEL: self.container["spec"]}}}]))
+            case ["volume", "inspect", fmt, _] if k3s.DISPOSABLE_LABEL in fmt:
+                return ok(self.disposable)
             case [("network" | "volume"), "inspect", _, _]:
                 return ok(self.owner + "\n")
             case ["info", _]:
@@ -83,7 +86,10 @@ class FakePodman:
                 return ok()
             case [("network" | "volume") as kind, "exists", resource]:
                 return ok() if resource in getattr(self, kind + "s") else fail
-            case [("network" | "volume") as kind, "create", *_, resource]:
+            case [("network" | "volume") as kind, "create", *flags, resource]:
+                if kind == "volume":
+                    self.disposable = next((f.split("=", 2)[2] for f in flags
+                                            if f.startswith(f"--label={k3s.DISPOSABLE_LABEL}=")), "")
                 getattr(self, kind + "s").add(resource)
                 return ok()
             case [("network" | "volume") as kind, "rm", resource]:
@@ -334,7 +340,7 @@ class EnsureTests(SidecarTestCase):
     def test_failed_box_start_rolls_back_only_its_own_start_and_preserves_prior_data(self):
         """Readiness precedes the new box policy, so an old persistent policy cannot own this start."""
         persistent = K3sConfig(enabled=True)
-        requested = K3sConfig(enabled=True, lifetime="box", persistent_data=False)
+        requested = K3sConfig(enabled=True, lifetime="box")
         k3s.ensure(WID, persistent, self.state, self.root)
         k3s.stop(WID, persistent, self.state)
         with mock.patch.object(k3s, "wait_ready", side_effect=AgentBoxError("readiness failed")):
@@ -473,6 +479,54 @@ class StopAndRemoveTests(SidecarTestCase):
         k3s.stop(WID, config, self.state)
         self.assertEqual((self.podman.container, self.podman.networks, self.podman.volumes), (None, set(), set()))
         self.assertFalse(self.state.exists(), "a leftover state directory makes every later launch ask Podman")
+
+    def test_retained_data_blocks_disposable_recreation_before_sidecar_or_agent_start(self):
+        """Even a failed wrapper launch must never authorize erasing a previous cluster."""
+        kept = K3sConfig(enabled=True)
+        fresh = K3sConfig(enabled=True, persistent_data=False, traefik=True)
+        k3s.ensure(WID, kept, self.state, self.root)
+        self.podman.calls.clear()
+        with self.assertRaisesRegex(AgentBoxError, "stop --cluster-data"):
+            k3s.ensure(WID, fresh, self.state, self.root)
+        self.assertTrue(self.podman.container["running"])
+        self.assertFalse(self.podman.did("rm"))
+        k3s.stop(WID, fresh, self.state)
+        self.assertEqual(self.podman.volumes, {NAME})
+        k3s.ensure(WID, kept, self.state, self.root)
+        k3s.remove(WID, self.state, data=True)
+        k3s.ensure(WID, fresh, self.state, self.root)
+        k3s.stop(WID, fresh, self.state)
+        self.assertFalse(self.podman.volumes)
+
+    def test_promoting_disposable_storage_revokes_cleanup_even_with_an_old_policy(self):
+        """A subsequent launch with stale defaults must respect a decision to retain data."""
+        disposable = K3sConfig(enabled=True, persistent_data=False)
+        k3s.ensure(WID, disposable, self.state, self.root)
+        k3s.ensure(WID, disposable, self.state, self.root)
+        other_profile = self.state.parent / "other" / "k3s"
+        other_profile.mkdir(parents=True)
+        k3s.ensure(WID, K3sConfig(enabled=True), other_profile, self.root)
+        k3s.stop(WID, disposable, self.state)
+        with self.assertRaisesRegex(AgentBoxError, "retained"):
+            k3s.ensure(WID, disposable, self.state, self.root)
+        self.assertEqual(self.podman.volumes, {NAME})
+        self.assertFalse(self.podman.did("volume", "rm"))
+
+    def test_disposable_permission_cannot_transfer_to_another_volume_at_the_same_name(self):
+        """A missing, corrupt or stale local record cannot identify the original volume."""
+        config = K3sConfig(enabled=True, persistent_data=False)
+        k3s.ensure(WID, config, self.state, self.root)
+        marker = k3s.k3s_disposal_path(WID)
+        for value in ("a" * 32, "bad", None):
+            with self.subTest(value=value):
+                if value is None:
+                    marker.unlink()
+                else:
+                    marker.write_text(value)
+                k3s.stop(WID, config, self.state)
+                with self.assertRaisesRegex(AgentBoxError, "retained"):
+                    k3s.ensure(WID, config, self.state, self.root)
+                self.assertEqual(self.podman.volumes, {NAME})
 
     def test_remove_without_data_keeps_the_volume(self):
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)

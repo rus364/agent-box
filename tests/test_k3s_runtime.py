@@ -149,6 +149,11 @@ class CreationCheckTests(K3sRuntimeTest):
                                  api_port=mock.Mock(return_value=port)):
             runtime.confirm_k3s(spec)
 
+    def test_a_concurrent_promotion_blocks_a_prepared_disposable_box(self):
+        """The same sidecar port does not prove that storage is still disposable."""
+        with self.assertRaisesRegex(AgentBoxError, "retained"):
+            self.confirm(config=k3s_config(persistent_data=False))
+
     def test_the_prepared_cluster_is_accepted(self):
         self.confirm()
 
