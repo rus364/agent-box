@@ -1398,23 +1398,27 @@ class HerdrTests(unittest.TestCase):
             runtime.protect_mounts({"/tools": (tools, False)})
 
     def test_status_only_pane_reuses_the_relay_without_recovery_admission(self):
-        """A lost recovery store must leave OSC status available in the ordinary tmux pane."""
+        """The host relay uses the launcher's tmux even when the provider PATH omits it."""
         from agent_box import herdr_identity, herdr_pane
-        self.enterContext(mock.patch.dict(os.environ, {"TMUX_PANE": "%7", "FIXTURE_LAUNCH_VALUE": "available"}))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "TMUX_PANE": "%7", "FIXTURE_LAUNCH_VALUE": "available", "PATH": "/provider/bin",
+            herdr.HELPERS_ENV: "/host/bin/tmux",
+        }))
         self.enterContext(mock.patch.object(herdr_identity, "pane_environment", side_effect=AssertionError("requested a grant")))
-        for boxed in (False, True):
-            with (self.subTest(boxed=boxed), mock.patch.object(runtime, "inside_box", return_value=boxed),
-                  mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
-                  mock.patch.object(herdr_pane, "TerminalProxy") as relay):
-                relay.return_value.wait.return_value = 0
-                self.assertEqual(herdr_pane.run("codex", ["--status-only", "codex"]), 0)
-                command, = relay.return_value.start.call_args.args
-                self.assertEqual(command[-2:], ["_herdr-provider", "codex"])
-                env = relay.return_value.start.call_args.kwargs["env"]
-                self.assertEqual(env["TERM_PROGRAM"], "ghostty")
-                self.assertEqual(env["FIXTURE_LAUNCH_VALUE"], "available")
-                self.assertIn(b"state=working", relay.call_args.kwargs["output_filter"](
-                    b"\x1b]7501;state=working\x1b\\", bytearray()))
+        with (mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as tmux,
+              mock.patch.object(herdr_pane, "TerminalProxy") as relay):
+            relay.return_value.wait.return_value = 0
+            self.assertEqual(herdr_pane.run("codex", ["--status-only", "codex"]), 0)
+        self.assertTrue(all(call.args[0][0] == "/host/bin/tmux" for call in tmux.call_args_list))
+        command, = relay.return_value.start.call_args.args
+        self.assertEqual(command[-2:], ["_herdr-provider", "codex"])
+        env = relay.return_value.start.call_args.kwargs["env"]
+        self.assertEqual(env["TERM_PROGRAM"], "ghostty")
+        self.assertEqual(env["FIXTURE_LAUNCH_VALUE"], "available")
+        self.assertNotIn(herdr.HELPERS_ENV, env)
+        self.assertIn(b"state=working", relay.call_args.kwargs["output_filter"](
+            b"\x1b]7501;state=working\x1b\\", bytearray()))
 
     def test_box_runtime_requires_an_intact_bundle_without_writable_aliases(self):
         """A read-only collector bind cannot protect code reachable through another mount."""

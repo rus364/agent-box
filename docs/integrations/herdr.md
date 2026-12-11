@@ -56,8 +56,9 @@ keeps automatic recovery disabled while earlier mounts cannot be checked.
 Mount checks also include the profile directories of
 running Herdr App processes. Keep new App profiles and Core sockets outside
 host directories you already shared.
-Saved recovery uses a protected copy of the launcher and keeps the host pane's
-launch environment in private host state until the pane consumes it. While the
+Saved recovery uses a protected copy of the launcher. Recoverable host panes
+keep their tmux socket and pending launch environment in private host state.
+These paths are checked before starting a new recoverable pane. While the
 recovery plan is active, other boxes cannot mount either the saved launcher's
 executable dependencies or the boxed recovery helpers with write access. If
 that protection cannot be verified, use manual recovery.

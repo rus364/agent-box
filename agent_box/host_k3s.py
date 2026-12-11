@@ -48,9 +48,9 @@ def alive(process):
 
 
 def pane_alive(owner):
-    if owner.get("pending") and owner.get("session"):
-        from .sessions import tmux_sessions
-        return owner["session"] in tmux_sessions(None, host_root=Path(owner["host_root"]))
+    if owner.get("pending") and (name := owner.get("session")):
+        from .sessions import desktop_session, tmux_sessions
+        return name in tmux_sessions(None, host_root=Path(owner["host_root"]), desktop=desktop_session(name))
     return False
 
 

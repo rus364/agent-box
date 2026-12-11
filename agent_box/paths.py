@@ -113,6 +113,11 @@ def private_host_launch_root() -> Path:
     return host_private_state() / "host-launch-env"
 
 
+def private_host_tmux_socket(host_root: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(host_root.resolve())).hexdigest()[:24]
+    return HOST_PRIVATE_STATE_ROOT / ("tmux-" + key)
+
+
 def default_herdr_app_dir(environ=None) -> Path:
     return env_path("XDG_CONFIG_HOME", HOST_HOME / ".config", environ) / "herdr-app"
 

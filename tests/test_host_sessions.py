@@ -132,6 +132,8 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
         def launch(argv, **kwargs):
             if "new-session" in argv:
                 self.assertEqual(order, ["admitted"])
+                host_root = root / runtime.workspace_identity(workspace)
+                self.assertEqual(Path(argv[argv.index("-S") + 1]), paths.private_host_tmux_socket(host_root))
                 directory = paths.private_host_launch_root() / runtime.workspace_identity(workspace)
                 handoff, = directory.glob("*.env.json")
                 self.assertIn(str(handoff), argv)
@@ -168,6 +170,27 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.herdr, "clear_status") as clear):
             self.assertEqual(runtime.host_session_main([]), 0)
         clear.assert_called_once_with()
+
+    def test_host_status_fallback_passes_the_tmux_executable_resolved_before_provider_overrides(self):
+        """A provider-specific PATH may omit tmux while the launch shell can still start it."""
+        from agent_box.errors import HerdrStateUnavailable
+        config = Config()
+        config.box.env.set["PATH"] = "/provider/bin"
+        workspace = Workspace(runtime.STATE_ROOT, runtime.STATE_ROOT)
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(runtime, "desktop_launch", return_value=123),
+              mock.patch.object(runtime.herdr, "codex_args", side_effect=lambda argv, **kwargs: argv),
+              mock.patch.object(runtime.shutil, "which", side_effect=lambda name: "/usr/bin/tmux" if name == "tmux" else "/bin/codex"),
+              mock.patch.object(runtime, "tmux_enabled", return_value=True),
+              mock.patch.object(runtime, "host_tmux_launch",
+                                side_effect=[HerdrStateUnavailable("fixture state unavailable"), 0]) as launch):
+            self.assertEqual(runtime.host_main("codex", []), 0)
+        self.assertEqual(launch.call_count, 2)
+        command, env = launch.call_args.args[2:4]
+        self.assertIn("--status-only", command)
+        self.assertEqual(env["PATH"], "/provider/bin")
+        self.assertEqual(env[runtime.herdr.HELPERS_ENV], str(Path("/usr/bin/tmux").resolve()))
 
     def test_client_gets_the_launch_locale_but_no_secrets(self):
         """tmux renders through the client's locale; nothing else joins the sanitized env."""

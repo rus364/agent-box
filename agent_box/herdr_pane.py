@@ -183,7 +183,7 @@ def run(agent, command):
     if status_only:
         env = dict(os.environ)
         launcher = paths.CONTAINER_LAUNCHER if runtime.inside_box() else paths.HOST_LAUNCHER
-        tmux = "tmux"
+        tmux = env.pop(herdr.HELPERS_ENV, "tmux")
     elif runtime.inside_box():
         from .herdr_identity import pane_environment
         key, *command = command

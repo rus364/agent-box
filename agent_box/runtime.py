@@ -3137,7 +3137,7 @@ def retire_abandoned_host_environments():
         try:
             if not any(path.name.endswith(".env.json") for path in directory.iterdir()):
                 continue
-            active = tmux_sessions(None, host_root=HOST_SESSIONS_ROOT / directory.name, strict=True)
+            active = tmux_sessions(None, host_root=HOST_SESSIONS_ROOT / directory.name, strict=True, desktop=True)
             retire_session_environments(directory, active_sessions=active)
         except (AgentBoxError, OSError) as exc:
             failures.append(f"could not retire abandoned host launch environments at {directory} ({exc})")
@@ -4784,6 +4784,7 @@ def _host_main(
                                 raise
                             warn(f"{exc}; starting an ordinary tmux session")
                             command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, "--status-only", *command]
+                            env[herdr.HELPERS_ENV] = str(Path(tmux).resolve())
                 try:
                     return host_tmux_launch(workspace, agent, command, env, tmux)
                 finally:
@@ -4888,7 +4889,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     root = HOST_SESSIONS_ROOT / workspace_identity(workspace)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     record_workspace_path(workspace_identity(workspace), str(workspace.host_root.resolve()))
-    existing = tmux_sessions(None, host_root=root)
+    existing = tmux_sessions(None, host_root=root, desktop=False)
     if existing:
         print(f"agent-box: host sessions already running ({', '.join(existing)}); "
               "return with 'agent-box --host attach'", file=sys.stderr)
@@ -4939,12 +4940,12 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                         on_started()
                     committed = True
                 finally:
-                    if not committed and name in tmux_sessions(None, host_root=root):
-                        subprocess.run(tmux_argv("kill-session", "-t", "=" + name, host_root=root),
+                    if not committed and name in tmux_sessions(None, host_root=root, desktop=True):
+                        subprocess.run(tmux_argv("kill-session", "-t", "=" + name, host_root=root, desktop=True),
                                        env=host_tmux_env(), capture_output=True)
-            attach = tmux_argv("attach-session", "-t", "=" + name, host_root=root)
+            attach = tmux_argv("attach-session", "-t", "=" + name, host_root=root, desktop=True)
             if replacing:
-                kill = tmux_argv("kill-session", "-t", "=" + name, host_root=root)
+                kill = tmux_argv("kill-session", "-t", "=" + name, host_root=root, desktop=True)
                 try:
                     process = subprocess.Popen(attach, env=host_tmux_env())
                     herdr.admit_host_replacement(process, agent, herdr_key, workspace)
@@ -4964,7 +4965,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         launch_finished = True
         crashed = herdr_key and herdr.recorded_exit(session.status_path)
         if herdr_key and crashed is None:
-            crashed = rc != 0 or name not in tmux_sessions(None, host_root=root, strict=True)
+            crashed = rc != 0 or name not in tmux_sessions(None, host_root=root, strict=True, desktop=True)
         rc = session.finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
         return herdr.recover_crash(herdr_key, rc) if crashed else rc
     except OSError:
@@ -4977,12 +4978,12 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
 
 
 def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
-    """Stop the workspace tmux server once its Desktop recorders have exited."""
+    """Stop the workspace tmux servers once their Desktop recorders have exited."""
     names = tmux_sessions(None, host_root=root) if shutil.which("tmux") else []
     if (root / "browser").exists():
         browser.stop(root.name, "host")
-    if names:
-        result = subprocess.run(tmux_argv("kill-server", host_root=root), capture_output=True, text=True,
+    for desktop in dict.fromkeys(map(desktop_session, names)):
+        result = subprocess.run(tmux_argv("kill-server", host_root=root, desktop=desktop), capture_output=True, text=True,
                                 env=host_tmux_env())
         if result.returncode:
             raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
@@ -5025,9 +5026,10 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
             return 0
         print(f"agent-box: ended {len(names)} host session(s) for this project", file=sys.stderr)
         return 0
-    names = tmux_sessions(None, host_root=root)
+    target_server = desktop_session(args[0]) if args else None
+    names = tmux_sessions(None, host_root=root, desktop=target_server, on_partial=warn)
     name = choose_session(names, args[0] if args else None, location="this project's host server")
-    argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root)
+    argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root, desktop=desktop_session(name))
     if not preserve_status and desktop_session(name):
         process = herdr.start_attachment(subprocess.Popen, argv, name, root.name, host=True, env=host_tmux_env())
         rc = process.wait()

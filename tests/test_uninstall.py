@@ -219,7 +219,7 @@ class UninstallTests(UninstallTestCase):
               mock.patch.object(runtime, "tmux_sessions", return_value=[attached]) as sessions,
               mock.patch.object(runtime.browser, "process_identity", side_effect=lambda pid: "1" if pid == 103 else None)):
             self.assertEqual(self._uninstall(), 0)
-        sessions.assert_called_once_with(None, host_root=server / workspace, strict=True)
+        sessions.assert_called_once_with(None, host_root=server / workspace, strict=True, desktop=True)
         self.assertFalse(paths_by_name[dead].exists())
         self.assertTrue(paths_by_name[attached].is_file())
         self.assertTrue(paths_by_name[launching].is_file())

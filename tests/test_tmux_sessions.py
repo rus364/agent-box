@@ -212,6 +212,33 @@ class TmuxSessionListingTests(unittest.TestCase):
         with self._run(returncode=1, stderr="no server running on /tmp/tmux-1000/agent-box"):
             self.assertEqual(sessions.tmux_sessions("box"), [])
 
+    def test_host_desktop_sessions_list_and_reattach_through_the_protected_socket(self):
+        """List both host servers together and target only the selected one's socket."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host_root = root / "state/host-sessions/workspace"
+            private = root / "private"
+            desktop = "claude-" + "a" * 32
+            ordinary = "codex-" + "b" * 12
+
+            def listing(argv, **kwargs):
+                if "-S" in argv:
+                    socket = Path(argv[argv.index("-S") + 1])
+                    self.assertEqual(socket, paths.private_host_tmux_socket(host_root))
+                    self.assertEqual(socket.parent, private)
+                    return subprocess.CompletedProcess(argv, 0, desktop, "")
+                self.assertIn("-L", argv)
+                return subprocess.CompletedProcess(argv, 0, ordinary, "")
+
+            with (mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", private),
+                  mock.patch.object(sessions.subprocess, "run", side_effect=listing) as run):
+                self.assertEqual(sessions.tmux_sessions(None, host_root=host_root), [ordinary, desktop])
+                self.assertEqual(run.call_count, 2)
+                self.assertTrue(sessions.tmux_session_exists(None, desktop, host_root=host_root))
+                self.assertIn("-S", run.call_args.args[0])
+                self.assertTrue(sessions.tmux_session_exists(None, ordinary, host_root=host_root))
+                self.assertIn("-L", run.call_args.args[0])
+
     def test_partial_discovery_reports_the_failed_socket_and_keeps_live_names(self):
         """A peer timeout leaves live panes attachable, but cannot prove any pane absent."""
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(sessions.paths, "STATE_ROOT", Path(directory)):
