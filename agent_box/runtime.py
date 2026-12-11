@@ -2036,9 +2036,8 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         settings = replace(settings, persistent_data=True)
     if retained and retained["box"]["k3s"]["enabled"]:
         host_k3s.local_podman()
-    # An exited box, as a reboot leaves one despite --rm, uses no cluster.
     box = inspect_workspace_container(workspace_container_name(workspace))
-    if not workspace_box_inactive(box):
+    if not workspace_box_recreatable(box):
         return
     if k3s.stop(workspace_identity(workspace), settings, state_dir):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
@@ -2531,14 +2530,9 @@ def require_workspace_state(container):
                             f"AGENT_BOX_STATE_DIR={shlex.quote(str(state))}")
 
 
-def workspace_box_inactive(box):
-    """Only a confirmed absent, exited or stopped box has released its sidecars."""
-    return box is None or box.get("State", {}).get("Status") in {"exited", "stopped"}
-
-
 def workspace_box_recreatable(box):
-    # Podman may leave a managed container between create and start.
-    return workspace_box_inactive(box) or box.get("State", {}).get("Status") in {"created", "initialized"}
+    """A failed start may leave a box that cannot use its sidecars yet."""
+    return box is None or box.get("State", {}).get("Status") in {"exited", "stopped", "created", "initialized"}
 
 
 def require_workspace_launchable(box):
@@ -4138,9 +4132,12 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         name = running_workspace_container(workspace, container_id=container_id)
     except AgentBoxError:
         # No box to attach to: a sidecar bound to the box it outlived stops now.
-        with workspace_transition_lock(workspace):
-            release_k3s(workspace)
-            release_nested_podman(workspace)
+        try:
+            with workspace_transition_lock(workspace):
+                release_k3s(workspace)
+                release_nested_podman(workspace)
+        except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+            warn(f"could not clean up workspace container: {exc}")
         raise
     with ExitStack() as attachment:
         with (host_k3s.admission_lock() if recovery_scope is not None else nullcontext()), workspace_transition_lock(workspace):

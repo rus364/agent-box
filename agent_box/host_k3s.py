@@ -295,7 +295,7 @@ def cleanup(root, data, *, explicit=False):
     local_podman()
     workspace = Workspace(Path(data["project"]), Path(data["project"]))
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
-    if not runtime.workspace_box_inactive(box):
+    if not runtime.workspace_box_recreatable(box):
         return
     if explicit or config.box.k3s.lifetime == "box":
         k3s.stop(root.name, config.box.k3s, root / "k3s")

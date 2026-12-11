@@ -2,8 +2,10 @@ import contextlib
 import io
 import json
 import os
+import tempfile
 import unittest
 import unittest.mock
+from pathlib import Path
 
 from agent_box import notify as notify_module
 from agent_box import usage as usage_module
@@ -141,6 +143,57 @@ class LaunchOptionDispatchTests(unittest.TestCase):
         die, (_, _, attach, _) = self.run_main(["--workspace", "/w", "attach"])
         die.assert_not_called()
         attach.assert_called_once_with([], "/w")
+
+    def test_manual_attachment_can_reach_an_existing_session_with_broken_launch_settings(self):
+        """The recovery command targets a running pane using the previously admitted policy."""
+        from agent_box import cli, runtime
+        with tempfile.TemporaryDirectory(prefix="agent box ") as workspace, contextlib.chdir(workspace):
+            Path(".agent-box.json").write_text("{")
+            name = "codex-" + "a" * 32
+            for host_flags in ([], ["--host"]):
+                argv = ["agent-box", *host_flags, "--workspace", workspace]
+                with self.subTest(host=bool(host_flags)), \
+                     unittest.mock.patch("sys.argv", [*argv, "attach", name]), \
+                     unittest.mock.patch.object(runtime, "host_session_main", return_value=0) as host, \
+                     unittest.mock.patch.object(runtime, "attach_main", return_value=0) as box, \
+                     self.assertRaises(SystemExit) as result:
+                    cli.main()
+                self.assertEqual(result.exception.code, 0)
+                if host_flags:
+                    host.assert_called_once_with([name], stop=False, workspace_root=workspace)
+                    box.assert_not_called()
+                else:
+                    box.assert_called_once_with([name], workspace)
+                    host.assert_not_called()
+
+                with unittest.mock.patch("sys.argv", [*argv, "codex"]), \
+                     unittest.mock.patch.object(runtime, "host_main") as host, \
+                     unittest.mock.patch.object(runtime, "runtime_main") as box, \
+                     unittest.mock.patch("agent_box.upgrades.before_launch"), \
+                     contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as result:
+                    cli.main()
+                self.assertEqual(result.exception.code, 1)
+                self.assertIn("Invalid project configuration", stderr.getvalue())
+                host.assert_not_called()
+                box.assert_not_called()
+
+    def test_missing_box_attachment_reports_its_own_failure_even_if_cleanup_fails(self):
+        """Cleanup of a departed box must not hide why an attachment could not start."""
+        from agent_box import cli, runtime
+        with tempfile.TemporaryDirectory() as workspace, \
+             contextlib.chdir(workspace), \
+             unittest.mock.patch("sys.argv", ["agent-box", "--workspace", workspace, "attach"]), \
+             unittest.mock.patch("sys.stdin.isatty", return_value=True), \
+             unittest.mock.patch("sys.stdout.isatty", return_value=True), \
+             unittest.mock.patch.object(runtime.host_podman, "require"), \
+             unittest.mock.patch.object(runtime, "workspace_transition_lock", return_value=contextlib.nullcontext()), \
+             unittest.mock.patch.object(runtime, "inspect_workspace_container", return_value=None), \
+             unittest.mock.patch.object(runtime, "release_k3s", side_effect=AgentBoxError("unreadable cleanup settings")), \
+             contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as result:
+            cli.main()
+        self.assertEqual(result.exception.code, 1)
+        self.assertIn("unreadable cleanup settings", stderr.getvalue())
+        self.assertTrue(stderr.getvalue().rstrip().endswith("no running agent-box container for this workspace"))
 
     def test_help_lists_every_option_and_command(self):
         """The option table renders the help, so nothing can be accepted without being documented."""

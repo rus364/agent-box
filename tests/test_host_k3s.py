@@ -383,6 +383,18 @@ class SharedPolicyTests(K3sRuntimeTest):
         k3s.stop.assert_called_once()
         self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
 
+    def test_retained_host_policy_discards_an_idle_disposable_cluster_after_failed_box_start(self):
+        """The previous shared cluster is disposable once its last host owner has left."""
+        self.reserve(k3s_config(lifetime="box", persistent_data=False))
+        data = host_k3s.load(self.root)
+        data["owners"] = {}
+        host_k3s.save(self.root, data)
+        runtime.inspect_workspace_container.return_value = {"State": {"Status": "initialized"}}
+        config = k3s_config(lifetime="box", persistent_data=True)
+        runtime.prepare_k3s(config, self.workspace, runtime.workspace_runtime_state(self.workspace))
+        k3s.stop.assert_called_once()
+        self.assertFalse(k3s.stop.call_args.args[1].persistent_data)
+
 
 class RealOwnerTests(K3sRuntimeTest):
     def test_surviving_external_and_remote_agents_keep_ownership_when_their_wrapper_dies(self):

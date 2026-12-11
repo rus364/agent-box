@@ -116,6 +116,26 @@ class PrepareTests(K3sRuntimeTest):
     def test_cluster_settings_apply_when_no_box_runs(self):
         self.prepare(box_running=False).assert_called_once()
 
+    def test_retry_after_incomplete_box_start_discards_disposable_cluster_first(self):
+        """A container created but never started must not keep a previous disposable cluster."""
+        self.state.mkdir(parents=True)
+        self.record_box(k3s_config(lifetime="box", persistent_data=False))
+        config = k3s_config(lifetime="box", persistent_data=True)
+        for state in ("created", "initialized"):
+            box = {"State": {"Status": state}}
+            with self.subTest(state=state), \
+                 mock.patch.object(runtime, "inspect_workspace_container", return_value=box), \
+                 mock.patch.multiple(runtime.k3s, ensure=mock.DEFAULT, stop=mock.DEFAULT) as sidecar, \
+                 redirect_stderr(io.StringIO()):
+                sidecar["stop"].return_value = True
+                events = mock.Mock()
+                events.attach_mock(sidecar["stop"], "stop")
+                events.attach_mock(sidecar["ensure"], "ensure")
+                runtime.prepare_k3s(config, self.workspace, runtime.workspace_runtime_state(self.workspace))
+                self.assertEqual([call[0] for call in events.mock_calls], ["stop", "ensure"])
+                self.assertFalse(sidecar["stop"].call_args.args[1].persistent_data)
+                self.assertTrue(sidecar["ensure"].call_args.args[1].persistent_data)
+
 
 class CreationCheckTests(K3sRuntimeTest):
     """An ``agent-box stop`` between preparing the sidecar and creating the box

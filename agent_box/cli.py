@@ -1032,7 +1032,9 @@ def main() -> None:
         if args[:2] == ["workflow", "sync"]:
             from .provider_runner import require_sync_coordinator
             require_sync_coordinator()
-        project_config.load()
+        # A live session keeps its admitted policy even if project settings become unreadable.
+        if args[:1] != ["attach"]:
+            project_config.load()
     except AgentBoxError as exc:
         die(str(exc))
     from .paths import PACKAGE_ROOT
