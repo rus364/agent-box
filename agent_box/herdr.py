@@ -1808,18 +1808,19 @@ def read_receipt(path):
     return record if isinstance(record, dict) else {}
 
 
-def retire_after_exit(agent, key, status, *, host=None, scope=None):
+def retire_after_exit(agent, key, status, *, host=None, scope=None, workspace=""):
     """A known exit can only be recovered if we have a conversation to resume."""
     if status:
+        revoked = False
         if scope is not None:
             try:
                 scope.lstat()
             except FileNotFoundError:
-                return True
+                revoked = True
             except OSError as exc:
                 raise AgentBoxError(f"Could not verify Herdr recovery scope {scope}: {exc}") from exc
         try:
-            record = read_receipt(private_root() / key)
+            record = {} if revoked else read_receipt(private_root() / key)
         except (OSError, ValueError, RecursionError):
             record = {}
         if record.get("cold") is True:
@@ -1830,15 +1831,18 @@ def retire_after_exit(agent, key, status, *, host=None, scope=None):
             if identity:
                 return False
         if host is not None:
-            workspace = record.get("root", "") if record.get("workspace_arg") else ""
-            if api_provider := record.get("api_provider"):
-                command = launcher_hint(host, workspace, "ext", api_provider, agent)
-                print(f"agent-box: Herdr could not confirm the conversation; start a new session with {command}",
+            workspace = workspace or record.get("root", "")
+            if isinstance(api_provider := record.get("api_provider"), str):
+                action = manual_recovery_action(host, workspace, agent, api_provider)
+                print(f"agent-box: Herdr could not confirm the conversation. In the original worktree, {action}.",
                       file=sys.stderr)
             else:
-                command = launcher_hint(host, workspace, agent, "resume" if agent == "codex" else "--resume")
-                print(f"agent-box: Herdr could not confirm the conversation; use {command} "
-                      "and select the original conversation", file=sys.stderr)
+                native = manual_recovery_action(host, workspace, agent)
+                external = manual_recovery_action(host, workspace, agent, "NAME")
+                print(f"agent-box: Herdr recovery route is unavailable. In the original worktree, {native} for a native launch. "
+                      f"For an external launch, {external}, substituting the original API provider for NAME.", file=sys.stderr)
+        if revoked:
+            return True
     retire(agent, key, scope=scope)
     return True
 
@@ -2000,9 +2004,13 @@ def restore(key, *, allow_cold=True, attachment=None):
 def recovery_record_error(reason):
     box_attach = launcher_hint(False, "", "attach")
     host_attach = launcher_hint(True, "", "attach")
+    box_external = launcher_hint(False, "", "ext", "NAME", "PROVIDER")
+    host_external = launcher_hint(True, "", "ext", "NAME", "PROVIDER")
     return AgentBoxError(f"Herdr: {reason}. In the original workspace run {box_attach} for a box "
-                         f"or {host_attach} for a host launch. If the pane ended, select the original "
-                         "conversation with your provider's resume command through agent-box.")
+                         f"or {host_attach} for a host launch. After confirming the original process exited, "
+                         "use the provider's resume picker through agent-box for a native launch. "
+                         f"For an external launch, start a new session with {box_external} in a box or "
+                         f"{host_external} on the host. Use the original API name and provider for NAME and PROVIDER.")
 
 
 def _restore_record(key, allow_cold, attachment):
@@ -2076,7 +2084,8 @@ def _restore_record(key, allow_cold, attachment):
                     if opened:
                         recorder.callback(discard_retired_status, opened)
                 elif finish:
-                    status = runtime.TmuxSession(name, status_file, record["workspace"]).recorded_status(host=options.host, strict=True)
+                    session = runtime.TmuxSession(name, status_file, record["workspace"])
+                    status = session.recorded_status(host=options.host, strict=True, workspace_root=original_root)
                 else:
                     status = recorded_exit(status_file, strict=True)
             except BlockingIOError:

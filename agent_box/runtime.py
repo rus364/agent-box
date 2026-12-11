@@ -3034,7 +3034,7 @@ class TmuxSession:
             *run, host_root=host_root, desktop=desktop_session(self.name),
         )
 
-    def recorded_status(self, *, host=False, strict=False) -> int | None:
+    def recorded_status(self, *, host=False, strict=False, workspace_root="") -> int | None:
         with ExitStack() as stack:
             try:
                 rc, opened = stack.enter_context(exit_status(self.status_path))
@@ -3047,7 +3047,7 @@ class TmuxSession:
             if pane := re.fullmatch(r"(claude|codex)-([0-9a-f]{32})", self.name):
                 # Preserve the record across finalization while a cold plan can still inspect it.
                 scope = herdr.workspace_recovery_scope(self.workspace_id, host, self.name) if self.workspace_id else None
-                if not herdr.retire_after_exit(*pane.groups(), rc, host=host, scope=scope):
+                if not herdr.retire_after_exit(*pane.groups(), rc, host=host, scope=scope, workspace=workspace_root):
                     return rc
             try:
                 discard_status(self.status_path, opened, host=host)
@@ -3057,7 +3057,7 @@ class TmuxSession:
 
     def finish(self, container: str | None, rc: int, *, host_root: Path | None = None, workspace_root: str = "") -> int:
         """Translate the tmux client's exit into the launch's own exit."""
-        recorded = self.recorded_status(host=host_root is not None)
+        recorded = self.recorded_status(host=host_root is not None, workspace_root=workspace_root)
         if recorded is not None:
             if recorded:
                 # The pane dies with its session and the terminal is restored,
