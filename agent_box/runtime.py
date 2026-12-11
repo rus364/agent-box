@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2413,16 +2414,46 @@ def workspace_transition_lock(workspace: Workspace):
 def workspace_transition_at(root: Path):
     """Serialize host resource changes across profiles and keep the box's keeper excluded."""
     from .paths import shared_workspace_lock_path
-    with transition_lock_at(shared_workspace_lock_path(root.name)), transition_lock_at(root / WORKSPACE_LOCK_FILE):
+    with host_coordination_lock(shared_workspace_lock_path(root.name)), transition_lock_at(root / WORKSPACE_LOCK_FILE):
         yield
 
 
 @contextmanager
-def transition_lock_at(lock_path: Path, *, shared: bool = False, timeout=None):
-    """The transition lock by its file, for a workspace known only by its id."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+def host_coordination_lock(lock_path: Path, *, shared: bool = False, timeout=None):
+    """Open the user-wide locks in a verified private directory on the runtime filesystem."""
+    directory = lock_path.parent
     try:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise AgentBoxError(f"could not open host lock directory {directory}: {exc}") from exc
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise AgentBoxError(f"unsafe host lock directory: {directory}")
+        with transition_lock_at(lock_path, shared=shared, timeout=timeout, directory_fd=descriptor):
+            yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def transition_lock_at(lock_path: Path, *, shared: bool = False, timeout=None, directory_fd=None):
+    """The transition lock by its file, for a workspace known only by its id."""
+    flags = os.O_CREAT | os.O_RDWR
+    if directory_fd is None:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, flags, 0o600)
+    else:
+        try:
+            fd = os.open(lock_path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory_fd)
+        except OSError as exc:
+            raise AgentBoxError(f"could not open host lock {lock_path}: {exc}") from exc
+    try:
+        if directory_fd is not None:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise AgentBoxError(f"unsafe host lock file: {lock_path}")
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         if timeout is None:
             fcntl.flock(fd, mode)
@@ -2436,22 +2467,24 @@ def transition_lock_at(lock_path: Path, *, shared: bool = False, timeout=None):
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"timed out waiting for {lock_path}") from None
                     time.sleep(0.05)
-        yield
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
 def mount_admission_lock(*, shared=True, timeout=None):
     from .paths import mount_admission_lock_path
-    return transition_lock_at(mount_admission_lock_path(), shared=shared, timeout=timeout)
+    return host_coordination_lock(mount_admission_lock_path(), shared=shared, timeout=timeout)
 
 
 def protect_mounts(binds):
-    from .paths import HOST_PRIVATE_STATE_ROOT
+    from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
     sources, destinations = herdr.host_mount_boundaries()
     try:
-        check_mount_boundaries(binds, protected_sources=sources.union((HOST_PRIVATE_STATE_ROOT,)),
+        check_mount_boundaries(binds, protected_sources=sources.union((HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT)),
                                reserved_destinations=destinations, protected_writable_sources=herdr.recovery_launch_dependencies())
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
@@ -2464,7 +2497,7 @@ def protect_container_mounts(container):
 @contextmanager
 def private_host_state(*, protected_writable_sources=()):
     """Keep a newly created host path outside existing and concurrent container binds."""
-    from .paths import HOST_PRIVATE_STATE_ROOT
+    from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
     executable = host_podman.mount_inspector()
     if not executable:
         # A launch from another shell may still have a live writable mount.
@@ -2489,7 +2522,8 @@ def private_host_state(*, protected_writable_sources=()):
                 for name, current in zip(names, containers):
                     try:
                         check_mount_boundaries(inspected_bind_mounts(current),
-                                               protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=(),
+                                               protected_sources=(HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT),
+                                               reserved_destinations=(),
                                                protected_writable_sources=protected_writable_sources)
                     except MountError as exc:
                         raise AgentBoxError(f"container {name}: {exc}") from exc
@@ -4479,6 +4513,9 @@ def uninstall_main(args: list[str]) -> int:
 
     if inside_box() or os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         raise AgentBoxError("Run agent-box uninstall from a host terminal outside an agent-box session")
+    from .paths import HOST_LOCK_ROOT
+    if purge and any(HOST_LOCK_ROOT.resolve().is_relative_to(root.resolve()) for root in (CONFIG_ROOT, STATE_ROOT)):
+        raise AgentBoxError("Cannot purge a configuration or state directory containing the host coordination locks")
     try:
         with host_k3s.admission_lock(exclusive=True), mount_admission_lock(shared=False, timeout=5):
             return _uninstall(purge, assume_yes)

@@ -343,7 +343,7 @@ class HerdrTests(unittest.TestCase):
             self.assertNotEqual(herdr.private_root(), receipt_dir)
             self.assertEqual(paths.mount_admission_lock_path(), lock)
             runtime.protect_mounts({"/project": (self.root / "ordinary-project", False)})
-            for directory in (receipt_dir, scope.parent, paths.HOST_PRIVATE_STATE_ROOT.parent):
+            for directory in (receipt_dir, scope.parent, paths.HOST_PRIVATE_STATE_ROOT.parent, paths.HOST_LOCK_ROOT):
                 with self.subTest(directory=directory), self.assertRaisesRegex(AgentBoxError, "private host state"):
                     runtime.protect_mounts({"/project": (directory, False)})
 
@@ -2624,8 +2624,8 @@ class HerdrTests(unittest.TestCase):
         with subprocess.Popen([sys.executable, "-c", "from agent_box.herdr_pane import record; import sys; "
                                "record(sys.argv[1], sys.argv[2:])", str(status), sys.executable, "-c",
                                "from pathlib import Path; from agent_box import paths; from agent_box.host_k3s import run; "
-                               "import os, sys; paths.HOST_PRIVATE_STATE_ROOT = Path(sys.argv[1]); "
-                               "raise SystemExit(run(sys.argv[2:], dict(os.environ)))", str(paths.HOST_PRIVATE_STATE_ROOT),
+                               "import os, sys; paths.HOST_LOCK_ROOT = Path(sys.argv[1]); "
+                               "raise SystemExit(run(sys.argv[2:], dict(os.environ)))", str(paths.HOST_LOCK_ROOT),
                                sys.executable, "-c", "import signal, sys, time; "
                                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('ready', flush=True); time.sleep(10)"],
                               env=env, stdout=subprocess.PIPE) as recorder:

@@ -45,6 +45,7 @@ def run_child(arguments):
     directory = Path(os.environ["AGENT_BOX_STATE_DIR"]).parent
     links.LINKS_RUNTIME_DIR = directory / "links"
     paths.HOST_PRIVATE_STATE_ROOT = directory / "private-host-state"
+    paths.HOST_LOCK_ROOT = directory / "host-locks"
     unittest.main(module=None, argv=[sys.argv[0], *arguments])
 
 

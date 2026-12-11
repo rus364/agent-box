@@ -20,11 +20,16 @@ shared `~/.agents` tree) and what the integrations you enabled expose. Every
 credential and every optional capability is a switch that starts off; see the
 [integrations](integrations/README.md) for what each one exposes.
 
-Workspace and browser mounts exclude Herdr Core and private host recovery
-paths, including before those directories exist. A bind of a parent directory
-includes future files beneath it. If the workspace resolves to such a parent,
-such as the whole home directory, launch from the project folder or use
-`--workspace PATH` to select it.
+Workspace and browser mounts exclude Herdr Core, private host recovery paths
+and the host coordination locks in `/dev/shm`, including before those paths
+exist. A bind of a parent directory includes future files beneath it. If the
+workspace resolves to such a parent, such as the whole home directory, launch
+from the project folder or use `--workspace PATH` to select it.
+
+The host coordination locks are shared across state profiles and use Linux's
+local runtime filesystem so a relocated state profile can launch with a
+read-only home. Their directory must remain outside directories that
+`agent-box uninstall --purge` can remove.
 
 ## Container hardening
 

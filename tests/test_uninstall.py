@@ -239,8 +239,20 @@ class UninstallTests(UninstallTestCase):
         self.assertTrue(self.notify_credentials.is_file())
         self.assertIn("statusLine", json.loads(settings.read_text()))
 
+    def test_purge_cannot_remove_the_directory_that_coordinates_other_profiles(self):
+        """Replacing a locked inode could admit new launches while purge is still running."""
+        from agent_box import paths
+        settings = self._installed_state()
+        with mock.patch.object(paths, "HOST_LOCK_ROOT", self.state / "shared-locks"), \
+             self.assertRaisesRegex(AgentBoxError, "host coordination locks"):
+            self._uninstall("--purge", "--yes")
+        self.assertTrue(settings.is_file())
+        self.assertTrue(self.state.is_dir())
+
     def test_host_admission_waits_until_uninstall_and_purge_finish(self):
         """A host cannot join after preflight and lose its cluster or record to uninstall."""
+        from agent_box import paths
+        self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", self.root / "locks"))
         self._installed_state()
         project = self.root / "project"
         project.mkdir()
@@ -256,7 +268,7 @@ from agent_box.launch_options import LaunchOptions
 from agent_box.paths import host_admission_lock
 from agent_box.workspace import Workspace
 runtime.STATE_ROOT = Path(sys.argv[1])
-paths.HOST_PRIVATE_STATE_ROOT = Path(sys.argv[5])
+paths.HOST_LOCK_ROOT = Path(sys.argv[5])
 lock = host_admission_lock()
 with lock.open('r') as fd:
     try:
@@ -275,9 +287,8 @@ Path(sys.argv[4]).write_text(str(root))
 
         def launch_after_preflight():
             nonlocal child
-            from agent_box import paths
             child = subprocess.Popen([sys.executable, "-c", code, str(self.root / "other-state"), str(project),
-                                      str(waiting), str(admitted), str(paths.HOST_PRIVATE_STATE_ROOT)],
+                                      str(waiting), str(admitted), str(paths.HOST_LOCK_ROOT)],
                                      stderr=subprocess.PIPE, text=True)
             deadline = time.monotonic() + 5
             while not waiting.exists() and child.poll() is None and time.monotonic() < deadline:

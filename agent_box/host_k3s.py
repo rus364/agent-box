@@ -196,7 +196,7 @@ def reserve(config, options, workspace):
 def admission_lock(*, exclusive=False):
     """Uninstall excludes new owners; unrelated workspace starts can overlap."""
     from . import runtime
-    with runtime.transition_lock_at(host_admission_lock(), shared=not exclusive):
+    with runtime.host_coordination_lock(host_admission_lock(), shared=not exclusive):
         yield
 
 

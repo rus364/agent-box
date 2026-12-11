@@ -93,6 +93,8 @@ XDG_STATE_HOME = env_path("XDG_STATE_HOME", HOST_HOME / ".local/state")
 
 
 HOST_PRIVATE_STATE_ROOT = HOST_HOME / ".local/state/agent-box-private"
+# Locks coordinate the same local engine across profiles, including when home is read-only.
+HOST_LOCK_ROOT = Path("/dev/shm") / f"agent-box-locks-{os.getuid()}"
 
 
 def host_private_state() -> Path:
@@ -236,15 +238,15 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 def host_admission_lock() -> Path:
     """Keep admission serialized even while uninstall purges the state tree."""
-    return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-host-admission.lock")
+    return HOST_LOCK_ROOT / "host-admission.lock"
 
 
 def mount_admission_lock_path() -> Path:
-    return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-mount-admission.lock")
+    return HOST_LOCK_ROOT / "mount-admission.lock"
 
 
 def shared_workspace_lock_path(workspace_id: str) -> Path:
-    return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-workspace-locks") / (workspace_id + ".lock")
+    return HOST_LOCK_ROOT / f"workspace-{workspace_id}.lock"
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent

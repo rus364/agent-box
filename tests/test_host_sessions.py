@@ -25,6 +25,54 @@ from test_runtime import IsolatedRuntimeTest
 
 
 class HostLaunchDecisionTests(IsolatedRuntimeTest):
+    def test_standalone_host_launch_admits_and_releases_with_read_only_home(self):
+        """A relocated state profile must work without access to the Desktop state directory."""
+        from agent_box.launch_options import LaunchOptions
+
+        root = runtime.STATE_ROOT / "project"
+        root.mkdir(parents=True)
+        config = Config()
+        config.host.herdr_desktop = False
+        config.workflow.enabled = False
+        workspace = Workspace(root, root)
+        lock_root = root.parent.parent / "shared-locks"
+        with (mock.patch.object(paths, 'HOST_PRIVATE_STATE_ROOT', Path('/proc/agent-box-private/state')),
+              mock.patch.object(paths, 'HOST_LOCK_ROOT', lock_root),
+              mock.patch.object(runtime, 'resolved_workspace', return_value=workspace),
+              mock.patch.object(runtime, 'launch_config', return_value=config),
+              mock.patch.object(runtime.shutil, 'which', return_value='/test/bin/codex'),
+              mock.patch.object(runtime.subprocess, 'call', return_value=0) as launch):
+            self.assertEqual(runtime.host_main('codex', [], LaunchOptions(host=True, tmux=False)), 0)
+            launch.assert_called_once()
+            self.assertIn('/test/bin/codex', launch.call_args.args[0])
+            state = runtime.workspace_runtime_state(workspace).root
+            self.assertFalse(runtime.host_k3s.has_owners(state))
+            self.assertTrue(paths.host_admission_lock().is_file())
+            self.assertTrue(paths.shared_workspace_lock_path(state.name).is_file())
+
+    def test_host_lock_open_rejects_symlinks_and_special_files(self):
+        """A predictable runtime path must never follow a precreated lock or directory alias."""
+        from agent_box.errors import AgentBoxError
+
+        root = runtime.STATE_ROOT
+        real = root / "other-directory"
+        real.mkdir(parents=True, mode=0o700)
+        link = root / "linked-locks"
+        link.symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(AgentBoxError, "host lock directory"), runtime.host_coordination_lock(link / "lock"):
+            self.fail("followed a link to an existing directory")
+        self.assertFalse((real / "lock").exists())
+
+        alias = real / "lock"
+        alias.symlink_to(root / "unrelated")
+        with self.assertRaisesRegex(AgentBoxError, "host lock"), runtime.host_coordination_lock(alias):
+            self.fail("followed a link to an unrelated file")
+        self.assertFalse((root / "unrelated").exists())
+        alias.unlink()
+        os.mkfifo(alias)
+        with self.assertRaisesRegex(AgentBoxError, "unsafe host lock file"), runtime.host_coordination_lock(alias):
+            self.fail("a special file cannot coordinate independent processes")
+
     def test_current_codex_management_commands_preserve_direct_dispatch(self):
         """Management commands verified from local CLI help must not create sessions."""
         cases = [[name] for name in ('agents', 'plugin', 'remote-control', 'update', 'doctor',
