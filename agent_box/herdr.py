@@ -5,7 +5,6 @@ from contextlib import ExitStack, chdir, contextmanager, suppress
 from contextvars import ContextVar
 import base64
 import copy
-import errno
 from functools import wraps
 import fcntl
 import hashlib
@@ -29,6 +28,7 @@ from .sessions import desktop_session, discard_status, exit_status
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
+RECOVERY_SCOPE = re.compile(r"([0-9a-f]{16})-(host|box)-(codex|claude)-([0-9a-f]{32})\.scope")
 
 
 _publisher = ContextVar("herdr_publisher", default=None)
@@ -1280,6 +1280,16 @@ def state_unavailable(directory, exc):
                                  "restore access or resume manually")
 
 
+def recovery_scope(record, key):
+    if not isinstance(record, dict) or type(record.get("host")) is not bool:
+        raise AgentBoxError("Invalid Herdr recovery scope")
+    mode = "host" if record["host"] else "box"
+    name = f"{record.get('workspace')}-{mode}-{record.get('agent')}-{key}.scope"
+    if not RECOVERY_SCOPE.fullmatch(name):
+        raise AgentBoxError("Invalid Herdr recovery scope")
+    return private_root() / name
+
+
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
                  spec=None, workflow_dirs=(), route_env=None, telegram=False):
     from . import runtime
@@ -1377,7 +1387,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         record["box_resume_launcher"] = box_launcher
     if observer_launcher is not None:
         record["box_observer_launcher"] = observer_launcher
-    created_identity = False
+    scope = recovery_scope(record, key)
+    created_identity = created_scope = False
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with identity.open("xb") as handle:
@@ -1386,11 +1397,17 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             # Codex can restore a transcript before firing its next prompt hook.
             if previous and exact:
                 handle.write(identity_bytes(args[1], previous["binding_policy"]))
+        # A stop must be able to revoke its own receipt without opening any receipt contents.
+        scope.touch(mode=0o600, exist_ok=False)
+        created_scope = True
         atomic_write_json(directory / key, record, 0o600)
     except OSError as exc:
         if created_identity:
             with suppress(OSError):
                 identity.unlink(missing_ok=True)
+        if created_scope:
+            with suppress(OSError):
+                scope.unlink(missing_ok=True)
         raise state_unavailable(directory, exc) from exc
     gate = None
     try:
@@ -1573,12 +1590,16 @@ def confirmed_start(agent, rollback):
         previous["release_status"]()
 
 
-def retire(agent, key):
+def retire(agent, key, *, scope=None):
     (private_root() / key).unlink(missing_ok=True)
     identity = identity_path(agent, key)
     identity.unlink(missing_ok=True)
     identity.with_suffix(".grant").unlink(missing_ok=True)
     (private_root() / (key + ".terminal")).unlink(missing_ok=True)
+    scopes = (scope,) if scope is not None else private_root().glob(f"*-{agent}-{key}.scope")
+    for entry in scopes:
+        if RECOVERY_SCOPE.fullmatch(entry.name):
+            entry.unlink(missing_ok=True)
 
 
 def read_receipt(path):
@@ -1620,19 +1641,24 @@ def retire_after_exit(agent, key, status, *, host=None):
 
 def retire_records(workspace_id=None, *, host=None):
     """Revoke parked and live plans for a workspace, or every plan during uninstall."""
-    for path in private_root().glob("*"):
-        if not re.fullmatch(r"[0-9a-f]{32}", path.name):
+    mode = "host" if host else "box"
+    try:
+        entries = list(private_root().iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise AgentBoxError(f"Could not list Herdr recovery scopes: {exc}") from exc
+    for entry in entries:
+        match = RECOVERY_SCOPE.fullmatch(entry.name)
+        if not match:
+            continue
+        workspace, launch_mode, agent, key = match.groups()
+        if (workspace_id is not None and workspace_id != workspace) or (host is not None and mode != launch_mode):
             continue
         try:
-            record = read_receipt(path)
-            if ((workspace_id is None or record.get("workspace") == workspace_id)
-                    and (host is None or record.get("host") is host) and record.get("agent") in {"claude", "codex"}):
-                retire(record["agent"], path.name)
-        except (FileNotFoundError, ValueError):
-            continue
+            retire(agent, key, scope=entry)
         except OSError as exc:
-            if exc.errno != errno.ELOOP:
-                raise AgentBoxError(f"Could not revoke Herdr recovery record {path}: {exc}") from exc
+            raise AgentBoxError(f"Could not revoke Herdr recovery scope {entry}: {exc}") from exc
 
 
 def recorded_exit(status_file, *, strict=False):
@@ -1728,6 +1754,8 @@ def restore(key, *, allow_cold=True):
                 or info.st_mode & 0o077 or not os.path.samestat(info, path.lstat())):
             raise AgentBoxError("Herdr recovery record is unavailable or unsafe")
         record = json.load(handle)
+        if not recovery_scope(record, key).is_file():
+            raise AgentBoxError("Herdr recovery scope is unavailable; attach to the live pane or resume manually")
         record.update(attachment_owner(key, record))
         if (record["terminal"] != core_env()["HC_TERMINAL_ID"] or record["socket"] != core_env()["HC_TERMINAL_SOCKET"]
                 or type(record.get("created_ms")) is not int or record["created_ms"] <= 0

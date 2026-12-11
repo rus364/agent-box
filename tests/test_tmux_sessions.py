@@ -192,7 +192,7 @@ class TmuxSessionListingTests(unittest.TestCase):
             self.assertEqual(sessions.tmux_sessions("box"), ["claude-11", "codex-22"])
 
     def test_desktop_and_ordinary_sessions_use_distinct_servers_and_list_together(self):
-        """An ordinary pane keeps its launch environment even after a Desktop pane started first."""
+        """The live container exposes both servers even after host recovery files are lost."""
         desktop = "claude-" + "a" * 32
         normal = "claude-123"
         def listing(command, **kwargs):
@@ -200,10 +200,9 @@ class TmuxSessionListingTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=name, stderr="")
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(sessions.paths, "STATE_ROOT", Path(directory)), \
                 mock.patch.object(sessions.subprocess, "run", side_effect=listing) as run:
-            self.assertEqual(sessions.tmux_sessions("box"), [normal])
-            self.assertEqual(run.call_count, 1)
-            sessions.paths.herdr_state_root().mkdir()
+            self.assertFalse(sessions.paths.herdr_state_root().exists())
             self.assertEqual(sessions.tmux_sessions("box"), [normal, desktop])
+            self.assertEqual(run.call_count, 2)
             for name in (normal, desktop):
                 self.assertTrue(sessions.tmux_session_exists("box", name))
                 argv = runtime.TmuxSession(name, Path(directory) / name).wrap(["claude"])
@@ -434,6 +433,9 @@ class AttachAndStopTests(unittest.TestCase):
         record = {"agent": "claude", "workspace": runtime.workspace_identity(self.workspace)}
         boxed.write_text(json.dumps(record | {"host": False}))
         host.write_text(json.dumps(record | {"host": True}))
+        with mock.patch.object(runtime.herdr, "private_root", return_value=root):
+            runtime.herdr.recovery_scope(record | {"host": False}, boxed.name).touch()
+            runtime.herdr.recovery_scope(record | {"host": True}, host.name).touch()
         with (mock.patch.object(runtime.herdr, "private_root", return_value=root),
               mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}),
               mock.patch.object(runtime, "tmux_sessions", return_value=[]),

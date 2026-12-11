@@ -124,7 +124,7 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
     learns that nobody is there -- which makes "attached" exactly wrong for
     the sessions this is used to find.
     """
-    if desktop is None and container and paths.herdr_state_root().is_dir():
+    if desktop is None and container:
         names, errors = [], []
         for server in (False, True):
             try:
@@ -167,7 +167,8 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
                 raise AgentBoxError("tmux not found on the host")
             raise AgentBoxError(f"{failure}: this workspace image has no tmux; run 'agent-box build'")
         raise AgentBoxError(f"{failure}: {detail or 'no diagnostic from podman'}")
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [name for name in names if desktop_session(name)] if desktop else names
 
 
 def tmux_session_exists(container: str | None, name: str, *, host_root: Path | None = None) -> bool:

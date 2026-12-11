@@ -160,6 +160,7 @@ avoid explicit permission overrides in the CLI arguments. See
 | Git identity | on | `user.name` / `user.email` for commit attribution |
 | Provider transport settings | on | Base URL, proxies and CA bundle, so a box behind a proxy reaches the network |
 | Claude skill links | on | Link `~/.agents/skills` into `~/.claude/skills` |
+| Herdr Desktop | automatic in a verified Desktop terminal | Status, optional menu shortcuts and session recovery. See the [Herdr Desktop guide](integrations/herdr.md). |
 | Image tool groups | `analysis`, `kubernetes` | What the [workspace image](image.md) is built with |
 | Everything else | off | Credentials, tracker, workflow, browser, k3s, kept nested Podman data, audio, notifications and the other [integrations](integrations/README.md) |
 

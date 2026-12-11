@@ -56,7 +56,8 @@ Herdr Desktop terminal to move the session there. The detach message includes
 the workspace so an enclosing workspace remains selectable from a nested
 Git checkout. Once tmux confirms the
 attachment, the new terminal handles recovery and explicit close. You can close
-the previous terminal and continue in the new one.
+the previous terminal and continue in the new one. `agent-box attach` can
+still find a live pane in its box after the host recovery files are lost.
 
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,

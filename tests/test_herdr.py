@@ -1718,6 +1718,7 @@ class HerdrTests(unittest.TestCase):
                                            policy=herdr.policy(cfg), cold=True)))
         receipt.chmod(0o600)
         conversation = "12345678-abcd-1234-abcd-123456789012"
+        herdr.recovery_scope(herdr.read_receipt(receipt), key).touch()
         herdr.identity_path("codex", key).write_bytes(herdr.identity_bytes(conversation, "1" * 64))
         for current in (None, running, AgentBoxError("Podman is unavailable")):
             with (mock.patch.object(runtime, "inspect_workspace_container", side_effect=[running, current, None]),
@@ -1789,6 +1790,9 @@ class HerdrTests(unittest.TestCase):
                                                    location=[location.st_dev, location.st_ino], box_shape=[None, None],
                                                    terminal="t1", socket="/core/socket", created_ms=123)))
                 receipt.chmod(0o600)
+                with self.assertRaisesRegex(AgentBoxError, "recovery scope is unavailable"):
+                    herdr.restore(key)
+                herdr.recovery_scope(herdr.read_receipt(receipt), key).touch()
 
                 def attached(*args, **kwargs):
                     status.write_text(str(result))
@@ -1813,10 +1817,15 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
         herdr.private_root().mkdir()
         keys = ["a" * 32, "b" * 32, "c" * 32]
-        for key, workspace, host in zip(keys, ("one", "one", "two"), (False, True, False)):
+        for key, workspace, host in zip(keys, ("1" * 16, "1" * 16, "2" * 16), (False, True, False)):
             herdr.identity_path("codex", key).touch()
-            (herdr.private_root() / key).write_text(json.dumps(dict(agent="codex", workspace=workspace, host=host)))
-        herdr.retire_records("one", host=False)
+            receipt = herdr.private_root() / key
+            record = dict(agent="codex", workspace=workspace, host=host)
+            receipt.write_text(json.dumps(record))
+            receipt.chmod(0)
+            herdr.recovery_scope(record, key).touch()
+        with mock.patch.object(herdr, "read_receipt", side_effect=AssertionError("stop read an opaque receipt")):
+            herdr.retire_records("1" * 16, host=False)
         for key in keys:
             self.assertEqual((herdr.private_root() / key).exists(), key != keys[0])
             self.assertEqual(herdr.identity_path("codex", key).exists(), key != keys[0])
@@ -1839,6 +1848,7 @@ class HerdrTests(unittest.TestCase):
         for stopped in (False, True):
             for key in (old, new):
                 (directory / key).write_text(json.dumps(record))
+                herdr.recovery_scope(record, key).touch()
             identity.write_bytes(herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64)
                                  + herdr.process_stamp(os.getpid()))
             held = []
@@ -1999,7 +2009,9 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch("shutil.which", return_value="/usr/bin/true"))
         herdr.private_root().mkdir()
         receipt = herdr.private_root() / key
-        receipt.write_text(json.dumps(dict(agent="codex", workspace=workspace_id, host=True)))
+        record = dict(agent="codex", workspace=workspace_id, host=True)
+        receipt.write_text(json.dumps(record))
+        herdr.recovery_scope(record, key).touch()
         directory = runtime.HOST_SESSIONS_ROOT / workspace_id
         directory.mkdir(parents=True)
         status = directory / (name + ".status")
