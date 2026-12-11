@@ -1,4 +1,4 @@
-"""Consume one launch's private environment inside an existing tmux server."""
+"""Consume one launch's private environment for a pane or a direct box process."""
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ def main():
         if admitted:
             os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
         return
-    overlay = sys.argv[1] in ("--overlay", "--overlay-git")
+    overlay = sys.argv[1] in ("--overlay", "--overlay-git", "--overlay-direct")
     source, *command = sys.argv[2:] if overlay else sys.argv[1:]
     if source == "--direct":
         environment = dict(os.environ)
@@ -31,9 +31,10 @@ def main():
                 inherited = {key: value for key, value in inherited.items() if not key.startswith("GIT_")}
             environment = inherited | environment
     # These identify the new pane, not the caller's possibly nested tmux.
-    for name in ("TERM", "TMUX", "TMUX_PANE"):
-        if name in os.environ:
-            environment[name] = os.environ[name]
+    if sys.argv[1] != "--overlay-direct":
+        for name in ("TERM", "TMUX", "TMUX_PANE"):
+            if name in os.environ:
+                environment[name] = os.environ[name]
     if not overlay and "AGENT_BOX_HOST_CLUSTER" in environment:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from agent_box import host_k3s

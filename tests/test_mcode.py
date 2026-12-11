@@ -61,7 +61,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_literal_path_only_reaches_the_box_process(self):
         """A project PATH must not select a host Podman binary or the shared tmux server."""
-        self.config.box.env.set = {"PATH": "/only-in-box", "KEY": "one\ntwo"}
+        self.config.box.env.set = {"PATH": "/only-in-box", "KEY": "one\ntwo", "TERM": "dumb"}
         for interactive in (False, True):
             with (self.subTest(interactive=interactive), mock.patch("sys.stdin.isatty", return_value=True),
                   mock.patch("sys.stdout.isatty", return_value=True),
@@ -77,10 +77,28 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
             output = subprocess.check_output([
                 sys.executable, str(runtime.HOST_SESSION_RUNNER), *command[runner + 1:command.index(mcode.BINARY)],
-                sys.executable, "-c", "import os; print(os.environ['PATH'], os.environ['KEY'])",
-            ])
-            self.assertEqual(output, b"/only-in-box one\ntwo\n")
+                sys.executable, "-c", "import os; print(os.environ['PATH'], os.environ['KEY'], os.environ['TERM'])",
+            ], env={"TERM": "pane"})
+            self.assertEqual(output, b"/only-in-box one\ntwo " + (b"pane\n" if interactive else b"dumb\n"))
             self.assertFalse(path.exists())
+
+    def test_idle_keeper_removes_abandoned_direct_environment(self):
+        """The last launcher may die before the box process consumes the private file."""
+        self.config.box.env.set = {"KEY": "private"}
+        with self.assertRaises(SystemExit):
+            runtime.runtime_main(["mcode", "--help"], runtime.PACKAGE_ROOT)
+        path, _, values = self.launch.call_args.kwargs["pane_env"]
+        runtime.write_session_environment(path, values)
+        unrelated = path.with_name("other.env.json")
+        unrelated.touch()
+        keeper = Path(runtime.__file__).with_name("keeper.sh").read_text()
+        # Give the real idle loop only PID 1 and skip its sleeps.
+        (path.parent / "proc/1").mkdir(parents=True)
+        subprocess.run(["bash", "-c", "sleep() { :; }\n" + keeper.replace("/proc/", "./proc/"),
+                        "keeper", str(path.parent.parent / "test.lock")],
+                       cwd=path.parent, check=True, timeout=5)
+        self.assertFalse(path.exists())
+        self.assertTrue(unrelated.exists())
 
     def test_nested_profile_switch_preserves_only_explicit_roots(self):
         """The parent's generated path must not silently redirect a different account's login."""

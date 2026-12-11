@@ -3184,7 +3184,8 @@ def stop_detachable_session(name: str, directory: Path, *, container: str | None
 def session_environment_path(session: TmuxSession | str, directory: Path) -> Path:
     pid = os.getpid()
     identity = browser.process_identity(pid) or "0"
-    name = f"{session}-{uuid.uuid4().hex}" if isinstance(session, str) else session.name
+    # Direct handoffs use the same decimal launcher ID that the idle keeper retires.
+    name = f"{session}-{pid}" if isinstance(session, str) else session.name
     return directory / f"{name}.{pid}.{identity}.env.json"
 
 
@@ -4116,7 +4117,7 @@ def _runtime_main(
                         path = session_environment_path(agent, runtime_state.root / "launch-env")
                         pane_env = (path, None, overlay)
                         runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay", str(path), *command]
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay-direct", str(path), *command]
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
             invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
