@@ -413,7 +413,8 @@ def ensure_workspace_image(script_dir: Path, config: Config) -> str:
                 return current[0]
             reason = "missing" if current is None else "older build inputs or no input label"
             print(f"agent-box: workspace image {reason}; building with layer cache...", file=sys.stderr)
-            rc, identity = image_build.build(IMAGE, directory, fingerprint, iidfile, arguments, False)
+            # Only the launched command owns stdout, including on a cold start.
+            rc, identity = image_build.build(IMAGE, directory, fingerprint, iidfile, arguments, False, sys.stderr)
             if rc:
                 raise AgentBoxError("required workspace image build failed; previous image retained; "
                                     "fix the build error and retry the launch or run agent-box build")
@@ -3027,9 +3028,9 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         raise AgentBoxError(detail)
 
 
-def exec_argv(name: str, workspace: Workspace, command: list[str], extra_env: list[str]) -> list[str]:
+def exec_argv(name: str, workspace: Workspace, command: list[str], extra_env: list[str], *, tty=True) -> list[str]:
     args = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}"]
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    if tty and sys.stdin.isatty() and sys.stdout.isatty():
         args.append("--tty")
     args += [f"--env={pair}" for pair in extra_env]
     return [*args, name, *command]
@@ -3407,7 +3408,7 @@ def launch_in_workspace_container(
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession | None, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
-    image_probe=None,
+    image_probe=None, tty=True,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
@@ -3495,7 +3496,7 @@ def launch_in_workspace_container(
                 if pane_env and pane_env[1] is not None:
                     path, session, settings = pane_env
                     pane_env = (path, session, baseline | settings)
-            argv = exec_argv(target, workspace, command, extra_env)
+            argv = exec_argv(target, workspace, command, extra_env, tty=tty)
             start = client.enter_context(clipboard.launcher(target if clipboard_input else ""))
             written = []
             try:
@@ -4201,6 +4202,8 @@ def _runtime_main(
         launch_args = {"clipboard_input": True} if bridge else {}
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
+            # Podman's PTY folds diagnostic output into the protocol stream.
+            launch_args["tty"] = mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
         if herdr_key:
             def box_started(_process):
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)

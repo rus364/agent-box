@@ -24,6 +24,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                             ("ensure_workspace_image", "sha256:test-image")):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.real_launch = runtime.launch_in_workspace_container
         self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))
 
     def test_box_batch_keeps_argv_status_and_private_profile(self):
@@ -42,6 +43,25 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertNotIn("private-key", str(flags))
         root = runtime.workspace_runtime_state(self.workspace).root
         self.assertEqual(env["MINIMAX_DATA_DIR"], str(root / "mcode/work"))
+
+    def test_protocol_commands_keep_stderr_separate_even_on_a_terminal(self):
+        """A Podman PTY would merge diagnostics into JSON or RPC despite redirection."""
+        self.launch.side_effect = self.real_launch
+        process = mock.Mock()
+        process.poll.return_value = process.wait.return_value = 0
+        with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
+              mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+              mock.patch.object(runtime, "release_nested_podman"),
+              mock.patch.object(mcode, "check_image", return_value={}),
+              mock.patch.object(runtime.subprocess, "Popen", return_value=process) as popen):
+            for command in ("exec", "acp", "app-server", "login"):
+                with self.subTest(command=command), self.assertRaises(SystemExit):
+                    runtime.runtime_main(["mcode", "--profile=work", command], runtime.PACKAGE_ROOT)
+                argv = popen.call_args.args[0]
+                self.assertEqual(argv[:2], ["podman", "exec"])
+                self.assertIn("--interactive", argv)
+                self.assertEqual("--tty" in argv, command == "login")
 
     def test_interactive_credentials_belong_to_one_pane(self):
         """A later client must not inherit the first MiniMax account from the shared tmux server."""

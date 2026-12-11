@@ -166,6 +166,17 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.reserve()
         self.assertTrue(host_k3s.has_owners(self.root))
 
+    def test_failed_first_persistent_launch_remains_stoppable_without_deleting_data(self):
+        """A failed host probe must leave enough state for explicit stop without committing disposal."""
+        with (mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down")),
+              self.assertRaisesRegex(AgentBoxError, "host cannot reach")):
+            self.reserve(k3s_config(lifetime="persistent", persistent_data=False))
+        self.assertFalse(host_k3s.has_owners(self.root))
+        k3s.stop.assert_not_called()
+        host_k3s.stop(self.root)
+        k3s.stop.assert_called_once()
+        self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
+
     def test_failed_host_admission_cannot_make_a_retained_volume_disposable_on_retry(self):
         """A rejected lifetime change must not let the next reservation delete existing data."""
         self.reserve(k3s_config(lifetime="persistent", persistent_data=True))

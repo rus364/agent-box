@@ -69,7 +69,7 @@ def current(image):
     return inspect(image)
 
 
-def build(image, directory, fingerprint, iidfile, arguments, no_cache):
+def build(image, directory, fingerprint, iidfile, arguments, no_cache, stdout=None):
     """Only a complete, verified build may replace the last usable tag."""
     argv = ["podman", "build", "--format=oci", "--layers",
             "--pull=always" if no_cache else "--pull=missing",
@@ -77,7 +77,7 @@ def build(image, directory, fingerprint, iidfile, arguments, no_cache):
             "--iidfile", str(iidfile), "--file", str(directory / "Containerfile")]
     if no_cache:
         argv.append("--no-cache")
-    rc = subprocess.call([*argv, str(directory)])
+    rc = subprocess.call([*argv, str(directory)], stdout=stdout)
     if rc:
         return rc, ""
     try:

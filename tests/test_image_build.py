@@ -87,6 +87,16 @@ class ImageInputsTests(IsolatedRuntimeTest):
                 self.assertEqual(runtime.ensure_workspace_image(self.source, self.config), 'selected')
                 self.assertEqual(build.call_count, count)
 
+    def test_automatic_build_output_cannot_prefix_the_agent_protocol(self):
+        """A first-use image build must keep stdout available for JSON or native RPC."""
+        import sys
+        with (patch.object(runtime, 'detect_host_identity', return_value=self.identity),
+              patch.object(image_build, 'current', return_value=None),
+              patch.object(image_build.subprocess, 'call', return_value=1) as call,
+              self.assertRaisesRegex(AgentBoxError, 'required workspace image build failed')):
+            runtime.ensure_workspace_image(self.source, self.config)
+        self.assertIs(call.call_args.kwargs['stdout'], sys.stderr)
+
     def test_concurrent_launches_recheck_after_lock_and_build_once(self):
         """Two first launches must not spend time rebuilding the same inputs twice."""
         stored = None
@@ -138,7 +148,8 @@ class ImagePublicationTests(unittest.TestCase):
         for no_cache in (False, True):
             with self.subTest(no_cache=no_cache), tempfile.TemporaryDirectory() as tmp:
                 iid = Path(tmp)/'id'
-                def build(argv):
+                def build(argv, *, stdout=None):
+                    self.assertIsNone(stdout)
                     self.assertNotIn('--tag', argv)
                     self.assertIn('--pull=always' if no_cache else '--pull=missing', argv)
                     self.assertIn('--layers', argv)
