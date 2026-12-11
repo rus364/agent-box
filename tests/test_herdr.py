@@ -233,7 +233,7 @@ class HerdrTests(unittest.TestCase):
                 with self.assertRaisesRegex(HerdrApplyError, "config apply"):
                     runtime.apply_desktop_settings(config)
                 self.assertEqual((path.read_bytes(), path.stat().st_ino), (raw, inode))
-                self.assertEqual(herdr.registration_state(marker), "pending")
+                self.assertTrue(herdr.registration_state(marker)["pending"])
                 path.write_bytes(b"{}")
         runtime.apply_desktop_settings(config)
         self.assertTrue(herdr.profile_ready(marker, codex, claude))
@@ -931,12 +931,12 @@ class HerdrTests(unittest.TestCase):
             self.assertIn(str(self.path), warning.call_args.args[0])
         self.assertEqual(self.path.read_text(), "broken")
         marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
-        self.assertEqual(herdr.registration_state(marker), "pending")
+        self.assertTrue(herdr.registration_state(marker)["pending"])
         with (mock.patch.object(herdr, "recovering", return_value=True),
               mock.patch.object(herdr, "registration_deferred", return_value=False),
               mock.patch.object(runtime, "apply_config", side_effect=AssertionError("recovery retried menu registration"))):
             self.assertEqual(runtime.desktop_launch(config, "claude", ["--resume", "original"]), 123)
-        self.assertEqual(herdr.registration_state(marker), "pending")
+        self.assertTrue(herdr.registration_state(marker)["pending"])
         self.assertEqual(self.path.read_text(), "broken")
         self.path.write_text("{}")
         self.assertTrue(runtime.desktop_launch(config, "claude", []))
@@ -1222,6 +1222,9 @@ class HerdrTests(unittest.TestCase):
         proc = self.root / "proc"
         direct = self.root / "shared" / "profile"
         inherited = self.root / "desktop-config" / "herdr-app"
+        namespace = proc / "self/ns/mnt"
+        namespace.parent.mkdir(parents=True)
+        namespace.touch()
         for pid, directory, assignment in (("123", direct, f"HERDR_APP_HOME={direct}"),
                                            ("124", inherited, f"XDG_CONFIG_HOME={inherited.parent}")):
             directory.mkdir(parents=True)
@@ -1229,14 +1232,55 @@ class HerdrTests(unittest.TestCase):
             process.mkdir(parents=True)
             (process / "exe").symlink_to("/usr/bin/herdr-app")
             (process / "environ").write_bytes(os.fsencode(assignment) + b"\0OTHER_SETTING=fixture\0")
+            (process / "ns").mkdir()
+        os.link(namespace, proc / "123/ns/mnt")
+        (proc / "124/ns/mnt").touch()
         seen = set(herdr.running_app_directories(proc))
         self.assertEqual(seen, {direct, inherited})
+        self.assertEqual(list(herdr.running_app_directories(proc, host_only=True)), [direct])
         with (mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "default")}),
               mock.patch.object(herdr, "running_app_directories", return_value=seen)):
             runtime.protect_mounts({"/project": (self.root / "allowed", False)})
             for directory in seen:
                 with self.subTest(directory=directory), self.assertRaisesRegex(AgentBoxError, "private host state"):
                     runtime.protect_mounts({"/project": (directory.parent, False)})
+
+    def test_first_launch_registers_and_remembers_the_running_apps_independent_profile(self):
+        """Core's environment can lack the App profile, including during later cleanup."""
+        from agent_box import upgrades
+        app = self.root / "running-app"
+        fallback = self.root / "env-config/herdr-app"
+        fallback.mkdir(parents=True)
+        untouched = fallback / "programs.json"
+        untouched.write_text('{"programs":{"mine":{"run":["shell"]}}}')
+        original = untouched.read_bytes()
+        config = Config()
+        codex, claude = self.root / "codex", self.root / "claude"
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(fallback.parent)}, clear=True))
+        self.enterContext(mock.patch.object(paths, "XDG_CONFIG_HOME", fallback.parent))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", codex))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", claude))
+        self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        with mock.patch.object(herdr, "running_app_directories", return_value=[app]) as discovered:
+            self.assertEqual(runtime.desktop_launch(config, "codex", []), 123)
+        discovered.assert_called_once_with(host_only=True)
+        programs = paths.herdr_programs(app)
+        self.assertEqual(set(json.loads(programs.read_bytes())["programs"]), {key for key, _ in herdr._programs()})
+        marker = herdr.activation_marker(codex, claude, app_dir=app)
+        self.assertEqual(herdr.registration_state(marker)["app_dir"], str(app))
+        self.assertEqual(untouched.read_bytes(), original)
+        with mock.patch.object(herdr, "running_app_directories", return_value=[]):
+            self.assertEqual(herdr.registration_app_dir(codex, claude), app)
+            config.host.herdr_desktop = False
+            runtime.apply_desktop_settings(config)
+        self.assertEqual(json.loads(programs.read_bytes())["programs"], {})
+        self.assertFalse(marker.exists())
+        self.assertEqual(untouched.read_bytes(), original)
 
     def test_native_status_query_fragmentation_and_child_attribution(self):
         """Splitting an escape sequence at any byte must preserve state and ordinary terminal text."""

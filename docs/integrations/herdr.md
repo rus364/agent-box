@@ -30,8 +30,11 @@ menu and Codex hooks. Claude's automatic recovery requires its identity hooks.
 Use a regular file and run `agent-box config apply` to apply Claude changes.
 
 Install Herdr Desktop separately and make the public `agent-box` launcher
-available on the desktop login shell's PATH. Set an absolute `HERDR_APP_HOME`
-when using a custom App profile. Host entries use the installed
+available on the desktop login shell's PATH. The first Desktop launch can find
+the profile of a single running host App even if Core started separately. If
+several App profiles are open, set an absolute `HERDR_APP_HOME` to select one.
+Agent-box remembers the selected profile for configuration refresh and cleanup.
+Host entries use the installed
 provider CLI. Box entries use the workspace image and normal rootless Podman
 admission, including the project's mount and network policy. To turn off automatic detection, disable **Host → Herdr Desktop** in
 `agent-box config` and save. Standalone Herdr TUI uses a different runtime.

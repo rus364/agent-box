@@ -113,9 +113,10 @@ def private_host_launch_root() -> Path:
     return host_private_state() / "host-launch-env"
 
 
-def private_host_tmux_socket(host_root: Path) -> Path:
+def private_host_tmux_socket(host_root: Path) -> Path | None:
     key = hashlib.sha256(os.fsencode(host_root.resolve())).hexdigest()[:24]
-    return HOST_PRIVATE_STATE_ROOT / ("tmux-" + key)
+    socket = HOST_PRIVATE_STATE_ROOT / ("tmux-" + key)
+    return socket if len(os.fsencode(socket)) < 108 else None
 
 
 def default_herdr_app_dir(environ=None) -> Path:
@@ -126,8 +127,8 @@ def herdr_app_dir(environ=None) -> Path:
     return env_path("HERDR_APP_HOME", default_herdr_app_dir(environ), environ)
 
 
-def herdr_programs() -> Path:
-    directory = herdr_app_dir()
+def herdr_programs(directory=None) -> Path:
+    directory = directory if directory is not None else herdr_app_dir()
     if not directory.is_absolute():
         from .errors import AgentBoxError
         raise AgentBoxError("Herdr Desktop needs an absolute configuration directory")

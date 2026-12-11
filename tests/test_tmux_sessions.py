@@ -239,6 +239,24 @@ class TmuxSessionListingTests(unittest.TestCase):
                 self.assertTrue(sessions.tmux_session_exists(None, ordinary, host_root=host_root))
                 self.assertIn("-L", run.call_args.args[0])
 
+    def test_long_private_socket_path_leaves_ordinary_host_stop_available(self):
+        """The standalone server remains stoppable when a private server cannot be opened."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ordinary = "claude-" + "a" * 12
+
+            def tmux(argv, **kwargs):
+                self.assertNotIn("-S", argv)
+                stdout = ordinary if "list-sessions" in argv else ""
+                return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+            with (mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", root / ("é" * 60)),
+                  mock.patch.object(runtime.shutil, "which", return_value="/usr/bin/tmux"),
+                  mock.patch.object(sessions.subprocess, "run", side_effect=tmux) as run):
+                self.assertEqual(runtime.stop_host_sessions(root / "workspace"), [ordinary])
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("kill-server", run.call_args.args[0])
+
     def test_partial_discovery_reports_the_failed_socket_and_keeps_live_names(self):
         """A peer timeout leaves live panes attachable, but cannot prove any pane absent."""
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(sessions.paths, "STATE_ROOT", Path(directory)):

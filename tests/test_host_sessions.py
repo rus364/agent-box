@@ -192,6 +192,28 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
         self.assertEqual(env["PATH"], "/provider/bin")
         self.assertEqual(env[runtime.herdr.HELPERS_ENV], str(Path("/usr/bin/tmux").resolve()))
 
+    def test_long_private_socket_path_falls_back_to_starting_the_host_provider(self):
+        """A pathname unsuitable for a Unix socket must not block ordinary host tmux."""
+        workspace = Workspace(runtime.STATE_ROOT, runtime.STATE_ROOT)
+        state = runtime.STATE_ROOT
+        with (mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", state / ("é" * 60)),
+              mock.patch.object(runtime, "HOST_SESSIONS_ROOT", state / "host-sessions"),
+              mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "launch_config", return_value=Config()),
+              mock.patch.object(runtime, "desktop_launch", return_value=123),
+              mock.patch.object(runtime.herdr, "codex_args", side_effect=lambda argv, **kwargs: argv),
+              mock.patch.object(runtime.herdr, "start_record") as prepare,
+              mock.patch.object(runtime.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+              mock.patch.object(runtime, "tmux_enabled", return_value=True),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as launch):
+            self.assertEqual(runtime.host_main("codex", []), 0)
+        prepare.assert_not_called()
+        launch.assert_called_once()
+        argv = launch.call_args.args[0]
+        self.assertIn("-L", argv)
+        self.assertIn("--status-only", argv)
+
     def test_client_gets_the_launch_locale_but_no_secrets(self):
         """tmux renders through the client's locale; nothing else joins the sanitized env."""
         with tempfile.TemporaryDirectory() as tmp, \

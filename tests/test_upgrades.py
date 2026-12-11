@@ -71,7 +71,7 @@ class AutomaticUpgradeTests(unittest.TestCase):
         first, second = self.root / "first", self.root / "second"
         with patch.object(herdr, "activation_marker", return_value=first):
             self.assertEqual(upgrades.reconcile(), [])
-            first.write_text('"pending"')
+            first.write_text('{"pending": true}')
             self.assertEqual(upgrades.reconcile(), [])
         identity = upgrades.runtime_bundle.identity(self.package)
         for marker in (first, second):

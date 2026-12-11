@@ -138,7 +138,10 @@ def desktop_session(name: str) -> bool:
 def tmux_argv(*args: str, host_root: Path | None = None, desktop: bool = False) -> list[str]:
     if host_root is not None:
         if desktop:
-            socket = ["-S", str(paths.private_host_tmux_socket(host_root))]
+            address = paths.private_host_tmux_socket(host_root)
+            if address is None:
+                raise AgentBoxError("Herdr Desktop private host tmux socket path is too long")
+            socket = ["-S", str(address)]
         else:
             key = hashlib.sha256(os.fsencode(host_root.resolve())).hexdigest()[:24]
             socket = ["-L", "agent-box-host-" + key]
@@ -169,6 +172,8 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
                 raise AgentBoxError(problem)
             on_partial(problem)
         return names
+    if desktop and host_root is not None and paths.private_host_tmux_socket(host_root) is None:
+        return []
     command = tmux_argv("list-sessions", "-F", "#{session_name}", host_root=host_root, desktop=bool(desktop))
     server = "Desktop" if desktop else "ordinary"
     if host_root is not None:

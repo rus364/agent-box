@@ -36,7 +36,8 @@ def reconcile(*, force=False):
     if not force and in_session():
         return []
     from . import herdr, runtime
-    desktop_marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+    app_dir = herdr.registration_app_dir(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+    desktop_marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=app_dir)
     has_saved = config.CONFIG_FILE.is_file()
     if not force and not (has_saved or herdr.registration_exists(desktop_marker)):
         return []
@@ -57,8 +58,7 @@ def reconcile(*, force=False):
                 if not herdr.registration_exists(desktop_marker):
                     return []
                 profile = herdr.registration_state(desktop_marker)
-                if (profile == "pending"
-                        or (isinstance(profile, dict) and profile.get("package") == identity)):
+                if isinstance(profile, dict) and (profile.get("pending") or profile.get("package") == identity):
                     return []
             if refresh_host:
                 config.migrate_config()

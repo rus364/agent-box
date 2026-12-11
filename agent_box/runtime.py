@@ -4281,9 +4281,10 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     # Optional menu reconciliation belongs to a fresh launch or config apply.
     if not register or herdr.recovering() or herdr.registration_deferred():
         return created_ms
-    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
     from . import upgrades
     try:
+        app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME, discover_running=True)
+        marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
         if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
             return created_ms
         with host_k3s.admission_lock(), upgrades.apply_lock():
@@ -4291,7 +4292,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
             if not saved.host.herdr_desktop:
                 return None
             if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
-                report = apply_config(saved, desktop_first_use=True)
+                report = apply_config(saved, desktop_first_use=True, desktop_app_dir=app_dir)
                 for line in report:
                     if "preserved" in line:
                         warn(line)
@@ -4301,7 +4302,8 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     return created_ms
 
 
-def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False) -> list[str]:
+def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False,
+                 desktop_app_dir=None) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -4326,7 +4328,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     """
     report: list[str] = []
     if desktop_first_use or desktop_only:
-        return apply_desktop_settings(config, first_use=desktop_first_use)
+        return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir)
 
     ensure_state_dirs()
     if not session:
@@ -4354,9 +4356,11 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     return report
 
 
-def apply_desktop_settings(config, *, first_use=False):
+def apply_desktop_settings(config, *, first_use=False, app_dir=None):
     enabled = config.host.herdr_desktop
-    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
+    if app_dir is None:
+        app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
+    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
     registration_problem = None
     try:
         registered = herdr.registration_exists(marker)
@@ -4378,7 +4382,7 @@ def apply_desktop_settings(config, *, first_use=False):
         if first_use and not registered:
             # Keep failed partial setup retryable through either a launch or config apply.
             marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            atomic_write_json(marker, "pending", 0o600)
+            atomic_write_json(marker, {"pending": True, "app_dir": str(app_dir)}, 0o600)
         try:
             if first_use:
                 claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
@@ -4404,12 +4408,13 @@ def apply_desktop_settings(config, *, first_use=False):
             raise registration_problem
         if manage:
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
-            report.extend(herdr.reconcile(enabled, removing=registered or bool(hooks), cleanup_errors=cleanup_errors))
+            report.extend(herdr.reconcile(enabled, app_dir=app_dir, removing=registered or bool(hooks),
+                                         cleanup_errors=cleanup_errors))
             report.extend(hooks)
             if cleanup_errors:
                 raise AgentBoxError("; ".join(cleanup_errors))
             if enabled:
-                state = {"package": runtime_bundle.identity(PACKAGE_ROOT), "codex_hooks": blocked_hooks}
+                state = {"package": runtime_bundle.identity(PACKAGE_ROOT), "codex_hooks": blocked_hooks, "app_dir": str(app_dir)}
                 if previous != state:
                     atomic_write_json(marker, state, 0o600)
             if not enabled:
@@ -4537,10 +4542,11 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         cleanup_errors.append(f"preserved {settings} ({exc})")
 
     from . import codex_settings
-    done.extend(herdr.reconcile(False, removing=True, cleanup_errors=cleanup_errors))
+    app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
+    done.extend(herdr.reconcile(False, app_dir=app_dir, removing=True, cleanup_errors=cleanup_errors))
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=cleanup_errors)
     done.extend(hooks)
-    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
+    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
     try:
         marker.unlink(missing_ok=True)
     except OSError as exc:
@@ -4880,13 +4886,15 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None, on_started=None) -> int:
-    from .paths import private_host_launch_root
+    from .paths import private_host_launch_root, private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
     shell = str(Path(shell).resolve())
     executable = str(Path(executable).resolve())
     root = HOST_SESSIONS_ROOT / workspace_identity(workspace)
+    if herdr_key and private_host_tmux_socket(root) is None:
+        raise HerdrStateUnavailable("Herdr recovery: private host tmux socket path is too long")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     record_workspace_path(workspace_identity(workspace), str(workspace.host_root.resolve()))
     existing = tmux_sessions(None, host_root=root, desktop=False)

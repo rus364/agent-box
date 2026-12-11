@@ -100,10 +100,12 @@ def running_core_sockets(proc=Path("/proc")):
                         yield endpoint if endpoint.is_absolute() else (process / "cwd").readlink() / endpoint
 
 
-def running_app_directories(proc=Path("/proc")):
+def running_app_directories(proc=Path("/proc"), *, host_only=False):
     """A separate desktop login can select a registry the current shell cannot see."""
     for process in user_processes({"herdr-app"}, proc):
         with suppress(OSError):
+            if host_only and not os.path.samestat((proc / "self/ns/mnt").stat(), (process / "ns/mnt").stat()):
+                continue
             environ = {}
             for entry in (process / "environ").read_bytes().split(b"\0"):
                 key, _, value = entry.partition(b"=")
@@ -165,9 +167,9 @@ def _programs():
             }
 
 
-def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str]:
+def reconcile(enabled: bool, *, app_dir=None, removing=False, cleanup_errors=None) -> list[str]:
     try:
-        path = paths.herdr_programs()
+        path = paths.herdr_programs(app_dir)
     except AgentBoxError:
         if enabled:
             raise
@@ -747,11 +749,33 @@ def terminal_created(*, on_unavailable=None):
     return None
 
 
-def activation_marker(codex_home, claude_home):
+def activation_marker(codex_home, claude_home, *, app_dir=None):
     from . import runtime
     # Switching App profiles or provider homes needs a fresh set of registrations.
-    profile = json.dumps(list(map(str, (paths.herdr_app_dir(), codex_home, claude_home))))
+    profile = json.dumps(list(map(str, (app_dir or paths.herdr_app_dir(), codex_home, claude_home))))
     return runtime.CONFIG_ROOT / "herdr" / ("registration-" + hashlib.sha256(profile.encode()).hexdigest())
+
+
+def registration_app_dir(codex_home, claude_home, *, discover_running=False):
+    configured = paths.herdr_app_dir()
+    if os.environ.get("HERDR_APP_HOME", "").strip():
+        return configured
+    if discover_running:
+        running = set()
+        for path in running_app_directories(host_only=True):
+            with suppress(OSError, RuntimeError):
+                running.add(path.resolve())
+        if running:
+            return next(iter(running)) if len(running) == 1 else configured
+    known = set()
+    for marker in activation_marker(codex_home, claude_home, app_dir=configured).parent.glob("registration-*"):
+        with suppress(HerdrApplyError, OSError, ValueError):
+            state = registration_state(marker)
+            if isinstance(state, dict) and isinstance(state.get("app_dir"), str):
+                directory = Path(state["app_dir"])
+                if directory.is_absolute() and marker == activation_marker(codex_home, claude_home, app_dir=directory):
+                    known.add(directory)
+    return next(iter(known)) if len(known) == 1 else configured
 
 
 def registration_problem(marker, detail):
@@ -805,7 +829,7 @@ def profile_ready(marker, codex_home, claude_home):
     state = registration_state(marker)
     codex_file = codex_home / "hooks.json"
     files = (codex_file, claude_home / "settings.json")
-    if not isinstance(state, dict):
+    if not isinstance(state, dict) or state.get("pending"):
         return False
     if state.get("codex_hooks") is not None:
         try:
