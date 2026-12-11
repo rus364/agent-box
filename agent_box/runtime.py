@@ -3181,10 +3181,11 @@ def stop_detachable_session(name: str, directory: Path, *, container: str | None
         request_pane_stop(directory, name)
 
 
-def session_environment_path(session: TmuxSession, directory: Path) -> Path:
+def session_environment_path(session: TmuxSession | str, directory: Path) -> Path:
     pid = os.getpid()
     identity = browser.process_identity(pid) or "0"
-    return directory / f"{session.name}.{pid}.{identity}.env.json"
+    name = f"{session}-{uuid.uuid4().hex}" if isinstance(session, str) else session.name
+    return directory / f"{name}.{pid}.{identity}.env.json"
 
 
 def write_session_environment(path: Path, environment: dict[str, str]) -> None:
@@ -3396,7 +3397,7 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
 def launch_in_workspace_container(
     spec: WorkspaceContainerSpec, workspace: Workspace, command: list[str] | None = None, extra_env: list[str] | None = None,
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
-    pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
+    pane_env: tuple[Path, TmuxSession | None, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
     image_probe=None,
 ) -> int:
@@ -3481,7 +3482,7 @@ def launch_in_workspace_container(
             if image_probe:
                 target = spec.admitted_id or target
                 baseline = image_probe(target, workspace.container_cwd)
-                if pane_env:
+                if pane_env and pane_env[1] is not None:
                     path, session, settings = pane_env
                     pane_env = (path, session, baseline | settings)
             argv = exec_argv(target, workspace, command, extra_env)
@@ -3503,7 +3504,10 @@ def launch_in_workspace_container(
                     written_path.unlink(missing_ok=True)
                 raise
             if pane_env is not None:
-                handoffs.callback(retire_finished_handoff, path, session, spec.name, process=process)
+                if session is None:
+                    handoffs.callback(path.unlink, missing_ok=True)
+                else:
+                    handoffs.callback(retire_finished_handoff, path, session, spec.name, process=process)
             # The keeper takes this same advisory lock before it makes its final
             # idle-to-exit decision. Holding it until a real non-keeper process is
             # visible makes admission and shutdown mutually exclusive.
@@ -3542,10 +3546,15 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     env = dict(os.environ)
     if inherited_proxy:
         env.update({name: inherited_proxy[name] for name in config.box.env.forward if name in inherited_proxy})
-    forwarded.extend(user_env(config, environment=env))
+    # MiniMax consumes literal assignments inside the box. In particular a
+    # project PATH must never participate in resolving the host Podman client.
+    if agent == "mcode":
+        forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
+    else:
+        forwarded.extend(user_env(config, environment=env))
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
-        if sep and (name in AGENT_PROXY_VARIABLES or agent == "mcode"):
+        if sep and name in AGENT_PROXY_VARIABLES:
             env[name] = value
             forwarded[index] = f"--env={name}"
     if proxy and not tmux:
@@ -4085,16 +4094,29 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             pane_settings = {}
             if agent == "mcode":
-                settings = forwarded_user_values(config, process_env) | config.box.env.set
-                process_env[mcode.DATA_ENV] = mcode.workspace_data(runtime_state.root / "mcode", rest, settings)
-                if mcode.DATA_ENV not in invocation:
-                    invocation.append(mcode.DATA_ENV)
+                literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
+                settings = forwarded_user_values(config, process_env) | literals
+                data = mcode.workspace_environment(runtime_state.root / "mcode", rest, settings)
+                invocation = [item for item in invocation if item not in data]
                 if session:
                     # The first client seeds a shared tmux server. Deliver the
                     # account, API keys and proxy only to the intended pane.
                     pane_settings = {key: process_env[key] for key in invocation
                                      if "=" not in key and key not in herdr.PRIVATE_ENV}
+                    pane_settings.update(literals | data)
                     invocation = [item for item in invocation if "=" in item]
+                else:
+                    process_env.update(data)
+                    invocation.extend(data)
+                    owned = {item.partition("=")[0] for item in [*extra_env, *pane_workflow]}
+                    owned.update(data)
+                    owned.update(proxy)
+                    overlay = {k: v for k, v in literals.items() if k not in owned}
+                    if overlay:
+                        path = session_environment_path(agent, runtime_state.root / "launch-env")
+                        pane_env = (path, None, overlay)
+                        runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay", str(path), *command]
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
             invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
@@ -4832,7 +4854,12 @@ def _host_main(
         # the values are present already.
         env.update(config.box.env.set)
         if mcode_root:
-            env[mcode.DATA_ENV] = mcode.workspace_data(Path(mcode_root), rest, env)
+            data = mcode.workspace_environment(Path(mcode_root), rest, env)
+            # A managed MiniMax child otherwise ignores both directory aliases
+            # with --profile and falls back to the native home outside box state.
+            for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV):
+                env.pop(key, None)
+            env.update(data)
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))

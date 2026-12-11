@@ -59,13 +59,56 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(values["MINIMAX_DATA_DIR"], "/chosen")
         self.assertEqual(values["MCODE_PROVIDER_API_KEY"], "secret-value")
 
+    def test_literal_path_only_reaches_the_box_process(self):
+        """A project PATH must not select a host Podman binary or the shared tmux server."""
+        self.config.box.env.set = {"PATH": "/only-in-box", "KEY": "one\ntwo"}
+        for interactive in (False, True):
+            with (self.subTest(interactive=interactive), mock.patch("sys.stdin.isatty", return_value=True),
+                  mock.patch("sys.stdout.isatty", return_value=True),
+                  mock.patch.object(runtime, "announce_existing_sessions"),
+                  mock.patch.object(runtime.TmuxSession, "finish", return_value=0), self.assertRaises(SystemExit)):
+                runtime.runtime_main(["mcode"] if interactive else ["mcode", "--help"], runtime.PACKAGE_ROOT)
+            _, _, command, flags, client = self.launch.call_args.args
+            self.assertEqual(client["PATH"], os.environ["PATH"])
+            self.assertNotIn("/only-in-box", str((command, flags)))
+            path, session, values = self.launch.call_args.kwargs["pane_env"]
+            self.assertEqual(bool(session), interactive)
+            runtime.write_session_environment(path, values)
+            runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
+            output = subprocess.check_output([
+                sys.executable, str(runtime.HOST_SESSION_RUNNER), *command[runner + 1:command.index(mcode.BINARY)],
+                sys.executable, "-c", "import os; print(os.environ['PATH'], os.environ['KEY'])",
+            ])
+            self.assertEqual(output, b"/only-in-box one\ntwo\n")
+            self.assertFalse(path.exists())
+
+    def test_nested_profile_switch_preserves_only_explicit_roots(self):
+        """The parent's generated path must not silently redirect a different account's login."""
+        parent = mcode.workspace_environment(Path("/profiles"), ["--profile=personal"], {})
+        parent.update({mcode.WORKSPACE_ENV: "/profiles", "MAVIS_DATA_DIR": "/profiles/personal",
+                       "__MAVIS_RUNTIME_MANAGED": "1"})
+        for extra, args, expected in [
+                ({}, [], "/profiles/personal"), ({}, ["--profile", "work"], "/profiles/work"),
+                ({"MAVIS_DATA_DIR": "/custom"}, ["--profile=work"], "/custom"),
+                ({mcode.DATA_ENV: "/my-account"}, ["--profile=work"], "/my-account")]:
+            with (self.subTest(expected=expected), mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
+                  mock.patch.dict(os.environ, parent | extra, clear=True),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                runtime.host_main("mcode", [*args, "provider", "list"])
+                env = call.call_args.kwargs["env"]
+                self.assertEqual(env[mcode.DATA_ENV], expected)
+                self.assertNotIn("__MAVIS_RUNTIME_MANAGED", env)
+                self.assertNotIn("MAVIS_DATA_DIR", env)
+                self.assertEqual(env.get(mcode.PROFILE_DIR_ENV), expected if not extra else None)
+
     def test_profile_cannot_escape_the_workspace(self):
         """Profile names become state directories before the CLI validates them."""
         for name in ("../outside", "/etc", "x/y", ".", "foo..bar", "CON", "a" * 65):
             with self.subTest(name=name), self.assertRaises(AgentBoxError):
-                mcode.workspace_data(Path("/state"), ["--profile=" + name], {})
-        self.assertEqual(mcode.workspace_data(Path("/state"), [], {"MINIMAX_PROFILE": "dev"}), "/state/dev")
-        self.assertEqual(mcode.workspace_data(Path("/state"), [], {"MAVIS_DATA_DIR": "/custom"}), "/custom")
+                mcode.workspace_environment(Path("/state"), ["--profile=" + name], {})
+        self.assertEqual(mcode.workspace_environment(Path("/state"), [], {"MINIMAX_PROFILE": "dev"})[mcode.DATA_ENV], "/state/dev")
+        self.assertEqual(mcode.workspace_environment(Path("/state"), [], {"MAVIS_DATA_DIR": "/custom"})[mcode.DATA_ENV], "/custom")
 
     def test_management_and_protocol_commands_are_direct(self):
         """Protocol stdout and login prompts must reach the original terminal."""

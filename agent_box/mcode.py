@@ -26,6 +26,7 @@ VALUE_OPTIONS = frozenset({
 })
 INFO_OPTIONS = frozenset({"--help", "-h", "--version", "-V"})
 DATA_ENV = "MINIMAX_DATA_DIR"
+PROFILE_DIR_ENV = "AGENT_BOX_MCODE_PROFILE_DIR"
 
 
 def invocation(args):
@@ -64,14 +65,18 @@ def interactive(args, *, batch=False):
     return not info and (command is None or batch and command in {"exec", "init"})
 
 
-def workspace_data(root, args, environment):
+def workspace_environment(root, args, environment):
     """Use the workspace's state unless the user explicitly forwards a root."""
+    inherited = environment.get(PROFILE_DIR_ENV)
     for name in (DATA_ENV, "MAVIS_DATA_DIR"):
-        if value := environment.get(name, "").strip():
-            return str(expand_user(value))
+        value = environment.get(name, "").strip()
+        if value and value != inherited:
+            return {DATA_ENV: str(expand_user(value))}
 
     _, profile, _ = invocation(args)
     if profile is None:
+        if inherited and environment.get(DATA_ENV) == inherited:
+            return {DATA_ENV: inherited, PROFILE_DIR_ENV: inherited}
         profile = environment.get("MINIMAX_PROFILE") or "default"
     # The same profile becomes a directory name, so validate before crossing
     # into the workspace state or letting the CLI use an alternate path.
@@ -79,7 +84,7 @@ def workspace_data(root, args, environment):
             or ".." in profile or profile.endswith(".")
             or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
         raise AgentBoxError("Invalid MiniMax Code profile name")
-    return str(root / profile)
+    return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
 
 
 def check_image(container, cwd):

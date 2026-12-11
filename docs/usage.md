@@ -49,7 +49,9 @@ agent-box --env MINIMAX_DATA_DIR=/path/to/account mcode --continue
 
 On the host, `agent-box --host mcode` uses your installed CLI and its native
 account. From `agent-box shell`, the same command uses the current box's CLI
-and workspace profiles. Use `--env MCODE_PROVIDER_API_KEY` to forward an
+and workspace profiles. A nested `agent-box --host mcode` keeps its parent
+profile unless you select another with `--profile`. An explicitly supplied
+data directory still takes precedence. Use `--env MCODE_PROVIDER_API_KEY` to forward an
 exported key by name. For custom providers, use `mcode provider add` with
 `--api-key-env NAME` and forward that variable by name.
 
@@ -187,7 +189,7 @@ Containers keep their own `/tmp`; it is not automatically shared with the
 host or sidecars. Explicit mounts also reach the session's browser, preserving
 their access mode. They do not propagate to the k3s sidecar or its pods.
 
-## HTTP proxy for Claude and Codex
+## HTTP proxy for Claude, Codex and MiniMax Code
 
 In `agent-box config`, open **Agents → HTTP proxy**. Set an `http://host:port`
 endpoint that supports CONNECT, enter optional Basic credentials separately,
