@@ -26,6 +26,11 @@ class FakePodman:
             label, _, value = args[2].removeprefix("--filter=label=").partition("=")
             return ok(json.dumps([c for c in self.containers
                                   if label in c["Labels"] and (not value or c["Labels"][label] == value)]))
+        if args[:2] in (["container", "exists"], ["container", "inspect"]):
+            matches = [c for c in self.containers if args[2] in c["Names"]]
+            if args[1] == "exists":
+                return CompletedProcess(argv, 0 if matches else 1, "", "")
+            return ok(json.dumps(matches))
         if args[:2] == ["network", "ls"]:
             return ok(json.dumps(self.networks))
         if args[:2] == ["volume", "ls"]:
@@ -155,6 +160,17 @@ class RemovalTests(WorkspacesTestCase):
             mock.call.herdr(self.box, host=False),
             mock.call.box("agent-box-live-" + self.box),
         ])
+
+    def test_rm_checks_the_state_profile_before_removing_workspace_resources(self):
+        """Removing a project from a different profile must leave its recovery and container intact."""
+        origin = self.tmp / "other"
+        lock = origin / "runtime/workspaces" / self.box / runtime.WORKSPACE_LOCK_FILE
+        self.podman.containers[0]["Config"] = {"CreateCommand": ["bash", str(runtime.KEEPER_PATH), str(lock)]}
+        with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+            workspaces.main(["rm", str(self.live), "--yes"])
+        self.removed.box.assert_not_called()
+        self.removed.herdr.assert_not_called()
+        self.removed.cluster.assert_not_called()
 
     def test_rm_of_something_agent_box_does_not_keep_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "keeps nothing"):

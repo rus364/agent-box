@@ -1078,6 +1078,27 @@ class HerdrTests(unittest.TestCase):
                     runtime.protect_mounts({"/src": (path, True)})
             runtime.protect_mounts({"/src": (self.root.parent / "ordinary-workspace", False)})
 
+    def test_ordinary_mount_checks_include_live_app_profiles_from_a_different_login(self):
+        """The App may use a different launch registry from the shell requesting a box or browser."""
+        proc = self.root / "proc"
+        direct = self.root / "shared" / "profile"
+        inherited = self.root / "desktop-config" / "herdr-app"
+        for pid, directory, assignment in (("123", direct, f"HERDR_APP_HOME={direct}"),
+                                           ("124", inherited, f"XDG_CONFIG_HOME={inherited.parent}")):
+            directory.mkdir(parents=True)
+            process = proc / pid
+            process.mkdir(parents=True)
+            (process / "exe").symlink_to("/usr/bin/herdr-app")
+            (process / "environ").write_bytes(os.fsencode(assignment) + b"\0OTHER_SETTING=fixture\0")
+        seen = set(herdr.running_app_directories(proc))
+        self.assertEqual(seen, {direct, inherited})
+        with (mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "default")}),
+              mock.patch.object(herdr, "running_app_directories", return_value=seen)):
+            runtime.protect_mounts({"/project": (self.root / "allowed", False)})
+            for directory in seen:
+                with self.subTest(directory=directory), self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    runtime.protect_mounts({"/project": (directory.parent, False)})
+
     def test_native_status_query_fragmentation_and_child_attribution(self):
         """Splitting an escape sequence at any byte must preserve state and ordinary terminal text."""
         from agent_box.herdr_pane import CAPABILITIES, END, OPEN, Reports

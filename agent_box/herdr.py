@@ -72,27 +72,45 @@ def defer_registration():
         _registration_deferred.set(True)
 
 
-def running_core_sockets(proc=Path("/proc")):
-    """Find pathname listeners from cores started with a separate environment."""
+def user_processes(executables, proc):
     with suppress(OSError):
         for process in proc.iterdir():
             if not process.name.isdecimal():
                 continue
             with suppress(OSError):
-                if (process.stat().st_uid != os.getuid()
-                        or (process / "exe").readlink().name.removesuffix(" (deleted)") not in {"hc", "herdr-core"}):
-                    continue
-                sockets = set()
-                for fd in (process / "fd").iterdir():
-                    with suppress(OSError):
-                        if match := re.fullmatch(r"socket:\[(\d+)\]", os.readlink(fd)):
-                            sockets.add(match[1])
-                for line in os.fsdecode((process / "net/unix").read_bytes()).splitlines():
-                    fields = line.split(maxsplit=7)
-                    if len(fields) == 8 and fields[3] == "00010000" and fields[6] in sockets:
-                        endpoint = Path(fields[7])
-                        if not fields[7].startswith("@"):
-                            yield endpoint if endpoint.is_absolute() else (process / "cwd").readlink() / endpoint
+                if (process.stat().st_uid == os.getuid()
+                        and (process / "exe").readlink().name.removesuffix(" (deleted)") in executables):
+                    yield process
+
+
+def running_core_sockets(proc=Path("/proc")):
+    """Find pathname listeners from cores started with a separate environment."""
+    for process in user_processes({"hc", "herdr-core"}, proc):
+        with suppress(OSError):
+            sockets = set()
+            for fd in (process / "fd").iterdir():
+                with suppress(OSError):
+                    if match := re.fullmatch(r"socket:\[(\d+)\]", os.readlink(fd)):
+                        sockets.add(match[1])
+            for line in os.fsdecode((process / "net/unix").read_bytes()).splitlines():
+                fields = line.split(maxsplit=7)
+                if len(fields) == 8 and fields[3] == "00010000" and fields[6] in sockets:
+                    endpoint = Path(fields[7])
+                    if not fields[7].startswith("@"):
+                        yield endpoint if endpoint.is_absolute() else (process / "cwd").readlink() / endpoint
+
+
+def running_app_directories(proc=Path("/proc")):
+    """A separate desktop login can select a registry the current shell cannot see."""
+    for process in user_processes({"herdr-app"}, proc):
+        with suppress(OSError):
+            environ = {}
+            for entry in (process / "environ").read_bytes().split(b"\0"):
+                key, _, value = entry.partition(b"=")
+                if key in {b"HERDR_APP_HOME", b"XDG_CONFIG_HOME"} and value:
+                    environ[os.fsdecode(key)] = os.fsdecode(value)
+            directory = paths.herdr_app_dir(environ)
+            yield directory if directory.is_absolute() else (process / "cwd").readlink() / directory
 
 
 def core_sockets():
@@ -116,7 +134,7 @@ def host_mount_boundaries():
     for endpoint in tuple(endpoints):
         with suppress(OSError, RuntimeError):
             endpoints.add(endpoint.resolve())
-    directories = {*paths.herdr_core_dirs(), paths.herdr_app_dir(),
+    directories = {*paths.herdr_core_dirs(), *running_app_directories(), paths.herdr_app_dir(),
                    paths.default_herdr_app_dir(), paths.HOST_HOME / ".config/herdr-app"}
     protected = set()
     for directory in directories:
@@ -1693,6 +1711,26 @@ def retire_records(workspace_id=None, *, host=None):
                 if desktop_session(entry.name):
                     agent, key = entry.name.split("-", 1)
                     retire(agent, key, scope=entry)
+
+
+def require_box_recovery_profile(workspace_id):
+    """A missing Podman box can still have a parked recovery plan in its profile."""
+    def parked(profile):
+        directory = profile / "herdr-scopes" / workspace_id / "box"
+        try:
+            return any(desktop_session(entry.name) for entry in directory.iterdir())
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise AgentBoxError(f"could not check this workspace's recovery profile: {exc}") from exc
+
+    local = paths.host_private_state()
+    if parked(local):
+        return
+    for profile in local.parent.glob("[0-9a-f]*"):
+        if profile != local and re.fullmatch(r"[0-9a-f]{64}", profile.name) and parked(profile):
+            raise AgentBoxError("this workspace has Desktop recovery in another state profile; "
+                                "run this command with the original AGENT_BOX_STATE_DIR")
 
 
 def recorded_exit(status_file, *, strict=False):

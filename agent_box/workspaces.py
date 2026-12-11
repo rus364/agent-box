@@ -162,23 +162,30 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     sessions = runtime.HOST_SESSIONS_ROOT / item.id
     host_paths = {sessions, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)}
     left = []
+    boxes = []
     def lock():
         return runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE)
 
     def removable():
+        nonlocal boxes
         if only_vanished and not item.vanished:
             return False
         runtime.host_k3s.refuse_owners(root)
+        if podman:
+            boxes = [(box.get("Names") or [""])[0] for box in _podman_json(
+                "ps", "--all", f"--filter=label={runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL}={item.id}")]
+            for name in boxes:
+                runtime.require_workspace_state(runtime.inspect_workspace_container(name))
+        if not boxes:
+            runtime.herdr.require_box_recovery_profile(item.id)
         return True
 
     with runtime.herdr.host_recorders_stopped(lock, sessions, preflight=removable) as stopped:
         if stopped is None:
             return None
         runtime.herdr.retire_records(item.id, host=False)
-        if podman:
-            for box in _podman_json("ps", "--all",
-                                    f"--filter=label={runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL}={item.id}"):
-                runtime.remove_workspace_container_then_confirm_absent((box.get("Names") or [""])[0])
+        for name in boxes:
+            runtime.remove_workspace_container_then_confirm_absent(name)
         # A live session's directory is usually empty: ask its server, not the files.
         if sessions.is_dir():
             runtime.stop_host_sessions(sessions, previously_stopped=stopped)

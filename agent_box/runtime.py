@@ -2513,6 +2513,28 @@ def workspace_lock_path(workspace: Workspace) -> Path:
     return workspace_runtime_state(workspace).root / WORKSPACE_LOCK_FILE
 
 
+def workspace_box_state(container):
+    if not container:
+        return None
+    command = container.get("Config", {}).get("CreateCommand") or ()
+    if len(command) < 2 or command[-2] != str(KEEPER_PATH):
+        return None
+    lock = Path(command[-1])
+    if not lock.is_absolute() or lock.name != WORKSPACE_LOCK_FILE or len(lock.parents) < 4:
+        return None
+    if lock.parent.parent.name == "workspaces" and lock.parents[2].name == "runtime":
+        return lock.parents[3].resolve()
+    return None
+
+
+def require_workspace_state(container):
+    """The box's keeper and host commands must share the same lifecycle state."""
+    state = workspace_box_state(container)
+    if state is not None and state != STATE_ROOT.resolve():
+        raise AgentBoxError("this workspace box belongs to another state profile; rerun with "
+                            f"AGENT_BOX_STATE_DIR={shlex.quote(str(state))}")
+
+
 def workspace_box_inactive(box):
     """Only a confirmed absent, exited or stopped box has released its sidecars."""
     return box is None or box.get("State", {}).get("Status") in {"exited", "stopped"}
@@ -2573,6 +2595,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
                  and labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL) == workspace_identity(workspace))
         if not owned:
             raise AgentBoxError("workspace container name is occupied by a foreign container; resolve the name collision first")
+        require_workspace_state(current)
         current = _wait_for_exiting_keeper(name, current)
         require_workspace_launchable(current)
         if workspace_box_recreatable(current):
@@ -2816,6 +2839,7 @@ def _confirm_creation_policy(container: dict, spec: WorkspaceContainerSpec) -> N
 def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
     """Create/start a compatible workspace box, recovering stopped stale boxes."""
     current = inspect_workspace_container(spec.name)
+    require_workspace_state(current)
     if current is not None:
         current = _wait_for_exiting_keeper(spec.name, current)
     require_workspace_launchable(current)
@@ -4106,6 +4130,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             require_workspace_launchable(current)
             if workspace_box_recreatable(current) or current.get("Id") != name:
                 raise AgentBoxError("workspace box changed before attachment")
+            require_workspace_state(current)
             protect_container_mounts(current)
             available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
             session = choose_session(available, args[0] if args else None)
@@ -4170,6 +4195,10 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     runtime_state = workspace_runtime_state(workspace)
     config = effective_config(runtime_config_base())
     with workspace_transition_lock(workspace):
+        current = inspect_workspace_container(name)
+        require_workspace_state(current)
+        if current is None:
+            herdr.require_box_recovery_profile(workspace_identity(workspace))
         host_k3s.refuse_owners(runtime_state.root)
         retained = host_k3s.load(runtime_state.root)
         box_config = last_box_config(runtime_state, config)
@@ -4180,7 +4209,6 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         else:
             # An unreadable creation policy cannot authorize deleting data.
             config.box.k3s = replace(config.box.k3s, persistent_data=True)
-        current = inspect_workspace_container(name)
         herdr.retire_records(workspace_identity(workspace), host=False)
         if current is not None:
             if current.get("State", {}).get("Status") == "running":
@@ -4440,13 +4468,15 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
         if root.is_dir():
             host_k3s.refuse_owners(root)
+    names = managed_container_names() if shutil.which("podman") else []
+    for name in names:
+        require_workspace_state(inspect_workspace_container(name))
     done: list[str] = []
 
     from . import upgrades
     herdr.retire_records()
     upgrades.forget()
 
-    names = managed_container_names() if shutil.which("podman") else []
     for name in names:
         remove_workspace_container_then_confirm_absent(name)
     if names:

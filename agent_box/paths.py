@@ -109,12 +109,12 @@ def herdr_scope_root() -> Path:
     return host_private_state() / "herdr-scopes"
 
 
-def default_herdr_app_dir() -> Path:
-    return env_path("XDG_CONFIG_HOME", HOST_HOME / ".config") / "herdr-app"
+def default_herdr_app_dir(environ=None) -> Path:
+    return env_path("XDG_CONFIG_HOME", HOST_HOME / ".config", environ) / "herdr-app"
 
 
-def herdr_app_dir() -> Path:
-    return env_path("HERDR_APP_HOME", default_herdr_app_dir())
+def herdr_app_dir(environ=None) -> Path:
+    return env_path("HERDR_APP_HOME", default_herdr_app_dir(environ), environ)
 
 
 def herdr_programs() -> Path:

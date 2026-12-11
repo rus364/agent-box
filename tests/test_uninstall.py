@@ -195,6 +195,7 @@ class UninstallTests(UninstallTestCase):
             self.assertFalse(record.exists())
             self.assertFalse(identity.exists())
         with (mock.patch.object(runtime, "managed_container_names", return_value=["box"]),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
               mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent", side_effect=removed) as stop,
               mock.patch.object(runtime.k3s, "all_workspaces", return_value=[]),
               mock.patch.object(runtime, "nested_podman_workspaces", return_value=[])):
@@ -535,6 +536,7 @@ Path(sys.argv[4]).write_text(str(root))
 
     def test_every_workspace_box_is_removed(self):
         with mock.patch.object(runtime, "managed_container_names", return_value=["a", "b"]), \
+             mock.patch.object(runtime, "inspect_workspace_container", return_value=None), \
              mock.patch.object(
                  runtime, "remove_workspace_container_then_confirm_absent") as remove:
             self._uninstall(podman="/usr/bin/podman")

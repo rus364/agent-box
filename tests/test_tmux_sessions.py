@@ -485,6 +485,45 @@ class AttachAndStopTests(unittest.TestCase):
             self.assertEqual(runtime.stop_main([]), 0)
         remove.assert_not_called()
 
+    def test_attach_and_stop_refuse_a_box_owned_by_another_state_profile(self):
+        """Using the wrong keeper lock would lose the recovery owner or restart a stopped box."""
+        origin = Path(self.tmp.name) / "another state"
+        with mock.patch.object(runtime, "STATE_ROOT", origin):
+            lock = runtime.workspace_lock_path(self.workspace)
+        current = {"Id": self.name, "State": {"Status": "running"},
+                   "Config": {"CreateCommand": ["bash", str(runtime.KEEPER_PATH), str(lock)]}}
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=current),
+              mock.patch.object(runtime, "tmux_sessions") as discover,
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove,
+              mock.patch.object(herdr, "retire_records") as retire):
+            for operation in (runtime.attach_main, runtime.stop_main):
+                with self.subTest(operation=operation), self.assertRaisesRegex(AgentBoxError, "another state profile") as error:
+                    operation([])
+                self.assertIn(f"AGENT_BOX_STATE_DIR='{origin}'", str(error.exception))
+        discover.assert_not_called()
+        remove.assert_not_called()
+        retire.assert_not_called()
+
+    def test_stop_checks_other_profiles_for_a_parked_box(self):
+        """An absent box can still return from a kept terminal until its original profile revokes it."""
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", Path(self.tmp.name) / "private"))
+        record = {"agent": "codex", "host": False, "workspace": runtime.workspace_identity(self.workspace)}
+        with mock.patch.object(paths, "STATE_ROOT", Path(self.tmp.name) / "old-state"):
+            scope = herdr.recovery_scope(record, "a" * 32)
+            scope.parent.mkdir(parents=True)
+            scope.touch()
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              self.assertRaisesRegex(AgentBoxError, "original AGENT_BOX_STATE_DIR")):
+            runtime.stop_main([])
+        self.assertTrue(scope.is_file())
+        local = herdr.recovery_scope(record, "b" * 32)
+        local.parent.mkdir(parents=True)
+        local.touch()
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=None):
+            self.assertEqual(runtime.stop_main([]), 0)
+        self.assertFalse(local.exists())
+        self.assertTrue(scope.is_file())
+
     def test_interrupted_box_stop_already_revoked_herdr_recovery(self):
         """A failed absence confirmation must not let the explicitly stopped conversation restart."""
         import json
