@@ -56,14 +56,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(mcode, "check_image", return_value={}),
               mock.patch.object(runtime.subprocess, "Popen", return_value=process) as popen):
             for command, terminal in (("exec", True), ("acp", True), ("app-server", True),
-                                      ("login", True), ("provider", False), ("login", False)):
+                                      ("login", True), ("provider", False), ("login", False), (None, False)):
                 with (self.subTest(command=command, terminal=terminal), mock.patch("sys.stderr.isatty", return_value=terminal),
                       self.assertRaises(SystemExit)):
-                    runtime.runtime_main(["mcode", "--profile=work", command], runtime.PACKAGE_ROOT)
+                    args = ["mcode", "--profile=work"]
+                    if command:
+                        args.append(command)
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
                 argv = popen.call_args.args[0]
                 self.assertEqual(argv[:2], ["podman", "exec"])
                 self.assertIn("--interactive", argv)
-                self.assertEqual("--tty" in argv, terminal and command == "login")
+                self.assertEqual("--tty" in argv, command is None or (terminal and command == "login"))
 
     def test_interactive_credentials_belong_to_one_pane(self):
         """A later client must not inherit the first MiniMax account from the shared tmux server."""

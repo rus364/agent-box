@@ -1073,14 +1073,14 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         runtime.k3s_state_dir(state).mkdir(parents=True, exist_ok=True)
         cluster = self.spec.creation_config.box.k3s
         cluster.enabled = True
-        for case in ("image", "spawn", "early", "success", "observed"):
+        for case in ("image", "spawn", 125, 126, 127, -9, 0, 3, "observed"):
             cluster.lifetime, cluster.persistent_data = "persistent", True
             path = state.root / f"box-{self.spec.policy_id}.json"
             runtime.migrations.write(path, runtime.workspace_box_policy(self.spec), runtime.migrations.BOX_POLICY)
             cluster.lifetime, cluster.persistent_data = "box", False
             probe = mock.Mock(return_value={}, side_effect=AgentBoxError("rejected") if case == "image" else None)
             process = mock.Mock()
-            process.wait.return_value = 125 if case in ("early", "observed") else 0
+            process.wait.return_value = case if isinstance(case, int) else 125
             process.poll.return_value = None if case == "observed" else process.wait.return_value
             with (self.subTest(case=case), mock.patch.object(runtime, "confirm_k3s"),
                   mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
@@ -1098,7 +1098,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 runtime.release_k3s(self.workspace, self.spec.creation_config, state)
                 self.assertEqual(stop.call_count, 2)
                 for call in stop.call_args_list:
-                    self.assertEqual(call.args[1].persistent_data, case not in ("success", "observed"))
+                    self.assertEqual(call.args[1].persistent_data, case not in (0, 3, "observed"))
 
     def test_rejected_image_releases_only_an_idle_box_and_cluster(self):
         """An image check runs after admission but before any client can own cleanup."""

@@ -3534,9 +3534,10 @@ def launch_in_workspace_container(
                 if container_has_workloads(target) is True:
                     break
                 time.sleep(0.01)
-            # A fast successful command may elude podman top. Without either
-            # signal, an early client error cannot authorize volume disposal.
-            if admission is not spec and status in (None, 0):
+            # Fast commands may elude podman top. Podman reserves 125–127
+            # for launch failures. A killed client also leaves startup unknown.
+            admitted = status is None or (status >= 0 and status not in (125, 126, 127))
+            if admission is not spec and admitted:
                 policy_path = spec.runtime_state.root / f"box-{spec.policy_id}.json"
                 policy = migrations.read(policy_path, migrations.BOX_POLICY)
                 policy["box"]["k3s"] = cluster.to_dict()
@@ -4219,7 +4220,7 @@ def _runtime_main(
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
             # Podman's PTY folds diagnostic output into the protocol stream.
-            launch_args["tty"] = session is not None or (
+            launch_args["tty"] = mcode.interactive(rest) or (
                 sys.stderr.isatty() and mcode.invocation(rest)[0] not in {"exec", "acp", "app-server"}
             )
         if herdr_key:
