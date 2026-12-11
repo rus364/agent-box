@@ -859,7 +859,8 @@ class HerdrTests(unittest.TestCase):
             for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC), str(paths.CONTAINER_HERDR_TMUX)):
                 with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
                     herdr.protect_mounts({target: (self.root.parent / "project", False)})
-            for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
+            for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core",
+                         runtime.HOST_SESSIONS_ROOT):
                 with self.subTest(path=path), self.assertRaises(AgentBoxError):
                     herdr.protect_mounts({"/src": (path, True)})
         self.assertIn(herdr.TOKEN, os.environ)

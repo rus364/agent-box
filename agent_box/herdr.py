@@ -76,7 +76,6 @@ def protect_mounts(binds):
     from . import runtime
     environment = core_env()
     endpoints = [Path(environment[name]).resolve() for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET") if environment.get(name)]
-    box_state = runtime.workspace_states_root().resolve()
     protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve(),
                  runtime.HOST_SESSIONS_ROOT.resolve()]
     # A relative menu setting cannot identify the App's home from the terminal's cwd.
@@ -100,11 +99,7 @@ def protect_mounts(binds):
         source = Path(source).resolve()
         holder = any(source.parent == endpoint.parent and source.name.startswith(endpoint.stem + ".holder.")
                      for endpoint in endpoints)
-        scoped = box_state.is_relative_to(source)
-        if source.is_relative_to(box_state):
-            parts = source.relative_to(box_state).parts
-            scoped = len(parts) < 2 or parts[1] == "herdr"
-        if holder or scoped or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
+        if holder or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
             raise AgentBoxError(f"Herdr Desktop: workspace mount {source} overlaps private host state; "
                                 "choose a narrower project or mount")
 
@@ -1289,8 +1284,9 @@ def recovery_scope(record, key):
     name = f"{record.get('agent')}-{key}"
     if not isinstance(workspace, str) or not re.fullmatch(r"[0-9a-f]{16}", workspace) or not desktop_session(name):
         raise AgentBoxError("Invalid Herdr recovery scope")
-    base = runtime.HOST_SESSIONS_ROOT if record["host"] else runtime.workspace_states_root()
-    return base / workspace / "herdr" / name
+    # The ordinary box state is mounted. Both authorization scopes must stay on the host.
+    mode = "host" if record["host"] else "box"
+    return runtime.HOST_SESSIONS_ROOT / workspace / "herdr" / mode / name
 
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
@@ -1650,14 +1646,14 @@ def retire_records(workspace_id=None, *, host=None):
     from . import runtime
     if workspace_id is not None and not re.fullmatch(r"[0-9a-f]{16}", workspace_id):
         raise AgentBoxError("Invalid Herdr workspace scope")
-    bases = {True: runtime.HOST_SESSIONS_ROOT, False: runtime.workspace_states_root()}
-    for mode in (True, False) if host is None else (host,):
-        base = bases[mode]
-        workspaces = (base / workspace_id,) if workspace_id is not None else base.glob("*")
-        for workspace in workspaces:
-            if not re.fullmatch(r"[0-9a-f]{16}", workspace.name):
-                continue
-            directory = workspace / "herdr"
+    base = runtime.HOST_SESSIONS_ROOT
+    workspaces = (base / workspace_id,) if workspace_id is not None else base.glob("*")
+    modes = ("host", "box") if host is None else ("host" if host else "box",)
+    for workspace in workspaces:
+        if not re.fullmatch(r"[0-9a-f]{16}", workspace.name):
+            continue
+        for mode in modes:
+            directory = workspace / "herdr" / mode
             try:
                 entries = tuple(directory.iterdir())
             except FileNotFoundError:
