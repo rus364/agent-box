@@ -20,6 +20,12 @@ shared `~/.agents` tree) and what the integrations you enabled expose. Every
 credential and every optional capability is a switch that starts off; see the
 [integrations](integrations/README.md) for what each one exposes.
 
+Workspace and browser mounts exclude Herdr Core and private host recovery
+paths, including before those directories exist. A bind of a parent directory
+includes future files beneath it. If the workspace resolves to such a parent,
+such as the whole home directory, launch from the project folder or use
+`--workspace PATH` to select it.
+
 ## Container hardening
 
 Every workspace box runs with:

@@ -228,32 +228,37 @@ class AgentProxyTests(IsolatedRuntimeTest):
             prepare_k3s.assert_not_called()
             launch.assert_not_called()
 
-    def test_ordinary_home_workspace_does_not_reserve_nonexistent_desktop_paths(self):
-        """Keeping the tool cache permits a home bind in a plain login without Desktop state."""
+    def test_ordinary_project_can_launch_beside_future_desktop_paths_without_sharing_them(self):
+        """An ordinary launch must preserve project access without reserving future host state inside a bind."""
         self.config.host.herdr_desktop = False
         self.config.box.persistent_cache = True
         home = self.workspace.host_root
+        project = home / "project"
+        project.mkdir()
         host_sessions = home / "host-sessions"
         (host_sessions / "ordinary-session").mkdir(parents=True)
         with (mock.patch.object(runtime.herdr, "core_sockets", return_value=set()),
               mock.patch.object(runtime.herdr.paths, "herdr_core_dirs", return_value={home / ".config/herdr-core"}),
               mock.patch.object(runtime.herdr.paths, "herdr_app_dir", return_value=home / ".config/herdr-app"),
               mock.patch.object(runtime.herdr.paths, "default_herdr_app_dir", return_value=home / ".config/herdr-app"),
-              mock.patch.object(runtime.herdr, "private_root", return_value=home / "state/herdr-desktop"),
+              mock.patch.object(runtime.herdr.paths, "HOST_PRIVATE_STATE_ROOT", home / ".local/state/agent-box-private"),
               mock.patch.object(runtime, "HOST_SESSIONS_ROOT", host_sessions),
               mock.patch.object(runtime, "XDG_CACHE_HOME", home / ".cache"),
-              mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "resolve_workspace", side_effect=[self.workspace, Workspace(project, project)]),
               mock.patch.object(runtime, "launch_config", return_value=self.config),
               mock.patch.object(runtime.host_podman, "require"),
               mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
               mock.patch.object(runtime, "tmux_enabled", return_value=False),
               mock.patch.object(runtime, "ensure_workspace_image", return_value=runtime.IMAGE),
               mock.patch.object(runtime, "prepare_k3s"),
-              mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch,
-              self.assertRaises(SystemExit) as result):
-            runtime.runtime_main(["codex", "--version"], runtime.PACKAGE_ROOT)
+              mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch):
+            with self.assertRaisesRegex(AgentBoxError, "overlaps private host state"):
+                runtime.runtime_main(["codex", "--version"], runtime.PACKAGE_ROOT)
+            launch.assert_not_called()
+            with self.assertRaises(SystemExit) as result:
+                runtime.runtime_main(["codex", "--version"], runtime.PACKAGE_ROOT)
         self.assertEqual(result.exception.code, 0)
-        self.assertEqual(launch.call_args.args[0].binds[home], (home, False))
+        self.assertEqual(launch.call_args.args[0].binds[project], (project, False))
 
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
