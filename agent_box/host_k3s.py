@@ -236,7 +236,7 @@ def _reserve(config, options, workspace):
                     "project": str(workspace.host_root)}
             # A first persistent start must remain discoverable by --host stop
             # even if probing fails. Only a successful owner may opt into deletion.
-            if not prior_enabled and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent":
+            if policy is None and not prior_enabled and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent":
                 provisional = copy.deepcopy(data)
                 provisional["box"]["k3s"]["persistent_data"] = True
                 save(root, provisional)

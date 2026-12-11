@@ -1067,6 +1067,37 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertEqual(remove.call_count, int(not sibling))
             release.assert_called_once_with(self.workspace, self.spec.creation_config, self.spec.runtime_state)
 
+    def test_retained_cluster_volume_only_becomes_disposable_after_exec_starts(self):
+        """A rejected image or failed Podman spawn must keep data even on the next cleanup."""
+        state = self.spec.runtime_state
+        runtime.k3s_state_dir(state).mkdir(parents=True, exist_ok=True)
+        cluster = self.spec.creation_config.box.k3s
+        cluster.enabled = True
+        for case in ("image", "spawn", "success"):
+            cluster.lifetime, cluster.persistent_data = "persistent", True
+            path = state.root / f"box-{self.spec.policy_id}.json"
+            runtime.migrations.write(path, runtime.workspace_box_policy(self.spec), runtime.migrations.BOX_POLICY)
+            cluster.lifetime, cluster.persistent_data = "box", False
+            probe = mock.Mock(return_value={}, side_effect=AgentBoxError("rejected") if case == "image" else None)
+            process = mock.Mock()
+            process.poll.return_value = process.wait.return_value = 0
+            with (self.subTest(case=case), mock.patch.object(runtime, "confirm_k3s"),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+                  mock.patch.object(runtime, "prepare_container_lifetime_state"),
+                  mock.patch.object(runtime.kubeconfigs, "sync", return_value=[]),
+                  mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                  mock.patch.object(runtime.subprocess, "Popen", return_value=process,
+                                    side_effect=OSError("spawn failed") if case == "spawn" else None),
+                  mock.patch.object(runtime.k3s, "stop", return_value=False) as stop):
+                expected = nullcontext() if case == "success" else self.assertRaises((AgentBoxError, OSError))
+                with expected:
+                    runtime.launch_in_workspace_container(self.spec, self.workspace, ["mcode"], [], image_probe=probe)
+                probe.assert_called_once()
+                runtime.release_k3s(self.workspace, self.spec.creation_config, state)
+                self.assertEqual(stop.call_count, 2)
+                for call in stop.call_args_list:
+                    self.assertEqual(call.args[1].persistent_data, case != "success")
+
     def test_rejected_image_releases_only_an_idle_box_and_cluster(self):
         """An image check runs after admission but before any client can own cleanup."""
         from dataclasses import replace

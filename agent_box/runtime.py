@@ -3454,8 +3454,16 @@ def launch_in_workspace_container(
             host_k3s.verify(spec.creation_config, spec.runtime_state.root)
             if not spec.admitted_id:
                 confirm_k3s(spec)
+            # Until the first client starts, a rejected image or failed exec
+            # cannot authorize deleting a volume kept by the previous box.
+            admission = spec
+            cluster = spec.creation_config.box.k3s
+            if not spec.admitted_id and cluster.enabled and not cluster.persistent_data:
+                provisional = copy.deepcopy(spec.creation_config)
+                provisional.box.k3s.persistent_data = True
+                admission = replace(spec, creation_config=provisional)
             with mount_admission_lock():
-                ensure_workspace_container(spec)
+                ensure_workspace_container(admission)
             cleanup.push(finish_launch)
             if clipboard_input:
                 target = None
@@ -3468,7 +3476,7 @@ def launch_in_workspace_container(
                     raise AgentBoxError("workspace box changed before clipboard access")
                 _confirm_creation_policy(admitted, spec)
                 target = admitted["Id"]
-            host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
+            host_k3s.record_box(admission.creation_config, spec.runtime_state.root)
             if spec.admitted_id and spec.creation_config.box.links.enabled:
                 try:
                     links.reattach(spec.runtime_state.root.name, spec.name)
@@ -3510,6 +3518,12 @@ def launch_in_workspace_container(
                 process = start(argv, env=process_env)
                 if on_started:
                     on_started(process)
+                if admission is not spec:
+                    policy_path = spec.runtime_state.root / f"box-{spec.policy_id}.json"
+                    policy = migrations.read(policy_path, migrations.BOX_POLICY)
+                    policy["box"]["k3s"] = cluster.to_dict()
+                    migrations.write(policy_path, policy, migrations.BOX_POLICY)
+                    host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             except (OSError, subprocess.SubprocessError):
                 for written_path in written:
                     written_path.unlink(missing_ok=True)
@@ -4847,7 +4861,8 @@ def _host_main(
     mcode_root = os.environ.get(mcode.WORKSPACE_ENV) if agent == "mcode" and inside_box() else None
     if mcode_root:
         mcode.check_bundled_command(rest)
-    executable = shutil.which(mcode.BINARY if mcode_root else agent)
+        mcode.check_image()
+    executable = mcode.BINARY if mcode_root else shutil.which(agent)
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)

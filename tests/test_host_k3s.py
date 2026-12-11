@@ -166,6 +166,19 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.reserve()
         self.assertTrue(host_k3s.has_owners(self.root))
 
+    def test_failed_host_join_cannot_override_a_running_boxes_disposal_policy(self):
+        """The box already owns the cluster, so no provisional host policy is needed."""
+        config = k3s_config(lifetime="persistent", persistent_data=False)
+        self.record_box(config)
+        self.ensure(self.root.name, config.box.k3s, self.state, self.workspace.host_root)
+        with (mock.patch.object(host_k3s, "box_policy", return_value={"k3s": config.box.k3s.to_dict()}),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down")),
+              self.assertRaisesRegex(AgentBoxError, "host cannot reach")):
+            self.reserve(config)
+        self.assertIsNone(host_k3s.load(self.root))
+        self.assertFalse(runtime.last_box_config(runtime.workspace_runtime_state(self.workspace)).box.k3s.persistent_data)
+        k3s.stop.assert_not_called()
+
     def test_failed_first_persistent_launch_remains_stoppable_without_deleting_data(self):
         """A failed host probe must leave enough state for explicit stop without committing disposal."""
         with (mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down")),

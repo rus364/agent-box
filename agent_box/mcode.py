@@ -87,13 +87,14 @@ def workspace_environment(root, args, environment):
     return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
 
 
-def check_image(container, cwd):
+def check_image(container=None, cwd=None):
     """Probe inside the admitted box and capture its clean environment before tmux."""
     error = (f"Workspace needs MiniMax Code {VERSION}. Run agent-box build, then "
              "stop the workspace with agent-box stop after saving active sessions and relaunch.")
+    prefix = ["podman", "exec", f"--workdir={cwd}", container] if container else []
     try:
         probe = subprocess.run(
-            ["podman", "exec", f"--workdir={cwd}", container, "/bin/sh", "-c",
+            [*prefix, "/bin/sh", "-c",
              'version=$("$1" --version) && [ "$version" = "$2" ] && exec /usr/bin/env -0',
              "agent-box", BINARY, VERSION],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=15,

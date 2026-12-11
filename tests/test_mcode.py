@@ -149,7 +149,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 ({}, [], "/profiles/personal"), ({}, ["--profile", "work"], "/profiles/work"),
                 ({"MAVIS_DATA_DIR": "/custom"}, ["--profile=work"], "/custom"),
                 ({mcode.DATA_ENV: "/my-account"}, ["--profile=work"], "/my-account")]:
-            with (self.subTest(expected=expected), mock.patch.object(runtime, "inside_box", return_value=True),
+            with (self.subTest(expected=expected), mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
                   mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
                   mock.patch.dict(os.environ, parent | extra, clear=True),
                   mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
@@ -242,7 +242,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.config.box.k3s.enabled = True
         source = {mcode.WORKSPACE_ENV: "/profiles", "KUBECONFIG": "/box/k3s.yaml"}
         for args in (["--profile", "work", "--continue"], ["exec", "prompt"]):
-            with (self.subTest(args=args), mock.patch.object(runtime, "inside_box", return_value=True),
+            with (self.subTest(args=args), mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
                   mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
                   mock.patch.dict(os.environ, source, clear=True),
                   mock.patch.object(runtime.host_k3s, "reserve", return_value=None) as reserve,
@@ -256,7 +256,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_box_shell_host_launch_reuses_profile_and_rejects_self_update(self):
         """An in-box --host launch must find the same persistent account after a restart."""
-        with (mock.patch.object(runtime, "inside_box", return_value=True),
+        with (mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
               mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
               mock.patch.dict(os.environ, {mcode.WORKSPACE_ENV: "/profiles"}, clear=True),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
@@ -294,6 +294,26 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(received["TMUX"], "pane")
                 self.assertIn("AGENT_BOX_RUNTIME_CONFIG", received)
                 self.assertFalse(path.exists())
+
+    def test_nested_launch_rejects_missing_or_stale_workspace_binary(self):
+        """Installing a host CLI cannot repair the executable in an already running box."""
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, {mcode.WORKSPACE_ENV: "/profiles"}),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            cli = Path(directory) / "mcode"
+            with mock.patch.object(mcode, "BINARY", str(cli)):
+                for version in (None, "0.8.5", mcode.VERSION):
+                    if version:
+                        cli.write_text(f"#!/bin/sh\necho {version}\n")
+                        cli.chmod(0o755)
+                    if version == mcode.VERSION:
+                        runtime.host_main("mcode", ["--version"])
+                        call.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(AgentBoxError, "agent-box build.*agent-box stop"):
+                            runtime.host_main("mcode", ["--version"])
+                        call.assert_not_called()
 
     def test_admitted_image_requires_the_pinned_binary(self):
         """Probe the actual launch target before a disappearing pane can hide a version error."""
