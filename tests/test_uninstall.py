@@ -464,6 +464,34 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertEqual(json.loads(files[0].read_bytes())["programs"], {})
         self.assertEqual(json.loads(files[1].read_bytes()), {})
 
+    def test_failed_uninstall_retains_the_remembered_app_for_retry(self):
+        """Neither ordinary uninstall nor purge may forget a discovered profile after a failed write."""
+        herdr = runtime.herdr
+        app = self.root / "remembered-app"
+        menu = herdr.paths.herdr_programs(app)
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=app)
+        read = herdr.read_shared_file
+        for args in ((), ("--purge", "--yes")):
+            with (self.subTest(args=args), mock.patch.dict(os.environ, {"HERDR_APP_HOME": ""})):
+                self._installed_state()
+                runtime.apply_desktop_settings(Config(), first_use=True, app_dir=app)
+                owned = menu.read_bytes()
+
+                def deny(path, **kwargs):
+                    if path == menu:
+                        raise PermissionError("fixture directory inaccessible")
+                    return read(path, **kwargs)
+
+                with mock.patch.object(herdr, "read_shared_file", side_effect=deny):
+                    self.assertEqual(self._uninstall(*args), 1)
+                self.assertEqual(menu.read_bytes(), owned)
+                self.assertTrue(marker.exists())
+                self.assertEqual(herdr.registration_app_dir(runtime.CODEX_HOME, runtime.CLAUDE_HOME), app)
+
+                self.assertEqual(self._uninstall(*args), 0)
+                self.assertEqual(json.loads(menu.read_bytes())["programs"], {})
+                self.assertFalse(marker.exists())
+
     def test_the_status_line_is_removed(self):
         settings = self._installed_state()
         self._uninstall()

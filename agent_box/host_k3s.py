@@ -409,10 +409,7 @@ def stop(root):
         save(root, data)
         for owner in data["owners"].values():
             if pane_alive(owner):
-                from .sessions import tmux_argv
-                subprocess.run(tmux_argv("kill-session", "-t", "=" + owner["session"],
-                                        host_root=Path(owner["host_root"])),
-                               capture_output=True)
+                runtime.stop_detachable_session(owner["session"], Path(owner["host_root"]))
             for process in [*children(owner), owner["process"]]:
                 if not alive(process):
                     continue

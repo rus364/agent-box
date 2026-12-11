@@ -287,6 +287,31 @@ class SharedPolicyTests(K3sRuntimeTest):
             host_k3s.release(*reservation, pending=True)
             self.assertTrue(host_k3s.has_owners(self.root))
 
+    def test_stop_uses_the_desktop_server_for_a_pending_unrecorded_pane(self):
+        """The owner cannot disappear from the registry until its actual pane is stopped."""
+        from agent_box import paths
+        root, token = self.reserve(Config())
+        name = "codex-" + "e" * 32
+        host = self.root / "host"
+        host_k3s.register_tmux(json.dumps([str(root), token]), name, host)
+        self.assertFalse((host / (name + ".status")).exists())
+        running = True
+
+        def tmux(argv, **kwargs):
+            nonlocal running
+            self.assertIn("-S", argv)
+            self.assertEqual(argv[argv.index("-S") + 1], str(paths.private_host_tmux_socket(host)))
+            if "kill-session" in argv:
+                self.assertEqual(argv[-1], "=" + name)
+                self.assertLessEqual(kwargs["timeout"], 8)
+                running = False
+            return subprocess.CompletedProcess(argv, 0, name if running else "", "")
+
+        with (mock.patch.object(host_k3s, "alive", return_value=False),
+              mock.patch.object(host_k3s.subprocess, "run", side_effect=tmux)):
+            self.assertEqual(host_k3s.stop(root), [token])
+        self.assertFalse(running)
+
     def test_launch_uses_the_shared_file_without_changing_user_environment(self):
         """Both modes use one managed file, while the parent shell keeps its context."""
         with mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace), \

@@ -185,7 +185,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   a menu key, agent-box adds its launch choice under a free key. Ordinary
   launches, new Desktop sessions and verified recovery can continue while
   registration awaits repair. Fix JSON that cannot be safely rewritten or
-  restore access to the reported file, then run `agent-box config apply`.
+  restore access to the reported file, then retry `agent-box config apply` or
+  `agent-box uninstall`. Uninstall keeps the registration until profile
+  cleanup succeeds, including when you request `--purge`.
   Stop any recoverable sessions in other state profiles before uninstalling.
 
 The lowest versions verified together on Linux are Herdr App 0.1.21,

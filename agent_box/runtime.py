@@ -4532,6 +4532,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
             done.append(f"warning: nested Podman volumes were not listed: {exc}")
 
     settings = CLAUDE_HOME / "settings.json"
+    profile_errors = []
     try:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
@@ -4539,18 +4540,20 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     except SharedFileConflict:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
-        cleanup_errors.append(f"preserved {settings} ({exc})")
+        profile_errors.append(f"preserved {settings} ({exc})")
 
     from . import codex_settings
     app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
-    done.extend(herdr.reconcile(False, app_dir=app_dir, removing=True, cleanup_errors=cleanup_errors))
-    hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=cleanup_errors)
+    done.extend(herdr.reconcile(False, app_dir=app_dir, removing=True, cleanup_errors=profile_errors))
+    hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
     done.extend(hooks)
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
-    try:
-        marker.unlink(missing_ok=True)
-    except OSError as exc:
-        cleanup_errors.append(f"could not remove {marker} ({exc})")
+    if not profile_errors:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError as exc:
+            profile_errors.append(f"could not remove {marker} ({exc})")
+    cleanup_errors.extend(profile_errors)
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -4571,6 +4574,9 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     shutil.rmtree(cloud.CLOUD_RUNTIME_DIR, ignore_errors=True)
     done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")
 
+    if purge and profile_errors:
+        print("Keeping agent-box configuration and state until profile cleanup succeeds.")
+        purge = False
     if purge:
         from .paths import host_private_state
         private = host_private_state()
