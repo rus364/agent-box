@@ -101,11 +101,14 @@ def _invalid_json_constant(value):
 
 
 def _registry_float(raw):
-    from decimal import Decimal
+    from decimal import Decimal, InvalidOperation
     number = float(raw)
-    if not Decimal.from_float(number).is_finite() or Decimal(str(number)) != Decimal(raw):
-        raise ValueError("numeric value cannot be rewritten losslessly")
-    return number
+    try:
+        if Decimal.from_float(number).is_finite() and Decimal(str(number)) == Decimal(raw):
+            return number
+    except InvalidOperation:
+        pass
+    raise ValueError("numeric value cannot be rewritten losslessly")
 
 
 def _unique(pairs):
@@ -117,8 +120,22 @@ def _unique(pairs):
     return result
 
 
+def _check_shared_json_depth(value, remaining=128):
+    # CPython can decode far deeper trees than an indented rewrite can safely fit in memory.
+    if isinstance(value, (dict, list)):
+        if not remaining:
+            raise ValueError("JSON nesting is too deep to rewrite safely")
+        for child in value.values() if isinstance(value, dict) else value:
+            _check_shared_json_depth(child, remaining - 1)
+
+
 def parse_shared_json(original):
-    return json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant, parse_float=_registry_float)
+    try:
+        value = json.loads(original, object_pairs_hook=_unique, parse_constant=_invalid_json_constant, parse_float=_registry_float)
+        _check_shared_json_depth(value)
+    except RecursionError:
+        raise ValueError("JSON nesting is too deep to rewrite safely") from None
+    return value
 
 
 def _exchange_files(staged, path):
@@ -144,7 +161,10 @@ def write_shared_json(path, data, original, mode):
     disposable = True
     conflict = f"{path} changed during apply; retry"
     try:
-        atomic_write_json(staged, data, stat.S_IMODE(mode))
+        try:
+            atomic_write_json(staged, data, stat.S_IMODE(mode))
+        except RecursionError:
+            raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
         candidate = staged.stat()
         proposed = staged.read_bytes()
         # Once publication may have happened, an interrupt must leave both

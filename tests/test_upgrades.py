@@ -120,6 +120,49 @@ class AutomaticUpgradeTests(unittest.TestCase):
         upgrades.before_launch()
         self.assertTrue(self.marker.exists())
 
+    def test_unreadable_registration_marker_defers_refresh_until_access_returns(self):
+        """An inaccessible profile marker cannot block an ordinary launch or trigger shared writes."""
+        from io import StringIO
+        from agent_box.errors import HerdrApplyError
+        self.file.unlink()
+        profile = self.root / "desktop"
+        original = b'{"package":"old","codex_hooks":null}'
+        profile.write_bytes(original)
+        real_open = os.open
+
+        def open_file(path, *args, **kwargs):
+            if path == profile:
+                raise PermissionError("fixture denied")
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(herdr, "activation_marker", return_value=profile):
+            with patch.object(os, "open", side_effect=open_file), patch("sys.stderr", new_callable=StringIO) as error:
+                with self.assertRaisesRegex(HerdrApplyError, "cannot read registration"):
+                    upgrades.reconcile()
+                upgrades.before_launch()
+                self.assertIn(str(profile), error.getvalue())
+                self.assertIn("config apply", error.getvalue())
+                self.apply.assert_not_called()
+                self.assertEqual(profile.read_bytes(), original)
+                self.assertFalse(self.marker.exists())
+            self.assertTrue(upgrades.reconcile())
+        self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
+
+    def test_optional_profile_refresh_can_retry_when_its_apply_lock_is_unavailable(self):
+        """A lock failure is optional when the launch only needs Desktop profile refresh."""
+        from io import StringIO
+        self.file.unlink()
+        profile = self.root / "desktop"
+        profile.write_text('{"package":"old"}')
+        with patch.object(herdr, "activation_marker", return_value=profile):
+            with (patch.object(upgrades, "apply_lock", side_effect=PermissionError("fixture denied")),
+                  patch("sys.stderr", new_callable=StringIO) as error):
+                upgrades.before_launch()
+                self.assertIn("fixture denied", error.getvalue())
+                self.apply.assert_not_called()
+            self.assertTrue(upgrades.reconcile())
+        self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
+
     def test_explicit_apply_rejects_an_unlisted_final_reviewer_before_writing_integrations(self):
         """Hand-editing the current schema cannot bypass the final reviewer picker."""
         settings = config.Config()

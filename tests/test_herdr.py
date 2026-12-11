@@ -167,6 +167,69 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(runtime.desktop_launch(config, "claude", []))
             warn.assert_not_called()
 
+    def test_optional_registration_preserves_shared_json_that_cannot_be_rewritten(self):
+        """Unsafe nesting in any shared file leaves a verified terminal usable and setup retryable."""
+        from agent_box import upgrades
+        from agent_box.errors import HerdrApplyError
+        config = Config()
+        claude, codex = self.root / "claude", self.root / "codex"
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", claude))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", codex))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"))
+        self.enterContext(mock.patch.object(runtime, "load_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "remote_control_invocation", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        warning = self.enterContext(mock.patch.object(runtime, "warn"))
+        marker = herdr.activation_marker(codex, claude)
+        deep = b'{"custom":' + b"[" * 256 + b"0" + b"]" * 256 + b"}"
+        cases = ((self.path, deep), (codex / "hooks.json", deep), (claude / "settings.json", deep),
+                 (self.path, b'{"custom":0e-' + b"9" * 100 + b"}"))
+        for path, raw in cases:
+            with self.subTest(path=path.name, numeric=b"0e-" in raw):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+                inode = path.stat().st_ino
+                with herdr.publisher_environment():
+                    self.assertEqual(runtime.desktop_launch(config, "codex", []), 123)
+                    self.assertTrue(herdr.registration_deferred())
+                self.assertIn(str(path), warning.call_args.args[0])
+                self.assertIn("config apply", warning.call_args.args[0])
+                warning.reset_mock()
+                with self.assertRaisesRegex(HerdrApplyError, "config apply"):
+                    runtime.apply_desktop_settings(config)
+                self.assertEqual((path.read_bytes(), path.stat().st_ino), (raw, inode))
+                self.assertEqual(herdr.registration_state(marker), "pending")
+                path.write_bytes(b"{}")
+        runtime.apply_desktop_settings(config)
+        self.assertTrue(herdr.profile_ready(marker, codex, claude))
+
+    def test_first_launch_can_continue_when_the_registration_marker_cannot_be_created(self):
+        """Losing permission before first-use bookkeeping must defer setup before writing the menu or hooks."""
+        from agent_box import upgrades
+        config = Config()
+        claude, codex = self.root / "claude", self.root / "codex"
+        with (mock.patch.object(runtime, "CLAUDE_HOME", claude),
+              mock.patch.object(runtime, "CODEX_HOME", codex),
+              mock.patch.object(paths, "STATE_ROOT", self.root / "state"),
+              mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"),
+              mock.patch.object(runtime, "load_config", return_value=config),
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(herdr, "terminal", return_value=True),
+              mock.patch.object(herdr, "terminal_created", return_value=123),
+              mock.patch.object(runtime, "atomic_write_json", side_effect=PermissionError("fixture denied")),
+              mock.patch.object(runtime, "warn") as warning,
+              herdr.publisher_environment()):
+            self.assertEqual(runtime.desktop_launch(config, "codex", []), 123)
+            self.assertTrue(herdr.registration_deferred())
+        self.assertIn("fixture denied", warning.call_args.args[0])
+        self.assertFalse(self.path.exists())
+        self.assertFalse(codex.exists())
+        self.assertFalse(claude.exists())
+
     def test_missing_public_launcher_keeps_initial_sessions_available_for_attachment(self):
         """An absolute or module invocation can run even without an installed command on PATH."""
         from contextlib import redirect_stderr

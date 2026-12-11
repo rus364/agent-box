@@ -141,8 +141,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   or edited menu entries are preserved and reported. If another command owns
   a menu key, agent-box adds its launch choice under a free key. Ordinary
   launches, new Desktop sessions and verified recovery can continue while
-  the menu registry awaits repair. Fix malformed JSON in the reported file
-  and retry with `agent-box config apply`.
+  registration awaits repair. Fix JSON that cannot be safely rewritten or
+  restore access to the reported file, then run `agent-box config apply`.
 
 The lowest versions verified together on Linux are Herdr App 0.1.21,
 herdr-core 0.1.23, Codex CLI 0.175.0, Claude Code 2.1.340, tmux 3.8a and

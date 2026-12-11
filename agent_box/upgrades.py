@@ -37,14 +37,15 @@ def reconcile(*, force=False):
         return []
     from . import herdr, runtime
     desktop_marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
-    if not force and not (config.CONFIG_FILE.is_file() or desktop_marker.is_file()):
+    has_saved = config.CONFIG_FILE.is_file()
+    if not force and not (has_saved or herdr.registration_exists(desktop_marker)):
         return []
     if runtime.inside_box():
         raise AgentBoxError("Host integration settings must be applied on the host")
     try:
         with runtime.host_k3s.admission_lock(), apply_lock():
             has_saved = config.CONFIG_FILE.is_file()
-            registered = desktop_marker.is_file()
+            registered = herdr.registration_exists(desktop_marker)
             if not force and not (has_saved or registered):
                 return []
             identity = runtime_bundle.identity(PACKAGE_ROOT)
@@ -72,6 +73,9 @@ def reconcile(*, force=False):
                 report = runtime.apply_config(saved, desktop_only=True, desktop_first_use=not has_saved)
             return (["applied updated agent-box package"] if not force else []) + report
     except (OSError, ValueError) as exc:
+        if not force and not has_saved:
+            raise HerdrApplyError(f"Herdr Desktop: could not refresh registration ({exc}); "
+                                  "repair the reported problem and run agent-box config apply") from exc
         detail = (f": {exc.strerror}" if isinstance(exc, OSError) and exc.strerror
                   else ": invalid stored JSON")
         raise AgentBoxError("Cannot apply the installed agent-box package" + detail

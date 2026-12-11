@@ -4123,23 +4123,22 @@ def desktop_launch(config, agent, rest) -> int | None:
     if herdr.recovering() or herdr.registration_deferred():
         return created_ms
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
-    if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
-        return created_ms
     from . import upgrades
-    with host_k3s.admission_lock(), upgrades.apply_lock():
-        saved = load_config()
-        if not saved.host.herdr_desktop:
-            return None
-        if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
-            try:
+    try:
+        if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
+            return created_ms
+        with host_k3s.admission_lock(), upgrades.apply_lock():
+            saved = load_config()
+            if not saved.host.herdr_desktop:
+                return None
+            if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
                 report = apply_config(saved, desktop_first_use=True)
-            except HerdrApplyError as exc:
-                herdr.defer_registration()
-                warn(str(exc))
-            else:
                 for line in report:
                     if "preserved" in line:
                         warn(line)
+    except (HerdrApplyError, OSError) as exc:
+        herdr.defer_registration()
+        warn(str(exc))
     return created_ms
 
 
@@ -4199,20 +4198,24 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
 def apply_desktop_settings(config, *, first_use=False):
     enabled = config.host.herdr_desktop
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
-    registered = marker.is_file()
+    registered = herdr.registration_exists(marker)
+    previous = herdr.registration_state(marker) if enabled and registered else None
     manage = first_use or registered or not enabled
     # The notification and status-line writers share this file with the editor
     # even when the current terminal has never used Desktop.
     settings = CLAUDE_HOME / "settings.json"
     report = []
     cleanup_errors = [] if not enabled else None
-    if first_use and not registered:
-        # Keep failed partial setup retryable through either a launch or config apply.
-        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_write_json(marker, "pending", 0o600)
     try:
+        if first_use and not registered:
+            # Keep failed partial setup retryable through either a launch or config apply.
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_write_json(marker, "pending", 0o600)
         if first_use:
-            claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
+            try:
+                claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
+            except (AgentBoxError, OSError, ValueError) as exc:
+                raise AgentBoxError(f"Herdr Desktop: preserved {settings} ({exc})") from exc
         else:
             statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
             try:
@@ -4235,7 +4238,7 @@ def apply_desktop_settings(config, *, first_use=False):
                 raise AgentBoxError("; ".join(cleanup_errors))
             if enabled:
                 state = {"package": runtime_bundle.identity(PACKAGE_ROOT), "codex_hooks": blocked_hooks}
-                if herdr.registration_state(marker) != state:
+                if previous != state:
                     atomic_write_json(marker, state, 0o600)
             if not enabled:
                 marker.unlink(missing_ok=True)

@@ -23,7 +23,7 @@ import unicodedata
 from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
-from .errors import AgentBoxError, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, WorkspaceAppeared
 from . import paths
 from .sessions import desktop_session, discard_status, exit_status
 
@@ -671,11 +671,32 @@ def activation_marker(codex_home, claude_home):
     return private_root() / (".registration-" + hashlib.sha256(profile.encode()).hexdigest())
 
 
+def registration_problem(marker, detail):
+    return HerdrApplyError(f"Herdr Desktop: cannot read registration {marker} ({detail}); "
+                           "repair it and run agent-box config apply")
+
+
+def registration_exists(marker):
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise registration_problem(marker, exc.strerror or str(exc)) from exc
+    return True
+
+
 def registration_state(marker):
     try:
-        return json.loads(marker.read_bytes())
-    except (FileNotFoundError, ValueError):
+        fd = os.open(marker, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise registration_problem(marker, "expected a regular file")
+            return json.load(stream)
+    except (FileNotFoundError, ValueError, RecursionError):
         return None
+    except OSError as exc:
+        raise registration_problem(marker, exc.strerror or str(exc)) from exc
 
 
 def profile_ready(marker, codex_home, claude_home):
