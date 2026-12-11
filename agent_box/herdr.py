@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack, chdir, contextmanager, suppress
 from contextvars import ContextVar
 import base64
+import copy
 import errno
 from functools import wraps
 import fcntl
@@ -379,7 +380,7 @@ def original_exited(stamp, container=None):
         return False
     if not container:
         return process_gone(stamp)
-    result = subprocess.run(["podman", "exec", container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER),
+    result = subprocess.run(["podman", "exec", container, "/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER),
                              "_herdr-process", stamp], capture_output=True, timeout=5)
     return result.returncode == 0 and result.stdout == b"gone\n"
 
@@ -491,10 +492,13 @@ def check_admitted_access(config):
         raise AgentBoxError("Herdr recovery: workspace credential access or sidecar settings changed; resume manually")
 
 
-def shared_policy(spec):
+def box_creation_policy(spec):
     from . import runtime
-    selected = spec.creation_config._box_policy if spec.admitted_id else runtime.workspace_box_policy(spec)
-    return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+    return spec.creation_config._box_policy if spec.admitted_id else runtime.workspace_box_policy(spec)
+
+
+def shared_policy(spec):
+    return policy_digest(box_creation_policy(spec))
 
 
 def validate_shape(spec):
@@ -508,7 +512,11 @@ private_root = paths.herdr_state_root
 
 
 def policy(config):
-    return hashlib.sha256(json.dumps(config.to_dict(), sort_keys=True).encode()).hexdigest()
+    return policy_digest(config.to_dict())
+
+
+def policy_digest(document):
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
 
 def terminal_info(endpoint, address):
@@ -541,6 +549,7 @@ def owns_terminal(pid):
 
 def isolated_box_launcher(container, package=None, *, search=None):
     """Use an isolated host package entry only when the admitted box cannot write it."""
+    python_flags = ["-I", "-S"] if package is None else ["-B", "-I", "-S"]
     try:
         interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
         env_program = Path("/usr/bin/env").resolve()
@@ -578,29 +587,59 @@ def isolated_box_launcher(container, package=None, *, search=None):
                 return None
     except (KeyError, OSError, TypeError, ValueError, RuntimeError):
         return None
-    return [str(env_program), "PATH=" + search, str(interpreter), "-I", "-S", str(entry)]
+    return [str(env_program), "PATH=" + search, str(interpreter), *python_flags, str(entry)]
 
 
-def box_observer_launcher(container):
-    # The admitted runtime bundle was published before exec and is read-only
-    # inside this box. Only use it for watching, never for Core's resume plan.
+def box_runtime_package(container):
+    """Accept identity only from the admitted, immutable copy of the current runtime."""
+    from . import runtime
+    package_target = paths.CONTAINER_LAUNCHER_ROOT / "agent_box"
+    launcher_target = paths.CONTAINER_LAUNCHER
+    required = {package_target, launcher_target}
+    root = (paths.STATE_ROOT / "runtime/launcher").resolve()
+    try:
+        mounted = {}
+        writable = []
+        for mount in container["Mounts"]:
+            target = Path(mount["Destination"])
+            if target in required:
+                if target in mounted or mount["Type"] != "bind" or mount["RW"] is not False:
+                    return None
+                mounted[target] = Path(mount["Source"]).resolve(strict=True)
+            elif any(target.is_relative_to(path) or path.is_relative_to(target)
+                     for path in (paths.CONTAINER_LAUNCHER_ROOT, launcher_target)):
+                return None
+            if mount["Type"] != "tmpfs" and mount["RW"] is not False:
+                source = Path(mount["Source"])
+                if not source.is_absolute():
+                    return None
+                writable.append(source.resolve())
+        package = mounted[package_target]
+        digest = package.parent.name
+        if (package.parent.parent != root or package.name != "agent_box" or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or mounted[launcher_target] != package / "container-launcher"
+                or container["Config"]["Labels"][runtime.WORKSPACE_RUNTIME_LABEL] != digest):
+            return None
+        if any(source.is_relative_to(package.parent) or package.parent.is_relative_to(source) for source in writable):
+            return None
+        # The source digest does not include Python caches. A bundle is never
+        # a valid source of cached bytecode or code reached through symlinks.
+        if any(path.is_symlink() or path.suffix in {".pyc", ".pyo"} for path in package.rglob("*")):
+            return None
+        if runtime.runtime_bundle.identity(package) == digest:
+            return package
+    except (KeyError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
+def box_observer_launcher(container, package):
+    # Use the verified copy for watching when the host entry cannot be signed.
     podman = shutil.which("podman")
     if podman is None:
         return None
     search = str(Path(podman).parent) + os.pathsep + os.defpath
-    destination = str(paths.CONTAINER_LAUNCHER_ROOT / "agent_box")
-    root = (paths.STATE_ROOT / "runtime/launcher").resolve()
-    try:
-        for mount in container["Mounts"]:
-            if mount.get("Destination") != destination or mount.get("Type") != "bind" or mount.get("RW") is not False:
-                continue
-            source = Path(mount["Source"]).resolve(strict=True)
-            if (source.parent.parent == root and source.name == "agent_box"
-                    and re.fullmatch(r"[0-9a-f]{64}", source.parent.name)):
-                return isolated_box_launcher(container, source, search=search)
-    except (KeyError, OSError, TypeError, ValueError, AttributeError, RuntimeError):
-        pass
-    return None
+    return isolated_box_launcher(container, package, search=search)
 
 
 def terminal_created(*, on_unavailable=None):
@@ -1116,7 +1155,8 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False):
         if not container:
             return provider_settings(agent, workspace.cwd, environment, confirmed=confirmed)
         cmd = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
-               container, "/usr/bin/python3", str(paths.CONTAINER_LAUNCHER), "_herdr-policy", agent, *(["confirmed"] if confirmed else [])]
+               container, "/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER), "_herdr-policy",
+               agent, *(["confirmed"] if confirmed else [])]
         result = subprocess.run(cmd, input=environment_frame(environment),
                                 capture_output=True, timeout=10)
         value = result.stdout.strip().decode("ascii")
@@ -1131,7 +1171,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     previous = _replacing.get()
     check_recovery_admission()
     check_admitted_access(config)
-    effective_policy = policy(config)
+    creation_policy = box_creation_policy(spec) if spec else None
+    effective = runtime.apply_box_policy(copy.deepcopy(config), creation_policy) if spec else config
+    effective_policy = policy(effective)
     if previous and effective_policy != previous["effective_policy"]:
         raise AgentBoxError("Herdr recovery: effective launch settings changed; resume manually")
     container = None
@@ -1150,9 +1192,13 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             raise AgentBoxError("Herdr launch: workspace container disappeared")
         if admitted.get("HostConfig", {}).get("IpcMode") not in {"private", "shareable"}:
             raise AgentBoxError("Herdr Desktop requires a private container IPC namespace")
+        package = box_runtime_package(admitted)
+        if package is None:
+            raise AgentBoxError("Herdr Desktop requires an unchanged, read-only workspace launcher. Remove the "
+                                "conflicting mount or use --no-tmux as the first option and resume manually.")
         box_launcher = isolated_box_launcher(admitted)
         if box_launcher is None:
-            observer_launcher = box_observer_launcher(admitted)
+            observer_launcher = box_observer_launcher(admitted, package)
     native = native_policy(agent, workspace, route_env or {}, container)
     if previous and (not native or native != previous["native_policy"]):
         raise AgentBoxError("Herdr recovery: native provider settings changed or are unavailable; resume manually")
@@ -1204,7 +1250,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "root": str(workspace.host_root), "location": [location.st_dev, location.st_ino],
               "policy": policy(runtime.launch_config(options)),
               "effective_policy": effective_policy, "box_policy": spec.policy_id if spec else None, "container": container,
-              "admitted_access": admitted_access(config), "shared_policy": shared_policy(spec) if spec else None,
+              "admitted_access": admitted_access(config), "shared_policy": policy_digest(creation_policy) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}

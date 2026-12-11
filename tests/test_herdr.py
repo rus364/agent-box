@@ -772,7 +772,7 @@ class HerdrTests(unittest.TestCase):
         mounts.append({"Type": "bind", "Source": str(bundle), "RW": False,
                        "Destination": str(paths.CONTAINER_LAUNCHER_ROOT / "agent_box")})
         with mock.patch.object(herdr.shutil, "which", return_value=str(bin_directory / "podman")):
-            observer = herdr.box_observer_launcher(container)
+            observer = herdr.box_observer_launcher(container, bundle)
         self.assertEqual(observer[-1], str(bundle / "__main__.py"))
         record["box_observer_launcher"] = observer
         receipt.write_text(json.dumps(record))
@@ -782,6 +782,37 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.args[0], [*observer, "_herdr-watch", key])
             write.assert_not_called()
         self.assertTrue(receipt.exists())
+
+    def test_box_runtime_requires_an_intact_bundle_without_writable_aliases(self):
+        """A read-only collector bind cannot protect code reachable through another mount."""
+        source = self.root / "source"
+        source.mkdir()
+        (source / "container-launcher").write_text("# disposable launcher\n")
+        state = self.root / "state"
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", state))
+        bundle = runtime.runtime_bundle.prepare(source, state / "runtime/launcher")
+        destination = paths.CONTAINER_LAUNCHER_ROOT / "agent_box"
+        mounts = [
+            {"Type": "bind", "Source": str(bundle), "Destination": str(destination), "RW": False},
+            {"Type": "bind", "Source": str(bundle / "container-launcher"), "Destination": str(paths.CONTAINER_LAUNCHER),
+             "RW": False},
+        ]
+        container = {"Mounts": mounts, "Config": {"Labels": {runtime.WORKSPACE_RUNTIME_LABEL: bundle.parent.name}}}
+        self.assertEqual(herdr.box_runtime_package(container), bundle)
+        alias = self.root / "alias"
+        alias.symlink_to(state / "runtime")
+        mounts.append({"Type": "bind", "Source": str(alias), "Destination": "/other", "RW": True})
+        self.assertIsNone(herdr.box_runtime_package(container))
+        mounts[-1]["RW"] = False
+        self.assertEqual(herdr.box_runtime_package(container), bundle)
+        mounts[-1]["Destination"] = str(destination / "replacement")
+        self.assertIsNone(herdr.box_runtime_package(container))
+        mounts.pop()
+        (bundle / "unexpected.pyc").touch()
+        self.assertIsNone(herdr.box_runtime_package(container))
+        (bundle / "unexpected.pyc").unlink()
+        (bundle / "container-launcher").write_text("# changed launcher\n")
+        self.assertIsNone(herdr.box_runtime_package(container))
 
     def test_isolated_direct_launcher_does_not_import_from_the_package_parent(self):
         """The checked package directory is the only added source of Python modules."""
@@ -879,7 +910,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
         self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
         observe = self.enterContext(mock.patch.object(herdr, "observe"))
-        self.enterContext(mock.patch.object(herdr, "shared_policy", return_value="policy"))
+        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=self.root))
         self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
             "Id": "original", "HostConfig": {"IpcMode": "private"},
         }))
@@ -888,6 +919,9 @@ class HerdrTests(unittest.TestCase):
                                extra_mounts_hash=runtime.explicit_mounts_hash([]))
         admitted, requested = Config(), Config()
         requested.box.k3s.enabled = True
+        admitted.box.audio = True
+        creation = {"format_version": runtime.migrations.BOX_POLICY.version, "box": {"audio": False}, "workflow_mount": True}
+        self.enterContext(mock.patch.object(herdr, "box_creation_policy", return_value=creation))
         self.enterContext(mock.patch.object(runtime, "launch_config", return_value=requested))
         publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
         route = herdr.route_identity({}, ())
@@ -900,7 +934,9 @@ class HerdrTests(unittest.TestCase):
                                                  created_ms=123, spec=spec), gate)
             data = json.loads((herdr.private_root() / key).read_bytes())
             self.assertEqual(data["policy"], herdr.policy(requested))
-            self.assertEqual(data["effective_policy"], herdr.policy(admitted))
+            joined = runtime.apply_box_policy(Config(), creation)
+            self.assertEqual(data["effective_policy"], herdr.policy(joined))
+            self.assertNotEqual(data["effective_policy"], herdr.policy(admitted))
             self.assertIsNone(data["route"])
             observe.assert_not_called()
             publish.assert_not_called()

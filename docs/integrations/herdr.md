@@ -81,6 +81,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   write to the host launcher or its dependencies, use manual attachment.
   Explicit Desktop closure uses the protected observer when available. Use
   `agent-box stop` if the workspace cannot run that observer safely.
+  Desktop mode requires the box's read-only launcher bundle. If an extra
+  mount exposes it for writing, remove the mount or launch directly with
+  `--no-tmux` as the first option.
 
 - To use a separate provider home, set `CODEX_HOME` or `CLAUDE_CONFIG_DIR` in
   the host shell before launching agent-box. A provider-only override can select

@@ -173,11 +173,11 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     with runtime.herdr.host_recorders_stopped(lock, sessions, preflight=removable) as stopped:
         if stopped is None:
             return None
+        runtime.herdr.retire_records(item.id, host=False)
         if podman:
             for box in _podman_json("ps", "--all",
                                     f"--filter=label={runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL}={item.id}"):
                 runtime.remove_workspace_container_then_confirm_absent((box.get("Names") or [""])[0])
-        runtime.herdr.retire_records(item.id, host=False)
         # A live session's directory is usually empty: ask its server, not the files.
         if sessions.is_dir():
             runtime.stop_host_sessions(sessions, previously_stopped=stopped)

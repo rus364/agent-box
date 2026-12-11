@@ -143,6 +143,16 @@ class RemovalTests(WorkspacesTestCase):
         workspaces.main(["rm", UNKNOWN, "--yes"])
         self.assertFalse(workspaces._has_state(runtime.workspace_state_root(UNKNOWN)))
 
+    def test_rm_revokes_box_recovery_before_an_interrupted_removal(self):
+        """An unverified removal cannot leave a recovery plan for the removed workspace."""
+        self.removed.box.side_effect = AgentBoxError("absence could not be confirmed")
+        with self.assertRaisesRegex(AgentBoxError, "absence could not be confirmed"):
+            workspaces.main(["rm", str(self.live), "--yes"])
+        self.removed.assert_has_calls([
+            mock.call.herdr(self.box, host=False),
+            mock.call.box("agent-box-live-" + self.box),
+        ])
+
     def test_rm_of_something_agent_box_does_not_keep_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "keeps nothing"):
             workspaces.main(["rm", str(self.tmp / "elsewhere"), "--yes"])

@@ -400,6 +400,25 @@ class AttachAndStopTests(unittest.TestCase):
             self.assertEqual(runtime.stop_main([]), 0)
         remove.assert_not_called()
 
+    def test_interrupted_box_stop_already_revoked_herdr_recovery(self):
+        """A failed absence confirmation must not let the explicitly stopped conversation restart."""
+        import json
+        root = Path(self.tmp.name) / "herdr"
+        root.mkdir()
+        boxed, host = root / ("a" * 32), root / ("b" * 32)
+        record = {"agent": "claude", "workspace": runtime.workspace_identity(self.workspace)}
+        boxed.write_text(json.dumps(record | {"host": False}))
+        host.write_text(json.dumps(record | {"host": True}))
+        with (mock.patch.object(runtime.herdr, "private_root", return_value=root),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent",
+                                side_effect=AgentBoxError("absence could not be confirmed")),
+              self.assertRaisesRegex(AgentBoxError, "absence could not be confirmed")):
+            runtime.stop_main([])
+        self.assertFalse(boxed.exists())
+        self.assertTrue(host.exists())
+
 
 class TmuxConfigTests(unittest.TestCase):
     def test_shipped_configuration_keeps_a_detached_session_alive(self):

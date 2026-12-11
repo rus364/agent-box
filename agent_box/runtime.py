@@ -2426,7 +2426,7 @@ def workspace_lock_path(workspace: Workspace) -> Path:
 def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     """Persist only shared choices, never an agent's workflow or credential values."""
     config = spec.creation_config
-    groups = image_tool_groups()
+    groups = image_tool_groups(spec.image or None)
     tools = config.box.tools.to_dict() if groups is None else {
         name: name in groups for name in config.box.tools.groups
     }
@@ -3997,6 +3997,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             # An unreadable creation policy cannot authorize deleting data.
             config.box.k3s = replace(config.box.k3s, persistent_data=True)
         current = inspect_workspace_container(name)
+        herdr.retire_records(workspace_identity(workspace), host=False)
         if current is not None:
             if current.get("State", {}).get("Status") == "running":
                 try:
@@ -4006,7 +4007,6 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
                 if sessions:
                     print(f"agent-box: ending {len(sessions)} session(s): {', '.join(sessions)}", file=sys.stderr)
             remove_workspace_container_then_confirm_absent(name)
-        herdr.retire_records(workspace_identity(workspace), host=False)
         retire_workspace_launch_files(runtime_state)
         if current is None:
             print("agent-box: no workspace container for this project", file=sys.stderr)
