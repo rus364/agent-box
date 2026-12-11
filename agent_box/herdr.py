@@ -124,7 +124,7 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
         return []
     original = b""
     try:
-        original, mode = read_shared_file(path)
+        original, original_stat = read_shared_file(path)
         if original is None and not enabled:
             return []
         data = {} if original is None else parse_shared_json(original)
@@ -170,7 +170,7 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
             changed = True
     if changed:
         try:
-            write_shared_json(path, data, original, mode)
+            write_shared_json(path, data, original, original_stat)
         except SharedFileConflict:
             raise
         except (AgentBoxError, OSError) as exc:
@@ -722,8 +722,8 @@ def linked_claude_hooks_missing(path):
     try:
         if not path.is_symlink():
             return False
-        contents, mode = read_hook_file(path)
-        return stat.S_ISLNK(mode) and not identity_hooks_ready(contents, path)
+        contents, file_stat = read_hook_file(path)
+        return file_stat is not None and stat.S_ISLNK(file_stat.st_mode) and not identity_hooks_ready(contents, path)
     except (AgentBoxError, OSError, ValueError):
         return True
 
@@ -745,12 +745,12 @@ def profile_ready(marker, codex_home, claude_home):
         files = (claude_home / "settings.json",)
     for path in files:
         try:
-            contents, mode = read_hook_file(path)
-            if contents is None or (path == codex_file and not stat.S_ISREG(mode)):
+            contents, file_stat = read_hook_file(path)
+            if file_stat is None or (path == codex_file and not stat.S_ISREG(file_stat.st_mode)):
                 return False
             # The App and Codex can finish registration while a valid linked
             # Claude file stays read-only. Recheck if it becomes a regular file.
-            if not identity_hooks_ready(contents, path) and not stat.S_ISLNK(mode):
+            if not identity_hooks_ready(contents, path) and not stat.S_ISLNK(file_stat.st_mode):
                 return False
         except SharedFileConflict:
             raise

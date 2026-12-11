@@ -429,7 +429,7 @@ class HerdrTests(unittest.TestCase):
 
         with (mock.patch.object(atomicio, "_exchange_files", side_effect=interrupt),
               self.assertRaises(KeyboardInterrupt)):
-            atomicio.write_shared_json(path, {"owned": True}, original, path.stat().st_mode)
+            atomicio.write_shared_json(path, {"owned": True}, original, path.stat())
         self.assertEqual(json.loads(path.read_bytes()), {"owned": True})
         saved, = self.root.glob(".agent-box-edit-*/shared.json")
         self.assertEqual(saved.read_bytes(), changed)
@@ -627,16 +627,15 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
         self.assertEqual([path.read_bytes() for path in paths_before], contents)
 
-    def test_disable_stops_the_remaining_settings_writes_after_an_editor_save(self):
-        """A conflict in Claude or Codex must keep later integrations in their prior state."""
+    def test_disable_stops_the_remaining_settings_writes_after_a_byte_identical_save(self):
+        """An editor's replacement inode stays named even if all the saved bytes match."""
         from agent_box.errors import HerdrApplyError
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
         self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
         files = (runtime.CLAUDE_HOME / "settings.json", runtime.CODEX_HOME / "hooks.json", self.path)
         exchange = atomicio._exchange_files
-        edit = b'{"edited":true}\n'
-        for index, conflict in enumerate(files[:-1]):
+        for index, conflict in enumerate(files):
             with self.subTest(file=conflict.name):
                 cfg = Config()
                 runtime.apply_desktop_settings(cfg, first_use=True)
@@ -644,19 +643,26 @@ class HerdrTests(unittest.TestCase):
                 remaining = (*files[index + 1:], marker)
                 original = [(path.stat().st_ino, path.read_bytes()) for path in remaining]
                 cfg.host.herdr_desktop = False
-                editor_saved = False
+                editor_inode = None
+                contents = conflict.read_bytes()
 
                 def save_before_exchange(staged, destination):
-                    nonlocal editor_saved
-                    if destination == conflict and not editor_saved:
-                        conflict.write_bytes(edit)
-                        editor_saved = True
+                    nonlocal editor_inode
+                    if destination == conflict and editor_inode is None:
+                        previous = conflict.stat()
+                        edit = conflict.with_name("editor-save.json")
+                        edit.write_bytes(contents)
+                        edit.chmod(previous.st_mode & 0o7777)
+                        os.utime(edit, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                        editor_inode = edit.stat().st_ino
+                        edit.replace(conflict)
                     exchange(staged, destination)
 
                 with (mock.patch.object(atomicio, "_exchange_files", side_effect=save_before_exchange),
                       self.assertRaisesRegex(HerdrApplyError, "changed during apply")):
                     runtime.apply_desktop_settings(cfg)
-                self.assertEqual(conflict.read_bytes(), edit)
+                self.assertEqual(conflict.read_bytes(), contents)
+                self.assertEqual(conflict.stat().st_ino, editor_inode)
                 self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in remaining], original)
 
     def test_disable_keeps_unreadable_settings_and_cleans_independent_entries(self):
@@ -805,13 +811,15 @@ class HerdrTests(unittest.TestCase):
     def test_editor_write_to_displaced_inode_during_destination_check_is_preserved(self):
         """An existing writable descriptor can change the displaced file while we verify its replacement."""
         self.path.write_text("{}")
-        compare = os.path.samestat
+        compare = atomicio._matches_exchanged_file
         with self.path.open("r+b", buffering=0) as editor:
-            def save(a, b):
-                editor.seek(0)
-                editor.write(b'{"personal": true}')
-                return compare(a, b)
-            with mock.patch("os.path.samestat", side_effect=save), self.assertRaisesRegex(AgentBoxError, "changed"):
+            def save(path, expected, contents):
+                if path == self.path:
+                    editor.seek(0)
+                    editor.write(b'{"personal": true}')
+                return compare(path, expected, contents)
+            with (mock.patch.object(atomicio, "_matches_exchanged_file", side_effect=save),
+                  self.assertRaisesRegex(AgentBoxError, "changed")):
                 herdr.reconcile(True)
         self.assertEqual(json.loads(self.path.read_bytes()), {"personal": True})
 

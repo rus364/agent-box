@@ -144,7 +144,7 @@ def reconcile_hook_entries(
     alone entirely, which is what a caller that only owns hooks wants.
     """
     creates_file = bool(entries) or statusline is True or herdr_desktop is True
-    original, mode = read_hook_file(settings_path)
+    original, original_stat = read_hook_file(settings_path)
     if original is None and not creates_file:
         return False
     shared = shared or bool(protecting and original and protecting in original)
@@ -165,9 +165,9 @@ def reconcile_hook_entries(
         changed = _apply_statusline(settings, statusline) or changed
     if changed:
         if shared:
-            if original is not None and not stat.S_ISREG(mode):
+            if original_stat is not None and not stat.S_ISREG(original_stat.st_mode):
                 raise LinkedHookFile(f"non-regular hook file {settings_path}")
-            write_shared_json(settings_path, settings, original, mode)
+            write_shared_json(settings_path, settings, original, original_stat)
         else:
             atomic_write_json(settings_path, settings)
     return changed

@@ -25,7 +25,7 @@ def read_shared_file(path, *, allow_link=False):
     try:
         before = path.lstat()
     except FileNotFoundError:
-        return None, 0o600
+        return None, None
     linked = allow_link and stat.S_ISLNK(before.st_mode)
     if not linked and not stat.S_ISREG(before.st_mode):
         raise ValueError(f"non-regular settings file {path}")
@@ -43,7 +43,7 @@ def read_shared_file(path, *, allow_link=False):
             if (not os.path.samestat(before, current) or current.st_mode != before.st_mode
                     or current.st_ctime_ns != before.st_ctime_ns):
                 raise SharedFileConflict(conflict)
-            return content, before.st_mode
+            return content, before
         finally:
             os.close(fd)
     except FileNotFoundError as exc:
@@ -190,7 +190,18 @@ def _exchange_files(staged, path):
         raise OSError(err, os.strerror(err), str(path))
 
 
-def write_shared_json(path, data, original, mode):
+def _matches_exchanged_file(path, expected, contents):
+    current = path.lstat()
+    # Rename updates ctime. Device and inode identify an atomic save even
+    # when the editor retained the file's contents, mode and mtime.
+    if (not os.path.samestat(current, expected) or current.st_mode != expected.st_mode
+            or current.st_mtime_ns != expected.st_mtime_ns or path.read_bytes() != contents):
+        return False
+    after = path.lstat()
+    return os.path.samestat(current, after) and current.st_ctime_ns == after.st_ctime_ns
+
+
+def write_shared_json(path, data, original, original_stat):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
     staged = directory / path.name
@@ -198,6 +209,7 @@ def write_shared_json(path, data, original, mode):
     conflict = f"{path} changed during apply; retry"
     try:
         try:
+            mode = 0o600 if original_stat is None else original_stat.st_mode
             atomic_write_json(staged, data, stat.S_IMODE(mode))
         except RecursionError:
             raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
@@ -212,24 +224,23 @@ def write_shared_json(path, data, original, mode):
             except FileExistsError:
                 disposable = True
                 raise SharedFileConflict(conflict) from None
-            if not os.path.samestat(path.lstat(), candidate) or path.read_bytes() != proposed:
+            if not _matches_exchanged_file(path, candidate, proposed):
                 raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
             disposable = True
             return
         _exchange_files(staged, path)
         # Inspect exactly the file displaced by the exchange, even if the
         # editor saved after our staging write had already been flushed.
-        previous = staged.lstat()
-        if previous.st_mode == mode and staged.read_bytes() == original:
-            installed = os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed
-            if staged.lstat().st_mode == mode and staged.read_bytes() == original:
+        if _matches_exchanged_file(staged, original_stat, original):
+            installed = _matches_exchanged_file(path, candidate, proposed)
+            if _matches_exchanged_file(staged, original_stat, original):
                 disposable = True
                 if not installed:
                     raise SharedFileConflict(conflict)
                 return
-        if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
+        if _matches_exchanged_file(path, candidate, proposed):
             _exchange_files(staged, path)
-            disposable = os.path.samestat(staged.lstat(), candidate) and staged.read_bytes() == proposed
+            disposable = _matches_exchanged_file(staged, candidate, proposed)
         if disposable:
             raise SharedFileConflict(conflict)
         raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
