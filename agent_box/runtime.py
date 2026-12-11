@@ -4359,7 +4359,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     """
     report: list[str] = []
     if desktop_first_use or desktop_only:
-        return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir)
+        return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
     ensure_state_dirs()
     if not session:
@@ -4387,36 +4387,33 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     return report
 
 
-def apply_desktop_settings(config, *, first_use=False, app_dir=None):
+def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False):
+    from .paths import herdr_programs
+
     enabled = config.host.herdr_desktop
-    if app_dir is None:
-        app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
-    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
-    registration_problem = None
-    try:
-        registered = herdr.registration_exists(marker)
-        previous = herdr.registration_state(marker) if enabled and registered else None
-    except HerdrApplyError as exc:
-        if first_use:
-            raise
-        # Access to the optional profile cannot gate Claude's ordinary integrations.
-        registered = False
-        previous = None
-        registration_problem = exc
-    manage = registration_problem is None and (first_use or registered or not enabled)
     # The notification and status-line writers share this file with the editor
     # even when the current terminal has never used Desktop.
     settings = CLAUDE_HOME / "settings.json"
     report = []
-    cleanup_errors = [] if not enabled else None
+    errors = []
     try:
-        if first_use and not registered:
-            # Keep failed partial setup retryable through either a launch or config apply.
-            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            atomic_write_json(marker, {"pending": True, "app_dir": str(app_dir)}, 0o600)
+        profiles = {}
+        if enabled and first_use:
+            app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
+            herdr_programs(app_dir)
+            marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
+            if not herdr.registration_exists(marker):
+                # Keep failed partial setup retryable through a launch or config apply.
+                marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                atomic_write_json(marker, {"pending": True, "app_dir": str(app_dir)}, 0o600)
+            profiles[app_dir] = (marker, herdr.registration_state(marker))
+        elif enabled:
+            profiles = herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME, errors=errors)
+        manage = bool(profiles) or not enabled
         try:
-            if first_use:
-                claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=True, report=report)
+            if first_use or hooks_only:
+                if manage:
+                    claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=enabled, report=report)
             else:
                 statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
                 claude_settings.reconcile_claude_settings(
@@ -4427,28 +4424,25 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None):
         except (AgentBoxError, OSError, ValueError) as exc:
             if enabled and isinstance(exc, claude_settings.LinkedHookFile):
                 report.append(f"Herdr Desktop: preserved linked {settings}; use a regular file to apply Claude changes")
-            elif cleanup_errors is not None:
-                cleanup_errors.append(f"preserved {settings} ({exc})")
+            elif not enabled:
+                errors.append(f"preserved {settings} ({exc})")
             else:
                 raise AgentBoxError(f"Herdr Desktop: preserved {settings} ({exc})") from exc
         else:
-            if not first_use:
+            if not (first_use or hooks_only):
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
-        if registration_problem is not None:
-            raise registration_problem
         if manage:
-            hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
+            hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
             if enabled:
-                report.extend(herdr.reconcile(True, app_dir=app_dir))
-                state = {"package": runtime_bundle.identity(PACKAGE_ROOT), "codex_hooks": blocked_hooks, "app_dir": str(app_dir)}
-                if previous != state:
-                    atomic_write_json(marker, state, 0o600)
+                report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
+                                                         blocked_hooks, errors=errors))
             else:
-                report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=cleanup_errors))
-                if cleanup_errors:
-                    raise AgentBoxError("; ".join(cleanup_errors))
+                app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
+                report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=errors))
             report.extend(hooks)
+        if errors:
+            raise AgentBoxError("; ".join(errors))
     except HerdrApplyError:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:

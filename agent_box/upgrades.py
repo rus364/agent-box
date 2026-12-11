@@ -26,6 +26,16 @@ def in_session():
     return bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) or Path("/run/.containerenv").exists()
 
 
+def _desktop_profiles():
+    from . import herdr, runtime
+
+    errors = []
+    profiles = herdr.remembered_registrations(runtime.CODEX_HOME, runtime.CLAUDE_HOME, errors=errors)
+    if errors:
+        raise HerdrApplyError("; ".join(errors))
+    return profiles
+
+
 def reconcile(*, force=False):
     """A failed apply leaves the old marker, so retry never depends on a manual reset.
 
@@ -35,11 +45,9 @@ def reconcile(*, force=False):
     """
     if not force and in_session():
         return []
-    from . import herdr, runtime
-    app_dir = herdr.registration_app_dir(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
-    desktop_marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=app_dir)
+    from . import runtime
     has_saved = config.CONFIG_FILE.is_file()
-    if not force and not (has_saved or herdr.registration_exists(desktop_marker)):
+    if not force and not (has_saved or _desktop_profiles()):
         return []
     if runtime.inside_box():
         raise AgentBoxError("Host integration settings must be applied on the host")
@@ -55,10 +63,7 @@ def reconcile(*, force=False):
                     previous = {}
                 refresh_host = previous.get("package") != identity
             if not refresh_host:
-                if not herdr.registration_exists(desktop_marker):
-                    return []
-                profile = herdr.registration_state(desktop_marker)
-                if isinstance(profile, dict) and (profile.get("pending") or profile.get("package") == identity):
+                if all(state.get("pending") or state.get("package") == identity for _, state in _desktop_profiles().values()):
                     return []
             if refresh_host:
                 config.migrate_config()
@@ -69,7 +74,7 @@ def reconcile(*, force=False):
                 report = runtime.apply_config(saved)
                 migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
             else:
-                report = runtime.apply_config(saved, desktop_only=True, desktop_first_use=not has_saved)
+                report = runtime.apply_config(saved, desktop_only=True)
             return (["applied updated agent-box package"] if not force else []) + report
     except (OSError, ValueError) as exc:
         if not force and not has_saved:

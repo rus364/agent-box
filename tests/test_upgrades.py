@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_box import cli, config, herdr, migrations, runtime, upgrades
+from agent_box import cli, config, herdr, migrations, paths, runtime, upgrades
 from agent_box.errors import AgentBoxError
 
 
@@ -26,6 +26,11 @@ class AutomaticUpgradeTests(unittest.TestCase):
                                  (upgrades, "APPLIED_PACKAGE", self.marker),
                                  (upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"),
                                  (upgrades, "PACKAGE_ROOT", self.package),
+                                 (runtime, "CONFIG_ROOT", self.root / "config"),
+                                 (runtime, "CODEX_HOME", self.root / "codex"),
+                                 (runtime, "CLAUDE_HOME", self.root / "claude"),
+                                 (runtime, "PACKAGE_ROOT", self.package),
+                                 (paths, "PACKAGE_ROOT", self.package),
                                  (migrations, "MIGRATION_STATE", self.root / "backups")):
             patcher = patch.object(obj, name, value)
             patcher.start()
@@ -38,6 +43,13 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.apply = patcher.start()
         self.addCleanup(patcher.stop)
         config.save_config(config.Config())
+
+    def register_profile(self, name, **state):
+        directory = self.root / name
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=directory)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"app_dir": str(directory), **state}))
+        return marker
 
     def test_changed_package_applies_once_and_keeps_the_saved_config(self):
         """Integration-only releases need reconciliation even without a schema bump."""
@@ -65,45 +77,75 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertTrue(upgrades.reconcile())
         self.assertNotEqual(self.marker.read_bytes(), original)
 
-    def test_registered_default_profiles_refresh_independently_without_saving_config(self):
-        """Each registration owns its package identity even without a global config file."""
+    def test_registered_profiles_refresh_together_without_saving_config(self):
+        """The Desktop-only refresh discovers every profile without relying on an environment hint."""
         self.file.unlink()
-        first, second = self.root / "first", self.root / "second"
-        with patch.object(herdr, "activation_marker", return_value=first):
-            self.assertEqual(upgrades.reconcile(), [])
-            first.write_text('{"pending": true}')
-            self.assertEqual(upgrades.reconcile(), [])
+        self.assertEqual(upgrades.reconcile(), [])
+        self.register_profile("first", pending=True)
+        self.assertEqual(upgrades.reconcile(), [])
         identity = upgrades.runtime_bundle.identity(self.package)
-        for marker in (first, second):
-            marker.write_text(json.dumps({"package": identity, "codex_hooks": None}))
-        with patch.object(herdr, "activation_marker", return_value=first):
-            self.assertEqual(upgrades.reconcile(), [])
+        markers = [self.register_profile(name, package=identity, codex_hooks=None) for name in ("first", "second")]
+        self.assertEqual(upgrades.reconcile(), [])
         (self.package / "__init__.py").write_text('"""release two"""\n')
-        for marker in (first, second):
-            def apply(saved, *, desktop_first_use, desktop_only):
-                self.assertTrue(desktop_first_use)
-                self.assertTrue(desktop_only)
-                self.assertTrue(saved.host.herdr_desktop)
-                marker.write_text(json.dumps({"package": upgrades.runtime_bundle.identity(self.package),
-                                              "codex_hooks": None}))
-                return []
-
-            self.apply.side_effect = apply
-            with patch.object(herdr, "activation_marker", return_value=marker):
-                self.assertTrue(upgrades.reconcile())
-                self.assertEqual(upgrades.reconcile(), [])
-        self.assertEqual(self.apply.call_count, 2)
+        self.apply.side_effect = lambda saved, *, desktop_only: runtime.apply_desktop_settings(saved, hooks_only=desktop_only)
+        self.assertTrue(upgrades.reconcile())
+        self.assertEqual(upgrades.reconcile(), [])
+        self.assertEqual(self.apply.call_count, 1)
+        self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
+        self.assertTrue(all(herdr.registration_state(marker)["package"] == upgrades.runtime_bundle.identity(self.package)
+                            for marker in markers))
         self.assertFalse(self.marker.exists())
         self.assertFalse(self.file.exists())
+
+    def test_package_refresh_retries_each_remembered_app_without_registering_the_default(self):
+        """Shared hooks and an unregistered default must not hide stale App menus."""
+        from agent_box.errors import HerdrApplyError
+
+        settings = config.Config()
+        directories = [self.root / name for name in ("desktop-one", "desktop-two")]
+        menus = [paths.herdr_programs(directory) for directory in directories]
+        markers = [herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME, app_dir=directory)
+                   for directory in directories]
+        personal = {"name": "unrelated", "run": ["mine"]}
+        untouched = json.dumps({"programs": {"user": personal}})
+        self.apply.side_effect = runtime.apply_desktop_settings
+        with patch.dict(os.environ, {"HERDR_APP_HOME": ""}), patch.object(paths, "XDG_CONFIG_HOME", self.root / "xdg"):
+            default = paths.herdr_programs()
+            default.parent.mkdir(parents=True)
+            default.write_text(untouched)
+            for directory in directories:
+                runtime.apply_desktop_settings(settings, first_use=True, app_dir=directory)
+            upgrades.reconcile()
+            previous = self.marker.read_bytes()
+            old_package = herdr.registration_state(markers[1])["package"]
+            (self.package / "__init__.py").write_text('"""release two"""\n')
+            menus[0].write_text(untouched)
+            menus[1].write_text("{")
+            self.assertFalse(herdr.profile_ready(markers[0], runtime.CODEX_HOME, runtime.CLAUDE_HOME))
+            with self.assertRaisesRegex(HerdrApplyError, "desktop-two"):
+                upgrades.reconcile()
+            self.assertEqual(self.marker.read_bytes(), previous)
+            self.assertEqual(herdr.registration_state(markers[1])["package"], old_package)
+            self.assertTrue(herdr.profile_ready(markers[0], runtime.CODEX_HOME, runtime.CLAUDE_HOME))
+            menus[1].write_text(untouched)
+            self.assertTrue(upgrades.reconcile())
+            self.assertNotEqual(self.marker.read_bytes(), previous)
+            self.assertTrue(all(herdr.profile_ready(marker, runtime.CODEX_HOME, runtime.CLAUDE_HOME) for marker in markers))
+            menus[0].write_text(untouched)
+            self.assertEqual(upgrades.reconcile(), [])
+            self.assertEqual(menus[0].read_text(), untouched)
+            upgrades.reconcile(force=True)
+            self.assertEqual(default.read_text(), untouched)
+        expected = {**dict(herdr._programs()), "user": personal}
+        for menu in menus:
+            self.assertEqual(json.loads(menu.read_bytes())["programs"], expected)
 
     def test_stale_desktop_profile_refresh_does_not_reapply_current_host_package(self):
         """A different App profile can be stale even after the shared settings have refreshed."""
         upgrades.reconcile()
         original = self.marker.read_bytes()
-        profile = self.root / "desktop"
-        profile.write_text(json.dumps({"package": "old", "codex_hooks": None}))
-        with patch.object(herdr, "activation_marker", return_value=profile):
-            self.assertTrue(upgrades.reconcile())
+        self.register_profile("desktop", package="old", codex_hooks=None)
+        self.assertTrue(upgrades.reconcile())
         self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
         self.assertEqual(self.marker.read_bytes(), original)
 
@@ -115,7 +157,7 @@ class AutomaticUpgradeTests(unittest.TestCase):
         (self.package / "__init__.py").write_text('"""release two"""\n')
         self.apply.reset_mock()
         self.apply.side_effect = HerdrApplyError("optional Desktop state unavailable")
-        with patch.object(herdr, "registration_exists", side_effect=AssertionError("preflight read optional state")):
+        with patch.object(herdr, "remembered_registrations", side_effect=AssertionError("preflight read optional state")):
             for force in (False, True):
                 with self.subTest(force=force), self.assertRaisesRegex(HerdrApplyError, "optional Desktop state"):
                     upgrades.reconcile(force=force)
@@ -141,9 +183,8 @@ class AutomaticUpgradeTests(unittest.TestCase):
         from io import StringIO
         from agent_box.errors import HerdrApplyError
         self.file.unlink()
-        profile = self.root / "desktop"
-        original = b'{"package":"old","codex_hooks":null}'
-        profile.write_bytes(original)
+        profile = self.register_profile("desktop", package="old", codex_hooks=None)
+        original = profile.read_bytes()
         real_open = os.open
 
         def open_file(path, *args, **kwargs):
@@ -151,32 +192,29 @@ class AutomaticUpgradeTests(unittest.TestCase):
                 raise PermissionError("fixture denied")
             return real_open(path, *args, **kwargs)
 
-        with patch.object(herdr, "activation_marker", return_value=profile):
-            with patch.object(os, "open", side_effect=open_file), patch("sys.stderr", new_callable=StringIO) as error:
-                with self.assertRaisesRegex(HerdrApplyError, "cannot read registration"):
-                    upgrades.reconcile()
-                upgrades.before_launch()
-                self.assertIn(str(profile), error.getvalue())
-                self.assertIn("config apply", error.getvalue())
-                self.apply.assert_not_called()
-                self.assertEqual(profile.read_bytes(), original)
-                self.assertFalse(self.marker.exists())
-            self.assertTrue(upgrades.reconcile())
+        with patch.object(os, "open", side_effect=open_file), patch("sys.stderr", new_callable=StringIO) as error:
+            with self.assertRaisesRegex(HerdrApplyError, "cannot read registration"):
+                upgrades.reconcile()
+            upgrades.before_launch()
+            self.assertIn(str(profile), error.getvalue())
+            self.assertIn("config apply", error.getvalue())
+            self.apply.assert_not_called()
+            self.assertEqual(profile.read_bytes(), original)
+            self.assertFalse(self.marker.exists())
+        self.assertTrue(upgrades.reconcile())
         self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
 
     def test_optional_profile_refresh_can_retry_when_its_apply_lock_is_unavailable(self):
         """A lock failure is optional when the launch only needs Desktop profile refresh."""
         from io import StringIO
         self.file.unlink()
-        profile = self.root / "desktop"
-        profile.write_text('{"package":"old"}')
-        with patch.object(herdr, "activation_marker", return_value=profile):
-            with (patch.object(upgrades, "apply_lock", side_effect=PermissionError("fixture denied")),
-                  patch("sys.stderr", new_callable=StringIO) as error):
-                upgrades.before_launch()
-                self.assertIn("fixture denied", error.getvalue())
-                self.apply.assert_not_called()
-            self.assertTrue(upgrades.reconcile())
+        self.register_profile("desktop", package="old")
+        with (patch.object(upgrades, "apply_lock", side_effect=PermissionError("fixture denied")),
+              patch("sys.stderr", new_callable=StringIO) as error):
+            upgrades.before_launch()
+            self.assertIn("fixture denied", error.getvalue())
+            self.apply.assert_not_called()
+        self.assertTrue(upgrades.reconcile())
         self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
 
     def test_explicit_apply_rejects_an_unlisted_final_reviewer_before_writing_integrations(self):

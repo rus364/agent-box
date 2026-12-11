@@ -5,7 +5,8 @@ The first interactive launch verifies the current terminal against the Core proc
 conversation recovery automatically. It also adds these optional shortcuts to the
 new-terminal menu. In an ordinary terminal, agent-box starts as usual, including
 on machines without Herdr installed. The first new launch after a package update
-refreshes a registered Desktop profile, including one using default settings.
+refreshes the remembered Desktop profiles for the current provider directories,
+including when agent-box uses default settings.
 
 | Menu choice | Command |
 | --- | --- |

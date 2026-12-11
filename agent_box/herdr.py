@@ -775,7 +775,7 @@ def registration_app_dir(codex_home, claude_home, *, discover_running=False):
     return next(iter(known)) if len(known) == 1 else configured
 
 
-def remembered_registrations(codex_home, claude_home, *, cleanup_errors=None):
+def remembered_registrations(codex_home, claude_home, *, errors=None, require_provider_homes=False):
     root = activation_marker(codex_home, claude_home).parent
     known = {}
     try:
@@ -783,8 +783,8 @@ def remembered_registrations(codex_home, claude_home, *, cleanup_errors=None):
     except FileNotFoundError:
         return known
     except OSError as exc:
-        if cleanup_errors is not None:
-            cleanup_errors.append(str(registration_problem(root, exc)))
+        if errors is not None:
+            errors.append(str(registration_problem(root, exc)))
         return known
     for marker in markers:
         try:
@@ -795,14 +795,32 @@ def remembered_registrations(codex_home, claude_home, *, cleanup_errors=None):
             if not directory.is_absolute():
                 raise registration_problem(marker, "expected an absolute App profile directory")
             if marker != activation_marker(codex_home, claude_home, app_dir=directory):
-                raise HerdrApplyError(f"Herdr Desktop: cannot verify registration {marker} for the current "
-                                      "provider homes. Rerun with the Codex and Claude homes used to register it.")
+                if require_provider_homes:
+                    raise HerdrApplyError(f"Herdr Desktop: cannot verify registration {marker} for the current "
+                                          "provider homes. Rerun with the Codex and Claude homes used to register it.")
+                continue
         except (HerdrApplyError, OSError, ValueError) as exc:
-            if cleanup_errors is not None:
-                cleanup_errors.append(str(exc))
+            if errors is not None:
+                errors.append(str(exc))
         else:
-            known[directory] = marker
+            known[directory] = (marker, state)
     return known
+
+
+def refresh_registrations(profiles, package, blocked_hooks, *, errors):
+    """Advance each registration only after its own menu refresh succeeds."""
+    report = []
+    for directory, (marker, previous) in profiles.items():
+        try:
+            report.extend(reconcile(True, app_dir=directory))
+            state = {"package": package, "codex_hooks": blocked_hooks, "app_dir": str(directory)}
+            if previous != state:
+                atomic_write_json(marker, state, 0o600)
+        except SharedFileConflict:
+            raise
+        except (AgentBoxError, OSError, ValueError) as exc:
+            errors.append(str(exc))
+    return report
 
 
 def remove_registrations(codex_home, claude_home, app_dir, *, cleanup_errors):
@@ -813,10 +831,10 @@ def remove_registrations(codex_home, claude_home, app_dir, *, cleanup_errors):
         cleanup_errors.append(str(exc))
         return []
     shared_hooks_clean = not cleanup_errors
-    profiles = remembered_registrations(codex_home, claude_home, cleanup_errors=cleanup_errors)
-    profiles.setdefault(app_dir, None)
+    profiles = remembered_registrations(codex_home, claude_home, errors=cleanup_errors, require_provider_homes=True)
+    profiles.setdefault(app_dir, (None, None))
     report = []
-    for directory, marker in profiles.items():
+    for directory, (marker, _) in profiles.items():
         menu_errors = []
         report.extend(reconcile(False, app_dir=directory, removing=True, cleanup_errors=menu_errors))
         cleanup_errors.extend(menu_errors)
@@ -875,11 +893,14 @@ def linked_claude_hooks_missing(path):
 
 
 def profile_ready(marker, codex_home, claude_home):
+    from . import runtime_bundle
     from .claude_settings import read_hook_file
     state = registration_state(marker)
     codex_file = codex_home / "hooks.json"
     files = (codex_file, claude_home / "settings.json")
     if not isinstance(state, dict) or state.get("pending"):
+        return False
+    if state.get("package") != runtime_bundle.identity(paths.PACKAGE_ROOT):
         return False
     if state.get("codex_hooks") is not None:
         try:

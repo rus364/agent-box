@@ -782,7 +782,7 @@ class HerdrTests(unittest.TestCase):
         paths_before = (self.path, runtime.CODEX_HOME / "hooks.json")
         contents = [path.read_bytes() for path in paths_before]
         cfg.agents.claude.statusline.enabled = True
-        with (mock.patch.object(herdr, "registration_exists", side_effect=HerdrApplyError("profile inaccessible")),
+        with (mock.patch.object(herdr, "registration_state", side_effect=HerdrApplyError("profile inaccessible")),
               self.assertRaisesRegex(HerdrApplyError, "profile inaccessible")):
             runtime.apply_desktop_settings(cfg)
         settings = json.loads((runtime.CLAUDE_HOME / "settings.json").read_bytes())
