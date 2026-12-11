@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Coordinators verify affected entry points before review and reassess the
+  affected flow when findings recur. Each role uses one maintained set of
+  instructions. Remove any `workflow.behavior_version` override from
+  `.agent-box.json` before using the updated workflow in that project. The
+  same obsolete key in global settings is ignored and can be removed manually.
+  Start a new session to pick up the updated guidance.
+
 - Run your usual Claude Code or Codex command in Herdr Desktop to get live
   status and session recovery automatically, on the host or in a rootless workspace.
   After updating, start a new host session or stop and relaunch the workspace

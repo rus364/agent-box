@@ -1,7 +1,6 @@
-"""Versioned engineering guidance; role permissions and execution policy stay separate."""
+"""Maintained engineering guidance for each workflow role."""
 from .errors import AgentBoxError
 
-VERSIONS = ("v1", "v2", "v3", "v4")
 ROLES = ("coordinator", "worker", "reviewer", "scout", "sync")
 
 COMMON = """Before proposing or changing an implementation, trace the relevant callers, dependencies and contracts: public interfaces, configuration readers/writers/defaults, persisted data, generated/installed artifacts, tests and documentation. Cover additions, modifications and deletions, including indirect consumers and obsolete cleanup. Follow evidenced dependencies outside the diff; bound research by impact, risk and uncertainty, not every imaginable connection.
@@ -11,13 +10,14 @@ Separate observed facts, hypotheses and unverified assumptions. Use the cheapest
 Scale investigation and validation with risk, not line count. Flag a small benefit requiring a large rewrite before expanding scope; a tiny public-interface or data-handling change may still need broad checks. Report material affected contracts, decisions and verification limits concisely, without mandatory essays or repetitive checklists.
 """
 
-# v3: a fixed option count made agents pad a settled choice with strawman alternatives.
 CHOICES = """When offering alternatives or asking the user to choose, include only viable options: each one a competent engineer could pick here, with its real cost and the case where it wins. Describe alternatives as fairly as the recommendation and never pad to reach a count. If only one option is reasonable, state it as a decision or assumption instead of offering a choice.
 """
 
-GUIDANCE = {"v1": "", "v2": COMMON, "v3": COMMON + CHOICES, "v4": COMMON + CHOICES}
-
 COORDINATOR_DISCOVERY = """During engineering discussion as well as planning and implementation, test the proposed approach against the goal and project constraints before endorsing it. Before a material recommendation about an existing task, start with `agent-box tracker get REFERENCE --context` to read the current requirements and inspect its direct links, including completed work. Follow relevant context pages, task journals, repository instructions, referenced document sections and code to the evidence that could change the decision. Search for unlinked prior decisions with `tracker search QUERY --include-done` when needed. Explain a material conflict and recommend the better-supported approach. Surface missing decisive evidence; stop when further reading cannot change the recommendation.
+"""
+
+COORDINATOR_VERIFICATION = """Before implementation, state the user-visible behavior the change must preserve or deliver. Trace affected callers, modes, state transitions and failure paths. Select a few plausible regressions or side effects, including relevant paths beyond the edited code. Before requesting independent review, check the important cases against source or a targeted exercise at the real entry point and record the evidence or the concrete limit. Own these choices and verify the result when a worker implements the change.
+For each substantive review finding, verify the reproduction and cause. Identify where the same assumption or transition occurs, assess what the fix could break, and check the original case and a representative neighboring path. If findings recur in the same user-visible contract, use prior rounds and validation to reassess the affected flow from entry through cleanup before opening another round. Check the modes and failure transitions that share the contract, or explain concretely which check cannot run. Reuse evidence that still applies to the current head. For a narrow change, a source trace and one focused check can suffice. Record concise evidence in the existing validation or review brief and send scope expansions to triage with their evidence.
 """
 
 DELEGATION_APPROVAL = (
@@ -40,26 +40,18 @@ ROLE_RULES = {
 }
 
 
-def instructions(version, role):
-    """Global profiles cannot hold a project's choice; each assignment carries it."""
-    if version not in VERSIONS:
-        raise AgentBoxError("workflow.behavior_version must be one of: " + ", ".join(VERSIONS))
+def instructions(role):
+    """Compose the instructions that native and managed assignments share."""
     if role not in ROLES:
         raise AgentBoxError("Unknown workflow behavior role")
-    text = f"Workflow behavior: {version} ({role}).\n"
-    if GUIDANCE[version]:
-        text += GUIDANCE[version] + ROLE_RULES[role]
-    if version == "v4" and role == "coordinator":
-        text += COORDINATOR_DISCOVERY
+    text = f"Workflow behavior ({role}).\n" + COMMON + CHOICES + ROLE_RULES[role]
+    if role == "coordinator":
+        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + DELEGATION_APPROVAL
     return text
 
 
 def describe(config, role):
-    version = config.workflow.behavior_version
-    guidance = instructions(version, role)
-    if role == "coordinator":
-        guidance += DELEGATION_APPROVAL
-    result = {"version": version, "role": role, "instructions": guidance}
+    result = {"role": role, "instructions": instructions(role)}
     # Startup reports live in the launch snapshot, never in saved user settings.
     source = getattr(config, "_project_base", config)
     notice = getattr(source, "_workflow_guidance", None)

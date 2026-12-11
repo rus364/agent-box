@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import AGENT_EFFORTS, AGENT_PROVIDERS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
-from . import api_models, workflow_behavior
+from . import api_models
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
                               external_model_entry, model_settings, valid_model, valid_name,
@@ -18,7 +18,6 @@ from .external_config import (API_EFFORTS, EFFORTS, SHARED_DEFAULTS, ExternalPro
 from .model_catalog import load_model_catalogs
 
 CHOICES = {
-    "workflow.behavior_version": workflow_behavior.VERSIONS,
     "host.personal_browser.browser": ("auto", "chrome", "chromium"),
     "box.network.mode": ("default", "host"),
     "agents.default": LAUNCH_AGENTS,
@@ -33,7 +32,6 @@ CHOICES = {
     "box.k3s.lifetime": K3S_LIFETIMES,
 }
 HELP = {
-    "workflow.behavior_version": "Engineering guidance: v1 preserves previous instructions; v2 adds proportionate impact analysis, reuse and evidence-based disagreement; v3 adds viable, fairly described alternatives; v4 (default) grounds coordinator decisions in task and project evidence. Projects may override it. New assignments use the selected version; existing agents keep their context.",
     "workflow.text_max_bytes": "Maximum delivered UTF-8 bytes (default 65536). Oversized notes/reports use the configured scout once; requirements stay exact and unresolved overflow stops delivery. Diffs are read on demand. Global only; not a session spending budget.",
     "workflow.text_retention_days": "Keep temporary text pages for this many days (default 7). New entries keep their creation-time expiry; setting changes affect new entries. Writes/preparation silently clean expired owned entries. Reads do not delete files. Global only.",
     "box.network": "Publish workspace or k3s services, reach selected host services, or explicitly share the host network. Changes need a stopped workspace.",
@@ -246,12 +244,6 @@ PATH_LABELS = {
 #: help stays behind "?". One shared paragraph for every value made the reader map the
 #: prose back to the row themselves.
 OPTION_HELP = {
-    "workflow.behavior_version": {
-        "v1": "Preserve previous engineering guidance, including existing local review safeguards.",
-        "v2": "Trace affected contracts, reuse suitable code and question costly or harmful approaches with evidence; keep effort proportionate.",
-        "v3": "v2, plus offer only viable alternatives described as fairly as the recommendation; state a settled choice instead of padding a question.",
-        "v4": "v3, plus coordinator discovery of task history and project evidence before engineering recommendations.",
-    },
     "host.personal_browser.browser": {
         "auto": "Use installed Google Chrome, otherwise Chromium; never fall back to another browser after a connection failure.",
         "chrome": "Use the native Google Chrome installation and its selected profile.",
@@ -367,7 +359,6 @@ MENU_GROUPS = {
     ),
     ("workflow",): (
         ("Workflow", ("enabled",)),
-        ("Behavior", ("behavior_version",)),
         ("Delivery", ("merge_mode", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches")),
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),

@@ -19,6 +19,7 @@ from agent_box import github_review
 from agent_box import workflow
 from agent_box.delegation import REVIEW_SCOPE
 from agent_box.errors import AgentBoxError
+from agent_box.workflow_behavior import instructions
 from workflow_fixtures import BINDING, LandingCase, answer, candidate, install_profiles, managed_runner, routing_session
 
 
@@ -170,8 +171,7 @@ class CloudReviewTests(LandingCase):
         created = created or when(60)
         body = github_review.request_body(provider, self.head, gw.base_commit(self.root, "main"),
                                           workflow.review_descriptions(self.parent, self.parent, [self.parent]),
-                                          language=self.config.workflow.languages().engineering,
-                                          behavior_version=self.config.workflow.behavior_version)
+                                          language=self.config.workflow.languages().engineering)
         return {"id": 100, "user": {"login": "rus364", "type": "User"}, "created_at": created,
                 "updated_at": created, "body": body,
                 "html_url": "https://github.com/o/r/pull/9#issuecomment-100"}
@@ -180,45 +180,40 @@ class CloudReviewTests(LandingCase):
         """The bot judges repository text as a local reviewer does, so it must learn the same language."""
         descriptions = workflow.review_descriptions(self.parent, self.parent, [self.parent])
         base = gw.base_commit(self.root, "main")
-        self.assertEqual(github_review.request_body("claude", self.head, base, descriptions, language="", behavior_version="v2"),
-                         github_review.request_body("claude", self.head, base, descriptions, behavior_version="v2"))
+        self.assertEqual(github_review.request_body("claude", self.head, base, descriptions, language=""),
+                         github_review.request_body("claude", self.head, base, descriptions))
         self.config.workflow.language = "Français"
         self.config.workflow.tracker_language = "Russian"
         self.review()
         self.assertIn("Working language: Français. New or changed code comments", self.published())
 
-    def test_cloud_requests_receive_the_effective_project_behavior_and_language_for_both_bots(self):
-        """Both bots judge engineering text using project policy, regardless of tracker or global language."""
+    def test_cloud_requests_receive_reviewer_guidance_and_use_project_language_for_both_bots(self):
+        """Cloud and local review share role instructions; the project still controls engineering language."""
         from agent_box import project_config
         original = self.config
-        versions = ("v1", "v2", "v3", "v4")
-        original.workflow.review.max_rounds = 2 * len(versions)
         original.workflow.language = "Deutsch"
         original.workflow.tracker_language = "日本語"
+        path = self.root / ".agent-box.json"
+        project_config.save(path, {"workflow": {"language": "English", "tracker_language": "Russian"}})
+        gw.git(self.root, "add", ".agent-box.json")
+        gw.git(self.root, "commit", "-m", "project languages")
         for provider in ("codex", "claude"):
-            for version in versions:
-                original.workflow.behavior_version = "v2" if version == "v1" else "v1"
-                original.workflow.review.github_provider = provider
-                path = self.root / ".agent-box.json"
-                project_config.save(path, {"workflow": {"behavior_version": version,
-                                                       "language": "English", "tracker_language": "Russian"}})
-                gw.git(self.root, "add", ".agent-box.json")
-                gw.git(self.root, "commit", "-m", f"project choice {provider} {version}")
-                self.commit_action(f"# {provider} {version}\nuses: anthropics/claude-code-action@v1\n")
-                self.config = project_config.apply(original, project_config.load(path))
-                self.review()
-                body = self.published()
-                self.assertIn(f"Workflow behavior: {version} (reviewer)", body)
-                self.assertNotIn(f"Workflow behavior: {version} (coordinator)", body)
-                self.assertIn("Working language: English.", body)
-                self.assertNotIn("Working language: Russian", body)
-                self.comments.append({**self.request_comment(provider=provider), "body": body})
-                if provider == "claude":
-                    self.answer(CLAUDE_PASS)
-                else:
-                    self.answer(CODEX_SUMMARY, login="chatgpt-codex-connector[bot]")
-                    self.answer(CODEX_NO_FINDINGS, login="chatgpt-codex-connector[bot]")
-                self.assertEqual(self.review()["verdict"], "PASS")
+            original.workflow.review.github_provider = provider
+            self.commit_action(f"# {provider}\nuses: anthropics/claude-code-action@v1\n")
+            self.config = project_config.apply(original, project_config.load(path))
+            self.review()
+            body = self.published()
+            self.assertIn(instructions("reviewer").strip(), body)
+            self.assertNotIn("Workflow behavior (coordinator)", body)
+            self.assertIn("Working language: English.", body)
+            self.assertNotIn("Working language: Russian", body)
+            self.comments.append({**self.request_comment(provider=provider), "body": body})
+            if provider == "claude":
+                self.answer(CLAUDE_PASS)
+            else:
+                self.answer(CODEX_SUMMARY, login="chatgpt-codex-connector[bot]")
+                self.answer(CODEX_NO_FINDINGS, login="chatgpt-codex-connector[bot]")
+            self.assertEqual(self.review()["verdict"], "PASS")
         self.config = original
 
     def test_the_first_run_publishes_one_request_and_later_runs_publish_none(self):
@@ -499,17 +494,15 @@ class CloudReviewTests(LandingCase):
         self.answer(CLAUDE_PASS, created=when(300))
         self.assertIn("no answer", self.review()["outcome"])
 
-    def test_a_later_run_with_another_brief_still_reads_the_published_request(self):
-        """The brief is the coordinator's note of the day; the question was asked once."""
-        import tempfile
+    def test_a_later_run_with_changed_guidance_still_reads_the_published_request(self):
+        """A package update may change new requests while the original question is still pending."""
         self.review()
         self.comments.append({**self.request_comment(), "body": self.published()})
-        with tempfile.TemporaryDirectory() as directory:
-            brief = Path(directory) / "brief.md"
-            brief.write_text("The validation could not run in the sandbox this time.\n")
-            waiting = self.review("--brief", str(brief))
+        self.answer(CLAUDE_PASS)
+        with patch("agent_box.workflow_behavior.instructions", return_value="Updated reviewer guidance."):
+            result = self.review()
         self.assertIsNone(self.published())
-        self.assertIn("no answer", waiting["outcome"])
+        self.assertEqual(result["verdict"], "PASS")
 
     def test_another_backend_opening_next_cannot_erase_the_published_question(self):
         """The published request is the only local record that the bot was already asked."""

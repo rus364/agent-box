@@ -1374,7 +1374,7 @@ class ReviewWorkflowTests(WorkflowCase):
             children = [Task("8", "1", "First", description="First acceptance", parent="7"),
                         Task("9", "1", "Second", description="Second acceptance", parent="7")]
             prompt = workflow.reviewer_handoff(root, "main", parent, parent, [children[1], parent, children[0]],
-                                               None, committed_scope(root), "", "parent", behavior_version="v2",
+                                               None, committed_scope(root), "", "parent",
                                                text_settings=WorkflowConfig(text_max_bytes=1048576))
             path = workflow.review_evidence_path(root, "7", "parent")
             self.assertEqual(sorted(item.name for item in path.iterdir()),
@@ -1931,7 +1931,7 @@ class ReviewerInputTests(unittest.TestCase):
             with patch.object(Path, "open", new=fail_instruction_read), \
                  self.assertRaisesRegex(AgentBoxError, "Cannot read repository instruction AGENTS.md"):
                 workflow.reviewer_handoff(root, "main", task, task, [task], "Validation: not run.", committed_scope(root),
-                                          "", "unreadable-instruction", behavior_version="v2",
+                                          "", "unreadable-instruction",
                                           text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertFalse(evidence_path.exists())
 
@@ -1951,7 +1951,7 @@ class ReviewerInputTests(unittest.TestCase):
             brief = "Changes and reasons: fixture. Validation: not run. Limitations: synthetic."
 
             small = workflow.reviewer_handoff(root, "main", task, task, [task], brief, committed_scope(root), "", "small",
-                                              behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+                                              text_settings=WorkflowConfig(text_max_bytes=1048576))
             small_payload = payload_of(small)
             manifest, _ = package(small_payload)
             self.assertEqual([item["source_path"] for item in manifest["repository_instructions"]],
@@ -1981,7 +1981,7 @@ class ReviewerInputTests(unittest.TestCase):
             gw.git(root, "add", "large.py")
             gw.git(root, "commit", "-m", "large review fixture")
             large = workflow.reviewer_handoff(root, "main", task, task, [task], brief, committed_scope(root), "", "large",
-                                              behavior_version="v2", text_settings=WorkflowConfig(text_max_bytes=1048576))
+                                              text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertNotIn(diff_marker, large)
             self.assertLess(abs(len(large) - len(small)), 1000)
             large_manifest, _ = package(payload_of(large))
@@ -2012,7 +2012,7 @@ class ReviewerInputTests(unittest.TestCase):
 
             task = Task("1", "1", "Review")
             prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", committed_scope(root),
-                                               "", "deep-rename", behavior_version="v2",
+                                               "", "deep-rename",
                                                text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertIn("diff-index-lines.txt, changed-paths-lines.txt", prompt)
             manifest, _ = package(payload_of(prompt))
@@ -2067,7 +2067,6 @@ class ReviewerInputTests(unittest.TestCase):
                                                        cwd=root)
                     self.assertIn(included, expected)
                     prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", mode,
-                                                       behavior_version="v2",
                                                        text_settings=WorkflowConfig(text_max_bytes=1048576))
                     self.assertIn("diff --git or Submodule headers", prompt)
                     manifest, _ = package(payload_of(prompt))
@@ -2090,7 +2089,7 @@ class ReviewerInputTests(unittest.TestCase):
             task = Task("task-" + "i" * 1000, "1", "Title " + "t" * 1000,
                         description="## Goal\n" + requirement_marker + "\n")
             prompt = workflow.reviewer_handoff(root, "main", task, task, [task], author_marker, committed_scope(root),
-                                               "", "bounded", behavior_version="v2",
+                                               "", "bounded",
                                                text_settings=WorkflowConfig(text_max_bytes=1048576))
             payload = payload_of(prompt)
             manifest, _ = package(payload)
@@ -2107,7 +2106,7 @@ class ReviewerInputTests(unittest.TestCase):
             with patch.object(workflow, "REVIEW_HANDOFF_MAX_BYTES", 1), \
                  self.assertRaisesRegex(AgentBoxError, "Compact reviewer handoff exceeds"):
                 workflow.reviewer_handoff(root, "main", task, task, [task], author_marker, committed_scope(root),
-                                          "", "rejected", behavior_version="v2",
+                                          "", "rejected",
                                           text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertFalse(rejected_path.exists())
 

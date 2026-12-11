@@ -303,7 +303,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         prompt += f"Source commits: {saved['base_head']}..{saved['head']}\n"
     prompt += integration(root, adapter, task) + "\n"
     from .workflow_behavior import instructions
-    prompt += instructions(config.workflow.behavior_version, "sync")
+    prompt += instructions("sync")
     guidance = workflow.repository_instructions(root, config.workflow)
     if guidance:
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"

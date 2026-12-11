@@ -73,10 +73,10 @@ def delegate_rules(role):
                    "unverified or blocked.")
 
 
-def delegate_prompt(role, task, brief, repository_instructions, language="", *, behavior_version):
+def delegate_prompt(role, task, brief, repository_instructions, language=""):
     """Both routes receive the role contract, project language, requirements and bounded scope."""
     named = f"Working language: {language}\n" if language and role == "worker" else ""
-    return (delegate_rules(role) + "\n" + behavior_instructions(behavior_version, role)
+    return (delegate_rules(role) + "\n" + behavior_instructions(role)
             + f"\n\nTask {task.id}: {task.title}\n{named}"
             + f"\n----- Task requirements -----\n{task.description}\n"
             + f"\n----- Assignment scope and supplemental notes -----\n{brief}\n"

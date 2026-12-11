@@ -71,7 +71,7 @@ class ConfigMenuTests(unittest.TestCase):
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'herdr_desktop', 'claude_skill_links'],
-            ('workflow',): ['enabled', 'behavior_version', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
+            ('workflow',): ['enabled', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
                            'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],
             ('workflow', 'scout'): ['delegate', 'limit', 'models'],
@@ -231,12 +231,12 @@ class ConfigMenuTests(unittest.TestCase):
         lines = [line.split("|")[0].strip() for line in frame.splitlines()]
         self.assertLess(lines.index("Delivery"), next(i for i, line in enumerate(lines) if line.startswith("Merge mode")))
         self.assertIn(f"1/{len(keys)}", frame)
-        self.assertEqual(result.config.workflow.behavior_version, "v1")
+        self.assertEqual(result.config.workflow.merge_mode, "local")
         # At the supported minimum the list holds one row; its group's heading stays above it.
         screen = Screen([*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_END, "\x1b", "\x1b"],
                         sizes=[(8, 40)])
         self.edit(Config(), [], screen=screen)
-        for row, heading in (("Behavior version", "Behavior"), ("Text retention days", "Delegation")):
+        for row, heading in (("Merge mode", "Delivery"), ("Text retention days", "Delegation")):
             with self.subTest(row=row):
                 frame = next(frame for frame in screen.frames if row in frame)
                 self.assertIn(heading, frame)

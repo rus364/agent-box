@@ -91,7 +91,7 @@ def quoted(text):
     return MENTION.sub("@<!-- -->", text.strip())
 
 
-def request_body(provider, head, base, descriptions, review_context="", brief=None, language="", *, behavior_version):
+def request_body(provider, head, base, descriptions, review_context="", brief=None, language=""):
     """The request names both commits of the scope it asks about, because that is the
     only place a published request can record which diff the answer will describe.
 
@@ -109,7 +109,7 @@ def request_body(provider, head, base, descriptions, review_context="", brief=No
     from .workflow_behavior import instructions
     return REQUEST_FORM.format(provider=provider, head=head, base=base, context=context,
                                brief=note, cards=cards, scope=REVIEW_SCOPE.strip(),
-                               language=review_language(language) + instructions(behavior_version, "reviewer"))
+                               language=review_language(language) + instructions("reviewer"))
 
 
 def paginate(root, repo, path):
@@ -459,8 +459,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     published = published_requests(root, task, provider, head, base_head)
     request = find_request(comments, [*published,
                                       request_body(provider, head, base_head, descriptions,
-                                                   review_context, brief, config.workflow.languages().engineering,
-                                                   behavior_version=config.workflow.behavior_version)])
+                                                   review_context, brief, config.workflow.languages().engineering)])
     if descriptor is not None:
         round_id = descriptor["delegation"]
         report, url, note = None, None, None
@@ -510,7 +509,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             f"Ask the user before rerunning workflow review {task.id} or reviewing this head another way")
     body = (request["body"] if request is not None
             else request_body(provider, head, base_head, descriptions, review_context, brief,
-                              config.workflow.languages().engineering, behavior_version=config.workflow.behavior_version))
+                              config.workflow.languages().engineering))
     route = (next((value for text, value in published.items() if value is not None and same(body, text)), None)
              if request is not None else None)
     if route is None:

@@ -1,6 +1,6 @@
-<!-- BEGIN AGENT-BOX workflow sha256=bcd7ce134851301ff672d5712babaf8d3565ff91f6d54ef2c63d441ae276660d -->
+<!-- BEGIN AGENT-BOX workflow sha256=da94a72bc603ef32849577dabbb783b5c30e3e9f344ab37f0101b6630904d4bc -->
 Read the tracked task before work; .agent-box.json binds this repository to its tracker project.
-Coordinators: before engineering recommendations, planning or implementation, read `agent-box workflow behavior --role coordinator` and follow its effective instructions and startup guidance notice. Delegates follow their own role's behavior supplied in the assignment; never load coordinator behavior.
+Coordinators: before engineering recommendations, planning, implementation or opening a review round, read `agent-box workflow behavior --role coordinator` and follow its instructions and startup guidance notice. Delegates follow their own role's behavior supplied in the assignment; never load coordinator behavior.
 Use agent-box tracker for task state, progress and dependencies; read related history when context is missing.
 Use ab-interview, ab-plan, ab-work, ab-sync, ab-review, ab-pr, and ab-land as needed. ab-setup maintains this binding and ab-adopt brings an existing project in line with the workflow; ab-normalize processes unmarked tasks in a bound project.
 The coordinator owns branches, commits, lifecycle, dependencies, and GitHub actions. Follow `workflow inspect` for worker and scout routes. Delegate implementation sequentially and allow scouts to run in parallel. On `self` (empty list or delegation off), the coordinator does the work in its own session.

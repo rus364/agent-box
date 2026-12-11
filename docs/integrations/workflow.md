@@ -471,7 +471,6 @@ expected. A cleanup failure never undoes the merge or Done.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
-| `workflow.behavior_version` | `v4` | Engineering guidance: `v1` preserves previous rules; `v2` adds consistent impact analysis, reuse and evidence-based disagreement; `v3` also offers only viable, fairly described alternatives; `v4` grounds coordinator recommendations in task and project evidence |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
 | `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |
@@ -559,7 +558,7 @@ its original receipt meaning. Read the pages for the report instead of the raw r
 **Input size and summaries.** Workflow → Delegation has positive global-only
 settings `text_max_bytes` (65,536) and `text_retention_days` (7). The limit covers
 stored texts, complete role assignments and managed report deliveries. Required
-task text, selected behavior and repository instructions remain exact. Root
+task text, role instructions and repository instructions remain exact. Root
 AGENTS.md/CLAUDE.md imports are collected recursively, counted once and checked
 before launch; missing, symlinked or more than four-hop imports fail explicitly.
 Markdown code spans/blocks are examples, not imports.
@@ -634,20 +633,24 @@ not universal limits or live semantic acceptance; rerun the fixture after CLI up
 
 ## Engineering guidance
 
-Coordinators load `agent-box workflow behavior --role coordinator` before engineering recommendations, planning or implementation.
-The role is required; omission or an unknown role fails and lists accepted roles.
-Delegates use the behavior in their assignment, or explicitly request their own
-role with `--role worker|reviewer|scout|sync`, never coordinator behavior. Native and
-managed assignments carry the chosen role's instructions, including GitHub review
-requests. Shared installed profiles do not store a project's version. v1 retains
-the earlier local review safeguards; v2 extends the common reasoning policy across
-roles without changing ownership or requiring speculative refactors; v3 adds that
-offered alternatives must be viable and fairly described. In v4 the coordinator
-starts a material recommendation about an existing task with
-`tracker get REFERENCE --context`, including during design discussion. It follows relevant journals and referenced documents until the
-remaining uncertainty cannot change the decision. Other roles retain their v3
-guidance. Read-only reviewers describe necessary executable checks for the
-coordinator to perform.
+Coordinators load `agent-box workflow behavior --role coordinator` before
+engineering recommendations, planning, implementation or opening a review round.
+Delegates receive their role's maintained instructions in native and managed
+assignments, including GitHub review requests. To read them directly, specify
+`--role worker|reviewer|scout|sync`. Before a material recommendation about an
+existing task, the coordinator follows relevant links from
+`tracker get REFERENCE --context` and checks the project evidence.
+
+Before implementation, trace the affected user-visible contract across relevant
+entry points, modes and failure transitions. Choose plausible regressions and
+verify them before the first review, using source or targeted checks at the real
+entry points. For a substantive finding, reproduce or verify the cause, then
+check a representative neighboring path alongside the fix. If findings recur
+in the same contract, reassess that flow from entry through cleanup before
+opening another round. Record concise evidence and limits in validation or the
+review brief. A narrow change can use one focused check. The existing review
+policy and budgets still govern when a round opens. Polling a posted request or
+reconciling a saved result uses the original round.
 
 After a package update, the first host launch applies shared integrations. Each
 bound repository adopts changed workflow guidance when next opened with workflow

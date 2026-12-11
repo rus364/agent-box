@@ -952,7 +952,6 @@ def integrated_local_evidence(root, task, base, head, saved):
 
 def configuration_summary(config):
     return {"source": effective_config_source(), "merge_mode": config.workflow.merge_mode,
-            "behavior_version": config.workflow.behavior_version,
             "auto_push": config.workflow.auto_push, "pause_push": config.workflow.pause_push,
             "use_tiers": config.workflow.use_tiers,
             "native_agent_wait": config.agents.codex.native_agent_wait.to_dict(),
@@ -1685,7 +1684,7 @@ def check_required_reading(directory, manifest, recorded_directory):
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     behavior_version, text_settings, text_config=None):
+                     text_settings, text_config=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -1761,7 +1760,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     )
     prompt += review_language(language)
     from .workflow_behavior import instructions
-    prompt += instructions(behavior_version, "reviewer")
+    prompt += instructions("reviewer")
     prompt = render_handoff("reviewer", handoff, prompt)
     if len(prompt.encode()) > REVIEW_HANDOFF_MAX_BYTES:
         cleanup_review_evidence(evidence_path)
@@ -1918,7 +1917,7 @@ def parser():
     sub = p.add_subparsers(dest="command", required=True)
     from .workflow_behavior import ROLES
     sub.add_parser("delegate-result", help="Archive an unchanged native worker or scout reply from stdin")
-    behavior = sub.add_parser("behavior", help="Read effective engineering guidance without a task or tracker access")
+    behavior = sub.add_parser("behavior", help="Read role instructions without project settings, a task or tracker access")
     behavior.add_argument("--role", choices=ROLES, required=True,
                           help="Required: coordinator, worker, reviewer, scout, or sync; never inferred")
     for name in ("begin", "pause", "resume", "inspect", "approve", "delegate", "review", "review-result", "review-budget", "validate", "finish", "pr", "land", "sync"):
@@ -1930,7 +1929,8 @@ def parser():
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
                         "records nothing. A worker needs the task branch",
             "review": "Apply review policy to the clean task scope and run a required review on the first available "
-                      "reviewer candidate. New cloud requests post task descriptions and any brief to the GitHub PR. "
+                      "reviewer candidate. Before opening a round, follow ab-review. "
+                      "New cloud requests post task descriptions and any brief to the GitHub PR. "
                       "--native writes the input for a native reviewer and --result records its answer.",
             "review-result": "Read a private completed result or apply it without spending another review attempt",
             "validate": f"Run the project validation command on the clean task scope: {VALIDATE_FORM}",
@@ -2441,8 +2441,7 @@ def delegate(args, root, binding, adapter, config):
         raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
                             f"session; configure candidates there to delegate it")
     guidance = repository_instructions(root, config.workflow)
-    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering,
-                            behavior_version=config.workflow.behavior_version)
+    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering)
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
     if args.native and args.model is None:
@@ -2452,8 +2451,7 @@ def delegate(args, root, binding, adapter, config):
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
-    prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering,
-                             behavior_version=config.workflow.behavior_version)
+    prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
     if args.model is None and not args.native:
@@ -2552,7 +2550,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             prepare(config)
             try:
                 prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
-                                          config.workflow.languages().engineering, behavior_version=config.workflow.behavior_version,
+                                          config.workflow.languages().engineering,
                                           text_settings=config.workflow, text_config=config)
                 descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
                 if expected:
@@ -2653,7 +2651,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             saved = round_evidence()
             prepare(config)
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
-                                      config.workflow.languages().engineering, behavior_version=config.workflow.behavior_version,
+                                      config.workflow.languages().engineering,
                                       text_settings=config.workflow, text_config=config)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)
@@ -2754,10 +2752,10 @@ def diagnostic_path(failure):
 def dispatch(args):
     if args.command == "sync":
         require_sync_coordinator()
-    config = effective_config()
     if args.command == "behavior":
         from .workflow_behavior import describe
-        return describe(config, args.role)
+        return describe(effective_config(include_project=False), args.role)
+    config = effective_config()
     if not config.workflow.enabled:
         raise AgentBoxError("Enable workflow in agent-box config first")
     errors = config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate()

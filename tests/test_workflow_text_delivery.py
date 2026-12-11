@@ -11,6 +11,7 @@ from unittest.mock import patch
 from agent_box import plan_sync, provider_runner, text_delivery, text_summary, workflow, workflow_state
 from agent_box.errors import AgentBoxError
 from agent_box.tracker.core import Task
+from agent_box.workflow_behavior import instructions
 from test_text_delivery import delivered_bytes
 from workflow_fixtures import BINDING, WorkflowCase, answer, candidate, install_profiles, managed_runner
 
@@ -576,16 +577,14 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 run.assert_not_called()
 
     def test_summary_source_bound_and_role_behavior_apply_before_provider_work(self):
-        """The cheap route has a finite source bound and receives this project's selected scout behavior."""
+        """The cheap route has a finite source bound and receives the maintained scout guidance."""
         with patch.object(workflow, "run") as run:
             with self.assertRaisesRegex(AgentBoxError, "scout input bound"):
                 text_summary.compact("x" * (provider_runner.RESPONSE_LIMIT + 1), self.config, self.root, label="fixture")
         run.assert_not_called()
-        for version in ("v1", "v2"):
-            self.config.workflow.behavior_version = version
-            with patch.object(workflow, "run", return_value="Short verified summary.") as run:
-                text_summary.compact("x" * 70000, self.config, self.root, label="fixture")
-            self.assertIn(f"Workflow behavior: {version} (scout)", run.call_args.args[3])
+        with patch.object(workflow, "run", return_value="Short verified summary.") as run:
+            text_summary.compact("x" * 70000, self.config, self.root, label="fixture")
+        self.assertIn(instructions("scout"), run.call_args.args[3])
 
     def test_scout_delegation_off_still_summarizes_oversized_text(self):
         """The switch hands research to the coordinator; oversized deliveries would otherwise stop with nothing to summarize them."""

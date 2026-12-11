@@ -1037,7 +1037,7 @@ class DelegateContractTests(unittest.TestCase):
         for role in ("worker", "scout"):
             with self.subTest(role=role):
                 profile = body("claude", role, 1, {"speed": "inherit", "model": "m", "effort": "high"})
-                prompt = delegation.delegate_prompt(role, Task("1", "1", "Task"), "Brief.", "", behavior_version="v2")
+                prompt = delegation.delegate_prompt(role, Task("1", "1", "Task"), "Brief.", "")
                 self.assertEqual((profile + prompt).count(delegation.delegate_rules(role)), 1)
                 self.assertIn("never write to any of them", prompt)
                 self.assertIn("or read tracker comments", prompt)

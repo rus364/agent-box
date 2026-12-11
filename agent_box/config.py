@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .atomicio import read_json
-from . import migrations, networking, workflow_behavior
+from . import migrations, networking
 from .paths import CONFIG_FILE
 from .external_config import API_EFFORTS, ExternalProvider, parse_connections, valid_name
 
@@ -1040,7 +1040,6 @@ class WorkflowConfig:
     enabled: bool = False
     merge_mode: str = "github"
     #: Engineering guidance only; permissions and review/model policy are independent.
-    behavior_version: str = "v4"
     #: Global: a whole delivered text, independent of page size or provider tokens.
     text_max_bytes: int = 65536
     #: Global: each temporary text keeps the expiry chosen when it was created.
@@ -1122,8 +1121,6 @@ class WorkflowConfig:
         errors = self.balance.validate(external_apis)
         if self.merge_mode not in ("github", "local"):
             errors.append("workflow.merge_mode must be github or local")
-        if self.behavior_version not in workflow_behavior.VERSIONS:
-            errors.append("workflow.behavior_version must be one of: " + ", ".join(workflow_behavior.VERSIONS))
         for name in ("text_max_bytes", "text_retention_days"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -1215,7 +1212,6 @@ class WorkflowConfig:
         result = cls()
         result.enabled = _bool(data, "enabled", False)
         result.merge_mode = _str(data, "merge_mode") or result.merge_mode
-        result.behavior_version = data.get("behavior_version", result.behavior_version)
         for name in ("text_max_bytes", "text_retention_days", "reserve_percent"):
             setattr(result, name, data.get(name, getattr(result, name)))
         for key in ("use_tiers", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches"):

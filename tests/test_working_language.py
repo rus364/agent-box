@@ -233,7 +233,7 @@ class GeneratedPromptTests(WorkflowCase):
         after = self.worker_prompt()
         self.assertIn("Working language: Français\n", after)
         self.assertEqual(after.replace("Working language: Français\n", "Working language: English\n"), before)
-        scout = delegation.delegate_prompt("scout", self.task, "Brief.", "", "Français", behavior_version="v2")
+        scout = delegation.delegate_prompt("scout", self.task, "Brief.", "", "Français")
         self.assertNotIn("Working language:", scout)
 
     def test_native_and_managed_reviewers_learn_the_working_language(self):
