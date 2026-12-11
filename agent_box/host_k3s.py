@@ -115,7 +115,7 @@ def box_policy(root, workspace):
     if not any(root.glob("box-*.json")):
         return None
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
-    if runtime.workspace_box_inactive(box):
+    if runtime.workspace_box_recreatable(box):
         return None
     if box.get("State", {}).get("Status") != "paused":
         runtime.require_workspace_launchable(box)

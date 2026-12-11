@@ -57,7 +57,8 @@ def reconcile(*, force=False):
                 refresh_host = previous.get("package") != identity
             if not refresh_host:
                 profile = herdr.registration_state(desktop_marker) if registered else None
-                if not registered or (isinstance(profile, dict) and profile.get("package") == identity):
+                if (not registered or profile == "pending"
+                        or (isinstance(profile, dict) and profile.get("package") == identity)):
                     return []
             if refresh_host:
                 config.migrate_config()

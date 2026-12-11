@@ -1232,7 +1232,8 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "observe"))
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
         self.enterContext(mock.patch("agent_box.runtime.inside_box", return_value=False))
-        self.enterContext(mock.patch("agent_box.upgrades.before_launch"))
+        self.enterContext(mock.patch("agent_box.upgrades.before_launch",
+                                     side_effect=AssertionError("recovery reapplied shared settings")))
         self.enterContext(mock.patch("agent_box.runtime.resolved_workspace", return_value=workspace))
         self.enterContext(mock.patch("agent_box.runtime.launch_config", return_value=config))
         self.enterContext(mock.patch("agent_box.sessions.tmux_sessions", return_value=[]))

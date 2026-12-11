@@ -4,7 +4,7 @@ Open a terminal in Herdr Desktop and run your usual command in the project folde
 The first interactive launch verifies the current terminal against the Core process and sets up status and
 conversation recovery automatically. It also adds these optional shortcuts to the
 new-terminal menu. In an ordinary terminal, agent-box starts as usual, including
-on machines without Herdr installed. The first launch after a package update
+on machines without Herdr installed. The first new launch after a package update
 refreshes a registered Desktop profile, including one using default settings.
 
 | Menu choice | Command |

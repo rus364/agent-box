@@ -1983,7 +1983,7 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             require_workspace_launchable(box)
             # Only the creation path calls this: a box found now won the
             # race and owns its cluster policy, even when its hash matches.
-            if not workspace_box_inactive(box):
+            if not workspace_box_recreatable(box):
                 raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
             # A box-bound cluster whose box ended on its own is noticed
             # only now, and the new box must not inherit it.
@@ -2427,8 +2427,13 @@ def workspace_box_inactive(box):
     return box is None or box.get("State", {}).get("Status") in {"exited", "stopped"}
 
 
+def workspace_box_recreatable(box):
+    # Podman may leave a managed container between create and start.
+    return workspace_box_inactive(box) or box.get("State", {}).get("Status") in {"created", "initialized"}
+
+
 def require_workspace_launchable(box):
-    if not workspace_box_inactive(box):
+    if not workspace_box_recreatable(box):
         state = box.get("State", {}).get("Status")
         if state != "running":
             raise AgentBoxError(f"workspace box is {state or 'in an unknown state'}; resume it or wait before retrying")
@@ -2479,7 +2484,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             raise AgentBoxError("workspace container name is occupied by a foreign container; resolve the name collision first")
         current = _wait_for_exiting_keeper(name, current)
         require_workspace_launchable(current)
-        if workspace_box_inactive(current):
+        if workspace_box_recreatable(current):
             return None
         if labels.get(WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(package):
             raise AgentBoxError("running workspace box uses a different agent-box runtime; end it with agent-box stop and rerun")
@@ -3902,7 +3907,7 @@ def running_workspace_container(workspace: Workspace, *, container_id=None) -> s
     name = container_id or workspace_container_name(workspace)
     current = inspect_workspace_container(name)
     require_workspace_launchable(current)
-    if workspace_box_inactive(current) or (container_id and current.get("Id") != container_id):
+    if workspace_box_recreatable(current) or (container_id and current.get("Id") != container_id):
         raise AgentBoxError("no running agent-box container for this workspace")
     return name
 
@@ -3928,6 +3933,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise AgentBoxError("agent-box attach needs a terminal")
     workspace = resolved_workspace(workspace_root)
+    workspace_name = workspace_container_name(workspace)
     try:
         name = running_workspace_container(workspace, container_id=container_id)
     except AgentBoxError:
@@ -3948,11 +3954,15 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             if observe_desktop and desktop_session(session):
                 actual = inspect_workspace_container(name)
                 require_workspace_launchable(actual)
-                if workspace_box_inactive(actual) or not actual.get("Id"):
+                if workspace_box_recreatable(actual) or not actual.get("Id"):
                     raise AgentBoxError("workspace box disappeared before attachment")
                 name = actual["Id"]
+            if name != workspace_name:
+                current = inspect_workspace_container(workspace_name)
+                if not current or current.get("Id") != name:
+                    raise AgentBoxError("workspace box changed before attachment")
             try:
-                links.reattach(workspace_runtime_state(workspace).root.name, name)
+                links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise AgentBoxError(str(exc)) from exc
             # The box is holding a live tmux server, so unlike a first launch
@@ -3974,7 +3984,6 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         rc = TmuxSession(session, status).finish(name, rc, workspace_root=str(workspace.host_root))
     try:
         with workspace_transition_lock(workspace):
-            workspace_name = workspace_container_name(workspace)
             current = inspect_workspace_container(workspace_name) if name != workspace_name else None
             if current is None or current.get("Id") == name:
                 cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))

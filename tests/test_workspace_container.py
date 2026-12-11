@@ -689,12 +689,17 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             runtime.ensure_workspace_container(self.spec)
         run.assert_not_called()
 
-    def test_stopped_workspace_is_removed_and_recreated(self):
-        with mock.patch.object(runtime, "inspect_workspace_container", side_effect=[self._container("exited"), None]), \
-             mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
-            runtime.ensure_workspace_container(self.spec)
-        podman_calls = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
-        self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self.spec.create_argv])
+    def test_stopped_or_unstarted_workspace_is_removed_and_recreated(self):
+        """A crash between create and start must be as retryable as a clean exit."""
+        for state in ("exited", "created", "initialized"):
+            with (self.subTest(state=state),
+                  mock.patch.object(runtime, "inspect_workspace_container",
+                                    side_effect=[self._container(state), self._container(state), None]),
+                  mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run):
+                self.assertIsNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions()))
+                runtime.ensure_workspace_container(self.spec)
+            podman_calls = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
+            self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self.spec.create_argv])
 
     def test_recreation_preserves_unsupported_policies_before_mutating_workspace_state(self):
         """Rejected records must survive even if a newer readable record masks them."""

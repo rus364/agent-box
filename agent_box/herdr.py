@@ -1024,7 +1024,7 @@ def route_identity(environment, configured_names):
 def box_running(container):
     """A paused or transitioning box may still own the original processes."""
     from . import runtime
-    if runtime.workspace_box_inactive(container):
+    if runtime.workspace_box_recreatable(container):
         return False
     state = container.get("State", {}).get("Status")
     if state != "running":
@@ -1568,7 +1568,7 @@ def read_binding(agent, key):
 
 
 def restore(key, *, allow_cold=True):
-    from . import runtime, upgrades
+    from . import runtime
     from .launch_options import LaunchOptions
     from .sessions import tmux_sessions
 
@@ -1608,7 +1608,7 @@ def restore(key, *, allow_cold=True):
         with runtime.host_k3s.admission_lock():
             if not path.exists():
                 raise AgentBoxError("Herdr recovery was stopped")
-            upgrades.before_launch()
+        # Recovery verifies the saved policies without applying shared files.
         config = runtime.launch_config(options)
         if not config.host.herdr_desktop:
             raise AgentBoxError(f"Herdr Desktop integration is disabled; use {attach} or resume manually")
