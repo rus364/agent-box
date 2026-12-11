@@ -1974,7 +1974,7 @@ def k3s_box_args(
             f"--env=KUBECONFIG={kubeconfigs.CONTAINER_K3S_KUBECONFIG}"]
 
 
-def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> None:
+def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> tuple[str, str] | None:
     """Bring this workspace's cluster up, or release one a new box no longer needs.
 
     Before the box is specified, because the sidecar's published port is
@@ -2000,13 +2000,14 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
                 host_k3s.cleanup(runtime_state.root, retained)
             else:
                 release_k3s(workspace, config, runtime_state)
-            k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
+            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
         else:
             release_k3s(workspace, config, runtime_state)
 
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
-                runtime_state: WorkspaceRuntimeState | None = None) -> None:
+                runtime_state: WorkspaceRuntimeState | None = None, *,
+                failed_start: tuple[str, str] | None = None) -> None:
     """Stop the sidecar once no box uses it, unless the configuration keeps it.
 
     ``persistent`` keeps a running cluster between boxes. A cluster the
@@ -2029,6 +2030,12 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if recorded is None:
         return
     settings = recorded.box.k3s
+    if failed_start is not None:
+        # A failed plan may predate publication of its own box policy. It
+        # owns this start, never the prior volume or a replacement cluster.
+        if k3s.running_instance(workspace_identity(workspace)) != failed_start:
+            return
+        settings = replace(settings, lifetime="box", persistent_data=True)
     if config is not None and not config.box.k3s.enabled:
         # Only an explicit new disabled environment withdraws access. An
         # attach/cleanup command's changed defaults cannot erase retained data.
@@ -4028,7 +4035,7 @@ def _runtime_main(
     scoped_git = fresh_codex and config.workflow.enabled
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
     herdr_rollback = ExitStack()
-    prepared_box_k3s = False
+    started_cluster = None
     shell_proxy = None
     if agent == "shell" and proxy:
         path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
@@ -4072,8 +4079,7 @@ def _runtime_main(
         if existing is None:
             prepare_network(config)
             # The sidecar port enters the box identity, but its bind plan is already final.
-            prepared_box_k3s = config.box.k3s.enabled and config.box.k3s.lifetime == "box"
-            prepare_k3s(config, workspace, runtime_state)
+            started_cluster = prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds)
         else:
@@ -4229,12 +4235,12 @@ def _runtime_main(
             rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root))
     except BaseException as exc:
         herdr_rollback.close()
-        if prepared_box_k3s:
+        if started_cluster is not None:
             # Planning can refuse a replacement after the port and sidecar
             # were prepared, before there is a box for exec cleanup to own.
             try:
                 with workspace_transition_lock(workspace):
-                    release_k3s(workspace, config, runtime_state)
+                    release_k3s(workspace, config, runtime_state, failed_start=started_cluster)
             except (AgentBoxError, OSError, subprocess.SubprocessError) as cleanup_error:
                 warn(f"could not release the workspace cluster: {cleanup_error}")
         # The lock names this PID and would go stale the moment we exit, but

@@ -273,8 +273,18 @@ def is_outdated(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root
     return container is not None and labels.get(SPEC_LABEL) != spec_hash(workspace_id, k3s, state_dir, project_root)
 
 
-def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> int:
-    """Bring the workspace's cluster up and ready; return its host API port.
+def running_instance(workspace_id: str) -> tuple[str, str] | None:
+    """A container ID alone cannot distinguish restarts between lock acquisitions."""
+    container = inspect(workspace_id)
+    if not _running(container):
+        return None
+    if not container.get("Id") or not container["State"].get("StartedAt"):
+        raise AgentBoxError("k3s: could not identify the running cluster instance")
+    return container["Id"], container["State"]["StartedAt"]
+
+
+def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> tuple[str, str] | None:
+    """Bring the cluster up and return any new box-scoped start for rollback.
 
     A container whose definition changed (version, components, limits,
     ports, mounts, recipe) is recreated on the same volume, so the cluster's
@@ -314,7 +324,12 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         wait_ready(workspace_id, k3s.ready_timeout)
         port = api_port(workspace_id)
         render_kubeconfig(workspace_id, port, state_dir)
-        return port
+        if started and k3s.lifetime == "box":
+            instance = running_instance(workspace_id)
+            if instance is None:
+                raise AgentBoxError("k3s: cluster stopped during startup")
+            return instance
+        return None
     except BaseException:
         # Both callers hold the workspace lock here. The previous box policy
         # may still own the volume, but it cannot describe this new start.

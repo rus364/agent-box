@@ -157,18 +157,36 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.ensure_workspace_image.assert_not_called()
                 self.launch.assert_not_called()
 
-    def test_planning_failure_releases_only_box_lifetime_cluster(self):
-        """A refused mount plan leaves no admitted container to retire a new cluster."""
+    def test_planning_failure_releases_only_the_new_box_cluster_start(self):
+        """A previous persistent policy cannot strand a new sidecar or surrender its volume."""
         self.config.box.k3s.enabled = True
-        for lifetime in ("box", "persistent"):
-            self.config.box.k3s.lifetime = lifetime
-            with (self.subTest(lifetime=lifetime), mock.patch.object(runtime, "prepare_k3s") as prepare,
+        self.config.box.k3s.lifetime = "box"
+        self.config.box.k3s.persistent_data = False
+        prior = Config()
+        prior.box.k3s.enabled = True
+        prior.box.k3s.lifetime = "persistent"
+        state = runtime.workspace_runtime_state(self.workspace)
+        runtime.k3s_state_dir(state).mkdir(parents=True, exist_ok=True)
+        for case in ("started", "restarted", "replaced", "reused", "host", "box"):
+            instance = ("cluster", "now")
+            current = {"restarted": ("cluster", "later"), "replaced": ("new", "now")}.get(case, instance)
+            owners = {"owners": {"host": {}}} if case == "host" else None
+            box = {"State": {"Status": "running"}} if case == "box" else None
+            with (self.subTest(case=case), mock.patch.object(runtime, "prepare_k3s",
+                  return_value=None if case == "reused" else instance),
                   mock.patch.object(runtime, "workspace_container_spec", side_effect=AgentBoxError("mount refused")),
-                  mock.patch.object(runtime, "release_k3s") as release):
+                  mock.patch.object(runtime, "last_box_config", return_value=prior),
+                  mock.patch.object(runtime.host_k3s, "inherit"),
+                  mock.patch.object(runtime.host_k3s, "load", return_value=owners),
+                  mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+                  mock.patch.object(runtime.k3s, "running_instance", return_value=current),
+                  mock.patch.object(runtime.k3s, "stop", return_value=False) as stop):
                 with self.assertRaisesRegex(AgentBoxError, "mount refused"):
                     runtime.runtime_main(["mcode", "--help"], runtime.PACKAGE_ROOT)
-                prepare.assert_called_once()
-                self.assertEqual(release.call_count, int(lifetime == "box"))
+                self.assertEqual(stop.call_count, int(case == "started"))
+                if stop.called:
+                    self.assertTrue(stop.call_args.args[1].persistent_data)
                 self.launch.assert_not_called()
 
     def test_profile_cannot_escape_the_workspace(self):

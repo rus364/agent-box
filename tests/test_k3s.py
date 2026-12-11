@@ -71,7 +71,8 @@ class FakePodman:
                 self.inspect_timeouts.append(_.get("timeout"))
                 return ok() if self.container is not None else fail
             case ["container", "inspect", _]:
-                return ok(json.dumps([{"State": {"Status": "running" if self.container["running"] else "exited"},
+                return ok(json.dumps([{"Id": "sidecar", "State": {"StartedAt": "now",
+                                       "Status": "running" if self.container["running"] else "exited"},
                                        "Config": {"Labels": {k3s.LABEL: self.owner,
                                                              k3s.SPEC_LABEL: self.container["spec"]}}}]))
             case [("network" | "volume"), "inspect", _, _]:
@@ -312,8 +313,8 @@ class ManifestsTests(unittest.TestCase):
 
 class EnsureTests(SidecarTestCase):
     def test_first_start_creates_network_volume_and_container_and_renders_kubeconfig(self):
-        port = k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
-        self.assertEqual(port, 41234)
+        self.assertIsNone(k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root))
+        self.assertEqual(k3s.api_port(WID), 41234)
         self.assertEqual((self.podman.networks, self.podman.volumes), ({NAME}, {NAME}))
         self.assertTrue(self.podman.container["running"])
         path = k3s.kubeconfig_path(self.state)
@@ -323,6 +324,12 @@ class EnsureTests(SidecarTestCase):
         self.assertIn("current-context: agent-box\n", text)
         self.assertNotIn("default", text)
         self.assertIn("client-certificate-data: Q0VSVA==", text)
+
+    def test_only_the_launcher_starting_a_box_cluster_can_undo_it(self):
+        """A second caller joining the running instance cannot claim the same rollback."""
+        config = K3sConfig(enabled=True, lifetime="box")
+        self.assertEqual(k3s.ensure(WID, config, self.state, self.root), ("sidecar", "now"))
+        self.assertIsNone(k3s.ensure(WID, config, self.state, self.root))
 
     def test_failed_box_start_rolls_back_only_its_own_start_and_preserves_prior_data(self):
         """Readiness precedes the new box policy, so an old persistent policy cannot own this start."""
