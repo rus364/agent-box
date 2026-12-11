@@ -4120,9 +4120,10 @@ def _runtime_main(
 
         provider_gate = None
         pane_started = None
-        cluster = spec.creation_config.box.k3s
-        if agent == "mcode" and session and not spec.admitted_id and cluster.enabled and not cluster.persistent_data:
-            pane_started = session.status_path.with_suffix(f".{uuid.uuid4().hex}.started")
+        if agent == "mcode" and session and not spec.admitted_id:
+            cluster = spec.creation_config.box.k3s
+            if cluster.enabled and not cluster.persistent_data:
+                pane_started = session.status_path.with_suffix(f".{uuid.uuid4().hex}.started")
 
         def invocation_for(roots, command=command):
             nonlocal provider_gate
