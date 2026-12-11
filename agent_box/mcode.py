@@ -76,7 +76,7 @@ def workspace_environment(root, args, environment, *, explicit=()):
 
     _, profile, _ = invocation(args)
     if profile is None:
-        if inherited and environment.get(DATA_ENV) == inherited:
+        if inherited and environment.get(DATA_ENV) == inherited and "MINIMAX_PROFILE" not in explicit:
             return {DATA_ENV: inherited, PROFILE_DIR_ENV: inherited}
         profile = environment.get("MINIMAX_PROFILE") or "default"
     # The same profile becomes a directory name, so validate before crossing

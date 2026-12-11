@@ -165,6 +165,40 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertNotIn("MAVIS_DATA_DIR", env)
                 self.assertEqual(env.get(mcode.PROFILE_DIR_ENV), expected if not extra else None)
 
+    def test_explicit_nested_profile_variable_overrides_only_a_generated_root(self):
+        """MINIMAX_PROFILE must be able to select an account from the parent pane."""
+        parent = mcode.workspace_environment(Path("/profiles"), ["--profile=personal"], {})
+        parent.update({mcode.WORKSPACE_ENV: "/profiles", "MAVIS_DATA_DIR": "/profiles/personal"})
+        self.config.box.env.set = {"MINIMAX_PROFILE": "work"}
+        for source, expected in ((parent, "/profiles/work"), (parent | {mcode.DATA_ENV: "/custom"}, "/custom")):
+            with (self.subTest(expected=expected), mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(mcode, "check_image"), mock.patch.dict(os.environ, source, clear=True),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                runtime.host_main("mcode", ["provider", "list"], runtime.LaunchOptions(env=[("MINIMAX_PROFILE", "work")]))
+                self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], expected)
+
+    def test_pane_confirms_exec_without_running_another_clients_shell_setup(self):
+        """A shared server's startup script must not run before pane isolation takes effect."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "startup"
+            script.write_text("cd /\n")
+            pane = runtime.TmuxSession("mcode-123", root / "exit")
+            for succeeds in (False, True):
+                envfile = root / "private"
+                marker = root / "started"
+                runtime.write_session_environment(envfile, {"HOME": directory})
+                program = [sys.executable, "-c", "import os; print(os.getcwd())"] if succeeds else [str(root / "absent")]
+                argv = pane.wrap([sys.executable, "-I", "-S", str(runtime.HOST_SESSION_RUNNER),
+                                  "--confirm", str(marker), str(envfile), *program])
+                result = subprocess.run(argv[argv.index("--") + 1:], cwd=root, capture_output=True, text=True,
+                                        env={"BASH_ENV": str(script), "PATH": "/invalid"})
+                self.assertEqual(marker.exists(), succeeds)
+                self.assertFalse(envfile.exists())
+                if succeeds:
+                    self.assertEqual(result.stdout.strip(), directory)
+                    self.assertEqual(pane.status_path.read_text(), "0")
+
     def test_explicit_parent_directory_stays_selected_despite_a_new_profile(self):
         """Passing the same path deliberately must override the inherited profile marker."""
         parent = mcode.workspace_environment(Path("/profiles"), ["--profile=personal"], {})

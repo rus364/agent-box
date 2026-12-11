@@ -26,6 +26,10 @@ def main():
                     print(f"agent-box: cannot start {sys.argv[3]}: {exc.strerror}", file=sys.stderr)
                     raise SystemExit(127 if isinstance(exc, FileNotFoundError) else 126) from None
                 raise
+    confirmation = None
+    if sys.argv[1] == "--confirm":
+        confirmation = Path(sys.argv[2])
+        del sys.argv[1:3]
     overlay = sys.argv[1] in ("--overlay", "--overlay-git", "--overlay-direct")
     source, *command = sys.argv[2:] if overlay else sys.argv[1:]
     if source == "--direct":
@@ -50,6 +54,18 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from agent_box import host_k3s
         raise SystemExit(host_k3s.run(command, environment))
+    if confirmation is not None:
+        import signal
+        import subprocess
+        child = subprocess.Popen(command, env=environment)
+        # The foreground process group receives terminal signals together.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            confirmation.touch(mode=0o600, exist_ok=False)
+        except OSError as exc:
+            print(f"agent-box: cannot confirm pane startup: {exc}", file=sys.stderr)
+        status = child.wait()
+        raise SystemExit(status if status >= 0 else 128 - status)
     os.execvpe(command[0], command, environment)
 
 
