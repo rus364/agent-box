@@ -23,8 +23,8 @@ permissions and extended attributes. If agent-box cannot preserve the existing
 access controls, it leaves the file in place. An editor that
 still holds the old inode can write after the final check, even while agent-box
 finishes other files. Reopen the current file before editing it again.
-An interrupted apply may leave the displaced file in a sibling
-`.agent-box-edit-*` directory.
+If an apply is interrupted during conflict recovery, check the sibling
+`.agent-box-edit-*` directory for displaced saves before reopening the file.
 agent-box preserves a linked Claude `settings.json` and can still register the
 menu and Codex hooks. Claude's automatic recovery requires its identity hooks.
 Use a regular file and run `agent-box config apply` to apply Claude changes.
@@ -112,8 +112,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   For host sessions, use manual attachment if Core cannot represent the
   working directory. Podman needs a UTF-8 working directory. If a box can
   write to the host launcher or its dependencies, use manual attachment.
-  Explicit Desktop closure uses the protected observer when available. Use
-  `agent-box stop` if the workspace cannot run that observer safely.
+  Explicit Desktop closure uses the protected observer when available. If that
+  observer cannot run safely, use `agent-box --host stop` for host panes or
+  `agent-box stop` for boxed panes.
   Desktop mode requires the box's read-only launcher bundle. If an extra
   mount exposes it for writing, remove the mount or launch directly with
   `--no-tmux` as the first option.

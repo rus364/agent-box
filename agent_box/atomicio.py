@@ -176,20 +176,26 @@ def parse_shared_json(original):
     return value
 
 
-def _exchange_files(staged, path):
-    """Exchange both names atomically so an editor's last-second save stays recoverable."""
+def _rename_shared_file(source, path, *, exchange):
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
-    a, b = os.fsencode(staged), os.fsencode(path)
+    a, b = os.fsencode(source), os.fsencode(path)
     if hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+        flags = 2 if exchange else 1  # RENAME_EXCHANGE or RENAME_NOREPLACE
+        result = libc.renameat2(-100, a, -100, b, flags)  # AT_FDCWD
     elif hasattr(libc, "renamex_np"):
-        result = libc.renamex_np(a, b, 2)  # Darwin RENAME_SWAP
+        flags = 2 if exchange else 4  # Darwin RENAME_SWAP or RENAME_EXCL
+        result = libc.renamex_np(a, b, flags)
     else:
         raise AgentBoxError("Cannot safely update a shared file: atomic file exchange is unavailable")
     if result:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), str(path))
+
+
+def _exchange_files(staged, path):
+    """Exchange both names atomically so an editor's last-second save stays recoverable."""
+    _rename_shared_file(staged, path, exchange=True)
 
 
 def _shared_attributes(path):
@@ -232,6 +238,33 @@ def _matches_exchanged_file(path, expected, contents, attributes):
     return os.path.samestat(current, after) and current.st_ctime_ns == after.st_ctime_ns
 
 
+def _restore_displaced_file(staged, path, candidate, contents, attributes):
+    # The editor may save between the destination check and the rollback.
+    # Claim the exact file then restore it or the previous edit into a vacant
+    # name. Any new save made after the claim keeps the live name.
+    claimed = staged.with_name(staged.name + ".rollback")
+    os.rename(path, claimed)
+    ours = _matches_exchanged_file(claimed, candidate, contents, attributes)
+    try:
+        _rename_shared_file(staged if ours else claimed, path, exchange=False)
+    except FileExistsError:
+        if ours:
+            claimed.unlink()
+        return False
+    if ours:
+        claimed.unlink()
+    return ours
+
+
+def _require_shared_snapshot(path, original_stat, conflict):
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        raise SharedFileConflict(conflict) from None
+    if not os.path.samestat(current, original_stat) or current.st_ctime_ns != original_stat.st_ctime_ns:
+        raise SharedFileConflict(conflict)
+
+
 def write_shared_json(path, data, original, original_stat):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
@@ -243,11 +276,9 @@ def write_shared_json(path, data, original, original_stat):
         if original_stat is not None:
             try:
                 attributes = _shared_attributes(path)
-                current = path.lstat()
             except FileNotFoundError:
                 raise SharedFileConflict(conflict) from None
-            if not os.path.samestat(current, original_stat) or current.st_ctime_ns != original_stat.st_ctime_ns:
-                raise SharedFileConflict(conflict)
+            _require_shared_snapshot(path, original_stat, conflict)
         try:
             atomic_write_json(staged, data, 0o600)
         except RecursionError:
@@ -257,6 +288,8 @@ def write_shared_json(path, data, original, original_stat):
         candidate = staged.stat()
         candidate_attributes = _shared_attributes(staged)
         proposed = staged.read_bytes()
+        if original_stat is not None:
+            _require_shared_snapshot(path, original_stat, conflict)
         # Once publication may have happened, an interrupt must leave both
         # names available until the file behind the staging name is verified.
         disposable = False
@@ -281,13 +314,12 @@ def write_shared_json(path, data, original, original_stat):
                     raise SharedFileConflict(conflict)
                 return
         if _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
-            _exchange_files(staged, path)
-            disposable = _matches_exchanged_file(staged, candidate, proposed, candidate_attributes)
+            disposable = _restore_displaced_file(staged, path, candidate, proposed, candidate_attributes)
         if disposable:
             raise SharedFileConflict(conflict)
-        raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
+        raise SharedFileConflict(f"{conflict}; concurrent files preserved in {directory}")
     except OSError as exc:
-        saved = "" if disposable else f"; displaced file preserved at {staged}"
+        saved = "" if disposable else f"; displaced files preserved in {directory}"
         if not disposable and isinstance(exc, FileNotFoundError):
             raise SharedFileConflict(conflict + saved) from exc
         raise AgentBoxError(f"cannot update {path}: {exc}{saved}") from exc

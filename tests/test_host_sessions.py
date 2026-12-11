@@ -132,7 +132,7 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
         def launch(argv, **kwargs):
             if "new-session" in argv:
                 self.assertEqual(order, ["admitted"])
-                directory = paths.private_host_launch_dir(runtime.workspace_identity(workspace))
+                directory = paths.private_host_launch_root() / runtime.workspace_identity(workspace)
                 handoff, = directory.glob("*.env.json")
                 self.assertIn(str(handoff), argv)
                 self.assertEqual(json.loads(handoff.read_text())["TOKEN"], "fixture")

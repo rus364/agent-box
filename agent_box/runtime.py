@@ -3120,16 +3120,41 @@ def write_session_environment(path: Path, environment: dict[str, str]) -> None:
         raise
 
 
-def retire_session_environments(directory: Path, *, stopped_sessions=()) -> None:
-    """Only call after the container is gone or an explicit host stop."""
+def retire_session_environments(directory: Path, *, stopped_sessions=(), active_sessions=()) -> None:
+    """Retire handoffs after a confirmed stop or when neither launcher nor pane is live."""
     for path in directory.glob("*.env.json"):
         match = re.fullmatch(r"([a-z]+-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
         if match is None:
             continue
         name, pid, identity = match.groups()
         if name.partition("-")[0] in TMUX_AGENTS and (
-                name in stopped_sessions or browser.process_identity(int(pid)) != identity):
+                name in stopped_sessions or (
+                    name not in active_sessions and browser.process_identity(int(pid)) != identity)):
             path.unlink(missing_ok=True)
+
+
+def retire_abandoned_host_environments():
+    """Uninstall can discard private handoffs left behind by an interrupted launch."""
+    from .paths import private_host_launch_root
+    root = private_host_launch_root()
+    failures = []
+    try:
+        directories = list(root.iterdir())
+    except FileNotFoundError:
+        return failures
+    except OSError as exc:
+        return [f"could not inspect host launch environments at {root} ({exc})"]
+    for directory in directories:
+        if not re.fullmatch(r"[0-9a-f]{16}", directory.name) or directory.is_symlink():
+            continue
+        try:
+            if not any(path.name.endswith(".env.json") for path in directory.iterdir()):
+                continue
+            active = tmux_sessions(None, host_root=HOST_SESSIONS_ROOT / directory.name, strict=True)
+            retire_session_environments(directory, active_sessions=active)
+        except (AgentBoxError, OSError) as exc:
+            failures.append(f"could not retire abandoned host launch environments at {directory} ({exc})")
+    return failures
 
 
 def retire_workspace_launch_files(runtime_state: WorkspaceRuntimeState) -> None:
@@ -4484,6 +4509,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     from . import upgrades
     herdr.retire_records()
+    cleanup_errors = retire_abandoned_host_environments()
     upgrades.forget()
 
     for name in names:
@@ -4512,7 +4538,6 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
             done.append(f"warning: nested Podman volumes were not listed: {exc}")
 
     settings = CLAUDE_HOME / "settings.json"
-    cleanup_errors = []
     try:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
@@ -4865,7 +4890,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None, on_started=None) -> int:
-    from .paths import private_host_launch_dir
+    from .paths import private_host_launch_root
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
@@ -4882,7 +4907,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     session = TmuxSession(name, root / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
-    env_path = session_environment_path(session, private_host_launch_dir(root.name) if on_started else root)
+    env_path = session_environment_path(session, private_host_launch_root() / root.name if on_started else root)
     wrapped = session.wrap([sys.executable, str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable
@@ -4978,8 +5003,8 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
             (root / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
     retire_session_environments(root, stopped_sessions=names)
-    from .paths import private_host_launch_dir
-    retire_session_environments(private_host_launch_dir(root.name), stopped_sessions=names)
+    from .paths import private_host_launch_root
+    retire_session_environments(private_host_launch_root() / root.name, stopped_sessions=names)
     return names
 
 

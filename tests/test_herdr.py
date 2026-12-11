@@ -521,6 +521,39 @@ class HerdrTests(unittest.TestCase):
         saved, = self.root.glob(".agent-box-edit-*/shared.json")
         self.assertEqual(saved.read_bytes(), changed)
 
+    def test_second_editor_save_keeps_the_live_name_during_conflict_rollback(self):
+        """A newer save can arrive before the claim or while the live name is vacant."""
+        first, latest = b'{"edit": 1}', b'{"edit": 2}'
+        rename, shared_rename = os.rename, atomicio._rename_shared_file
+
+        def save_latest():
+            edit = self.path.with_name("editor-save.json")
+            edit.write_bytes(latest)
+            edit.replace(self.path)
+
+        for timing in ("before-claim", "after-claim"):
+            with self.subTest(timing=timing):
+                self.path.write_bytes(b"{}")
+
+                def claim(source, target):
+                    if timing == "before-claim" and source == self.path:
+                        save_latest()
+                    return rename(source, target)
+
+                def publish(source, target, *, exchange):
+                    if target == self.path:
+                        if exchange:
+                            self.path.write_bytes(first)
+                        elif timing == "after-claim":
+                            save_latest()
+                    return shared_rename(source, target, exchange=exchange)
+
+                with (mock.patch.object(atomicio.os, "rename", side_effect=claim),
+                      mock.patch.object(atomicio, "_rename_shared_file", side_effect=publish),
+                      self.assertRaisesRegex(AgentBoxError, "changed during apply")):
+                    herdr.reconcile(True)
+                self.assertEqual(self.path.read_bytes(), latest)
+
     def test_profile_readiness_follows_the_shared_hook_files(self):
         """A separate App profile can remove the same provider hooks during disable."""
         from agent_box import upgrades

@@ -203,6 +203,27 @@ class UninstallTests(UninstallTestCase):
             self._uninstall(podman="/bin/true")
         stop.assert_called_once_with("box")
 
+    def test_uninstall_removes_handoffs_from_a_dead_launcher_without_a_pane(self):
+        """Keep data still needed by a live launcher or by a pane about to consume it."""
+        from agent_box import paths
+        workspace = "a" * 16
+        pending = paths.private_host_launch_root() / workspace
+        pending.mkdir(parents=True)
+        dead, attached, launching = ["codex-" + letter * 32 for letter in "abc"]
+        paths_by_name = {name: pending / f"{name}.{pid}.1.env.json"
+                         for name, pid in ((dead, 101), (attached, 102), (launching, 103))}
+        for path in paths_by_name.values():
+            path.write_text('{"TOKEN":"isolated fixture"}')
+        server = self.state / "runtime/host-sessions"
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", server),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[attached]) as sessions,
+              mock.patch.object(runtime.browser, "process_identity", side_effect=lambda pid: "1" if pid == 103 else None)):
+            self.assertEqual(self._uninstall(), 0)
+        sessions.assert_called_once_with(None, host_root=server / workspace, strict=True)
+        self.assertFalse(paths_by_name[dead].exists())
+        self.assertTrue(paths_by_name[attached].is_file())
+        self.assertTrue(paths_by_name[launching].is_file())
+
     def test_uninstall_refuses_foreign_parked_recovery_even_without_a_container(self):
         """A different profile's kept panes must not stay armed after package cleanup appears successful."""
         from agent_box import paths
