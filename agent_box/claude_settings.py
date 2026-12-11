@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
-from .errors import AgentBoxError, HerdrApplyError
+from .errors import AgentBoxError, HerdrApplyError, SharedFileConflict
 
 
 class LinkedHookFile(ValueError):
@@ -263,7 +263,7 @@ def reconcile_claude_settings(
     try:
         return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=shared or herdr_desktop is not None,
                                       herdr_desktop=herdr_desktop, report=report, protecting=b"agent-box _herdr-identity")
-    except LinkedHookFile:
+    except (LinkedHookFile, SharedFileConflict):
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
         if not herdr_desktop:

@@ -22,7 +22,7 @@ import unicodedata
 from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
-from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
 from . import paths
 from .sessions import desktop_session, discard_status, exit_status
 
@@ -130,6 +130,8 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
         data = {} if original is None else parse_shared_json(original)
         if not isinstance(data, dict) or not isinstance(data.get("programs", {}), dict):
             raise ValueError("expected a JSON object with a programs object")
+    except SharedFileConflict:
+        raise
     except (AgentBoxError, OSError, ValueError) as exc:
         message = f"Herdr Desktop: preserved {path} ({exc})"
         if enabled:
@@ -169,6 +171,8 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
     if changed:
         try:
             write_shared_json(path, data, original, mode)
+        except SharedFileConflict:
+            raise
         except (AgentBoxError, OSError) as exc:
             if cleanup_errors is None:
                 raise
@@ -334,6 +338,8 @@ def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
             return [message] if enabled else []
         if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report):
             report.append(f"updated Herdr session identity hooks in {path}")
+    except SharedFileConflict:
+        raise
     except (AgentBoxError, OSError, ValueError) as exc:
         if enabled:
             raise AgentBoxError(f"Herdr Desktop: preserved {path} ({exc})") from exc
@@ -746,6 +752,8 @@ def profile_ready(marker, codex_home, claude_home):
             # Claude file stays read-only. Recheck if it becomes a regular file.
             if not identity_hooks_ready(contents, path) and not stat.S_ISLNK(mode):
                 return False
+        except SharedFileConflict:
+            raise
         except (OSError, TypeError, ValueError, AttributeError, AgentBoxError):
             return False
     return True

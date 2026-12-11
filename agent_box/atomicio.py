@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .errors import AgentBoxError
+from .errors import AgentBoxError, SharedFileConflict
 
 
 def read_json(path: Path) -> Any:
@@ -35,21 +35,21 @@ def read_shared_file(path, *, allow_link=False):
         try:
             opened = os.fstat(fd)
             if not linked and not os.path.samestat(before, opened):
-                raise AgentBoxError(conflict)
+                raise SharedFileConflict(conflict)
             if not stat.S_ISREG(opened.st_mode):
                 raise ValueError(f"non-regular settings file {path}")
             content = Path(f"/proc/self/fd/{fd}").read_bytes()
             current = path.lstat()
             if (not os.path.samestat(before, current) or current.st_mode != before.st_mode
                     or current.st_ctime_ns != before.st_ctime_ns):
-                raise AgentBoxError(conflict)
+                raise SharedFileConflict(conflict)
             return content, before.st_mode
         finally:
             os.close(fd)
     except FileNotFoundError as exc:
         if linked and path.is_symlink():
             raise ValueError(f"cannot read linked settings file {path}: {exc.strerror}") from exc
-        raise AgentBoxError(conflict) from None
+        raise SharedFileConflict(conflict) from None
     except OSError as exc:
         if linked:
             raise ValueError(f"cannot read linked settings file {path}: {exc.strerror}") from exc
@@ -211,9 +211,9 @@ def write_shared_json(path, data, original, mode):
                 os.link(staged, path)
             except FileExistsError:
                 disposable = True
-                raise AgentBoxError(conflict) from None
+                raise SharedFileConflict(conflict) from None
             if not os.path.samestat(path.lstat(), candidate) or path.read_bytes() != proposed:
-                raise AgentBoxError(f"{conflict}; concurrent file preserved at {staged}")
+                raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
             disposable = True
             return
         _exchange_files(staged, path)
@@ -225,16 +225,18 @@ def write_shared_json(path, data, original, mode):
             if staged.lstat().st_mode == mode and staged.read_bytes() == original:
                 disposable = True
                 if not installed:
-                    raise AgentBoxError(conflict)
+                    raise SharedFileConflict(conflict)
                 return
         if os.path.samestat(path.lstat(), candidate) and path.read_bytes() == proposed:
             _exchange_files(staged, path)
             disposable = os.path.samestat(staged.lstat(), candidate) and staged.read_bytes() == proposed
         if disposable:
-            raise AgentBoxError(conflict)
-        raise AgentBoxError(f"{conflict}; concurrent file preserved at {staged}")
+            raise SharedFileConflict(conflict)
+        raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
     except OSError as exc:
         saved = "" if disposable else f"; displaced file preserved at {staged}"
+        if not disposable and isinstance(exc, FileNotFoundError):
+            raise SharedFileConflict(conflict + saved) from exc
         raise AgentBoxError(f"cannot update {path}: {exc}{saved}") from exc
     finally:
         if disposable:

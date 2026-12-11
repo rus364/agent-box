@@ -45,9 +45,6 @@ def reconcile(*, force=False):
     try:
         with runtime.host_k3s.admission_lock(), apply_lock():
             has_saved = config.CONFIG_FILE.is_file()
-            registered = herdr.registration_exists(desktop_marker)
-            if not force and not (has_saved or registered):
-                return []
             identity = runtime_bundle.identity(PACKAGE_ROOT)
             refresh_host = force
             if has_saved and not force:
@@ -57,8 +54,10 @@ def reconcile(*, force=False):
                     previous = {}
                 refresh_host = previous.get("package") != identity
             if not refresh_host:
-                profile = herdr.registration_state(desktop_marker) if registered else None
-                if (not registered or profile == "pending"
+                if not herdr.registration_exists(desktop_marker):
+                    return []
+                profile = herdr.registration_state(desktop_marker)
+                if (profile == "pending"
                         or (isinstance(profile, dict) and profile.get("package") == identity)):
                     return []
             if refresh_host:

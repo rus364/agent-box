@@ -12,6 +12,7 @@ file, which is where the Telegram and Vikunja tokens live.
 """
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,32 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_uninstall_stops_writing_shared_files_after_a_concurrent_save(self):
+        """Uninstall must preserve the editor's bytes and leave the other shared files untouched."""
+        from contextlib import redirect_stdout
+        from agent_box import atomicio
+        settings = self._installed_state()
+        with mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")}):
+            runtime.apply_desktop_settings(Config(), first_use=True)
+            files = (runtime.herdr.paths.herdr_programs(), runtime.CODEX_HOME / "hooks.json")
+            original = [(path.stat().st_ino, path.read_bytes()) for path in files]
+            exchange = atomicio._exchange_files
+            edited = False
+
+            def save_before_exchange(staged, destination):
+                nonlocal edited
+                if destination == settings and not edited:
+                    settings.write_text('{"edited":true}\n')
+                    edited = True
+                exchange(staged, destination)
+
+            with (mock.patch.object(atomicio, "_exchange_files", side_effect=save_before_exchange),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(self._uninstall(), 1)
+            self.assertIn("changed during apply", output.getvalue())
+            self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in files], original)
+        self.assertEqual(settings.read_text(), '{"edited":true}\n')
+
     def test_package_refresh_and_first_desktop_registration_wait_for_uninstall(self):
         """While purge awaits the operator, neither startup path can reinstall shared files."""
         from concurrent.futures import ThreadPoolExecutor, TimeoutError

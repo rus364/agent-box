@@ -12,3 +12,7 @@ class HerdrApplyError(AgentBoxError):
 
 class HerdrStateUnavailable(AgentBoxError):
     """A Desktop recovery record could not be stored before any provider starts."""
+
+
+class SharedFileConflict(AgentBoxError):
+    """A concurrent save interrupted reconciliation of user-owned settings."""

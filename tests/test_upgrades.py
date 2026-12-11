@@ -107,6 +107,22 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertTrue(self.apply.call_args.kwargs["desktop_only"])
         self.assertEqual(self.marker.read_bytes(), original)
 
+    def test_package_refresh_does_not_preflight_optional_desktop_state(self):
+        """The host writer must run even when optional registration cannot be read."""
+        from agent_box.errors import HerdrApplyError
+        upgrades.reconcile()
+        original = self.marker.read_bytes()
+        (self.package / "__init__.py").write_text('"""release two"""\n')
+        self.apply.reset_mock()
+        self.apply.side_effect = HerdrApplyError("optional Desktop state unavailable")
+        with patch.object(herdr, "registration_exists", side_effect=AssertionError("preflight read optional state")):
+            for force in (False, True):
+                with self.subTest(force=force), self.assertRaisesRegex(HerdrApplyError, "optional Desktop state"):
+                    upgrades.reconcile(force=force)
+        self.assertEqual(self.apply.call_count, 2)
+        self.assertTrue(all(not call.kwargs for call in self.apply.call_args_list))
+        self.assertEqual(self.marker.read_bytes(), original)
+
     def test_optional_desktop_failure_preserves_standalone_launch_and_retries_refresh(self):
         """A malformed programs registry cannot prevent an ordinary launch or acknowledge a partial update."""
         from agent_box.errors import HerdrApplyError

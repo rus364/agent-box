@@ -608,6 +608,57 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertNotIn(herdr.HOOK, settings.read_text())
 
+    def test_optional_marker_failure_leaves_ordinary_claude_settings_refresh_available(self):
+        """A hidden profile cannot stop updates to ordinary host integrations or remove Desktop hooks."""
+        from agent_box.errors import HerdrApplyError
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        runtime.apply_desktop_settings(cfg, first_use=True)
+        paths_before = (self.path, runtime.CODEX_HOME / "hooks.json")
+        contents = [path.read_bytes() for path in paths_before]
+        cfg.agents.claude.statusline.enabled = True
+        with (mock.patch.object(herdr, "registration_exists", side_effect=HerdrApplyError("profile inaccessible")),
+              self.assertRaisesRegex(HerdrApplyError, "profile inaccessible")):
+            runtime.apply_desktop_settings(cfg)
+        settings = json.loads((runtime.CLAUDE_HOME / "settings.json").read_bytes())
+        self.assertEqual(settings["statusLine"]["command"], "agent-box statusline")
+        self.assertEqual(settings["hooks"]["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
+        self.assertEqual([path.read_bytes() for path in paths_before], contents)
+
+    def test_disable_stops_the_remaining_settings_writes_after_an_editor_save(self):
+        """A conflict in Claude or Codex must keep later integrations in their prior state."""
+        from agent_box.errors import HerdrApplyError
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        files = (runtime.CLAUDE_HOME / "settings.json", runtime.CODEX_HOME / "hooks.json", self.path)
+        exchange = atomicio._exchange_files
+        edit = b'{"edited":true}\n'
+        for index, conflict in enumerate(files[:-1]):
+            with self.subTest(file=conflict.name):
+                cfg = Config()
+                runtime.apply_desktop_settings(cfg, first_use=True)
+                marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+                remaining = (*files[index + 1:], marker)
+                original = [(path.stat().st_ino, path.read_bytes()) for path in remaining]
+                cfg.host.herdr_desktop = False
+                editor_saved = False
+
+                def save_before_exchange(staged, destination):
+                    nonlocal editor_saved
+                    if destination == conflict and not editor_saved:
+                        conflict.write_bytes(edit)
+                        editor_saved = True
+                    exchange(staged, destination)
+
+                with (mock.patch.object(atomicio, "_exchange_files", side_effect=save_before_exchange),
+                      self.assertRaisesRegex(HerdrApplyError, "changed during apply")):
+                    runtime.apply_desktop_settings(cfg)
+                self.assertEqual(conflict.read_bytes(), edit)
+                self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in remaining], original)
+
     def test_disable_keeps_unreadable_settings_and_cleans_independent_entries(self):
         """A transient read failure in Claude must not leave the App and Codex registrations installed."""
         import errno

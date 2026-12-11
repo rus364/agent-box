@@ -44,7 +44,7 @@ from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, 
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -4147,7 +4147,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
                 for line in report:
                     if "preserved" in line:
                         warn(line)
-    except (HerdrApplyError, OSError) as exc:
+    except (HerdrApplyError, SharedFileConflict, OSError) as exc:
         herdr.defer_registration()
         warn(str(exc))
     return created_ms
@@ -4209,9 +4209,18 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
 def apply_desktop_settings(config, *, first_use=False):
     enabled = config.host.herdr_desktop
     marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
-    registered = herdr.registration_exists(marker)
-    previous = herdr.registration_state(marker) if enabled and registered else None
-    manage = first_use or registered or not enabled
+    registration_problem = None
+    try:
+        registered = herdr.registration_exists(marker)
+        previous = herdr.registration_state(marker) if enabled and registered else None
+    except HerdrApplyError as exc:
+        if first_use:
+            raise
+        # Access to the optional profile cannot gate Claude's ordinary integrations.
+        registered = False
+        previous = None
+        registration_problem = exc
+    manage = registration_problem is None and (first_use or registered or not enabled)
     # The notification and status-line writers share this file with the editor
     # even when the current terminal has never used Desktop.
     settings = CLAUDE_HOME / "settings.json"
@@ -4230,6 +4239,8 @@ def apply_desktop_settings(config, *, first_use=False):
                 claude_settings.reconcile_claude_settings(
                     settings, notifications=config.host.notifications.enabled, statusline=statusline,
                     herdr_desktop=enabled if manage else None, report=report, shared=True)
+        except SharedFileConflict:
+            raise
         except (AgentBoxError, OSError, ValueError) as exc:
             if enabled and isinstance(exc, claude_settings.LinkedHookFile):
                 report.append(f"Herdr Desktop: preserved linked {settings}; use a regular file to apply Claude changes")
@@ -4241,6 +4252,8 @@ def apply_desktop_settings(config, *, first_use=False):
             if not first_use:
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
+        if registration_problem is not None:
+            raise registration_problem
         if manage:
             blocked_hooks = herdr.codex_hook_block(CODEX_HOME) if enabled else None
             hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=cleanup_errors)
@@ -4254,6 +4267,8 @@ def apply_desktop_settings(config, *, first_use=False):
                     atomic_write_json(marker, state, 0o600)
             if not enabled:
                 marker.unlink(missing_ok=True)
+    except HerdrApplyError:
+        raise
     except (AgentBoxError, OSError, ValueError) as exc:
         raise HerdrApplyError(f"{exc}; repair the shared settings and run agent-box config apply") from exc
     return report
@@ -4310,7 +4325,11 @@ def uninstall_main(args: list[str]) -> int:
     if inside_box() or os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         raise AgentBoxError("Run agent-box uninstall from a host terminal outside an agent-box session")
     with host_k3s.admission_lock(exclusive=True):
-        return _uninstall(purge, assume_yes)
+        try:
+            return _uninstall(purge, assume_yes)
+        except SharedFileConflict as exc:
+            print(f"agent-box: {exc}; rerun agent-box uninstall")
+            return 1
 
 
 def _uninstall(purge: bool, assume_yes: bool) -> int:
@@ -4356,6 +4375,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
             done.append(f"removed the agent-box status line and hooks from {settings}")
+    except SharedFileConflict:
+        raise
     except (AgentBoxError, OSError, ValueError) as exc:
         cleanup_errors.append(f"preserved {settings} ({exc})")
 
