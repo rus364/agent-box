@@ -3956,10 +3956,12 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
                 require_workspace_launchable(actual)
                 if workspace_box_recreatable(actual) or not actual.get("Id"):
                     raise AgentBoxError("workspace box disappeared before attachment")
-                name = actual["Id"]
-            if name != workspace_name:
+                container_id = actual["Id"]
+                name = container_id
+            if container_id:
                 current = inspect_workspace_container(workspace_name)
-                if not current or current.get("Id") != name:
+                require_workspace_launchable(current)
+                if workspace_box_recreatable(current) or current.get("Id") != container_id:
                     raise AgentBoxError("workspace box changed before attachment")
             try:
                 links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
@@ -3984,8 +3986,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         rc = TmuxSession(session, status).finish(name, rc, workspace_root=str(workspace.host_root))
     try:
         with workspace_transition_lock(workspace):
-            current = inspect_workspace_container(workspace_name) if name != workspace_name else None
-            if current is None or current.get("Id") == name:
+            current = inspect_workspace_container(workspace_name) if container_id else None
+            if current is None or current.get("Id") == container_id:
                 cleanup_workspace_container_if_idle(name, workspace_runtime_state(workspace))
                 release_k3s(workspace)
                 release_nested_podman(workspace)
