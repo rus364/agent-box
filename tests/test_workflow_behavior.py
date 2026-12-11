@@ -73,17 +73,14 @@ class BehaviorConfigTests(unittest.TestCase):
                 "merge_mode": "local", "behavior_version": "v2",
             }}))
             original = path.read_bytes()
-            with patch.object(project_config, "project_path", return_value=path), \
-                    patch.object(config, "load_config", return_value=config.Config()), \
-                    patch.object(workflow, "make_adapter") as adapter, \
-                    patch.object(workflow, "repository_root") as root:
-                with self.assertRaisesRegex(AgentBoxError, "workflow.behavior_version is not a project field"):
-                    config.effective_config()
-                result = workflow.dispatch(workflow.parser().parse_args(["behavior", "--role", "coordinator"]))
+            with self.assertRaisesRegex(AgentBoxError, "workflow.behavior_version is not a project field"):
+                project_config.load(path)
+            process = subprocess.run([sys.executable, "-m", "agent_box", "workflow", "behavior", "--role", "coordinator"],
+                                     cwd=path.parent, capture_output=True, text=True, timeout=15)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            result = json.loads(process.stdout)
             self.assertEqual(result["role"], "coordinator")
             self.assertIn("tracker get REFERENCE --context", result["instructions"])
-            adapter.assert_not_called()
-            root.assert_not_called()
             self.assertEqual(path.read_bytes(), original)
 
     def test_cli_never_infers_a_role_and_lists_valid_roles_on_missing_or_invalid_input(self):

@@ -1032,8 +1032,8 @@ def main() -> None:
         if args[:2] == ["workflow", "sync"]:
             from .provider_runner import require_sync_coordinator
             require_sync_coordinator()
-        # A live session keeps its admitted policy even if project settings become unreadable.
-        if args[:1] != ["attach"]:
+        # Live attach uses its admitted policy. Role guidance comes from the package.
+        if args[:1] != ["attach"] and args[:2] != ["workflow", "behavior"]:
             project_config.load()
     except AgentBoxError as exc:
         die(str(exc))
