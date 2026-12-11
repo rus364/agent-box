@@ -3844,8 +3844,9 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
-    # A retry without a receipt still relays status to the verified terminal.
-    herdr_terminal = bool(desktop_created) or not desktop_recovery
+    # A failed admission can indicate a writable launcher bundle. Retrying
+    # must use the ordinary provider path without loading any Desktop helper.
+    herdr_terminal = bool(desktop_created)
     if herdr_terminal and not options.tmux:
         warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
@@ -3951,14 +3952,10 @@ def _runtime_main(
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
             prefix = []
             if api_provider:
-                prefix = external_command([], agent, api_provider, container=True, herdr_desktop=herdr_terminal)
+                prefix = external_command([], agent, api_provider, container=True, herdr_desktop=bool(herdr_key))
             elif remote:
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
-                                                herdr_desktop=herdr_terminal)
-            if herdr_terminal and agent == "codex" and not codex_remote and not api_provider:
-                command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-codex", *prefix, "--", *command]
-            else:
-                command = [*prefix, *command]
+                                                herdr_desktop=bool(herdr_key))
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
@@ -3968,6 +3965,14 @@ def _runtime_main(
             invocation = [item for item in invocation if item.partition("=")[0] not in herdr.PRIVATE_ENV]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
                 invocation.append("TERM_PROGRAM=ghostty")
+            if herdr_terminal and agent == "codex" and not codex_remote and not api_provider:
+                # Probe the admitted binary, including an explicit PATH, without
+                # staging or executing the box's Desktop code.
+                path_flags = [f"--env={item}" for item in invocation if item.partition("=")[0] == "PATH"]
+                command = herdr.codex_args(command, env=process_env, probe_prefix=[
+                    "podman", "exec", f"--workdir={workspace.container_cwd}", *path_flags, spec.admitted_id or spec.name,
+                ])
+            command = [*prefix, *command]
             if claude_safe_mode_invocation(agent, rest):
                 marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
                 if session is None:
@@ -3981,9 +3986,6 @@ def _runtime_main(
                     selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
                     process_env = {**process_env, **selected_git}
                     invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
-                if herdr_terminal and not herdr_key:
-                    command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-pane", agent,
-                               "--status-only", *command]
                 if herdr_key:
                     if not api_provider:
                         invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")

@@ -272,32 +272,21 @@ def direct_notice(agent, host, api_provider="", workspace=""):
     return f"Herdr direct terminal: after process loss, select the original conversation with {route}"
 
 
-def codex_args(command, *, env=None, cwd=None):
+def codex_args(command, *, env=None, cwd=None, probe_prefix=()):
     """Probe the actual executable; a running box may have different tools from the host."""
     from .remote_control import options
     flags, _ = options(command)
     if "--no-daemon" in flags or any(arg.partition("=")[0] == "--remote" for arg in flags):
         return command
     try:
-        result = subprocess.run([command[0], "--help"], env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        result = subprocess.run([*probe_prefix, command[0], "--help"], env=env, cwd=cwd,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return command
     if result.returncode == 0 and re.search(rb"(?m)^\s+--no-daemon(?:\s|$)", result.stdout):
         return [command[0], "--no-daemon", *command[1:]]
     return command
-
-
-def exec_codex(args):
-    """Probe inside the admitted provider environment, then execute its original wrapper."""
-    if "--" not in args:
-        raise AgentBoxError("Missing Herdr Codex command")
-    index = args.index("--")
-    native = args[index + 1:]
-    if not native or native[0] != "codex":
-        raise AgentBoxError("Expected a boxed Codex command")
-    command = args[:index] + codex_args(native)
-    os.execvp(command[0], command)
 
 
 _replacing = ContextVar("herdr_replacing", default=None)

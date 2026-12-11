@@ -18,7 +18,9 @@ Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` 
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
 launching after a package update, or uninstalling. If a file changes during
 reconciliation and agent-box detects the conflict, it stops and reports the
-file. These checks compare the displaced and installed files. An editor that
+file. The checks compare the displaced and installed files, including their
+permissions and extended attributes. If agent-box cannot preserve the existing
+access controls, it leaves the file in place. An editor that
 still holds the old inode can write after the final check, even while agent-box
 finishes other files. Reopen the current file before editing it again.
 An interrupted apply may leave the displaced file in a sibling
@@ -98,7 +100,10 @@ In-flight commands and unsubmitted input belong to the lost process.
   and the terminal survives, the same launch can continue. Use the manual
   attach or resume commands below if automatic recovery is unavailable.
   If the private recovery state cannot be written before startup, a new
-  session can still launch with ordinary tmux, Desktop status and manual attach.
+  session can still launch with ordinary tmux and manual attach. Host sessions
+  retain Desktop status in this fallback. A boxed fallback uses its normal
+  provider launch without the Desktop relay. For provider-native status in a
+  direct Desktop terminal, launch with `--no-tmux`.
   If the box cannot admit its identity collector, rerun the original command
   with `--no-tmux` as its first option to start a direct session.
 - If the public `agent-box` command is absent from `PATH`, an absolute or

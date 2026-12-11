@@ -916,16 +916,72 @@ class HerdrTests(unittest.TestCase):
                 herdr.reconcile(True)
         self.assertEqual(json.loads(self.path.read_bytes()), {"personal": True})
 
+    def settings_access_acl(self, named_permission=4):
+        import errno
+        import struct
+
+        acl = "system.posix_acl_access"
+        # The test can run in a user namespace that maps only the current UID.
+        entries = [(1, 6, 0xffffffff), (2, named_permission, os.getuid()), (4, 0, 0xffffffff),
+                   (16, 4, 0xffffffff), (32, 0, 0xffffffff)]
+        value = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+        try:
+            os.setxattr(self.path, acl, value)
+        except OSError as exc:
+            if exc.errno == errno.EOPNOTSUPP:
+                self.skipTest("fixture filesystem does not support access ACLs")
+            raise
+        return acl, value
+
+    def test_shared_settings_keep_the_named_acl_and_its_mask(self):
+        """The ACL's mask must never become a read grant for the owning group."""
+        self.path.write_text("{}")
+        acl, value = self.settings_access_acl()
+        original = self.path.stat()
+        self.assertEqual(original.st_mode & 0o777, 0o640)
+        with mock.patch.object(atomicio.os, "setxattr", side_effect=PermissionError("fixture denied")):
+            with self.assertRaisesRegex(AgentBoxError, "fixture denied"):
+                herdr.reconcile(True)
+        self.assertEqual(self.path.read_bytes(), b"{}")
+        self.assertEqual(self.path.stat().st_ino, original.st_ino)
+        self.assertEqual(os.getxattr(self.path, acl), value)
+
+        herdr.reconcile(True)
+        self.assertIn("agent-box-codex-host", json.loads(self.path.read_bytes())["programs"])
+        self.assertEqual(os.getxattr(self.path, acl), value)
+        self.assertEqual(self.path.stat().st_mode, original.st_mode)
+
+    def test_acl_edit_with_unchanged_mode_during_exchange_is_preserved(self):
+        """An editor can change named permissions without changing bytes, mode or mtime."""
+        self.path.write_text("{}")
+        self.settings_access_acl()
+        updated = []
+        exchange = atomicio._exchange_files
+        before = self.path.stat()
+
+        def edit(staged, path):
+            if path.stat().st_ino == before.st_ino:
+                updated[:] = self.settings_access_acl(0)
+            exchange(staged, path)
+
+        with (mock.patch.object(atomicio, "_exchange_files", side_effect=edit),
+              self.assertRaisesRegex(AgentBoxError, "changed during apply")):
+            herdr.reconcile(True)
+        self.assertEqual(self.path.read_bytes(), b"{}")
+        self.assertEqual(self.path.stat().st_ino, before.st_ino)
+        acl, value = updated
+        self.assertEqual(os.getxattr(self.path, acl), value)
+
     def test_editor_write_to_displaced_inode_during_destination_check_is_preserved(self):
         """An existing writable descriptor can change the displaced file while we verify its replacement."""
         self.path.write_text("{}")
         compare = atomicio._matches_exchanged_file
         with self.path.open("r+b", buffering=0) as editor:
-            def save(path, expected, contents):
+            def save(path, expected, contents, attributes):
                 if path == self.path:
                     editor.seek(0)
                     editor.write(b'{"personal": true}')
-                return compare(path, expected, contents)
+                return compare(path, expected, contents, attributes)
             with (mock.patch.object(atomicio, "_matches_exchanged_file", side_effect=save),
                   self.assertRaisesRegex(AgentBoxError, "changed")):
                 herdr.reconcile(True)
@@ -985,15 +1041,6 @@ class HerdrTests(unittest.TestCase):
             self.assertNotIn("--no-daemon", client)
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"older CLI")):
             self.assertEqual(herdr.codex_args(command), command)
-
-    def test_box_exec_probes_after_path_and_workdir_are_applied(self):
-        """The PATH that selects an older Codex must also select its help probe."""
-        binary = self.root / "codex"
-        binary.write_text("#!/bin/sh\n[ \"$1\" = --help ] && echo 'older CLI'\nexit 0\n")
-        binary.chmod(0o700)
-        with mock.patch.dict(os.environ, {"PATH": str(self.root)}), mock.patch("os.execvp") as execute:
-            herdr.exec_codex(["wrapper", "argument", "--", "codex", "resume", "id"])
-        execute.assert_called_once_with("wrapper", ["wrapper", "argument", "codex", "resume", "id"])
 
     def test_revoked_recovery_cannot_start_a_cluster_during_preparation(self):
         """Even a recovery already inside the normal launch path must honor an explicit stop."""

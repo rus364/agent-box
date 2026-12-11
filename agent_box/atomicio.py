@@ -192,12 +192,41 @@ def _exchange_files(staged, path):
         raise OSError(err, os.strerror(err), str(path))
 
 
-def _matches_exchanged_file(path, expected, contents):
+def _shared_attributes(path):
+    return {name: os.getxattr(path, name, follow_symlinks=False)
+            for name in os.listxattr(path, follow_symlinks=False)}
+
+
+def _access_identity(info):
+    return info.st_uid, info.st_gid, info.st_mode
+
+
+def _preserve_access(path, original, attributes):
+    current = path.stat()
+    if (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid):
+        os.chown(path, original.st_uid, original.st_gid)
+    os.chmod(path, stat.S_IMODE(original.st_mode))
+    # A mode with an ACL carries its mask, which would grant the owning
+    # group those bits if the ACL were lost on replacement.
+    inherited = _shared_attributes(path)
+    for name in inherited.keys() - attributes.keys():
+        os.removexattr(path, name, follow_symlinks=False)
+    for name, value in attributes.items():
+        if inherited.get(name) != value:
+            os.setxattr(path, name, value, follow_symlinks=False)
+    if _access_identity(path.stat()) != _access_identity(original) or _shared_attributes(path) != attributes:
+        raise AgentBoxError(f"cannot preserve file permissions or extended attributes at {path}")
+    with path.open("rb") as staged:
+        os.fsync(staged.fileno())
+
+
+def _matches_exchanged_file(path, expected, contents, attributes):
     current = path.lstat()
     # Rename updates ctime. Device and inode identify an atomic save even
     # when the editor retained the file's contents, mode and mtime.
-    if (not os.path.samestat(current, expected) or current.st_mode != expected.st_mode
-            or current.st_mtime_ns != expected.st_mtime_ns or path.read_bytes() != contents):
+    if (not os.path.samestat(current, expected) or _access_identity(current) != _access_identity(expected)
+            or current.st_mtime_ns != expected.st_mtime_ns or path.read_bytes() != contents
+            or _shared_attributes(path) != attributes):
         return False
     after = path.lstat()
     return os.path.samestat(current, after) and current.st_ctime_ns == after.st_ctime_ns
@@ -210,12 +239,23 @@ def write_shared_json(path, data, original, original_stat):
     disposable = True
     conflict = f"{path} changed during apply; retry"
     try:
+        attributes = {}
+        if original_stat is not None:
+            try:
+                attributes = _shared_attributes(path)
+                current = path.lstat()
+            except FileNotFoundError:
+                raise SharedFileConflict(conflict) from None
+            if not os.path.samestat(current, original_stat) or current.st_ctime_ns != original_stat.st_ctime_ns:
+                raise SharedFileConflict(conflict)
         try:
-            mode = 0o600 if original_stat is None else original_stat.st_mode
-            atomic_write_json(staged, data, stat.S_IMODE(mode))
+            atomic_write_json(staged, data, 0o600)
         except RecursionError:
             raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
+        if original_stat is not None:
+            _preserve_access(staged, original_stat, attributes)
         candidate = staged.stat()
+        candidate_attributes = _shared_attributes(staged)
         proposed = staged.read_bytes()
         # Once publication may have happened, an interrupt must leave both
         # names available until the file behind the staging name is verified.
@@ -226,23 +266,23 @@ def write_shared_json(path, data, original, original_stat):
             except FileExistsError:
                 disposable = True
                 raise SharedFileConflict(conflict) from None
-            if not _matches_exchanged_file(path, candidate, proposed):
+            if not _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
                 raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
             disposable = True
             return
         _exchange_files(staged, path)
         # Inspect exactly the file displaced by the exchange, even if the
         # editor saved after our staging write had already been flushed.
-        if _matches_exchanged_file(staged, original_stat, original):
-            installed = _matches_exchanged_file(path, candidate, proposed)
-            if _matches_exchanged_file(staged, original_stat, original):
+        if _matches_exchanged_file(staged, original_stat, original, attributes):
+            installed = _matches_exchanged_file(path, candidate, proposed, candidate_attributes)
+            if _matches_exchanged_file(staged, original_stat, original, attributes):
                 disposable = True
                 if not installed:
                     raise SharedFileConflict(conflict)
                 return
-        if _matches_exchanged_file(path, candidate, proposed):
+        if _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
             _exchange_files(staged, path)
-            disposable = _matches_exchanged_file(staged, candidate, proposed)
+            disposable = _matches_exchanged_file(staged, candidate, proposed, candidate_attributes)
         if disposable:
             raise SharedFileConflict(conflict)
         raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")

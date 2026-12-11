@@ -11,7 +11,8 @@ from unittest import mock
 from agent_box import cli, config_menu, project_config, runtime
 from agent_box.config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE
 from agent_box.config import AgentProxyConfig, Config, load_config, migrate_config, save_config
-from agent_box.errors import AgentBoxError
+from agent_box.errors import AgentBoxError, HerdrStateUnavailable
+from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
 
@@ -131,6 +132,45 @@ class AgentProxyTests(IsolatedRuntimeTest):
               self.assertRaises(SystemExit) as result):
             runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT)
         self.assertEqual(result.exception.code, 0)
+
+    def test_herdr_retry_and_direct_codex_use_no_desktop_code_from_the_box_bundle(self):
+        """A rejected helper package cannot reenter through status-only or direct Codex."""
+        self.config.workflow.enabled = False
+        self.config.box.env.set["PATH"] = "/fixture/bin:/usr/bin"
+        self.existing.admitted_id = "admitted"
+        commands = []
+
+        def launch(spec, workspace, command=None, *args, prepare_invocation=None, **kwargs):
+            if prepare_invocation is not None:
+                command, _, _, _ = prepare_invocation()
+            commands.append(command)
+            return 0
+
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=self.config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=self.existing),
+              mock.patch.object(runtime, "desktop_launch", return_value=123),
+              mock.patch.object(runtime, "protect_mounts"),
+              mock.patch.object(runtime, "tmux_enabled", side_effect=lambda _agent, enabled: enabled),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.herdr, "start_record", side_effect=HerdrStateUnavailable("writable helper")) as record,
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+              mock.patch.object(runtime, "launch_in_workspace_container", side_effect=launch),
+              mock.patch.object(runtime.herdr.subprocess, "run", return_value=mock.Mock(
+                  returncode=0, stdout=b"  --no-daemon  Use a local process\n")) as probe):
+            for tmux in (True, False):
+                with self.subTest(tmux=tmux), self.assertRaises(SystemExit) as exited:
+                    runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, LaunchOptions(tmux=tmux))
+                self.assertEqual(exited.exception.code, 0)
+        record.assert_called_once()
+        self.assertIn("new-session", commands[0])
+        self.assertFalse(any(isinstance(arg, str) and arg.startswith("_herdr") for arg in commands[0]))
+        self.assertEqual(commands[1], ["codex", "--no-daemon"])
+        help_calls = [call.args[0] for call in probe.call_args_list if call.args[0][:2] == ["podman", "exec"]]
+        self.assertEqual(len(help_calls), 2)
+        for argv in help_calls:
+            self.assertEqual(argv[-4:], ["--env=PATH=/fixture/bin:/usr/bin", "admitted", "codex", "--help"])
 
     def test_noninteractive_box_launch_rejects_a_bind_containing_a_core_socket(self):
         """Socket isolation applies before boxed execution, including shell and disabled Desktop launches."""
