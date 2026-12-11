@@ -1,5 +1,9 @@
 """MiniMax launches must preserve the selected account and the CLI's stream contract."""
+import json
 import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -32,6 +36,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             runtime.runtime_main(args, runtime.PACKAGE_ROOT)
         self.assertEqual(status.exception.code, 3)
         _, _, command, flags, env = self.launch.call_args.args
+        self.assertIs(self.launch.call_args.kwargs["image_probe"], mcode.check_image)
         self.assertEqual(command, [mcode.BINARY, *args])
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
@@ -94,3 +99,51 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with self.assertRaisesRegex(AgentBoxError, "agent-box build"):
                 runtime.host_main("mcode", ["update"])
             call.assert_called_once()
+
+    def test_pane_drops_credentials_from_the_first_tmux_client(self):
+        """A shell may seed tmux with arbitrary API keys, including ones unknown to agent-box."""
+        with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            for selected in (False, True):
+                self.config.box.env.set = {"MCODE_PROVIDER_API_KEY": "current"} if selected else {}
+                with self.subTest(selected=selected), self.assertRaises(SystemExit):
+                    runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
+                _, _, command, flags, _ = self.launch.call_args.args
+                self.assertIs(self.launch.call_args.kwargs["image_probe"], mcode.check_image)
+                self.assertNotIn("MCODE_PROVIDER_API_KEY", flags)
+                path, _, values = self.launch.call_args.kwargs["pane_env"]
+                runtime.write_session_environment(path, {"HOME": "/box"} | values)
+                runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
+                args = command[runner + 1:command.index(mcode.BINARY)]
+                output = subprocess.check_output([
+                    sys.executable, str(runtime.HOST_SESSION_RUNNER), *args, sys.executable,
+                    "-c", "import json, os; print(json.dumps(dict(os.environ)))",
+                ], env={"MCODE_PROVIDER_API_KEY": "stale", "CUSTOM_KEY": "other", "TMUX": "pane"})
+                received = json.loads(output)
+                self.assertEqual(received.get("MCODE_PROVIDER_API_KEY"), "current" if selected else None)
+                self.assertNotIn("CUSTOM_KEY", received)
+                self.assertEqual(received["HOME"], "/box")
+                self.assertEqual(received["TMUX"], "pane")
+                self.assertIn("AGENT_BOX_RUNTIME_CONFIG", received)
+                self.assertFalse(path.exists())
+
+    def test_admitted_image_requires_the_pinned_binary(self):
+        """Probe the actual launch target before a disappearing pane can hide a version error."""
+        execute = subprocess.run
+        def local(argv, **kwargs):
+            self.assertEqual(argv[:4], ["podman", "exec", "--workdir=/project", "admitted-id"])
+            return execute(argv[4:], env={"BASE": "a=b"}, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(subprocess, "run", side_effect=local):
+            cli = Path(directory) / "mcode"
+            with mock.patch.object(mcode, "BINARY", str(cli)):
+                for version in (None, "0.8.5", mcode.VERSION):
+                    if version:
+                        cli.write_text(f"#!/bin/sh\necho {version}\n")
+                        cli.chmod(0o755)
+                    if version == mcode.VERSION:
+                        self.assertEqual(mcode.check_image("admitted-id", "/project")["BASE"], "a=b")
+                    else:
+                        with self.assertRaisesRegex(AgentBoxError, "agent-box build.*agent-box stop"):
+                            mcode.check_image("admitted-id", "/project")

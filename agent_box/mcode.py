@@ -1,10 +1,13 @@
 """Launch conventions for the bundled MiniMax Code CLI."""
 
+import os
 import re
+import subprocess
 
 from .errors import AgentBoxError
 from .paths import expand_user
 
+VERSION = "0.8.8"
 BINARY = "/usr/local/bin/mcode"
 WORKSPACE_ENV = "AGENT_BOX_MCODE_ROOT"
 
@@ -77,3 +80,21 @@ def workspace_data(root, args, environment):
             or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
         raise AgentBoxError("Invalid MiniMax Code profile name")
     return str(root / profile)
+
+
+def check_image(container, cwd):
+    """Probe inside the admitted box and capture its clean environment before tmux."""
+    error = (f"Workspace needs MiniMax Code {VERSION}. Run agent-box build, then "
+             "stop the workspace with agent-box stop after saving active sessions and relaunch.")
+    try:
+        probe = subprocess.run(
+            ["podman", "exec", f"--workdir={cwd}", container, "/bin/sh", "-c",
+             'version=$("$1" --version) && [ "$version" = "$2" ] && exec /usr/bin/env -0',
+             "agent-box", BINARY, VERSION],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AgentBoxError(f"Could not check MiniMax Code in the workspace: {exc}") from exc
+    if probe.returncode or not probe.stdout.endswith(b"\0"):
+        raise AgentBoxError(error)
+    return dict(os.fsdecode(item).split("=", 1) for item in probe.stdout.split(b"\0") if item)

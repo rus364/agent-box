@@ -3398,6 +3398,7 @@ def launch_in_workspace_container(
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
+    image_probe=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
@@ -3477,6 +3478,12 @@ def launch_in_workspace_container(
                 warn(problem)
             if prepare_invocation is not None:
                 command, extra_env, process_env, pane_env = prepare_invocation()
+            if image_probe:
+                target = spec.admitted_id or target
+                baseline = image_probe(target, workspace.container_cwd)
+                if pane_env:
+                    path, session, settings = pane_env
+                    pane_env = (path, session, baseline | settings)
             argv = exec_argv(target, workspace, command, extra_env)
             start = client.enter_context(clipboard.launcher(target if clipboard_input else ""))
             written = []
@@ -3571,8 +3578,8 @@ printf "%-20s %s\n" "workdir:" "$PWD"
 printf "%-20s %s\n" "claude:" "$(claude --version)"
 printf "%-20s %s\n" "codex:" "$(codex --version)"
 mcode_version=$(/usr/local/bin/mcode --version 2>/dev/null) || mcode_version=missing
-if [[ "$mcode_version" != 0.8.8 ]]; then
-  mcode_version="$mcode_version (expected 0.8.8, run agent-box build and restart the box)"
+if [[ "$mcode_version" != ''' + mcode.VERSION + r''' ]]; then
+  mcode_version="$mcode_version (expected ''' + mcode.VERSION + r''', run agent-box build and restart the box)"
 fi
 printf "%-20s %s\n" "mcode:" "$mcode_version"
 printf "%-20s %s\n" "bun:" "$(bun --version)"
@@ -4085,7 +4092,8 @@ def _runtime_main(
                 if session:
                     # The first client seeds a shared tmux server. Deliver the
                     # account, API keys and proxy only to the intended pane.
-                    pane_settings = {key: process_env[key] for key in invocation if "=" not in key}
+                    pane_settings = {key: process_env[key] for key in invocation
+                                     if "=" not in key and key not in herdr.PRIVATE_ENV}
                     invocation = [item for item in invocation if "=" in item]
             # Channel/workflow values are invocation policy, not box identity.
             invocation += [*extra_env, *pane_workflow]
@@ -4137,13 +4145,18 @@ def _runtime_main(
                                *(f"{name}={value}" for name, value in proxy.items()), *command]
                 elif proxy or pane_git or pane_settings:
                     overlay = pane_settings | proxy
+                    if pane_settings:
+                        overlay.update(item.split("=", 1) for item in invocation if "=" in item)
                     if pane_git:
                         overlay.update(selected_git)
                     path = session_environment_path(session, runtime_state.root / "launch-env")
                     pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                    mode = "--overlay-git" if pane_git else "--overlay"
-                    command = ["python3", str(runner), mode, str(path), *command]
+                    if pane_settings:
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), str(path), *command]
+                    else:
+                        mode = "--overlay-git" if pane_git else "--overlay"
+                        command = ["python3", str(runner), mode, str(path), *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
             return command, invocation, process_env, pane_env
 
@@ -4153,6 +4166,8 @@ def _runtime_main(
 
         bridge = not inside_box() and remote_control_invocation(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
+        if agent == "mcode":
+            launch_args["image_probe"] = mcode.check_image
         if herdr_key:
             def box_started(_process):
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
