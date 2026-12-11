@@ -19,6 +19,9 @@ class HerdrTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp.name}, clear=True))
+        self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"))
+        self.enterContext(mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"))
         self.path = paths.herdr_programs()
 
     def register_scope(self, record, key):
@@ -293,6 +296,35 @@ class HerdrTests(unittest.TestCase):
                                [], "", created_ms=123)
         self.assertEqual(list((self.root / "herdr-desktop").iterdir()), [])
         observe.assert_not_called()
+
+    def test_live_container_with_a_broad_mount_blocks_first_recovery_write(self):
+        """Creating a receipt must not expose it through an already admitted box or browser mount."""
+        from agent_box import browser
+        from agent_box.errors import HerdrStateUnavailable
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime.shutil, "which", return_value="/bin/podman"))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t1"}))
+        settings = Config()
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=settings))
+        self.enterContext(mock.patch.object(herdr, "native_policy", return_value="verified"))
+        self.enterContext(mock.patch.object(herdr, "observe"))
+        self.enterContext(mock.patch.object(herdr, "publish_initial"))
+        box = {"Mounts": [{"Destination": "/share", "Type": "volume", "Source": str(self.root)}]}
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=box))
+        for target in (runtime.WORKSPACE_CONTAINER_LABEL, browser.LABEL):
+            with (self.subTest(target=target), mock.patch.object(runtime, "managed_container_names", side_effect=
+                  lambda *, label, strict: ["existing"] if label == target else []),
+                  self.assertRaisesRegex(HerdrStateUnavailable, "existing.*overlaps private host state")):
+                herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), settings,
+                                   LaunchOptions(host=True), [], "", created_ms=123)
+            self.assertFalse(herdr.private_root().exists())
+            self.assertFalse(runtime.HOST_SESSIONS_ROOT.exists())
+        herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), settings,
+                           LaunchOptions(host=True), [], "", created_ms=123)
+        self.assertTrue((herdr.private_root() / ("a" * 32)).is_file())
 
     def test_missing_public_launcher_keeps_initial_sessions_available_for_attachment(self):
         """An absolute or module invocation can run even without an installed command on PATH."""
@@ -944,10 +976,12 @@ class HerdrTests(unittest.TestCase):
                 with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
                     herdr.protect_mounts({target: (self.root.parent / "project", False)})
             (paths.XDG_STATE_HOME / "herdr-core").mkdir(parents=True, exist_ok=True)
+            herdr.private_root().mkdir()
+            self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": True}, "a" * 32)
             for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core",
                          runtime.HOST_SESSIONS_ROOT):
                 with self.subTest(path=path), self.assertRaises(AgentBoxError):
-                    herdr.protect_mounts({"/src": (path, True)}, reserve_recovery=True)
+                    herdr.protect_mounts({"/src": (path, True)})
         self.assertIn(herdr.TOKEN, os.environ)
 
     def test_relative_menu_profile_leaves_core_mount_checks_independent(self):
@@ -2109,14 +2143,14 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "observe", side_effect=AssertionError("transferred ownership")))
         receipt = herdr.private_root() / key
         receipt.parent.mkdir()
-        owner_file = receipt.with_suffix(".terminal")
         owner = {"socket": "/core/socket", "terminal": "t1", "created_ms": 10}
-        owner_file.write_text(json.dumps(owner))
         command = ["tmux", "attach"]
         real_open = os.open
         for host in (True, False):
             record = {**owner, "host": host, "agent": "codex", "workspace": workspace,
                       "cwd": str(self.root), "container": None if host else "original"}
+            owner_file = self.register_scope(record, key).with_suffix(".terminal")
+            owner_file.write_text(json.dumps(owner))
             receipt.write_text(json.dumps(record))
             receipt.chmod(0o600)
             for inaccessible in (receipt, owner_file):
@@ -2283,9 +2317,9 @@ class HerdrTests(unittest.TestCase):
         receipt.write_text(json.dumps(record))
         identity = herdr.identity_path("codex", key)
         identity.write_bytes(b"original")
-        owner = receipt.with_suffix(".terminal")
-        owner.write_bytes(b"original")
         scope = self.register_scope(record, key)
+        owner = scope.with_suffix(".terminal")
+        owner.write_bytes(b"original")
         for selected, host in ((workspace_id, False), ("2" * 16, True)):
             status_file = self.root / "workspaces" / selected / "sessions" / f"codex-{key}.status"
             status_file.parent.mkdir(parents=True)
@@ -2339,9 +2373,9 @@ class HerdrTests(unittest.TestCase):
         """An identity alone cannot keep a record whose launch permanently excludes cold recovery."""
         key, workspace = "a" * 32, "1" * 16
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
-        self.enterContext(mock.patch.object(paths, "HOST_SESSIONS_ROOT", self.root / "host"))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        directory = paths.HOST_SESSIONS_ROOT / workspace
+        directory = runtime.HOST_SESSIONS_ROOT / workspace
         directory.mkdir(parents=True)
         status = directory / ("codex-" + key + ".status")
         status.write_text("7")
@@ -2378,7 +2412,7 @@ class HerdrTests(unittest.TestCase):
         receipt = herdr.private_root() / key
         receipt.write_text(json.dumps(record))
         receipt.chmod(0o600)
-        self.register_scope(record, key)
+        scope = self.register_scope(record, key)
         process = mock.Mock()
         start = mock.Mock(return_value=process)
         config.host.herdr_desktop = False
@@ -2416,7 +2450,7 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(json.loads(receipt.read_bytes()), record)
         publish.assert_called_once_with(key, self.root)
         herdr.retire("codex", key)
-        self.assertFalse(receipt.with_suffix(".terminal").exists())
+        self.assertFalse(scope.with_suffix(".terminal").exists())
 
     def test_watch_retries_transient_loss_and_kills_only_the_confirmed_pane(self):
         """A lost socket is not a terminal kill; the same Core terminal must confirm the reason."""
@@ -2456,26 +2490,47 @@ class HerdrTests(unittest.TestCase):
                       created_ms=10, socket="/old", terminal="t1")
         path.write_text(json.dumps(record))
         self.register_scope(record, key)
-        is_file = Path.is_file
-        first_probe = True
-
-        def inaccessible(receipt):
-            nonlocal first_probe
-            if receipt == path and first_probe:
-                first_probe = False
-                return False
-            return is_file(receipt)
-
         owner = {"socket": "/new", "terminal": "t2", "created_ms": 20}
         with (mock.patch("select.poll"), mock.patch("time.sleep"),
-              mock.patch.object(Path, "is_file", inaccessible),
               mock.patch.object(herdr, "recorded_exit", return_value=None),
               mock.patch.object(herdr, "attachment_owner", side_effect=[PermissionError(), owner, owner]),
               mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 20, "reason": "killed"}) as info,
-              mock.patch.object(herdr, "_stop_killed_pane") as stop):
+              mock.patch.object(runtime, "stop_detachable_session") as stop):
             herdr.watch_exit(key)
         info.assert_called_once_with("/new", "t2")
-        stop.assert_called_once_with(key, record)
+        stop.assert_called_once_with("codex-" + key, runtime.HOST_SESSIONS_ROOT / record["workspace"], container=None)
+
+    def test_core_close_revokes_the_session_while_the_receipt_stays_inaccessible(self):
+        """A transferred pane closes on its current owner's request during a receipt outage."""
+        key = "a" * 32
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        receipt = herdr.private_root() / key
+        receipt.parent.mkdir()
+        record = {"agent": "codex", "host": True, "workspace": "1" * 16,
+                  "created_ms": 10, "socket": "/old", "terminal": "t1"}
+        receipt.write_text(json.dumps(record))
+        scope = self.register_scope(record, key)
+        owner = scope.with_suffix(".terminal")
+        owner.write_text(json.dumps({"socket": "/new", "terminal": "t2", "created_ms": 20}))
+        unlink = Path.unlink
+
+        def denied(path, **kwargs):
+            if path.parent == receipt.parent:
+                raise PermissionError("receipt directory unavailable")
+            unlink(path, **kwargs)
+
+        with (mock.patch("select.poll"), mock.patch.object(Path, "unlink", denied),
+              mock.patch("time.sleep", side_effect=AssertionError("missed the confirmed close")),
+              mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 20, "reason": "killed"}) as info,
+              mock.patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path == scope),
+              mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as kill):
+            herdr.watch_exit(key)
+        info.assert_called_once_with("/new", "t2")
+        self.assertEqual(kill.call_args.args[0][-3:], ["kill-session", "-t", "=codex-" + key])
+        self.assertFalse(scope.exists())
+        self.assertFalse(owner.exists())
+        self.assertTrue(receipt.exists())
 
     def test_kill_waits_for_the_original_paused_container_to_resume(self):
         """Cancel the parked plan immediately, then terminate only its still-live pane on unpause."""

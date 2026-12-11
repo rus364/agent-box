@@ -41,11 +41,12 @@ recovery commands stay on the host. A workspace or browser mount that would
 include the Core state, socket or private recovery directory needs a narrower
 path. The check covers ordinary terminals, pipes and launches with Herdr
 integration disabled. It checks installed Core state, configured socket paths
-and visible running Core listeners. A Desktop box also reserves its recovery
-paths before using them. Keep new Core or recovery data outside the host
-directories you already shared with running containers.
-Box
-recovery uses the box’s own IPC namespace and reserves
+and visible running Core listeners. Before writing new recovery data for either
+launch mode, agent-box also checks existing workspace and browser containers.
+If one already shares the recovery path, the new session uses ordinary tmux.
+Stop that container or narrow its mount to enable Desktop recovery. Keep any
+new Core socket outside host directories you already shared.
+Box recovery uses the box’s own IPC namespace and reserves
 `/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.
 Noninteractive commands, other terminals and workflow delegates use their
 ordinary launch paths.

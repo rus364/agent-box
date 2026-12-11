@@ -48,7 +48,7 @@ from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, Share
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
-from .mounts import MountSpec, plan_mounts
+from .mounts import MountError, MountSpec, check_mount_boundaries, inspected_bind_mounts, plan_mounts
 from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
     AGENT_SKILLS_DIR,
@@ -85,7 +85,8 @@ from .paths import (
     WORKFLOW_STATE,
     XDG_CACHE_HOME,
 )
-from .sessions import desktop_session, discard_status, exit_status, host_tmux_env, tmux_argv, tmux_session_exists, tmux_sessions
+from .sessions import (desktop_session, discard_status, exit_status, host_tmux_env, request_pane_stop,
+                       tmux_argv, tmux_session_exists, tmux_sessions)
 from .workspace import Workspace, resolve_workspace
 
 IMAGE = os.environ.get("AGENT_BOX_IMAGE", "localhost/agent-box:latest")
@@ -2432,6 +2433,28 @@ def transition_lock_at(lock_path: Path, *, shared: bool = False):
         os.close(fd)
 
 
+def mount_admission_lock(*, shared=True):
+    from .paths import mount_admission_lock_path
+    return transition_lock_at(mount_admission_lock_path(STATE_ROOT), shared=shared)
+
+
+@contextmanager
+def private_host_state(*protected_sources):
+    """Keep a newly created host path outside existing and concurrent container binds."""
+    with mount_admission_lock(shared=False):
+        if shutil.which("podman"):
+            for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL):
+                for name in managed_container_names(label=label, strict=True):
+                    current = inspect_workspace_container(name)
+                    if current is not None:
+                        try:
+                            check_mount_boundaries(inspected_bind_mounts(current),
+                                                   protected_sources=protected_sources, reserved_destinations=())
+                        except MountError as exc:
+                            raise AgentBoxError(f"container {name}: {exc}") from exc
+        yield
+
+
 WORKSPACE_LOCK_FILE = "lifecycle.lock"
 
 
@@ -2977,6 +3000,30 @@ def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState, *, key=None) 
     return TmuxSession(name=name, status_path=sessions / f"{name}.status", workspace_id=runtime_state.root.name)
 
 
+def stop_detachable_session(name: str, directory: Path, *, container: str | None = None) -> None:
+    """Stop the named pane, signaling its recorder if tmux cannot answer."""
+    command = tmux_argv("kill-session", "-t", "=" + name,
+                        host_root=directory if container is None else None, desktop=desktop_session(name))
+    if container is not None:
+        command = ["podman", "exec", container, *command]
+        # A paused box refuses exec. Wait for the exact admitted container to resume.
+        while True:
+            with suppress(AgentBoxError, OSError, subprocess.SubprocessError):
+                current = inspect_workspace_container(container)
+                if current is None or current.get("Id") != container:
+                    return
+                state = current.get("State", {}).get("Status")
+                if state in {"stopped", "exited"}:
+                    return
+                if state == "running":
+                    break
+            time.sleep(1)
+    with suppress(OSError, subprocess.SubprocessError):
+        if not subprocess.run(command, env=host_tmux_env(), timeout=8).returncode:
+            return
+    request_pane_stop(directory, name)
+
+
 def session_environment_path(session: TmuxSession, directory: Path) -> Path:
     pid = os.getpid()
     identity = browser.process_identity(pid) or "0"
@@ -3212,7 +3259,8 @@ def launch_in_workspace_container(
             host_k3s.verify(spec.creation_config, spec.runtime_state.root)
             if not spec.admitted_id:
                 confirm_k3s(spec)
-            ensure_workspace_container(spec)
+            with mount_admission_lock():
+                ensure_workspace_container(spec)
             cleanup.push(finish_launch)
             if clipboard_input:
                 target = None
@@ -4274,17 +4322,21 @@ def apply_desktop_settings(config, *, first_use=False):
     return report
 
 
-def managed_container_names() -> list[str]:
+def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False) -> list[str]:
     """Every workspace box agent-box created, across all projects."""
     command = [
-        "podman", "ps", "--all", "--filter", f"label={WORKSPACE_CONTAINER_LABEL}=true",
+        "podman", "ps", "--all", "--filter", f"label={label}=true",
         "--format", "{{.Names}}",
     ]
     try:
         result = subprocess.run(command, text=True, capture_output=True)
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise AgentBoxError(f"could not list containers: {exc}") from exc
         return []
     if result.returncode:
+        if strict:
+            raise AgentBoxError(f"could not list containers: {result.stderr.strip()}")
         return []
     return [name for name in result.stdout.split() if name]
 
@@ -4384,7 +4436,11 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     done.extend(herdr.reconcile(False, removing=True, cleanup_errors=cleanup_errors))
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=cleanup_errors)
     done.extend(hooks)
-    herdr.activation_marker(CODEX_HOME, CLAUDE_HOME).unlink(missing_ok=True)
+    marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME)
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as exc:
+        cleanup_errors.append(f"could not remove {marker} ({exc})")
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()

@@ -87,6 +87,12 @@ def podman_bind_mounts(argv):
     return binds
 
 
+def inspected_bind_mounts(container):
+    # Named volumes can resolve to host paths as well.
+    return {item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None, False)
+            for item in container.get("Mounts", []) if item.get("Destination")}
+
+
 def check_mount_boundaries(binds, *, protected_sources, reserved_destinations):
     """Check both directions of a bind overlap, including resolved aliases."""
     protected = set(protected_sources)

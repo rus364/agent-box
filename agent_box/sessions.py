@@ -27,6 +27,22 @@ TMUX_CONFIG_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf"
 TMUX_SOCKET = "agent-box"
 
 
+def request_pane_stop(directory, name):
+    # The recorder must see a new marker for this launch without following a box-supplied link.
+    try:
+        parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            fd = os.open(name + ".stop", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=parent)
+        except FileExistsError:
+            return
+        os.close(fd)
+    finally:
+        os.close(parent)
+
+
 @contextmanager
 def exit_status(path: Path):
     """Yield the recorder's code and pinned file, or (None, None) for a missing/empty record."""

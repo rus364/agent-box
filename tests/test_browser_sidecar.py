@@ -4,6 +4,7 @@ import json
 import tempfile
 import tomllib
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 from agent_box import browser, config, config_menu, herdr, paths, runtime
@@ -22,6 +23,7 @@ class BrowserPolicyTests(unittest.TestCase):
                                                      personal=personal)
                 original = list(prepared)
                 active = set()
+                created = []
                 started = []
                 removed = []
 
@@ -33,27 +35,35 @@ class BrowserPolicyTests(unittest.TestCase):
                     active.discard(name(argv))
 
                 def launch(argv):
-                    started.append(list(argv))
+                    started.append(argv[-1])
                     if len(started) == 2:
                         raise OSError('second process failed to start')
-                    active.add(name(argv))
+                    active.add(argv[-1])
                     with self.assertRaisesRegex(OSError, 'second process failed'):
                         browser.run(prepared)
-                    self.assertIn(name(argv), active, 'failed neighbour removed the live browser')
+                    self.assertIn(argv[-1], active, 'failed neighbour removed the live browser')
                     return 0
 
+                def create(argv, **_kwargs):
+                    created.append(argv)
+                    return Mock(returncode=0)
+
                 with patch.object(browser.signal, 'signal'), \
+                        patch.object(runtime, 'mount_admission_lock', return_value=nullcontext()), \
+                        patch.object(browser.subprocess, 'run', side_effect=create), \
                         patch.object(browser.subprocess, 'call', side_effect=launch), \
                         patch.object(browser, 'remove_container', side_effect=remove):
                     self.assertEqual(browser.run(prepared), 0)
                 self.assertEqual(prepared, original)
-                self.assertNotEqual(name(started[0]), name(started[1]))
-                self.assertEqual(removed, [name(started[1]), name(started[0])])
+                self.assertEqual(started, [name(argv) for argv in created])
+                self.assertNotEqual(started[0], started[1])
+                self.assertEqual(removed, started[::-1])
                 self.assertFalse(active)
-                for argv in started:
-                    unchanged = list(argv)
-                    unchanged[unchanged.index('--name') + 1] = name(original)
-                    self.assertEqual(unchanged, original)
+                for argv in created:
+                    self.assertEqual(argv[:2], ['podman', 'create'])
+                    name_index = argv.index('--name') + 1
+                    argv[name_index] = original[name_index]
+                    self.assertEqual(argv[2:], original[2:])
 
     def test_edited_session_metadata_cannot_add_host_paths_to_browser(self):
         """An inherited mount needs both the user's selection and the actual bind."""
@@ -134,8 +144,11 @@ class BrowserPolicyTests(unittest.TestCase):
             args = browser.container_command('/state/session', '/project', '/project', [])
         with (patch.object(herdr, 'core_sockets', return_value={Path('/project/late-core.sock')}),
               patch.object(browser.signal, 'signal'), patch.object(browser, 'remove_container'),
+              patch.object(runtime, 'mount_admission_lock', return_value=nullcontext()),
+              patch.object(browser.subprocess, 'run') as create,
               patch.object(browser.subprocess, 'call') as start):
             self.assertEqual(browser.run(args), 1)
+        create.assert_not_called()
         start.assert_not_called()
 
     def test_broker_rechecks_each_browser_start(self):
@@ -148,6 +161,8 @@ class BrowserPolicyTests(unittest.TestCase):
               patch.object(browser.socket, 'socket') as socket_factory,
               patch.object(browser, 'owner_alive', side_effect=[True, True, False]),
               patch.object(browser.signal, 'signal'), patch.object(browser, 'remove_container'),
+              patch.object(runtime, 'mount_admission_lock', return_value=nullcontext()),
+              patch.object(browser.subprocess, 'run', return_value=Mock(returncode=0)) as create,
               patch.object(browser.subprocess, 'Popen', return_value=Mock(poll=Mock(return_value=0))) as start):
             listener = socket_factory.return_value.__enter__.return_value
             rejected, accepted = Mock(), Mock()
@@ -158,7 +173,10 @@ class BrowserPolicyTests(unittest.TestCase):
             listener.accept.side_effect = [(rejected, None), (accepted, None)]
             with tempfile.TemporaryDirectory() as directory:
                 browser.serve(directory, args, {})
-        start.assert_called_once_with(args, stdin=accepted, stdout=accepted)
+        create.assert_called_once_with(['podman', 'create', *args[2:]], stdin=browser.subprocess.DEVNULL,
+                                       capture_output=True, text=True)
+        start.assert_called_once_with(['podman', 'start', '--attach', '--interactive', args[args.index('--name') + 1]],
+                                      stdin=accepted, stdout=accepted)
 
     def test_image_storage_error_is_not_treated_as_permission_to_pull(self):
         """An unavailable Podman store must not trigger an unrelated network operation."""

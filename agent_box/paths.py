@@ -215,6 +215,10 @@ def host_admission_lock(state_root: Path) -> Path:
     return state_root.with_name(f".{state_root.name}-host-admission.lock")
 
 
+def mount_admission_lock_path(state_root: Path) -> Path:
+    return state_root.with_name(f".{state_root.name}-mount-admission.lock")
+
+
 PACKAGE_ROOT = Path(__file__).resolve().parent
 HOST_LAUNCHER = PACKAGE_ROOT / "__main__.py"
 CONTAINER_LAUNCHER = Path("/usr/local/bin/agent-box")

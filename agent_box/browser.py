@@ -70,15 +70,20 @@ def remove_container(argv):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
 
 
-def check_start_mounts(argv):
-    """A prepared browser command may outlive the socket layout it was checked against."""
-    from . import herdr
+def create_container(argv):
+    """Make the final checked binds visible to host-state admission before starting MCP."""
+    from . import herdr, runtime
     from .mounts import MountError, podman_bind_mounts
     try:
         binds = podman_bind_mounts(argv)
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
-    herdr.protect_mounts(binds)
+    with runtime.mount_admission_lock():
+        herdr.protect_mounts(binds)
+        result = subprocess.run(["podman", "create", *argv[2:]], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if result.returncode:
+            raise AgentBoxError(f"could not create browser container: {result.stderr.strip()}")
+    return ["podman", "start", "--attach", "--interactive", argv[argv.index("--name") + 1]]
 
 
 def stop(workspace, mode):
@@ -136,11 +141,11 @@ def serve(directory, argv, owner, desktop=()):
                     continue
                 with connection, personal_browser.opener(argv, desktop) as actual:
                     try:
-                        check_start_mounts(actual)
+                        command = create_container(actual)
                     except AgentBoxError as exc:
                         print(f"agent-box: {exc}", file=sys.stderr)
                         continue
-                    process = subprocess.Popen(actual, stdin=connection, stdout=connection)
+                    process = subprocess.Popen(command, stdin=connection, stdout=connection)
                     while process.poll() is None and owner_alive(owner):
                         time.sleep(.5)
                     if process.poll() is None:
@@ -206,8 +211,7 @@ def run(argv, desktop=()):
     signal.signal(signal.SIGTERM, stop)
     try:
         with personal_browser.opener(argv, desktop) as actual:
-            check_start_mounts(actual)
-            return subprocess.call(actual)
+            return subprocess.call(create_container(actual))
     except AgentBoxError as exc:
         print(f"agent-box: {exc}", file=sys.stderr)
         return 1

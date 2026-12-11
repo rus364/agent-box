@@ -24,7 +24,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
 from . import paths
-from .sessions import desktop_session, discard_status, exit_status
+from .sessions import desktop_session, discard_status, exit_status, request_pane_stop
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
@@ -110,7 +110,7 @@ def core_sockets():
     return sockets.union(running_core_sockets())
 
 
-def protect_mounts(binds, *, reserve_recovery=False):
+def protect_mounts(binds):
     from glob import escape
     from . import runtime
     from .mounts import MountError, check_mount_boundaries
@@ -130,9 +130,6 @@ def protect_mounts(binds, *, reserve_recovery=False):
             except OSError:
                 pass
             protected.add(directory)
-    # Ordinary host sessions inside a selected home directory do not create Desktop state.
-    if reserve_recovery:
-        protected.update((private_root(), runtime.HOST_SESSIONS_ROOT))
     protected.update(directory.parent for directory in runtime.HOST_SESSIONS_ROOT.glob("*/herdr"))
     for endpoint in endpoints:
         if endpoint.name:
@@ -145,9 +142,9 @@ def protect_mounts(binds, *, reserve_recovery=False):
         raise AgentBoxError(f"Herdr Desktop: {exc}") from exc
 
 
-def protect_container_mounts(container, *, reserve_recovery=False):
-    protect_mounts({item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None, False)
-                    for item in container.get("Mounts", []) if item.get("Destination")}, reserve_recovery=reserve_recovery)
+def protect_container_mounts(container):
+    from .mounts import inspected_bind_mounts
+    protect_mounts(inspected_bind_mounts(container))
 
 
 def _programs():
@@ -720,9 +717,10 @@ def terminal_created(*, on_unavailable=None):
 
 
 def activation_marker(codex_home, claude_home):
+    from . import runtime
     # Switching App profiles or provider homes needs a fresh set of registrations.
     profile = json.dumps(list(map(str, (paths.herdr_app_dir(), codex_home, claude_home))))
-    return private_root() / (".registration-" + hashlib.sha256(profile.encode()).hexdigest())
+    return runtime.CONFIG_ROOT / "herdr" / ("registration-" + hashlib.sha256(profile.encode()).hexdigest())
 
 
 def registration_problem(marker, detail):
@@ -805,7 +803,7 @@ def profile_ready(marker, codex_home, claude_home):
 def attachment_owner(key, record):
     names = ("socket", "terminal", "created_ms")
     try:
-        owner = read_receipt(private_root() / (key + ".terminal"))
+        owner = read_receipt(recovery_scope(record, key).with_suffix(".terminal"))
     except FileNotFoundError:
         owner = record
     except RecursionError:
@@ -875,7 +873,10 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
             raise AgentBoxError("Herdr attachment does not match the recorded workspace")
         if not host and container != record["container"]:
             raise AgentBoxError("Herdr attachment does not match the recorded box")
+        scope = recovery_scope(record, key)
         try:
+            if not scope.is_file():
+                return start(command, **kwargs)
             previous_owner = attachment_owner(key, record)
         except (OSError, ValueError) as exc:
             return without_transfer(exc)
@@ -900,15 +901,15 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         try:
             observe(key, record)
             if transfer:
-                atomic_write_json(path.with_suffix(".terminal"), owner, 0o600)
+                atomic_write_json(scope.with_suffix(".terminal"), owner, 0o600)
         except OSError as exc:
             runtime.warn(f"Herdr could not update recovery for the attachment ({exc}); "
                          "the previous terminal still owns the session")
             return process
         if transfer:
             try:
-                if not path.is_file():
-                    path.with_suffix(".terminal").unlink(missing_ok=True)
+                if not scope.is_file():
+                    scope.with_suffix(".terminal").unlink(missing_ok=True)
                     return process
             except OSError as exc:
                 runtime.warn(f"Herdr could not verify recovery after attachment ({exc})")
@@ -916,22 +917,6 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         if not publish(key, Path(record["cwd"])):
             print("agent-box: Herdr could not register recovery in this terminal", file=sys.stderr)
         return process
-
-
-def request_pane_stop(directory, name):
-    # Only create a marker for this launch. Never follow or overwrite a box-supplied file.
-    try:
-        parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return
-    try:
-        try:
-            fd = os.open(name + ".stop", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=parent)
-        except FileExistsError:
-            return
-        os.close(fd)
-    finally:
-        os.close(parent)
 
 
 def host_recording(path):
@@ -1015,8 +1000,10 @@ def watch_exit(key):
             return
         identity_path(agent, key)
         scope = recovery_scope(record, key)
-        root = (paths.HOST_SESSIONS_ROOT / workspace if record["host"] else runtime.workspace_state_root(workspace) / "sessions")
-        status = root / f"{agent}-{key}.status"
+        container = None if record["host"] else record["container"]
+        root = (runtime.HOST_SESSIONS_ROOT / workspace if record["host"] else runtime.workspace_state_root(workspace) / "sessions")
+        name = f"{agent}-{key}"
+        status = root / (name + ".status")
         delay = 0
         while True:
             if delay:
@@ -1029,14 +1016,11 @@ def watch_exit(key):
                 return
             except OSError:
                 continue
-            # The receipt can briefly disappear or become inaccessible without revoking the scope.
-            try:
-                if not receipt.is_file():
-                    continue
-            except OSError:
-                continue
-            if (rc := recorded_exit(status)) is not None and retire_after_exit(agent, key, rc, scope=scope):
-                return
+            # A clean exit needs no receipt. Retain crash recovery until its identity can be checked.
+            rc = recorded_exit(status)
+            with suppress(OSError):
+                if (rc == 0 or (rc is not None and receipt.is_file())) and retire_after_exit(agent, key, rc, scope=scope):
+                    return
             owner = None
             with suppress(OSError, ValueError):
                 owner = attachment_owner(key, record)
@@ -1052,57 +1036,17 @@ def watch_exit(key):
                     try:
                         owner_unchanged = False
                         with suppress(OSError, ValueError):
-                            owner_unchanged = scope.is_file() and receipt.is_file() and attachment_owner(key, record) == owner
-                        if owner_unchanged:
-                            if info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed":
-                                _stop_killed_pane(key, record)
-                            return
+                            owner_unchanged = scope.is_file() and attachment_owner(key, record) == owner
+                        if not owner_unchanged:
+                            continue
+                        killed = info.get("created_ms") == owner["created_ms"] and info.get("reason") == "killed"
+                        if killed:
+                            retire(agent, key, scope=scope)
                     finally:
                         fcntl.flock(handle, fcntl.LOCK_UN)
-
-
-def _stop_killed_pane(key, record):
-    from . import runtime
-    from .sessions import host_tmux_env, tmux_argv
-    agent = record["agent"]
-    identity_path(agent, key)
-    if not re.fullmatch(r"[0-9a-f]{16}", record["workspace"]):
-        return
-    host_root = paths.HOST_SESSIONS_ROOT / record["workspace"] if record["host"] else None
-    name = agent + "-" + key
-    cmd = tmux_argv("kill-session", "-t", "=" + name, host_root=host_root, desktop=True)
-    retire(agent, key, scope=recovery_scope(record, key))
-    if record["host"]:
-        try:
-            if not subprocess.run(cmd, env=host_tmux_env(), timeout=8).returncode:
-                return
-        except (OSError, subprocess.SubprocessError):
-            pass
-        request_pane_stop(host_root, name)
-        return
-    original = record["container"]
-    while True:
-        try:
-            current = runtime.inspect_workspace_container(original)
-            if current is None or current.get("Id") != original:
-                return
-            state = current.get("State", {}).get("Status")
-            if state in ("stopped", "exited"):
-                return
-            if state == "running":
-                try:
-                    if not subprocess.run(["podman", "exec", original, *cmd], env=host_tmux_env(), timeout=8).returncode:
-                        return
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                request_pane_stop(runtime.workspace_state_root(record["workspace"]) / "sessions", name)
-                return
-        except (AgentBoxError, OSError, subprocess.SubprocessError):
-            pass
-        # Podman refuses exec while paused. The receipt is already revoked;
-        # retry only against the exact admitted container and unique pane.
-        time.sleep(1)
-
+                    if killed:
+                        runtime.stop_detachable_session(name, root, container=container)
+                    return
 
 
 def observe(key, record):
@@ -1380,10 +1324,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     inherited_home = registered_home
     if spec:
         admitted = runtime.inspect_workspace_container(spec.name) or {}
-        try:
-            protect_container_mounts(admitted, reserve_recovery=True)
-        except AgentBoxError as exc:
-            raise HerdrStateUnavailable(str(exc)) from exc
+        protect_container_mounts(admitted)
         native_default = paths.DEFAULT_CODEX_HOME if agent == "codex" else paths.DEFAULT_CLAUDE_HOME
         inherited_home = paths.env_path(home_var, native_default, dict(
             item.split("=", 1) for item in admitted.get("Config", {}).get("Env", []) if item.startswith(home_var + "=")))
@@ -1465,18 +1406,21 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     scope = recovery_scope(record, key)
     created_identity = created_scope = False
     try:
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with identity.open("xb") as handle:
-            created_identity = True
-            os.fchmod(handle.fileno(), 0o600)
-            # Codex can restore a transcript before firing its next prompt hook.
-            if previous and exact:
-                handle.write(identity_bytes(args[1], previous["binding_policy"]))
-        # A stop must be able to revoke its own receipt without opening any receipt contents.
-        scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        scope.touch(mode=0o600, exist_ok=False)
-        created_scope = True
-        atomic_write_json(directory / key, record, 0o600)
+        with runtime.private_host_state(directory, runtime.HOST_SESSIONS_ROOT / record["workspace"]):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with identity.open("xb") as handle:
+                created_identity = True
+                os.fchmod(handle.fileno(), 0o600)
+                # Codex can restore a transcript before firing its next prompt hook.
+                if previous and exact:
+                    handle.write(identity_bytes(args[1], previous["binding_policy"]))
+            # A stop can revoke its own receipt without reading the recovery policy.
+            scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            scope.touch(mode=0o600, exist_ok=False)
+            created_scope = True
+            atomic_write_json(directory / key, record, 0o600)
+    except AgentBoxError as exc:
+        raise HerdrStateUnavailable(f"Herdr recovery: {exc}") from exc
     except OSError as exc:
         if created_identity:
             with suppress(OSError):
@@ -1681,15 +1625,18 @@ def retire(agent, key, *, scope=None):
             raise AgentBoxError(f"Could not revoke Herdr recovery scope {scope}: {exc}") from exc
     identity = identity_path(agent, key)
     failures = []
-    for path in (receipt, identity, identity.with_suffix(".grant"), private_root() / (key + ".terminal")):
+    paths = [receipt, identity, identity.with_suffix(".grant")]
+    if scope is not None:
+        paths.insert(0, scope.with_suffix(".terminal"))
+    for path in paths:
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
             if scope is None:
                 raise
-            failures.append(f"{path.name} ({exc.strerror or exc})")
+            failures.append(f"{path} ({exc.strerror or exc})")
     if failures:
-        print(f"agent-box: Herdr recovery revoked; could not clean {receipt.parent}: {', '.join(failures)}", file=sys.stderr)
+        print(f"agent-box: Herdr recovery revoked; could not remove {', '.join(failures)}", file=sys.stderr)
 
 
 def read_receipt(path):

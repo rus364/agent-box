@@ -428,6 +428,28 @@ Path(sys.argv[4]).write_text(str(root))
         self._uninstall()
         self.assertNotIn("statusLine", json.loads(settings.read_text()))
 
+    def test_marker_failure_still_removes_independent_integrations(self):
+        """An inaccessible registration marker must not leave installed skills or credentials behind."""
+        from contextlib import redirect_stdout
+        self._installed_state()
+        marker = runtime.herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        unlink = Path.unlink
+
+        def inaccessible(path, **kwargs):
+            if path == marker:
+                raise PermissionError("registration directory inaccessible")
+            unlink(path, **kwargs)
+
+        with mock.patch.object(Path, "unlink", inaccessible), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self._uninstall(), 1)
+        self.assertIn(str(marker), output.getvalue())
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.shared / "ab-tracker").exists())
+        self.assertFalse(self.notify_credentials.exists())
+        self.assertFalse(self.credentials.exists())
+
     def test_a_status_line_someone_else_configured_survives(self):
         settings = self.claude / "settings.json"
         settings.parent.mkdir(parents=True)
