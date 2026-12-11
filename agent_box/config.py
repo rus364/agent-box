@@ -1039,7 +1039,6 @@ class WorkflowConfig:
     """
     enabled: bool = False
     merge_mode: str = "github"
-    #: Engineering guidance only; permissions and review/model policy are independent.
     #: Global: a whole delivered text, independent of page size or provider tokens.
     text_max_bytes: int = 65536
     #: Global: each temporary text keeps the expiry chosen when it was created.

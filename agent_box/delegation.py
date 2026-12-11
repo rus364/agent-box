@@ -113,6 +113,6 @@ def bootstrap(role, artifact):
                "sync": " On incomplete delivery, include `Sync: ERROR` on its own line."}
     return (f"Assigned role: {role}. " + message(artifact)
             + failure.get(role, "")
-            + " Follow the supplied role, behavior version, scope and report format. "
+            + " Follow the supplied instructions, scope and report format. "
               "Do not load parent conversation or previous-agent history. "
               "Never reconstruct a missing assignment or substitute another role's behavior.")

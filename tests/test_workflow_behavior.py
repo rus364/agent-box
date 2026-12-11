@@ -133,10 +133,12 @@ class BehaviorConfigTests(unittest.TestCase):
 
     def test_shared_native_profiles_leave_guidance_to_the_assignment(self):
         """Native and managed agents must receive the same instructions once."""
+        artifact = {"id": "fixture", "bytes": 10, "pages": 1, "path": "/fixture/0001.txt"}
         for role in ("worker", "scout", "reviewer", "sync"):
             text = delegation.profile_instructions(role)
             self.assertNotIn(behavior.COMMON, text)
             self.assertNotIn(f"Workflow behavior ({role})", text)
+            self.assertNotIn("behavior version", delegation.bootstrap(role, artifact))
         self.assertIn("workflow behavior --role worker", delegation.profile_instructions("worker"))
 
 
