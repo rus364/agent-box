@@ -159,7 +159,9 @@ class UninstallTests(UninstallTestCase):
         record = directory / key
         scope = {"workspace": "a" * 16, "host": True, "agent": "codex"}
         record.write_text(json.dumps(scope))
-        runtime.herdr.recovery_scope(scope, key).touch()
+        entry = runtime.herdr.recovery_scope(scope, key)
+        entry.parent.mkdir(parents=True)
+        entry.touch()
         identity = runtime.herdr.identity_path("codex", key)
         identity.touch()
         def removed(name):

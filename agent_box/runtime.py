@@ -319,7 +319,7 @@ def ensure_state_dirs() -> None:
     for path in (
         BUILD_STATE, STATE_ROOT / "uv", STATE_ROOT / "mise", STATE_ROOT / "mise/state",
         STATE_ROOT / "mise-config", STATE_ROOT / "cargo", STATE_ROOT / "rustup", NOTIFY_STATE_ROOT,
-        STATE_ROOT / "runtime/workspaces", CODEX_HOME, CLAUDE_HOME,
+        workspace_states_root(), CODEX_HOME, CLAUDE_HOME,
     ):
         path.mkdir(parents=True, exist_ok=True)
 
@@ -925,8 +925,12 @@ class WorkspaceRuntimeState:
     glab: Path
 
 
+def workspace_states_root() -> Path:
+    return STATE_ROOT / "runtime/workspaces"
+
+
 def workspace_state_root(workspace_id: str) -> Path:
-    return STATE_ROOT / "runtime/workspaces" / workspace_id
+    return workspace_states_root() / workspace_id
 
 
 def workspace_state_dirs(workspace_id: str) -> list[Path]:
@@ -4315,7 +4319,7 @@ def uninstall_main(args: list[str]) -> int:
 
 def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
-    for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
+    for root in workspace_states_root().glob("*"):
         if root.is_dir():
             host_k3s.refuse_owners(root)
     done: list[str] = []

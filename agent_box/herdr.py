@@ -21,14 +21,13 @@ import time
 import unicodedata
 from pathlib import Path
 
-from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
+from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, WorkspaceAppeared
 from . import paths
 from .sessions import desktop_session, discard_status, exit_status
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
-RECOVERY_SCOPE = re.compile(r"([0-9a-f]{16})-(host|box)-(codex|claude)-([0-9a-f]{32})\.scope")
 
 
 _publisher = ContextVar("herdr_publisher", default=None)
@@ -74,9 +73,12 @@ def defer_registration():
 
 
 def protect_mounts(binds):
+    from . import runtime
     environment = core_env()
     endpoints = [Path(environment[name]).resolve() for name in ("HC_TERMINAL_SOCKET", "HC_SOCKET") if environment.get(name)]
-    protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve()]
+    box_state = runtime.workspace_states_root().resolve()
+    protected = [private_root().resolve(), (paths.XDG_STATE_HOME / "herdr-core").resolve(),
+                 runtime.HOST_SESSIONS_ROOT.resolve()]
     # A relative menu setting cannot identify the App's home from the terminal's cwd.
     # Protect the known default without making registration a prerequisite for Core isolation.
     app_dir = paths.herdr_app_dir()
@@ -98,7 +100,11 @@ def protect_mounts(binds):
         source = Path(source).resolve()
         holder = any(source.parent == endpoint.parent and source.name.startswith(endpoint.stem + ".holder.")
                      for endpoint in endpoints)
-        if holder or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
+        scoped = box_state.is_relative_to(source)
+        if source.is_relative_to(box_state):
+            parts = source.relative_to(box_state).parts
+            scoped = len(parts) < 2 or parts[1] == "herdr"
+        if holder or scoped or any(item.is_relative_to(source) or source.is_relative_to(item) for item in protected):
             raise AgentBoxError(f"Herdr Desktop: workspace mount {source} overlaps private host state; "
                                 "choose a narrower project or mount")
 
@@ -123,18 +129,13 @@ def reconcile(enabled: bool, *, removing=False, cleanup_errors=None) -> list[str
         return []
     original = b""
     try:
-        mode = path.lstat().st_mode
-        if not stat.S_ISREG(mode):
-            raise ValueError("expected a regular file")
-        original = path.read_bytes()
-        data = parse_shared_json(original)
+        original, mode = read_shared_file(path)
+        if original is None and not enabled:
+            return []
+        data = {} if original is None else parse_shared_json(original)
         if not isinstance(data, dict) or not isinstance(data.get("programs", {}), dict):
             raise ValueError("expected a JSON object with a programs object")
-    except FileNotFoundError:
-        if not enabled:
-            return []
-        data, original, mode = {}, None, 0o600
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (AgentBoxError, OSError, ValueError) as exc:
         message = f"Herdr Desktop: preserved {path} ({exc})"
         if enabled:
             raise AgentBoxError(message) from exc
@@ -1281,13 +1282,15 @@ def state_unavailable(directory, exc):
 
 
 def recovery_scope(record, key):
+    from . import runtime
     if not isinstance(record, dict) or type(record.get("host")) is not bool:
         raise AgentBoxError("Invalid Herdr recovery scope")
-    mode = "host" if record["host"] else "box"
-    name = f"{record.get('workspace')}-{mode}-{record.get('agent')}-{key}.scope"
-    if not RECOVERY_SCOPE.fullmatch(name):
+    workspace = record.get("workspace", "")
+    name = f"{record.get('agent')}-{key}"
+    if not isinstance(workspace, str) or not re.fullmatch(r"[0-9a-f]{16}", workspace) or not desktop_session(name):
         raise AgentBoxError("Invalid Herdr recovery scope")
-    return private_root() / name
+    base = runtime.HOST_SESSIONS_ROOT if record["host"] else runtime.workspace_states_root()
+    return base / workspace / "herdr" / name
 
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
@@ -1398,6 +1401,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             if previous and exact:
                 handle.write(identity_bytes(args[1], previous["binding_policy"]))
         # A stop must be able to revoke its own receipt without opening any receipt contents.
+        scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         scope.touch(mode=0o600, exist_ok=False)
         created_scope = True
         atomic_write_json(directory / key, record, 0o600)
@@ -1591,15 +1595,17 @@ def confirmed_start(agent, rollback):
 
 
 def retire(agent, key, *, scope=None):
-    (private_root() / key).unlink(missing_ok=True)
+    receipt = private_root() / key
+    if scope is None:
+        with suppress(OSError, ValueError, AgentBoxError, RecursionError):
+            scope = recovery_scope(read_receipt(receipt), key)
+    receipt.unlink(missing_ok=True)
     identity = identity_path(agent, key)
     identity.unlink(missing_ok=True)
     identity.with_suffix(".grant").unlink(missing_ok=True)
     (private_root() / (key + ".terminal")).unlink(missing_ok=True)
-    scopes = (scope,) if scope is not None else private_root().glob(f"*-{agent}-{key}.scope")
-    for entry in scopes:
-        if RECOVERY_SCOPE.fullmatch(entry.name):
-            entry.unlink(missing_ok=True)
+    if scope is not None:
+        scope.unlink(missing_ok=True)
 
 
 def read_receipt(path):
@@ -1641,24 +1647,30 @@ def retire_after_exit(agent, key, status, *, host=None):
 
 def retire_records(workspace_id=None, *, host=None):
     """Revoke parked and live plans for a workspace, or every plan during uninstall."""
-    mode = "host" if host else "box"
-    try:
-        entries = list(private_root().iterdir())
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise AgentBoxError(f"Could not list Herdr recovery scopes: {exc}") from exc
-    for entry in entries:
-        match = RECOVERY_SCOPE.fullmatch(entry.name)
-        if not match:
-            continue
-        workspace, launch_mode, agent, key = match.groups()
-        if (workspace_id is not None and workspace_id != workspace) or (host is not None and mode != launch_mode):
-            continue
-        try:
-            retire(agent, key, scope=entry)
-        except OSError as exc:
-            raise AgentBoxError(f"Could not revoke Herdr recovery scope {entry}: {exc}") from exc
+    from . import runtime
+    if workspace_id is not None and not re.fullmatch(r"[0-9a-f]{16}", workspace_id):
+        raise AgentBoxError("Invalid Herdr workspace scope")
+    bases = {True: runtime.HOST_SESSIONS_ROOT, False: runtime.workspace_states_root()}
+    for mode in (True, False) if host is None else (host,):
+        base = bases[mode]
+        workspaces = (base / workspace_id,) if workspace_id is not None else base.glob("*")
+        for workspace in workspaces:
+            if not re.fullmatch(r"[0-9a-f]{16}", workspace.name):
+                continue
+            directory = workspace / "herdr"
+            try:
+                entries = tuple(directory.iterdir())
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise AgentBoxError(f"Could not list this workspace's Herdr recovery scopes: {exc}") from exc
+            for entry in entries:
+                if desktop_session(entry.name):
+                    agent, key = entry.name.split("-", 1)
+                    try:
+                        retire(agent, key, scope=entry)
+                    except OSError as exc:
+                        raise AgentBoxError(f"Could not revoke Herdr recovery scope {entry}: {exc}") from exc
 
 
 def recorded_exit(status_file, *, strict=False):

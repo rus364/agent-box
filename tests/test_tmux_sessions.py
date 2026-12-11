@@ -413,6 +413,7 @@ class AttachAndStopTests(unittest.TestCase):
         (sessions / "claude-9.status").write_text("0")
         with mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}), \
              mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]), \
+             mock.patch.object(runtime.herdr, "private_root", side_effect=PermissionError("optional Desktop state")), \
              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove:
             self.assertEqual(runtime.stop_main([]), 0)
         remove.assert_called_once_with(self.name)
@@ -433,9 +434,10 @@ class AttachAndStopTests(unittest.TestCase):
         record = {"agent": "claude", "workspace": runtime.workspace_identity(self.workspace)}
         boxed.write_text(json.dumps(record | {"host": False}))
         host.write_text(json.dumps(record | {"host": True}))
-        with mock.patch.object(runtime.herdr, "private_root", return_value=root):
-            runtime.herdr.recovery_scope(record | {"host": False}, boxed.name).touch()
-            runtime.herdr.recovery_scope(record | {"host": True}, host.name).touch()
+        for mode, path in ((False, boxed), (True, host)):
+            scope = runtime.herdr.recovery_scope(record | {"host": mode}, path.name)
+            scope.parent.mkdir(parents=True)
+            scope.touch()
         with (mock.patch.object(runtime.herdr, "private_root", return_value=root),
               mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}),
               mock.patch.object(runtime, "tmux_sessions", return_value=[]),

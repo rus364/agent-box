@@ -30,7 +30,7 @@ class MixedEntryRemovalTests(unittest.TestCase):
             self.assertEqual(target.read_text(), "{}\n")
             target.unlink()
             os.mkfifo(target)
-            with self.assertRaisesRegex(ValueError, "non-regular hook file"):
+            with self.assertRaisesRegex(ValueError, "non-regular settings file"):
                 claude_settings.reconcile_claude_settings(path, notifications=False, statusline=None, shared=True)
 
     def test_apply_retires_only_the_exact_owned_push_handler(self):

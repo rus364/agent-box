@@ -20,6 +20,42 @@ def read_json(path: Path) -> Any:
         return json.load(f)
 
 
+def read_shared_file(path, *, allow_link=False):
+    """Read a pinned regular settings file and distinguish conflict from initial absence."""
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None, 0o600
+    linked = allow_link and stat.S_ISLNK(before.st_mode)
+    if not linked and not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"non-regular settings file {path}")
+    conflict = f"{path} changed during apply; retry"
+    try:
+        fd = os.open(path, os.O_PATH if linked else os.O_PATH | os.O_NOFOLLOW)
+        try:
+            opened = os.fstat(fd)
+            if not linked and not os.path.samestat(before, opened):
+                raise AgentBoxError(conflict)
+            if not stat.S_ISREG(opened.st_mode):
+                raise ValueError(f"non-regular settings file {path}")
+            content = Path(f"/proc/self/fd/{fd}").read_bytes()
+            current = path.lstat()
+            if (not os.path.samestat(before, current) or current.st_mode != before.st_mode
+                    or current.st_ctime_ns != before.st_ctime_ns):
+                raise AgentBoxError(conflict)
+            return content, before.st_mode
+        finally:
+            os.close(fd)
+    except FileNotFoundError as exc:
+        if linked and path.is_symlink():
+            raise ValueError(f"cannot read linked settings file {path}: {exc.strerror}") from exc
+        raise AgentBoxError(conflict) from None
+    except OSError as exc:
+        if linked:
+            raise ValueError(f"cannot read linked settings file {path}: {exc.strerror}") from exc
+        raise OSError(exc.errno, exc.strerror, str(path)) from exc
+
+
 def _retire_temporary_writes(directory: Path) -> None:
     """A killed writer leaves a file; its kernel lock distinguishes it from a slow live writer."""
     cutoff = time.time() - 86400

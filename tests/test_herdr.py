@@ -21,6 +21,12 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": tmp.name}, clear=True))
         self.path = paths.herdr_programs()
 
+    def register_scope(self, record, key):
+        scope = herdr.recovery_scope(record, key)
+        scope.parent.mkdir(parents=True, exist_ok=True)
+        scope.touch()
+        return scope
+
     def test_menu_preserves_native_and_edited_entries_across_apply_and_disable(self):
         """A customized item becomes user-owned even when an older copy carries our marker."""
         original = {"programs": {"codex": {"icon": "mine.svg"}, "agent-box-claude-host": {"name": "Mine"}},
@@ -61,6 +67,24 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), edit)
             self.assertEqual(list(self.root.iterdir()), [self.path])
             self.path.unlink()
+
+    def test_moving_the_registry_between_lookup_and_open_does_not_recreate_it(self):
+        """An editor that moves the existing registry must not get a newly generated menu in its place."""
+        original = b'{"programs":{"mine":{"icon":"custom.svg"}}}\n'
+        self.path.write_bytes(original)
+        saved = self.root / "moved-programs.json"
+        open_file = os.open
+
+        def move_before_open(path, *args, **kwargs):
+            if path == self.path:
+                path.rename(saved)
+            return open_file(path, *args, **kwargs)
+
+        with (mock.patch.object(atomicio.os, "open", side_effect=move_before_open),
+              self.assertRaisesRegex(AgentBoxError, "changed during apply")):
+            herdr.reconcile(True)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(saved.read_bytes(), original)
 
     def test_registry_damage_and_symlinks_never_replace_user_data(self):
         """A duplicate key cannot safely survive a parsed JSON edit."""
@@ -1474,6 +1498,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "terminal_info", return_value={"created_ms": 123, "state": "live", "pid": 42}))
         self.enterContext(mock.patch.object(herdr, "observe"))
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"))
         self.enterContext(mock.patch("agent_box.runtime.inside_box", return_value=False))
         self.enterContext(mock.patch("agent_box.upgrades.before_launch",
                                      side_effect=AssertionError("recovery reapplied shared settings")))
@@ -1547,7 +1572,7 @@ class HerdrTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t11"}), self.assertRaisesRegex(AgentBoxError, "different terminal"):
             herdr.restore(key)
         status_dir = self.root / "host-sessions" / runtime.workspace_identity(workspace)
-        status_dir.mkdir(parents=True)
+        status_dir.mkdir(parents=True, exist_ok=True)
         import fcntl
         status_file = status_dir / f"codex-{key}.status"
         with (status_file.open("wb") as active_recorder, mock.patch.object(runtime, "HOST_SESSIONS_ROOT", status_dir.parent),
@@ -1585,6 +1610,7 @@ class HerdrTests(unittest.TestCase):
               self.assertRaisesRegex(AgentBoxError, "already exited")):
             herdr.restore(key)
         retire.assert_called_once_with("codex", key)
+        status_file.unlink()
         def launch(*args):
             from contextlib import ExitStack
             with ExitStack() as rollback:
@@ -1718,7 +1744,7 @@ class HerdrTests(unittest.TestCase):
                                            policy=herdr.policy(cfg), cold=True)))
         receipt.chmod(0o600)
         conversation = "12345678-abcd-1234-abcd-123456789012"
-        herdr.recovery_scope(herdr.read_receipt(receipt), key).touch()
+        self.register_scope(herdr.read_receipt(receipt), key)
         herdr.identity_path("codex", key).write_bytes(herdr.identity_bytes(conversation, "1" * 64))
         for current in (None, running, AgentBoxError("Podman is unavailable")):
             with (mock.patch.object(runtime, "inspect_workspace_container", side_effect=[running, current, None]),
@@ -1792,7 +1818,7 @@ class HerdrTests(unittest.TestCase):
                 receipt.chmod(0o600)
                 with self.assertRaisesRegex(AgentBoxError, "recovery scope is unavailable"):
                     herdr.restore(key)
-                herdr.recovery_scope(herdr.read_receipt(receipt), key).touch()
+                self.register_scope(herdr.read_receipt(receipt), key)
 
                 def attached(*args, **kwargs):
                     status.write_text(str(result))
@@ -1823,7 +1849,7 @@ class HerdrTests(unittest.TestCase):
             record = dict(agent="codex", workspace=workspace, host=host)
             receipt.write_text(json.dumps(record))
             receipt.chmod(0)
-            herdr.recovery_scope(record, key).touch()
+            self.register_scope(record, key)
         with mock.patch.object(herdr, "read_receipt", side_effect=AssertionError("stop read an opaque receipt")):
             herdr.retire_records("1" * 16, host=False)
         for key in keys:
@@ -1848,7 +1874,7 @@ class HerdrTests(unittest.TestCase):
         for stopped in (False, True):
             for key in (old, new):
                 (directory / key).write_text(json.dumps(record))
-                herdr.recovery_scope(record, key).touch()
+                self.register_scope(record, key)
             identity.write_bytes(herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64)
                                  + herdr.process_stamp(os.getpid()))
             held = []
@@ -2011,9 +2037,9 @@ class HerdrTests(unittest.TestCase):
         receipt = herdr.private_root() / key
         record = dict(agent="codex", workspace=workspace_id, host=True)
         receipt.write_text(json.dumps(record))
-        herdr.recovery_scope(record, key).touch()
+        self.register_scope(record, key)
         directory = runtime.HOST_SESSIONS_ROOT / workspace_id
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, exist_ok=True)
         status = directory / (name + ".status")
         state = runtime.workspace_runtime_state(workspace).root
         token = "b" * 32

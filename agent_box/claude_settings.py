@@ -21,7 +21,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from .atomicio import atomic_write_json, parse_shared_json, write_shared_json
+from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError
 
 
@@ -121,25 +121,7 @@ def _remove_hook_commands(settings: dict[str, Any], owned: dict[str, tuple[str, 
 
 
 def read_hook_file(path):
-    """Read a pinned regular file, including a user's symlink, without opening a device or FIFO."""
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
-        return None, 0o600
-    linked = stat.S_ISLNK(mode)
-    flags = os.O_PATH if linked else os.O_PATH | os.O_NOFOLLOW
-    try:
-        fd = os.open(path, flags)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError(f"non-regular hook file {path}")
-            return Path(f"/proc/self/fd/{fd}").read_bytes(), mode
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        if linked:
-            raise ValueError(f"cannot read linked hook file {path}: {exc.strerror}") from exc
-        raise OSError(exc.errno, exc.strerror, str(path)) from exc
+    return read_shared_file(path, allow_link=True)
 
 
 def reconcile_hook_entries(
