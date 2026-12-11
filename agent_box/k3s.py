@@ -246,6 +246,11 @@ def _owned_exists(kind: str, workspace_id: str) -> bool:
     return True
 
 
+def has_volume(workspace_id: str) -> bool:
+    """An empty k3s directory may predate volume creation after a failed start."""
+    return _owned_exists("volume", workspace_id)
+
+
 def _remove_container(resource: str) -> None:
     """Remove the sidecar with the anonymous volumes of the image's ``VOLUME`` paths.
 
@@ -329,7 +334,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
     resource = name(workspace_id)
     wanted = spec_hash(workspace_id, k3s, state_dir, project_root)
     container = inspect(workspace_id)
-    existing_volume = _owned_exists("volume", workspace_id)
+    existing_volume = has_volume(workspace_id)
     if container is not None and not existing_volume:
         raise AgentBoxError("k3s: the sidecar's data volume is missing")
     if existing_volume:
@@ -449,7 +454,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path) -> bool:
         _checked("stop", "--time=10", name(workspace_id))
     if not k3s.persistent_data:
         # Recovery may see a stale policy or only the new launch defaults.
-        if _owned_exists("volume", workspace_id) and not _disposable(workspace_id):
+        if has_volume(workspace_id) and not _disposable(workspace_id):
             _say("kept retained k3s data despite the disposable stop policy")
         else:
             remove(workspace_id, state_dir, data=True)
@@ -467,7 +472,7 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
     if _owned_exists("network", workspace_id):
         _checked("network", "rm", resource)
     if data:
-        if _owned_exists("volume", workspace_id):
+        if has_volume(workspace_id):
             _checked("volume", "rm", resource)
         k3s_disposal_path(workspace_id).unlink(missing_ok=True)
         if state_dir is not None:

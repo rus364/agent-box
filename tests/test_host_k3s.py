@@ -19,7 +19,7 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
-    def check_stop_after_failed_persistent_launch(self, *, host):
+    def check_stop_after_failed_persistent_launch(self, *, host, retry=False):
         podman = FakePodman()
         root = self.state.parent
         podman.owner = root.name
@@ -33,6 +33,14 @@ class RetainedVolumeTests(K3sRuntimeTest):
               mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
               mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
               mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down"))):
+            if retry:
+                # A failed network setup leaves the directory and a proposed
+                # policy but no Podman volume to which that policy belongs.
+                with (mock.patch.object(k3s, "_ensure_labeled", side_effect=AgentBoxError("network failed")),
+                      self.assertRaisesRegex(AgentBoxError, "network failed")):
+                    host_k3s.reserve(k3s_config(lifetime="persistent"), LaunchOptions(), self.workspace)
+                self.assertTrue(self.state.is_dir())
+                self.assertFalse(podman.volumes)
             for keep in (False, True):
                 with self.subTest(keep=keep):
                     config = k3s_config(lifetime="persistent", persistent_data=keep)
@@ -56,6 +64,14 @@ class RetainedVolumeTests(K3sRuntimeTest):
     def test_workspace_stop_honors_storage_of_failed_first_host_launch(self):
         """The ordinary stop command uses the same policy even with no published host owner."""
         self.check_stop_after_failed_persistent_launch(host=False)
+
+    def test_host_stop_follows_retry_after_network_creation_failure(self):
+        """An empty state directory must not preserve the failed launch's retention choice."""
+        self.check_stop_after_failed_persistent_launch(host=True, retry=True)
+
+    def test_workspace_stop_follows_retry_after_network_creation_failure(self):
+        """Both stop paths must use the policy of the attempt that actually created storage."""
+        self.check_stop_after_failed_persistent_launch(host=False, retry=True)
 
     def test_failed_first_host_probe_reclaims_fresh_box_storage(self):
         """Both the in-cluster and the host readiness probes precede reservation publication."""
@@ -115,6 +131,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
             mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
             mock.patch.object(k3s, "ensure", side_effect=self.ensure),
+            mock.patch.object(k3s, "has_volume", return_value=True),
             mock.patch.object(k3s, "inspect", side_effect=lambda *_: self.sidecar),
             mock.patch.object(k3s, "stop"),
             mock.patch.object(host_k3s.subprocess, "run",
