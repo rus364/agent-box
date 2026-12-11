@@ -49,8 +49,8 @@ def container_command(directory, project, cwd, mounts, *, container="", workspac
     output_dir = Path(directory) / "output" if output_dir is None else output_dir
     selected = plan_mounts([MountSpec(Path(project), False, "project"), *mounts,
                             MountSpec(output_dir, False, "browser output")])
-    from . import herdr
-    herdr.protect_mounts({mount.path: (mount.path, mount.read_only) for mount in selected})
+    from . import runtime
+    runtime.protect_mounts({mount.path: (mount.path, mount.read_only) for mount in selected})
     for mount in selected:
         if "," in str(mount.path):
             raise AgentBoxError("browser bind paths containing commas are unsupported")
@@ -72,14 +72,14 @@ def remove_container(argv):
 
 def create_container(argv):
     """Make the final checked binds visible to host-state admission before starting MCP."""
-    from . import herdr, runtime
+    from . import runtime
     from .mounts import MountError, podman_bind_mounts
     try:
         binds = podman_bind_mounts(argv)
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
     with runtime.mount_admission_lock():
-        herdr.protect_mounts(binds)
+        runtime.protect_mounts(binds)
         result = subprocess.run(["podman", "create", *argv[2:]], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if result.returncode:
             raise AgentBoxError(f"could not create browser container: {result.stderr.strip()}")

@@ -43,8 +43,11 @@ path. The check covers ordinary terminals, pipes and launches with Herdr
 integration disabled. It checks installed Core state, configured socket paths
 and visible running Core listeners. Before writing new recovery data for either
 launch mode, agent-box also checks existing workspace and browser containers.
-If one already shares the recovery path, the new session uses ordinary tmux.
-Stop that container or narrow its mount to enable Desktop recovery. Keep any
+One host-private directory protects recovery files for all state profiles,
+including launches with different `AGENT_BOX_STATE_DIR` settings. If a container
+already shares that directory, or Podman cannot verify its mounts promptly,
+the new session uses ordinary tmux. Stop the container or narrow its mount to
+enable Desktop recovery. Keep any
 new Core socket outside host directories you already shared.
 Box recovery uses the box’s own IPC namespace and reserves
 `/dev/shm/agent-box-herdr` for its per-launch channels and `/dev/shm/agent-box-herdr.tmux` for its tmux server.

@@ -6,6 +6,7 @@ home layout.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import pwd
 import shutil
@@ -91,8 +92,21 @@ XDG_CACHE_HOME = env_path("XDG_CACHE_HOME", HOST_HOME / ".cache")
 XDG_STATE_HOME = env_path("XDG_STATE_HOME", HOST_HOME / ".local/state")
 
 
+HOST_PRIVATE_STATE_ROOT = HOST_HOME / ".local/state/agent-box-private"
+
+
+def host_private_state() -> Path:
+    """Keep private files discoverable for mount checks across state profiles."""
+    profile = hashlib.sha256(os.fsencode(STATE_ROOT.resolve())).hexdigest()
+    return HOST_PRIVATE_STATE_ROOT / profile
+
+
 def herdr_state_root() -> Path:
-    return STATE_ROOT / "herdr-desktop"
+    return host_private_state() / "herdr-desktop"
+
+
+def herdr_scope_root() -> Path:
+    return host_private_state() / "herdr-scopes"
 
 
 def default_herdr_app_dir() -> Path:
@@ -215,8 +229,8 @@ def host_admission_lock(state_root: Path) -> Path:
     return state_root.with_name(f".{state_root.name}-host-admission.lock")
 
 
-def mount_admission_lock_path(state_root: Path) -> Path:
-    return state_root.with_name(f".{state_root.name}-mount-admission.lock")
+def mount_admission_lock_path() -> Path:
+    return HOST_PRIVATE_STATE_ROOT.with_name("agent-box-mount-admission.lock")
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent

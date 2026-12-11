@@ -39,11 +39,12 @@ def run_child(arguments):
     import unittest
 
     sys.path.insert(0, str(ROOT))
-    from agent_box import links
+    from agent_box import links, paths
 
     # These defaults deliberately use passwd home in production, not env paths.
     directory = Path(os.environ["AGENT_BOX_STATE_DIR"]).parent
     links.LINKS_RUNTIME_DIR = directory / "links"
+    paths.HOST_PRIVATE_STATE_ROOT = directory / "private-host-state"
     unittest.main(module=None, argv=[sys.argv[0], *arguments])
 
 

@@ -2264,7 +2264,7 @@ def base_podman_args(
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = legacy_runtime_state(workspace)
     binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications)
-    herdr.protect_mounts(binds)
+    protect_mounts(binds)
     prepare_container_lifetime_state(
         config, mount_notifications=mount_notifications, runtime_state=runtime_state,
         workflow_seed=box_workflow_seed(binds, workspace, config),
@@ -2421,37 +2421,88 @@ def workspace_transition_lock(workspace: Workspace):
 
 
 @contextmanager
-def transition_lock_at(lock_path: Path, *, shared: bool = False):
+def transition_lock_at(lock_path: Path, *, shared: bool = False, timeout=None):
     """The transition lock by its file, for a workspace known only by its id."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if timeout is None:
+            fcntl.flock(fd, mode)
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"timed out waiting for {lock_path}") from None
+                    time.sleep(0.05)
         yield
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
-def mount_admission_lock(*, shared=True):
+def mount_admission_lock(*, shared=True, timeout=None):
     from .paths import mount_admission_lock_path
-    return transition_lock_at(mount_admission_lock_path(STATE_ROOT), shared=shared)
+    return transition_lock_at(mount_admission_lock_path(), shared=shared, timeout=timeout)
+
+
+def protected_host_state() -> tuple[Path, ...]:
+    from .paths import HOST_PRIVATE_STATE_ROOT
+    try:
+        HOST_PRIVATE_STATE_ROOT.lstat()
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        pass
+    return (HOST_PRIVATE_STATE_ROOT,)
+
+
+def protect_mounts(binds):
+    sources, destinations = herdr.host_mount_boundaries()
+    try:
+        check_mount_boundaries(binds, protected_sources=sources.union(protected_host_state()),
+                               reserved_destinations=destinations)
+    except MountError as exc:
+        raise AgentBoxError(str(exc)) from exc
+
+
+def protect_container_mounts(container):
+    protect_mounts(inspected_bind_mounts(container))
 
 
 @contextmanager
-def private_host_state(*protected_sources):
+def private_host_state():
     """Keep a newly created host path outside existing and concurrent container binds."""
-    with mount_admission_lock(shared=False):
+    from .paths import HOST_PRIVATE_STATE_ROOT
+    with mount_admission_lock(shared=False, timeout=5):
         if shutil.which("podman"):
-            for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL):
-                for name in managed_container_names(label=label, strict=True):
-                    current = inspect_workspace_container(name)
-                    if current is not None:
+            deadline = time.monotonic() + 5
+            try:
+                names = [name for label in (WORKSPACE_CONTAINER_LABEL, browser.LABEL)
+                         for name in managed_container_names(label=label, strict=True,
+                                                             timeout=max(0, deadline - time.monotonic()))]
+                if names:
+                    result = subprocess.run(["podman", "container", "inspect", *names],
+                                            capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()))
+                    if result.returncode:
+                        raise AgentBoxError(f"could not verify existing container mounts: {result.stderr.strip()}")
+                    containers = json.loads(result.stdout)
+                    if not isinstance(containers, list) or len(containers) != len(names):
+                        raise AgentBoxError("could not verify existing container mounts: unexpected response from Podman")
+                    for name, current in zip(names, containers):
                         try:
                             check_mount_boundaries(inspected_bind_mounts(current),
-                                                   protected_sources=protected_sources, reserved_destinations=())
+                                                   protected_sources=(HOST_PRIVATE_STATE_ROOT,), reserved_destinations=())
                         except MountError as exc:
                             raise AgentBoxError(f"container {name}: {exc}") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise AgentBoxError("timed out checking existing container mounts") from exc
+            except (ValueError, AttributeError, TypeError) as exc:
+                raise AgentBoxError("could not verify existing container mounts: invalid response from Podman") from exc
         yield
 
 
@@ -2769,7 +2820,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         current = _wait_for_exiting_keeper(spec.name, current)
     require_workspace_launchable(current)
     if current and current.get("State", {}).get("Status") == "running":
-        herdr.protect_container_mounts(current)
+        protect_container_mounts(current)
     if spec.admitted_id:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
@@ -2824,7 +2875,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         # This is the safety boundary: do not reseed live Git/GH bind roots.
         # The gone box's record is replaced below, so its disposal policy is
         # applied first; a disposable new box starts empty as well.
-        herdr.protect_mounts(spec.binds)
+        protect_mounts(spec.binds)
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
@@ -2847,7 +2898,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             source = Path(info.stdout.strip())
             if info.returncode or not source.is_absolute():
                 raise AgentBoxError("Could not verify the nested Podman volume mount")
-            herdr.protect_mounts({HOST_HOME / ".local/share/containers": (source, False)})
+            protect_mounts({HOST_HOME / ".local/share/containers": (source, False)})
         created = subprocess.run(spec.create_argv, text=True, capture_output=True)
         if created.returncode:
             # Podman's name uniqueness is the final arbiter when two first
@@ -2858,7 +2909,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                 raise AgentBoxError(detail)
             _confirm_creation_policy(winner, spec)
             if winner.get("State", {}).get("Status") == "running":
-                herdr.protect_container_mounts(winner)
+                protect_container_mounts(winner)
                 return
     started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
     if started.returncode:
@@ -3745,9 +3796,9 @@ def _runtime_main(
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
         binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
-        herdr.protect_mounts(binds)
+        protect_mounts(binds)
     else:
-        herdr.protect_mounts(existing.binds)
+        protect_mounts(existing.binds)
     # Joining a running workspace never consults or replaces its image.
     selected_image = existing.image if existing is not None else ensure_workspace_image(script_dir, config)
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
@@ -4055,7 +4106,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             require_workspace_launchable(current)
             if workspace_box_recreatable(current) or current.get("Id") != name:
                 raise AgentBoxError("workspace box changed before attachment")
-            herdr.protect_container_mounts(current)
+            protect_container_mounts(current)
             available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
             session = choose_session(available, args[0] if args else None)
             # The old client can still hold the pane because conmon keeps its PTY open.
@@ -4322,14 +4373,14 @@ def apply_desktop_settings(config, *, first_use=False):
     return report
 
 
-def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False) -> list[str]:
-    """Every workspace box agent-box created, across all projects."""
+def managed_container_names(*, label=WORKSPACE_CONTAINER_LABEL, strict=False, timeout=None) -> list[str]:
+    """Every container with the given agent-box label, across all projects."""
     command = [
         "podman", "ps", "--all", "--filter", f"label={label}=true",
         "--format", "{{.Names}}",
     ]
     try:
-        result = subprocess.run(command, text=True, capture_output=True)
+        result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
     except OSError as exc:
         if strict:
             raise AgentBoxError(f"could not list containers: {exc}") from exc
@@ -4462,8 +4513,10 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")
 
     if purge:
+        from .paths import host_private_state
+        private = host_private_state()
         if not assume_yes:
-            print(f"This deletes {CONFIG_ROOT} and {STATE_ROOT}, including any stored tokens.")
+            print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT} and {private}, including any stored tokens.")
             try:
                 answer = input("Delete agent-box's configuration and state? [y/N]: ").strip().lower()
             except (KeyboardInterrupt, EOFError):
@@ -4489,6 +4542,16 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                 if podman_data:
                     done.append(f"deleted the nested Podman data of {len(podman_data)} workspace(s)")
             shutil.rmtree(CONFIG_ROOT, ignore_errors=True)
+            try:
+                with mount_admission_lock(timeout=5):
+                    with suppress(FileNotFoundError):
+                        shutil.rmtree(private)
+                    with suppress(OSError):
+                        private.parent.rmdir()
+            except OSError as exc:
+                cleanup_errors.append(f"could not remove {private} ({exc})")
+            else:
+                done.append(f"deleted private state at {private}")
             shutil.rmtree(STATE_ROOT, ignore_errors=True)
             done.append(f"deleted {CONFIG_ROOT} and {STATE_ROOT}")
     for line in done:

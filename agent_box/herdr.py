@@ -110,15 +110,13 @@ def core_sockets():
     return sockets.union(running_core_sockets())
 
 
-def protect_mounts(binds):
+def host_mount_boundaries():
     from glob import escape
-    from . import runtime
-    from .mounts import MountError, check_mount_boundaries
     endpoints = core_sockets()
     for endpoint in tuple(endpoints):
         with suppress(OSError, RuntimeError):
             endpoints.add(endpoint.resolve())
-    directories = {*paths.herdr_core_dirs(), private_root(), paths.herdr_app_dir(),
+    directories = {*paths.herdr_core_dirs(), paths.herdr_app_dir(),
                    paths.default_herdr_app_dir(), paths.HOST_HOME / ".config/herdr-app"}
     protected = set()
     for directory in directories:
@@ -130,21 +128,11 @@ def protect_mounts(binds):
             except OSError:
                 pass
             protected.add(directory)
-    protected.update(directory.parent for directory in runtime.HOST_SESSIONS_ROOT.glob("*/herdr"))
     for endpoint in endpoints:
         if endpoint.name:
             protected.update((endpoint, endpoint.with_suffix(".holder.sock")))
             protected.update(endpoint.parent.glob(escape(endpoint.stem) + ".holder.*.sock"))
-    try:
-        check_mount_boundaries(binds, protected_sources=protected,
-                               reserved_destinations=(paths.CONTAINER_HERDR_IPC, paths.CONTAINER_HERDR_TMUX))
-    except MountError as exc:
-        raise AgentBoxError(f"Herdr Desktop: {exc}") from exc
-
-
-def protect_container_mounts(container):
-    from .mounts import inspected_bind_mounts
-    protect_mounts(inspected_bind_mounts(container))
+    return protected, (paths.CONTAINER_HERDR_IPC, paths.CONTAINER_HERDR_TMUX)
 
 
 def _programs():
@@ -839,7 +827,7 @@ def start_attachment(start, command, name, workspace_id, *, host, container=None
         current = runtime.inspect_workspace_container(container)
         if not current or current.get("Id") != container:
             raise AgentBoxError("Herdr attachment does not match the admitted box")
-        protect_container_mounts(current)
+        runtime.protect_container_mounts(current)
     if config_problem:
         return without_transfer(config_problem)
     agent, key = name.split("-", 1)
@@ -1297,12 +1285,11 @@ def recovery_scope(record, key):
 
 
 def workspace_recovery_scope(workspace_id, host, name):
-    from . import runtime
     if not isinstance(workspace_id, str) or not re.fullmatch(r"[0-9a-f]{16}", workspace_id) or not desktop_session(name):
         raise AgentBoxError("Invalid Herdr recovery scope")
     # The ordinary box state is mounted. Both authorization scopes must stay on the host.
     mode = "host" if host else "box"
-    return runtime.HOST_SESSIONS_ROOT / workspace_id / "herdr" / mode / name
+    return paths.herdr_scope_root() / workspace_id / mode / name
 
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
@@ -1324,7 +1311,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     inherited_home = registered_home
     if spec:
         admitted = runtime.inspect_workspace_container(spec.name) or {}
-        protect_container_mounts(admitted)
+        runtime.protect_container_mounts(admitted)
         native_default = paths.DEFAULT_CODEX_HOME if agent == "codex" else paths.DEFAULT_CLAUDE_HOME
         inherited_home = paths.env_path(home_var, native_default, dict(
             item.split("=", 1) for item in admitted.get("Config", {}).get("Env", []) if item.startswith(home_var + "=")))
@@ -1406,7 +1393,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     scope = recovery_scope(record, key)
     created_identity = created_scope = False
     try:
-        with runtime.private_host_state(directory, runtime.HOST_SESSIONS_ROOT / record["workspace"]):
+        with runtime.private_host_state():
+            paths.HOST_PRIVATE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             with identity.open("xb") as handle:
                 created_identity = True
@@ -1685,17 +1673,16 @@ def retire_after_exit(agent, key, status, *, host=None, scope=None):
 
 def retire_records(workspace_id=None, *, host=None):
     """Revoke parked and live plans for a workspace, or every plan during uninstall."""
-    from . import runtime
     if workspace_id is not None and not re.fullmatch(r"[0-9a-f]{16}", workspace_id):
         raise AgentBoxError("Invalid Herdr workspace scope")
-    base = runtime.HOST_SESSIONS_ROOT
+    base = paths.herdr_scope_root()
     workspaces = (base / workspace_id,) if workspace_id is not None else base.glob("*")
     modes = ("host", "box") if host is None else ("host" if host else "box",)
     for workspace in workspaces:
         if not re.fullmatch(r"[0-9a-f]{16}", workspace.name):
             continue
         for mode in modes:
-            directory = workspace / "herdr" / mode
+            directory = workspace / mode
             try:
                 entries = tuple(directory.iterdir())
             except FileNotFoundError:
@@ -1930,7 +1917,7 @@ def _restore_record(key, allow_cold, attachment):
                         or labels.get(base_label) != expected
                         or labels.get(runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL) != record["box_shape"][1]):
                     raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
-                protect_container_mounts(current)
+                runtime.protect_container_mounts(current)
             # A compatible replacement can satisfy cold launch settings, but
             # only the original container can still own this pane.
             names = live_sessions(box) if live and current.get("Id") == box else []

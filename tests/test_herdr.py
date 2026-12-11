@@ -22,6 +22,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
         self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"))
         self.enterContext(mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"))
         self.path = paths.herdr_programs()
 
     def register_scope(self, record, key):
@@ -291,10 +292,11 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(runtime, "launch_config", return_value=config),
               mock.patch.object(herdr, "native_policy", return_value="fixture"),
               mock.patch.object(herdr, "atomic_write_json", side_effect=OSError(ENOSPC, "fixture full")),
-              mock.patch.object(herdr, "observe") as observe, self.assertRaisesRegex(HerdrStateUnavailable, "fixture full")):
-            herdr.start_record(key, "codex", Workspace(self.root, self.root), config, LaunchOptions(host=True),
-                               [], "", created_ms=123)
-        self.assertEqual(list((self.root / "herdr-desktop").iterdir()), [])
+              mock.patch.object(herdr, "observe") as observe):
+            with self.assertRaisesRegex(HerdrStateUnavailable, "fixture full"):
+                herdr.start_record(key, "codex", Workspace(self.root, self.root), config, LaunchOptions(host=True),
+                                   [], "", created_ms=123)
+            self.assertEqual(list(herdr.private_root().iterdir()), [])
         observe.assert_not_called()
 
     def test_live_container_with_a_broad_mount_blocks_first_recovery_write(self):
@@ -313,18 +315,54 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "observe"))
         self.enterContext(mock.patch.object(herdr, "publish_initial"))
         box = {"Mounts": [{"Destination": "/share", "Type": "volume", "Source": str(self.root)}]}
-        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=box))
+        self.enterContext(mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps([box]))))
         for target in (runtime.WORKSPACE_CONTAINER_LABEL, browser.LABEL):
             with (self.subTest(target=target), mock.patch.object(runtime, "managed_container_names", side_effect=
-                  lambda *, label, strict: ["existing"] if label == target else []),
+                  lambda *, label, strict, timeout: ["existing"] if label == target else []),
                   self.assertRaisesRegex(HerdrStateUnavailable, "existing.*overlaps private host state")):
                 herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), settings,
                                    LaunchOptions(host=True), [], "", created_ms=123)
             self.assertFalse(herdr.private_root().exists())
-            self.assertFalse(runtime.HOST_SESSIONS_ROOT.exists())
+            self.assertFalse(paths.herdr_scope_root().exists())
         herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), settings,
                            LaunchOptions(host=True), [], "", created_ms=123)
         self.assertTrue((herdr.private_root() / ("a" * 32)).is_file())
+
+    def test_another_state_profile_cannot_mount_the_first_profiles_recovery_state(self):
+        """Per-profile recovery files share a single user-wide mount boundary and lock."""
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")}))
+        with mock.patch.object(paths, "STATE_ROOT", self.root / "first"):
+            receipt_dir = herdr.private_root()
+            receipt_dir.mkdir(parents=True)
+            scope = self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": True}, "a" * 32)
+            lock = paths.mount_admission_lock_path()
+        with mock.patch.object(paths, "STATE_ROOT", self.root / "second"):
+            self.assertNotEqual(herdr.private_root(), receipt_dir)
+            self.assertEqual(paths.mount_admission_lock_path(), lock)
+            runtime.protect_mounts({"/project": (self.root / "ordinary-project", False)})
+            for directory in (receipt_dir, scope.parent, paths.HOST_PRIVATE_STATE_ROOT.parent):
+                with self.subTest(directory=directory), self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    runtime.protect_mounts({"/project": (directory, False)})
+
+    def test_podman_scan_timeout_releases_mount_admission_for_ordinary_launches(self):
+        """The host fallback can start if Podman cannot verify an isolated recovery directory in time."""
+        from agent_box.errors import HerdrStateUnavailable
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        options = LaunchOptions(host=True)
+        config = Config()
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime.shutil, "which", return_value="/bin/podman"))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t1"}))
+        timeout = subprocess.TimeoutExpired("podman ps", 5)
+        with (mock.patch.object(runtime, "managed_container_names", side_effect=timeout) as listing,
+              self.assertRaisesRegex(HerdrStateUnavailable, "timed out checking existing container mounts")):
+            herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), config, options, [],
+                               "external", created_ms=123)
+        self.assertLessEqual(listing.call_args.kwargs["timeout"], 5)
+        self.assertFalse(herdr.private_root().exists())
+        with runtime.mount_admission_lock(shared=False, timeout=0):
+            pass
 
     def test_missing_public_launcher_keeps_initial_sessions_available_for_attachment(self):
         """An absolute or module invocation can run even without an installed command on PATH."""
@@ -950,7 +988,7 @@ class HerdrTests(unittest.TestCase):
         config = Config()
         config.box.k3s.enabled = True
         key = "f" * 32
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         (herdr.private_root() / key).touch()
         token = herdr._replacing.set({"key": key, "scope": self.root / "revoked"})
         try:
@@ -968,20 +1006,20 @@ class HerdrTests(unittest.TestCase):
         with herdr.publisher_environment():
             self.assertTrue(herdr.CORE_ENV.isdisjoint(os.environ))
             self.assertEqual(herdr.core_env()[herdr.TOKEN], "a" * 32)
-            herdr.protect_mounts({"/src": (self.root.parent / "another-project", False)})
+            runtime.protect_mounts({"/src": (self.root.parent / "another-project", False)})
             for source in (control, control.parent):
                 with self.assertRaisesRegex(AgentBoxError, "private host state"):
-                    herdr.protect_mounts({"/src": (source, False)})
+                    runtime.protect_mounts({"/src": (source, False)})
             for target in ("/dev", "/dev/shm", str(paths.CONTAINER_HERDR_IPC), str(paths.CONTAINER_HERDR_TMUX)):
                 with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
-                    herdr.protect_mounts({target: (self.root.parent / "project", False)})
+                    runtime.protect_mounts({target: (self.root.parent / "project", False)})
             (paths.XDG_STATE_HOME / "herdr-core").mkdir(parents=True, exist_ok=True)
-            herdr.private_root().mkdir()
+            herdr.private_root().mkdir(parents=True)
             self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": True}, "a" * 32)
             for path in (self.root, endpoint, herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core",
-                         runtime.HOST_SESSIONS_ROOT):
+                         paths.HOST_PRIVATE_STATE_ROOT):
                 with self.subTest(path=path), self.assertRaises(AgentBoxError):
-                    herdr.protect_mounts({"/src": (path, True)})
+                    runtime.protect_mounts({"/src": (path, True)})
         self.assertIn(herdr.TOKEN, os.environ)
 
     def test_relative_menu_profile_leaves_core_mount_checks_independent(self):
@@ -1000,13 +1038,13 @@ class HerdrTests(unittest.TestCase):
                 herdr.reconcile(True)
             for directory in (config / "herdr-app", herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
                 directory.mkdir(parents=True)
-            herdr.protect_mounts({"/src": (project, False)})
+            runtime.protect_mounts({"/src": (project, False)})
             for path in (core, control, endpoint, endpoint.with_suffix(".holder.sock"),
                          config / "herdr-app", herdr.private_root(), paths.XDG_STATE_HOME / "herdr-core"):
                 with self.subTest(path=path), self.assertRaisesRegex(AgentBoxError, "private host state"):
-                    herdr.protect_mounts({"/src": (path, True)})
+                    runtime.protect_mounts({"/src": (path, True)})
             with self.assertRaisesRegex(AgentBoxError, "private container IPC"):
-                herdr.protect_mounts({str(paths.CONTAINER_HERDR_IPC): (project, False)})
+                runtime.protect_mounts({str(paths.CONTAINER_HERDR_IPC): (project, False)})
 
     def test_shell_without_core_environment_protects_default_configured_and_live_addresses(self):
         """Future default sockets and an unrelated Core's custom listener remain host-only."""
@@ -1033,13 +1071,12 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"),
               mock.patch.object(herdr, "running_core_sockets", return_value=endpoints)):
             (runtime_dir / "herdr-core").mkdir(parents=True)
-            (runtime.HOST_SESSIONS_ROOT / ("1" * 16) / "herdr").mkdir(parents=True)
             herdr.private_root().mkdir(parents=True)
             for path in (runtime_dir / "herdr-core", config, manual_socket.parent,
-                         self.root / "relocated path", herdr.private_root(), runtime.HOST_SESSIONS_ROOT):
+                         self.root / "relocated path", herdr.private_root(), paths.HOST_PRIVATE_STATE_ROOT):
                 with self.subTest(path=path), self.assertRaisesRegex(AgentBoxError, "private host state"):
-                    herdr.protect_mounts({"/src": (path, True)})
-            herdr.protect_mounts({"/src": (self.root.parent / "ordinary-workspace", False)})
+                    runtime.protect_mounts({"/src": (path, True)})
+            runtime.protect_mounts({"/src": (self.root.parent / "ordinary-workspace", False)})
 
     def test_native_status_query_fragmentation_and_child_attribution(self):
         """Splitting an escape sequence at any byte must preserve state and ordinary terminal text."""
@@ -1083,7 +1120,7 @@ class HerdrTests(unittest.TestCase):
         from types import SimpleNamespace
         old, new = "1" * 32, "2" * 32
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         (herdr.private_root() / old).touch()
         scope = self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": False}, old)
         token = herdr._replacing.set({"key": old, "scope": scope})
@@ -1231,7 +1268,7 @@ class HerdrTests(unittest.TestCase):
         from io import BytesIO
         from types import SimpleNamespace
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         old, new = "1" * 32, "2" * 32
         session = "12345678-abcd-1234-abcd-123456789012"
         receipt = herdr.private_root() / old
@@ -1262,7 +1299,7 @@ class HerdrTests(unittest.TestCase):
         from types import SimpleNamespace
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         directory = herdr.private_root()
-        directory.mkdir()
+        directory.mkdir(parents=True)
         old, new = "1" * 32, "2" * 32
         (directory / old).touch()
         (directory / new).write_text('{"route":null}')
@@ -1411,7 +1448,7 @@ class HerdrTests(unittest.TestCase):
         os.environ[herdr.RUN_ENV] = "codex/" + key
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         identity = herdr.identity_path("codex", key)
-        identity.parent.mkdir()
+        identity.parent.mkdir(parents=True)
         identity.touch(mode=0o600)
         (herdr.private_root() / key).write_text(json.dumps({"cwd": str(self.root)}))
         session = "12345678-abcd-1234-abcd-123456789012"
@@ -1503,7 +1540,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
         key = "a" * 32
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         (herdr.private_root() / key).touch()
         scope = self.register_scope({"agent": "codex", "workspace": runtime.workspace_identity(workspace), "host": True}, key)
         token = herdr._replacing.set({"key": key, "scope": scope, "admitted_access": herdr.admitted_access(config)})
@@ -1647,7 +1684,7 @@ class HerdrTests(unittest.TestCase):
         for stream in ("stdin", "stdout"):
             self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
         receipt = herdr.private_root() / key
-        receipt.parent.mkdir()
+        receipt.parent.mkdir(parents=True)
         for raw in (None, b"{broken", b"{}", b"[true]"):
             with self.subTest(raw=raw):
                 if raw is not None:
@@ -1794,7 +1831,8 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(herdr, "retire") as retire,
               self.assertRaisesRegex(AgentBoxError, "already exited")):
             herdr.restore(key)
-        retire.assert_called_once_with("codex", key, scope=status_dir / "herdr" / "host" / f"codex-{key}")
+        scope = herdr.workspace_recovery_scope(runtime.workspace_identity(workspace), True, f"codex-{key}")
+        retire.assert_called_once_with("codex", key, scope=scope)
         status_file.unlink()
         def launch(*args):
             from contextlib import ExitStack
@@ -1919,7 +1957,7 @@ class HerdrTests(unittest.TestCase):
         }}}
         key = "a" * 32
         receipt = herdr.private_root() / key
-        receipt.parent.mkdir()
+        receipt.parent.mkdir(parents=True)
         location = self.root.stat()
         receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace_arg=False, workspace=workspace_id,
                                            cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
@@ -1985,7 +2023,7 @@ class HerdrTests(unittest.TestCase):
                 runtime.WORKSPACE_CONTAINER_LABEL: "true",
             }},
         }))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         for mode, result, key in ((True, 7, "a" * 32), (False, 7, "b" * 32), (False, 0, "c" * 32)):
             with self.subTest(host=mode, result=result):
                 name = "codex-" + key
@@ -2026,7 +2064,7 @@ class HerdrTests(unittest.TestCase):
         """Even a parked provider whose server disappeared must not come back after an explicit stop."""
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         keys = ["a" * 32, "b" * 32, "c" * 32]
         for key, workspace, host in zip(keys, ("1" * 16, "1" * 16, "2" * 16), (False, True, False)):
             herdr.identity_path("codex", key).touch()
@@ -2050,7 +2088,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host"))
         directory = herdr.private_root()
-        directory.mkdir()
+        directory.mkdir(parents=True)
         old, new = "1" * 32, "2" * 32
         identity = herdr.identity_path("codex", new)
         grant = identity.with_suffix(".grant")
@@ -2142,7 +2180,7 @@ class HerdrTests(unittest.TestCase):
         publish = self.enterContext(mock.patch.object(herdr, "publish"))
         self.enterContext(mock.patch.object(herdr, "observe", side_effect=AssertionError("transferred ownership")))
         receipt = herdr.private_root() / key
-        receipt.parent.mkdir()
+        receipt.parent.mkdir(parents=True)
         owner = {"socket": "/core/socket", "terminal": "t1", "created_ms": 10}
         command = ["tmux", "attach"]
         real_open = os.open
@@ -2230,7 +2268,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
         self.enterContext(mock.patch.object(runtime, "tmux_sessions", return_value=[]))
         self.enterContext(mock.patch("shutil.which", return_value="/usr/bin/true"))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         receipt = herdr.private_root() / key
         record = dict(agent="codex", workspace=workspace_id, host=True)
         receipt.write_text(json.dumps(record))
@@ -2264,7 +2302,7 @@ class HerdrTests(unittest.TestCase):
         """A provider failure in a surviving wrapper allows one recovery without a crash loop."""
         key = "f" * 32
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         receipt = herdr.private_root() / key
         receipt.touch()
         session = runtime.TmuxSession("codex-" + key, self.root / "status")
@@ -2313,7 +2351,7 @@ class HerdrTests(unittest.TestCase):
         key, workspace_id = "a" * 32, "1" * 16
         record = {"agent": "codex", "workspace": workspace_id, "host": True, "cold": True}
         receipt = herdr.private_root() / key
-        receipt.parent.mkdir()
+        receipt.parent.mkdir(parents=True)
         receipt.write_text(json.dumps(record))
         identity = herdr.identity_path("codex", key)
         identity.write_bytes(b"original")
@@ -2346,7 +2384,7 @@ class HerdrTests(unittest.TestCase):
         record = {"agent": "codex", "workspace": workspace_id, "host": False, "container": "box-a",
                   "cwd": str(self.root), "socket": "/core.sock", "terminal": "t1", "created_ms": 1}
         receipt = herdr.private_root() / key
-        receipt.parent.mkdir()
+        receipt.parent.mkdir(parents=True)
         receipt.write_text(json.dumps(record))
         scope = self.register_scope(record, key)
         with mock.patch.object(herdr, "restore", return_value=0) as restore:
@@ -2379,7 +2417,7 @@ class HerdrTests(unittest.TestCase):
         directory.mkdir(parents=True)
         status = directory / ("codex-" + key + ".status")
         status.write_text("7")
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         receipt = herdr.private_root() / key
         record = dict(agent="codex", host=True, workspace=workspace, cold=False)
         receipt.write_text(json.dumps(record))
@@ -2406,7 +2444,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t2", "HC_TERMINAL_SOCKET": "/core/socket"}))
         observe = self.enterContext(mock.patch.object(herdr, "observe"))
         publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         record = {"agent": "codex", "host": True, "workspace": workspace, "cwd": str(self.root),
                   "terminal": "t1", "socket": "/core/socket", "created_ms": 10}
         receipt = herdr.private_root() / key
@@ -2461,7 +2499,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch("select.poll"))
         self.enterContext(mock.patch("time.sleep"))
         key = "f" * 32
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         path = herdr.private_root() / key
         record = dict(agent="codex", host=True, cwd=str(self.root), root=str(self.root),
                       workspace="1" * 16, workspace_arg=False, created_ms=10, socket="/unused", terminal="t1")
@@ -2485,7 +2523,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         key = "a" * 32
         path = herdr.private_root() / key
-        path.parent.mkdir()
+        path.parent.mkdir(parents=True)
         record = dict(agent="codex", host=True, cwd=str(self.root), workspace="1" * 16,
                       created_ms=10, socket="/old", terminal="t1")
         path.write_text(json.dumps(record))
@@ -2506,7 +2544,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         receipt = herdr.private_root() / key
-        receipt.parent.mkdir()
+        receipt.parent.mkdir(parents=True)
         record = {"agent": "codex", "host": True, "workspace": "1" * 16,
                   "created_ms": 10, "socket": "/old", "terminal": "t1"}
         receipt.write_text(json.dumps(record))
@@ -2537,7 +2575,7 @@ class HerdrTests(unittest.TestCase):
         from types import SimpleNamespace
         key = "a" * 32
         with mock.patch.object(paths, "STATE_ROOT", self.root):
-            herdr.private_root().mkdir()
+            herdr.private_root().mkdir(parents=True)
             receipt = herdr.private_root() / key
             record = dict(agent="codex", host=False, root=str(self.root), cwd=str(self.root),
                           workspace="1" * 16, workspace_arg=False, socket="/unused", terminal="t1", created_ms=1, container="original")
@@ -2567,7 +2605,7 @@ class HerdrTests(unittest.TestCase):
         directory.mkdir(parents=True)
         # An unreadable exit status must leave the explicit Core kill observable.
         os.mkfifo(directory / ("codex-" + key + ".status"))
-        herdr.private_root().mkdir()
+        herdr.private_root().mkdir(parents=True)
         receipt = herdr.private_root() / key
         record = dict(agent="codex", host=False, workspace=workspace, terminal="t1",
                       created_ms=1, socket="/unused", container="original")

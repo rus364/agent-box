@@ -493,10 +493,20 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertTrue((self.config_root / "config.json").is_file())
 
     def test_purge_deletes_config_and_state_when_confirmed(self):
+        """Purge removes this profile's private recovery files while preserving other profiles."""
+        from agent_box import paths
         self._installed_state()
+        private = paths.host_private_state()
+        private.mkdir(parents=True)
+        with mock.patch.object(paths, "STATE_ROOT", self.root / "other-state"):
+            other = paths.host_private_state()
+            other.mkdir()
+            self.addCleanup(other.rmdir)
         self._uninstall("--purge", "--yes")
         self.assertFalse(self.config_root.exists())
         self.assertFalse(self.state.exists())
+        self.assertFalse(private.exists())
+        self.assertTrue(other.is_dir())
 
     def test_purge_asks_first_and_a_refusal_keeps_everything(self):
         self._installed_state()
