@@ -3888,7 +3888,7 @@ def _runtime_main(
     # must use the ordinary provider path without loading any Desktop helper.
     herdr_terminal = bool(desktop_created)
     if herdr_terminal and not options.tmux:
-        warn(herdr.direct_notice(agent, False, api_provider, options.workspace))
+        warn(herdr.direct_notice(agent, False, api_provider, str(workspace.host_root)))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, options.tmux) else None
     if session is None:
@@ -4835,7 +4835,7 @@ def _host_main(
             warn("tmux not found; starting directly without detach/attach support")
         herdr.require_recovery_terminal()
         if herdr_terminal:
-            warn(herdr.direct_notice(agent, True, api_provider, options.workspace))
+            warn(herdr.direct_notice(agent, True, api_provider, str(workspace.host_root)))
         if reservation:
             command = [sys.executable, str(HOST_SESSION_RUNNER), "--direct", *command]
         try:

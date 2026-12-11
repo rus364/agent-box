@@ -3129,8 +3129,17 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse(scope.exists())
         self.assertTrue((directory / (name + ".stop")).is_file())
 
+    def test_direct_external_launch_keeps_the_original_api_mode_and_workspace(self):
+        """After loss of a direct PTY, the hint must start a new session on the same route."""
+        with mock.patch.object(paths, "public_launcher"):
+            for host in (False, True):
+                with self.subTest(host=host):
+                    notice = herdr.direct_notice("codex", host, "cloud", "/original worktree")
+                    mode = " --host" if host else ""
+                    self.assertIn(f"start a new session with agent-box{mode} --workspace '/original worktree' ext cloud codex", notice)
+
     def test_unresponsive_box_tmux_uses_the_existing_pane_stop_marker(self):
-        """A stuck tmux server cannot prevent its recorder from stopping the provider."""
+        """Signal the recorder and block new binds until the fallback command has finished."""
         key, workspace = "a" * 32, "1" * 16
         self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
         self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
@@ -3143,10 +3152,14 @@ class HerdrTests(unittest.TestCase):
         record = dict(agent="codex", host=False, workspace=workspace, terminal="t1",
                       created_ms=1, socket="/unused", container="original")
         receipt.write_text(json.dumps(record))
-        self.register_scope(record, key)
+        scope = self.register_scope(record, key)
+
         def blocked(argv, **kwargs):
             self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
             self.assertEqual(argv[:3], ["podman", "exec", "original"])
+            self.assertFalse(scope.exists())
+            with self.assertRaises(TimeoutError), runtime.mount_admission_lock(timeout=0):
+                self.fail("a new bind could reach the stop helper before it returned")
             raise subprocess.TimeoutExpired("tmux", kwargs["timeout"])
 
         with (mock.patch.object(runtime, "inside_box", return_value=False), mock.patch("select.poll"),
@@ -3155,6 +3168,8 @@ class HerdrTests(unittest.TestCase):
             herdr.watch_exit(key)
         self.assertFalse(receipt.exists())
         self.assertTrue((directory / ("codex-" + key + ".stop")).is_file())
+        with runtime.mount_admission_lock(timeout=0):
+            pass
 
     def test_pane_stop_marker_is_not_resolved_through_a_link(self):
         """An existing reserved marker still stops the pane when its target is missing."""

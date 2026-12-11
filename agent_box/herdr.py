@@ -1,7 +1,7 @@
 """Host-owned Herdr Desktop program entries and per-terminal launch policy."""
 from __future__ import annotations
 
-from contextlib import ExitStack, chdir, contextmanager, suppress
+from contextlib import ExitStack, chdir, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 import base64
 import copy
@@ -291,7 +291,9 @@ def manual_recovery_error(host, workspace, agent, reason):
 
 def direct_notice(agent, host, api_provider="", workspace=""):
     if api_provider:
-        return "Herdr direct terminal: this external provider does not support cold recovery"
+        action = manual_recovery_action(host, workspace, agent, api_provider)
+        return ("Herdr direct terminal: this external provider does not support cold recovery. "
+                f"After process loss, {action}.")
     route = resume_hint(host, workspace, agent)
     return f"Herdr direct terminal: after process loss, select the original conversation with {route}"
 
@@ -1179,21 +1181,24 @@ def watch_exit(key):
                 if not killed and not launcher_exited:
                     continue
                 try:
-                    # Recheck against a concurrent manual ownership transfer.
-                    with recovery_owner_lock(scope):
-                        owner_unchanged = False
-                        with suppress(OSError, ValueError):
-                            owner_unchanged = scope.is_file() and attachment_owner(key, record) == owner
-                        if not owner_unchanged:
-                            continue
+                    # Revocation releases the executable reservations. Hold mount
+                    # admission closed until the stop helper has finished using them.
+                    with runtime.mount_admission_lock(shared=False, timeout=5) if killed else nullcontext():
+                        with recovery_owner_lock(scope):
+                            # Manual attachment may have transferred the pane to another terminal.
+                            owner_unchanged = False
+                            with suppress(OSError, ValueError):
+                                owner_unchanged = scope.is_file() and attachment_owner(key, record) == owner
+                            if not owner_unchanged:
+                                continue
+                            if killed:
+                                retire(agent, key, scope=scope)
                         if killed:
-                            retire(agent, key, scope=scope)
+                            runtime.stop_detachable_session(name, root, container=container)
                 except FileNotFoundError:
                     return
                 except OSError:
                     continue
-                if killed:
-                    runtime.stop_detachable_session(name, root, container=container)
                 return
 
 
