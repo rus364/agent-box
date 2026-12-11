@@ -243,19 +243,29 @@ def _reserve(config, options, workspace):
                 if (sidecar or {}).get("State", {}).get("Status") != "running" or (
                         sidecar.get("Config", {}).get("Labels", {}).get(k3s.SPEC_LABEL) != wanted):
                     raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
-            k3s.ensure(root.name, config.box.k3s, root / "k3s", workspace.host_root)
-            # Probe through the same host kubeconfig the agent will receive.
-            result = subprocess.run(
-                ["kubectl", "--kubeconfig", str(k3s.kubeconfig_path(root / "k3s")),
-                 "--request-timeout=10s", "get", "--raw=/readyz"],
-                capture_output=True, text=True, timeout=15)
-            if result.returncode or result.stdout.strip() != "ok":
-                raise AgentBoxError("host cannot reach the managed k3s API: " + result.stderr.strip())
-        token = uuid.uuid4().hex
-        config._cluster_policy = config.box.k3s.to_dict()
-        data["owners"][token] = {"process": identity(), "pending": True}
-        save(root, data)
-        runtime.record_workspace_path(root.name, str(workspace.host_root))
+        started_cluster = None
+        try:
+            if config.box.k3s.enabled:
+                started_cluster = k3s.ensure(root.name, config.box.k3s, root / "k3s", workspace.host_root)
+                # Probe through the same host kubeconfig the agent will receive.
+                result = subprocess.run(
+                    ["kubectl", "--kubeconfig", str(k3s.kubeconfig_path(root / "k3s")),
+                     "--request-timeout=10s", "get", "--raw=/readyz"],
+                    capture_output=True, text=True, timeout=15)
+                if result.returncode or result.stdout.strip() != "ok":
+                    raise AgentBoxError("host cannot reach the managed k3s API: " + result.stderr.strip())
+            token = uuid.uuid4().hex
+            config._cluster_policy = config.box.k3s.to_dict()
+            data["owners"][token] = {"process": identity(), "pending": True}
+            runtime.record_workspace_path(root.name, str(workspace.host_root))
+            save(root, data)
+        except BaseException:
+            if started_cluster is not None:
+                try:
+                    runtime.release_k3s(workspace, config, state, failed_start=started_cluster)
+                except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+                    runtime.warn(f"could not release the host cluster: {exc}")
+            raise
     return root, token
 
 

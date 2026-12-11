@@ -38,11 +38,12 @@ class SharedPolicyTests(K3sRuntimeTest):
             self.addCleanup(patch.stop)
 
     def ensure(self, workspace_id, settings, state, project):
-        self.sidecar = {"State": {"Status": "running"}, "Config": {"Labels": {
+        started = self.sidecar is None
+        self.sidecar = {"Id": "cluster", "State": {"Status": "running", "StartedAt": "now"}, "Config": {"Labels": {
             k3s.SPEC_LABEL: k3s.spec_hash(workspace_id, settings, state, project)}}}
         state.mkdir(parents=True, exist_ok=True)
         (state / "kubeconfig").write_text("test managed kubeconfig")
-        return 41234
+        return ("cluster", "now") if started and settings.lifetime == "box" else None
 
     def reserve(self, config=None, options=None):
         return host_k3s.reserve(config or k3s_config(), options or LaunchOptions(), self.workspace)
@@ -164,6 +165,38 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.assertFalse(host_k3s.has_owners(self.root))
         self.reserve()
         self.assertTrue(host_k3s.has_owners(self.root))
+
+    def test_host_probe_timeout_stops_its_start_without_claiming_the_volume(self):
+        """A timeout before the token is returned cannot rely on the caller to release it."""
+        with (mock.patch.object(host_k3s.subprocess, "run", side_effect=subprocess.TimeoutExpired("kubectl", 15)),
+              self.assertRaises(subprocess.TimeoutExpired)):
+            self.reserve(k3s_config(lifetime="box", persistent_data=False))
+        self.assertFalse(host_k3s.has_owners(self.root))
+        k3s.stop.assert_called_once()
+        self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
+
+    def test_failed_reservation_write_releases_a_new_start(self):
+        """Publishing the owner must be the last fallible action before returning the token."""
+        save = host_k3s.save
+
+        def fail_owner(root, data):
+            if data["owners"]:
+                raise OSError("disk full")
+            save(root, data)
+
+        with mock.patch.object(host_k3s, "save", side_effect=fail_owner), self.assertRaisesRegex(OSError, "disk full"):
+            self.reserve(k3s_config(lifetime="box"))
+        self.assertFalse(host_k3s.has_owners(self.root))
+        k3s.stop.assert_called_once()
+
+    def test_failed_host_probe_leaves_a_shared_cluster_running(self):
+        """An existing owner still needs the API after a second client's probe fails."""
+        _, token = self.reserve(k3s_config(lifetime="box"))
+        with (mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "down")),
+              self.assertRaisesRegex(AgentBoxError, "host cannot reach")):
+            self.reserve(k3s_config(lifetime="box"))
+        self.assertEqual(list(host_k3s.load(self.root)["owners"]), [token])
+        k3s.stop.assert_not_called()
 
     def test_unsupported_topology_cannot_clean_up_or_replace_a_stale_policy(self):
         """A failed host launch must not erase old data through another Podman endpoint."""
