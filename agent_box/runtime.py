@@ -3407,9 +3407,11 @@ def launch_in_workspace_container(
     target = spec.name
 
     def finish_launch(error_type, _error, _traceback):
-        if error_type is not None:
-            if cancel_start is None:
-                return
+        # Before exec, admission still owns cleanup. After an interruption a
+        # client may be starting a pane unless its grant can be cancelled.
+        if error_type is not None and process is not None and cancel_start is None:
+            return
+        if error_type is not None and cancel_start is not None:
             # Drop the pending provider grant before checking for an idle box.
             # Both the collector and the tmux startup client are workloads.
             try:
@@ -4026,7 +4028,7 @@ def _runtime_main(
     scoped_git = fresh_codex and config.workflow.enabled
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
     herdr_rollback = ExitStack()
-    prepared_desktop_k3s = False
+    prepared_box_k3s = False
     shell_proxy = None
     if agent == "shell" and proxy:
         path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
@@ -4070,7 +4072,7 @@ def _runtime_main(
         if existing is None:
             prepare_network(config)
             # The sidecar port enters the box identity, but its bind plan is already final.
-            prepared_desktop_k3s = bool(herdr_key and config.box.k3s.enabled and config.box.k3s.lifetime == "box")
+            prepared_box_k3s = config.box.k3s.enabled and config.box.k3s.lifetime == "box"
             prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds)
@@ -4227,7 +4229,7 @@ def _runtime_main(
             rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root))
     except BaseException as exc:
         herdr_rollback.close()
-        if prepared_desktop_k3s:
+        if prepared_box_k3s:
             # Planning can refuse a replacement after the port and sidecar
             # were prepared, before there is a box for exec cleanup to own.
             try:

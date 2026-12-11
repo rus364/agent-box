@@ -1067,6 +1067,34 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertEqual(remove.call_count, int(not sibling))
             release.assert_called_once_with(self.workspace, self.spec.creation_config, self.spec.runtime_state)
 
+    def test_rejected_image_releases_only_an_idle_box_and_cluster(self):
+        """An image check runs after admission but before any client can own cleanup."""
+        from dataclasses import replace
+        for case in ("fresh", "busy", "replaced", "unknown"):
+            spec = replace(self.spec, admitted_id="" if case == "fresh" else "admitted")
+            spec.creation_config.box.k3s.enabled = True
+            spec.creation_config.box.k3s.lifetime = "box"
+            runtime.k3s_state_dir(spec.runtime_state).mkdir(parents=True, exist_ok=True)
+            current = {**self._container(), "Id": "replacement" if case == "replaced" else "admitted"}
+            probe = mock.Mock(side_effect=AgentBoxError("image rejected"))
+            with (self.subTest(case=case), mock.patch.object(runtime, "confirm_k3s"),
+                  mock.patch.object(runtime.kubeconfigs, "sync", return_value=[]),
+                  mock.patch.object(runtime, "ensure_workspace_container"),
+                  mock.patch.object(runtime.host_k3s, "record_box"),
+                  mock.patch.object(runtime, "inspect_workspace_container", side_effect=lambda name: current or None),
+                  mock.patch.object(runtime, "container_has_workloads", return_value={
+                      "fresh": False, "busy": True, "replaced": False, "unknown": None}[case]),
+                  mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent",
+                                    side_effect=lambda *args, **kwargs: current.clear()) as remove,
+                  mock.patch.object(runtime.k3s, "stop", return_value=False) as stop,
+                  mock.patch.object(runtime.clipboard, "launcher") as launch):
+                with self.assertRaisesRegex(AgentBoxError, "image rejected"):
+                    runtime.launch_in_workspace_container(spec, self.workspace, ["mcode"], [], image_probe=probe)
+                probe.assert_called_once_with(spec.admitted_id or spec.name, self.workspace.container_cwd)
+                launch.assert_not_called()
+                self.assertEqual(remove.call_count, int(case == "fresh"))
+                self.assertEqual(stop.call_count, int(case == "fresh"))
+
     def test_clipboard_proxy_preserves_admission_barrier_and_closes_on_failure(self):
         """The PTY relay starts after workload admission and is owned on every exit path."""
         from contextlib import contextmanager

@@ -157,6 +157,20 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.ensure_workspace_image.assert_not_called()
                 self.launch.assert_not_called()
 
+    def test_planning_failure_releases_only_box_lifetime_cluster(self):
+        """A refused mount plan leaves no admitted container to retire a new cluster."""
+        self.config.box.k3s.enabled = True
+        for lifetime in ("box", "persistent"):
+            self.config.box.k3s.lifetime = lifetime
+            with (self.subTest(lifetime=lifetime), mock.patch.object(runtime, "prepare_k3s") as prepare,
+                  mock.patch.object(runtime, "workspace_container_spec", side_effect=AgentBoxError("mount refused")),
+                  mock.patch.object(runtime, "release_k3s") as release):
+                with self.assertRaisesRegex(AgentBoxError, "mount refused"):
+                    runtime.runtime_main(["mcode", "--help"], runtime.PACKAGE_ROOT)
+                prepare.assert_called_once()
+                self.assertEqual(release.call_count, int(lifetime == "box"))
+                self.launch.assert_not_called()
+
     def test_profile_cannot_escape_the_workspace(self):
         """Profile names become state directories before the CLI validates them."""
         for name in ("../outside", "/etc", "x/y", ".", "foo..bar", "CON", "a" * 65):

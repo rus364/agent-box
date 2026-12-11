@@ -431,6 +431,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.host_k3s, 'record_box'),
               mock.patch.object(runtime, 'ensure_workspace_container'),
               mock.patch.object(runtime.links, 'reattach', side_effect=busy),
+              mock.patch.object(runtime, 'cleanup_workspace_container_if_idle', return_value=False),
+              mock.patch.object(runtime, 'release_k3s'),
+              mock.patch.object(runtime, 'release_nested_podman'),
               mock.patch.object(runtime.subprocess, 'Popen') as spawn,
               self.assertRaisesRegex(AgentBoxError, 'broker busy')):
             runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
@@ -457,10 +460,14 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.registries, 'sync', return_value=[]),
               mock.patch.object(runtime.kubeconfigs, 'sync', return_value=[]),
               mock.patch.object(runtime.cloud, 'sync', return_value=[]),
+              mock.patch.object(runtime, 'cleanup_workspace_container_if_idle', return_value=False) as cleanup,
+              mock.patch.object(runtime, 'release_k3s'),
+              mock.patch.object(runtime, 'release_nested_podman'),
               mock.patch.object(runtime.subprocess, 'Popen', side_effect=fail),
               self.assertRaisesRegex(FileNotFoundError, 'podman missing')):
             runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
                                                   pane_env=(path, session, self.proxy.environment()))
+        cleanup.assert_called_once_with(spec.name, spec.runtime_state)
         self.assertFalse(path.exists())
 
     def test_interrupted_workspace_checks_exec_and_pane_before_retiring_credentials(self):
