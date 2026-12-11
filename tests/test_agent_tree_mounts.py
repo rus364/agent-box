@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import runtime
+from run_suite import reload_test_paths
 
 
 class AgentTreeMountTests(unittest.TestCase):
@@ -196,8 +197,6 @@ class NormalizedAgentPathTests(unittest.TestCase):
         self.assertIn("CODEX_HOME", source)
 
     def test_relocated_config_dirs_drive_the_credential_lookups(self):
-        import importlib
-
         with tempfile.TemporaryDirectory() as tmp:
             claude = Path(tmp) / "claude-cfg"
             codex = Path(tmp) / "codex-home"
@@ -205,10 +204,9 @@ class NormalizedAgentPathTests(unittest.TestCase):
             env.update({"CLAUDE_CONFIG_DIR": str(claude), "CODEX_HOME": str(codex)})
             env.pop("CLAUDE_CREDENTIALS_PATH", None)
             env.pop("CODEX_AUTH_PATH", None)
-            with mock.patch.dict(os.environ, env, clear=True):
-                from agent_box import paths
-                importlib.reload(paths)
-                try:
+            try:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    paths = reload_test_paths()
                     self.assertEqual(
                         paths.env_path("CLAUDE_CREDENTIALS_PATH",
                                        paths.CLAUDE_HOME / ".credentials.json"),
@@ -216,8 +214,8 @@ class NormalizedAgentPathTests(unittest.TestCase):
                     self.assertEqual(
                         paths.env_path("CODEX_AUTH_PATH", paths.CODEX_HOME / "auth.json"),
                         codex / "auth.json")
-                finally:
-                    importlib.reload(paths)
+            finally:
+                reload_test_paths()
 
     def test_doctor_reports_the_configured_claude_directory(self):
         script = runtime.DOCTOR_SCRIPT

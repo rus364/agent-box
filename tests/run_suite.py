@@ -1,4 +1,5 @@
 """Run unittest discovery with disposable integration paths and pipe-backed stdio."""
+import importlib
 import os
 from pathlib import Path
 import subprocess
@@ -33,6 +34,18 @@ def isolated_environment(directory):
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
+
+
+def reload_test_paths():
+    """Recompute environment-derived paths while retaining the runner's fixed roots."""
+    from agent_box import paths
+
+    private_root, lock_root = paths.HOST_PRIVATE_STATE_ROOT, paths.HOST_LOCK_ROOT
+    try:
+        return importlib.reload(paths)
+    finally:
+        paths.HOST_PRIVATE_STATE_ROOT = private_root
+        paths.HOST_LOCK_ROOT = lock_root
 
 
 def run_child(arguments):

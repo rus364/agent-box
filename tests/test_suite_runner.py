@@ -22,6 +22,7 @@ class SuiteRunnerTests(unittest.TestCase):
 from pathlib import Path
 import unittest
 from agent_box import paths
+from run_suite import reload_test_paths
 
 class Fixture(unittest.TestCase):
     def test_integration_writes(self):
@@ -30,7 +31,9 @@ class Fixture(unittest.TestCase):
                      "AGENT_BOX_PRIMARY_PROVIDER", "AGENT_BOX_NOTIFY_TOKEN"):
             self.assertNotIn(name, os.environ)
         root = paths.STATE_ROOT.parent
-        targets = [paths.CONFIG_FILE, paths.TOOLS_REFRESH_FILE,
+        reload_test_paths()
+        targets = [paths.herdr_state_root() / "fixture", paths.HOST_LOCK_ROOT / "fixture",
+                   paths.CONFIG_FILE, paths.TOOLS_REFRESH_FILE,
                    paths.CLAUDE_HOME / "settings.json", paths.CODEX_HOME / "config.toml",
                    paths.AGENT_SKILLS_DIR / "fixture", paths.NOTIFY_CREDENTIALS,
                    paths.TRACKER_RUNTIME_DIR / "token", paths.WORKFLOW_STATE / "fixture"]

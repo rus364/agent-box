@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from run_suite import reload_test_paths
+
 POISON = "/tmp/agent-box-poisoned-home"
 
 
@@ -32,16 +34,14 @@ def reload_paths(env):
     *not* reloaded -- that would rebind its ``HostIdentity`` class and make
     isinstance checks in other test modules fail against a stale class object.
     """
-    from agent_box import paths
     with mock.patch.dict(os.environ, env, clear=True):
-        importlib.reload(paths)
-        return paths
+        return reload_test_paths()
 
 
 class PasswdHomeTests(unittest.TestCase):
     def tearDown(self):
-        from agent_box import paths, runtime
-        importlib.reload(paths)
+        from agent_box import runtime
+        reload_test_paths()
         importlib.reload(runtime)
 
     def test_passwd_home_ignores_env_home(self):
@@ -85,12 +85,12 @@ class PasswdHomeTests(unittest.TestCase):
         self.assertEqual(paths.CLAUDE_HOME, real_home() / "elsewhere")
 
     def test_container_home_and_mounts_ignore_env_home(self):
-        from agent_box import paths, runtime
+        from agent_box import runtime
         from agent_box.workspace import Workspace
         with tempfile.TemporaryDirectory() as state:
             with mock.patch.dict(os.environ, {"HOME": POISON, "PATH": os.environ.get("PATH", ""),
                                                "AGENT_BOX_STATE_DIR": state}):
-                importlib.reload(paths)
+                reload_test_paths()
                 importlib.reload(runtime)
                 with tempfile.TemporaryDirectory() as project, mock.patch.object(
                     runtime, "prepare_container_lifetime_state",
@@ -125,18 +125,18 @@ class ClaudeConfigDirTests(unittest.TestCase):
     """
 
     def tearDown(self):
-        from agent_box import paths, runtime
-        importlib.reload(paths)
+        from agent_box import runtime
+        reload_test_paths()
         importlib.reload(runtime)
 
     def _argv(self, env, project):
-        from agent_box import paths, runtime
+        from agent_box import runtime
         from agent_box.workspace import Workspace
         full = dict(os.environ)
         full.update(env)
         full["AGENT_BOX_STATE_DIR"] = str(Path(project).parent / "state")
         with mock.patch.dict(os.environ, full, clear=True):
-            importlib.reload(paths)
+            reload_test_paths()
             importlib.reload(runtime)
             workspace = Workspace(Path(project), Path(project))
             with mock.patch.object(runtime, "prepare_container_lifetime_state"):
@@ -160,10 +160,10 @@ class ClaudeConfigDirTests(unittest.TestCase):
             project.mkdir()
             env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
             env["AGENT_BOX_STATE_DIR"] = str(Path(tmp) / "state")
-            from agent_box import paths, runtime
+            from agent_box import runtime
             from agent_box.workspace import Workspace
             with mock.patch.dict(os.environ, env, clear=True):
-                importlib.reload(paths)
+                reload_test_paths()
                 importlib.reload(runtime)
                 workspace = Workspace(project, project)
                 with mock.patch.object(runtime, "prepare_container_lifetime_state"):

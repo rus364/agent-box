@@ -15,6 +15,7 @@ from unittest import mock
 
 from agent_box.paths import env_path
 from agent_box import paths, runtime
+from run_suite import reload_test_paths
 
 
 class EnvPathTests(unittest.TestCase):
@@ -100,17 +101,13 @@ class ModuleLevelPathDefaultsTests(unittest.TestCase):
                 env = dict(os.environ)
                 env.pop("AGENT_BOX_STATE_DIR", None)
                 with mock.patch.dict(os.environ, env, clear=True):
-                    import importlib
-                    from agent_box import paths as paths_module
-                    importlib.reload(paths_module)
-                    try:
-                        self.assertNotEqual(paths_module.STATE_ROOT, Path(tmp))
-                        self.assertNotEqual(paths_module.CLAUDE_HOME, Path(tmp))
-                        self.assertNotEqual(paths_module.CODEX_HOME, Path(tmp))
-                    finally:
-                        importlib.reload(paths_module)  # restore real environment
+                    reloaded = reload_test_paths()
+                    self.assertNotEqual(reloaded.STATE_ROOT, Path(tmp))
+                    self.assertNotEqual(reloaded.CLAUDE_HOME, Path(tmp))
+                    self.assertNotEqual(reloaded.CODEX_HOME, Path(tmp))
             finally:
                 os.chdir(old_cwd)
+                reload_test_paths()
 
 
 class NestedLauncherStateTests(unittest.TestCase):
