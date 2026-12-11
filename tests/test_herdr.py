@@ -530,6 +530,21 @@ class HerdrTests(unittest.TestCase):
         self.assertTrue(runtime.desktop_launch(config, "claude", []))
         self.assertIn("agent-box-claude-box", self.path.read_text())
 
+    def test_failed_default_profile_refresh_keeps_the_last_applied_identity(self):
+        """Repairing the menu must make the next package refresh retryable."""
+        from agent_box.errors import HerdrApplyError
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        config = Config()
+        runtime.apply_desktop_settings(config, first_use=True)
+        marker = herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        previous = marker.read_bytes()
+        self.path.write_text("broken")
+        with self.assertRaises(HerdrApplyError):
+            runtime.apply_desktop_settings(config, first_use=True)
+        self.assertEqual(marker.read_bytes(), previous)
+
     def test_recovery_of_local_claude_does_not_claim_a_newly_free_telegram_channel(self):
         """The original non-owner keeps the plugin token empty and retains prompt notifications."""
         from agent_box import channel
@@ -936,6 +951,7 @@ class HerdrTests(unittest.TestCase):
         }))
         workspace = SimpleNamespace(cwd=self.root, host_root=self.root, container_cwd="/work")
         spec = SimpleNamespace(name="box", admitted_id=None, policy_id="policy", base_config_hash="shape",
+                               recovery_config_hash="stable",
                                extra_mounts_hash=runtime.explicit_mounts_hash([]))
         admitted, requested = Config(), Config()
         requested.box.k3s.enabled = True
@@ -1073,12 +1089,18 @@ class HerdrTests(unittest.TestCase):
         original = Config()
         proposed = Config()
         proposed.credentials.gitlab.config = True
-        spec = SimpleNamespace(admitted_id="id", base_config_hash="same", extra_mounts_hash="same",
+        spec = SimpleNamespace(admitted_id="id", base_config_hash="same", recovery_config_hash="stable",
+                               extra_mounts_hash="same",
                                creation_config=SimpleNamespace(_box_policy={"credentials": {"gitlab": {"config": False}}}))
         token = herdr._replacing.set({"admitted_access": herdr.admitted_access(original), "shared_policy": herdr.shared_policy(spec),
-                                      "box_shape": ["same", "same"]})
+                                      "container": "id", "box_shape": ["same", "same"], "recovery_config_hash": "stable"})
         try:
             herdr.check_admitted_access(original)
+            herdr.validate_shape(spec)
+            spec.base_config_hash = "new-port"
+            with self.assertRaisesRegex(AgentBoxError, "box settings differ"):
+                herdr.validate_shape(spec)
+            spec.admitted_id = "replacement"
             herdr.validate_shape(spec)
             with self.assertRaisesRegex(AgentBoxError, "credential access"):
                 herdr.check_admitted_access(proposed)
@@ -1481,6 +1503,7 @@ class HerdrTests(unittest.TestCase):
             self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
         running = {"Id": "original", "State": {"Status": "running"}, "Config": {"Labels": {
             runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: workspace_id, runtime.WORKSPACE_CONTAINER_LABEL: "true",
+            runtime.WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL: "stable",
         }}}
         key = "a" * 32
         receipt = herdr.private_root() / key
@@ -1489,6 +1512,7 @@ class HerdrTests(unittest.TestCase):
         receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace_arg=False, workspace=workspace_id,
                                            cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
                                            location=[location.st_dev, location.st_ino], box_shape=[None, None],
+                                           recovery_config_hash="stable",
                                            terminal="t1", socket="/core/socket", created_ms=123, container="original",
                                            policy=herdr.policy(cfg), cold=True)))
         receipt.chmod(0o600)

@@ -503,8 +503,13 @@ def shared_policy(spec):
 
 def validate_shape(spec):
     previous = _replacing.get()
-    if previous and (previous["box_shape"] != [spec.base_config_hash, spec.extra_mounts_hash]
-                     or previous["shared_policy"] != shared_policy(spec)):
+    if not previous:
+        return
+    original = spec.admitted_id == previous["container"]
+    expected = previous["box_shape"][0] if original else previous["recovery_config_hash"]
+    proposed = spec.base_config_hash if original else spec.recovery_config_hash
+    if (not proposed or proposed != expected or previous["box_shape"][1] != spec.extra_mounts_hash
+            or previous["shared_policy"] != shared_policy(spec)):
         raise AgentBoxError("Herdr recovery: original box settings differ; use agent-box to resume manually")
 
 
@@ -1253,6 +1258,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
               "effective_policy": effective_policy, "box_policy": spec.policy_id if spec else None, "container": container,
               "admitted_access": admitted_access(config), "shared_policy": policy_digest(creation_policy) if spec else None,
               "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
+              "recovery_config_hash": spec.recovery_config_hash if spec else None,
               "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
               "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
     if box_launcher is not None:
@@ -1680,11 +1686,14 @@ def restore(key, *, allow_cold=True):
             live = box_running(current)
             if live:
                 labels = current.get("Config", {}).get("Labels", {})
-                shape = [labels.get(runtime.WORKSPACE_CONTAINER_BASE_CONFIG_LABEL),
-                         labels.get(runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL)]
+                original = current.get("Id") == box
+                base_label = (runtime.WORKSPACE_CONTAINER_BASE_CONFIG_LABEL if original
+                              else runtime.WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL)
+                expected = record["box_shape"][0] if original else record["recovery_config_hash"]
                 if (labels.get(runtime.WORKSPACE_CONTAINER_LABEL) != "true"
                         or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != runtime.workspace_identity(workspace)
-                        or shape != record["box_shape"]):
+                        or labels.get(base_label) != expected
+                        or labels.get(runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL) != record["box_shape"][1]):
                     raise AgentBoxError(f"Herdr recovery: another box occupies this workspace; inspect {attach}")
             # A compatible replacement can satisfy cold launch settings, but
             # only the original container can still own this pane.

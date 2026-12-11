@@ -95,6 +95,7 @@ WORKSPACE_CONTAINER_POLICY_LABEL = "io.agent-box.policy"
 WORKSPACE_CONTAINER_LABEL = "io.agent-box.managed"
 WORKSPACE_CONTAINER_WORKSPACE_LABEL = "io.agent-box.workspace"
 WORKSPACE_CONTAINER_BASE_CONFIG_LABEL = "io.agent-box.base-config-hash"
+WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL = "io.agent-box.recovery-config-hash"
 WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL = "io.agent-box.extra-mounts-hash"
 WORKSPACE_CONTAINER_SCHEMA_LABEL = "io.agent-box.schema"
 #: The workspace id that owns a nested Podman volume, as ``io.agent-box.k3s`` for a cluster.
@@ -2318,6 +2319,7 @@ class WorkspaceContainerSpec:
     binds: dict = field(default_factory=dict, repr=False)
     workflow_seed: Path | None = None
     desktop: bool = False
+    recovery_config_hash: str = ""
 
 
 def explicit_mounts_hash(mounts):
@@ -2347,13 +2349,25 @@ def workspace_container_spec(
     # independently rendered no-extra box rather than subtracting flags from
     # the flattened argv: an explicit parent mount can subsume the project
     # mount during Podman mount planning.
-    base_structural = json.dumps({
+    base_structural = {
         "schema": WORKSPACE_CONTAINER_SCHEMA,
         "workspace": str(workspace.host_root.resolve()),
         "image": image,
         "args": base_lifetime,
-    }, separators=(",", ":"), sort_keys=True).encode()
-    base_config_hash = hashlib.sha256(base_structural).hexdigest()[:16]
+    }
+
+    def fingerprint(shape):
+        encoded = json.dumps(shape, separators=(",", ":"), sort_keys=True).encode()
+        return hashlib.sha256(encoded).hexdigest()[:16]
+
+    base_config_hash = fingerprint(base_structural)
+    recovery_config_hash = base_config_hash
+    if config.box.k3s.enabled:
+        # A newly created sidecar can get a different local API port. Keep
+        # the configured network forwards, publications and other box args.
+        stable_args = [arg for arg in base_lifetime if not arg.startswith("--network=")]
+        stable_args.extend(arg for arg in network_arguments(config) if arg.startswith("--network="))
+        recovery_config_hash = fingerprint({**base_structural, "args": stable_args})
     name = workspace_container_name(workspace)
     policy_id = uuid.uuid4().hex
     labels = [
@@ -2363,6 +2377,7 @@ def workspace_container_spec(
         f"--label={WORKSPACE_PATH_LABEL}={workspace.host_root.resolve()}",
         f"--label={WORKSPACE_CONTAINER_SCHEMA_LABEL}={WORKSPACE_CONTAINER_SCHEMA}",
         f"--label={WORKSPACE_CONTAINER_BASE_CONFIG_LABEL}={base_config_hash}",
+        f"--label={WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL}={recovery_config_hash}",
         f"--label={WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL}={extra_mounts_hash}",
         f"--label={WORKSPACE_CONTAINER_POLICY_LABEL}={policy_id}",
     ]
@@ -2385,6 +2400,7 @@ def workspace_container_spec(
         image=image,
         workspace_path=str(workspace.host_root.resolve()),
         desktop=desktop,
+        recovery_config_hash=recovery_config_hash,
     )
 
 
@@ -2568,6 +2584,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             name, workspace_identity(workspace), labels.get(WORKSPACE_CONTAINER_BASE_CONFIG_LABEL, ""),
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
             policy_id, current["Id"], current["Image"],
+            recovery_config_hash=labels.get(WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL, ""),
             browser_mounts=verified_browser_mounts(policy, current),
             binds={
                 Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") in {"bind", "volume"} and m.get("Source") else None,
@@ -4189,7 +4206,7 @@ def apply_desktop_settings(config, *, first_use=False):
     settings = CLAUDE_HOME / "settings.json"
     report = []
     cleanup_errors = [] if not enabled else None
-    if first_use:
+    if first_use and not registered:
         # Keep failed partial setup retryable through either a launch or config apply.
         marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_json(marker, "pending", 0o600)

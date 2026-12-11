@@ -67,8 +67,13 @@ class BoxIdentityTests(K3sRuntimeTest):
 
     def test_a_new_sidecar_port_recreates_the_box(self):
         """A box still forwarding the old port would hold a dead kubeconfig."""
-        self.assertNotEqual(self.spec(k3s_config(), 41234).base_config_hash,
-                            self.spec(k3s_config(), 41235).base_config_hash)
+        original = self.spec(k3s_config(), 41234)
+        recreated = self.spec(k3s_config(), 41235)
+        self.assertNotEqual(original.base_config_hash, recreated.base_config_hash)
+        self.assertEqual(original.recovery_config_hash, recreated.recovery_config_hash)
+        different = k3s_config()
+        different.box.network.host_ports = ["5432:15432"]
+        self.assertNotEqual(original.recovery_config_hash, self.spec(different, 41235).recovery_config_hash)
 
     def test_lifetime_and_readiness_settings_do_not_recreate_the_box(self):
         self.assertEqual(self.spec(k3s_config()).base_config_hash,
