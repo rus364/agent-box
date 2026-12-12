@@ -87,6 +87,17 @@ def reconcile_skills(directory, source, retiring, check):
 
 def reconcile(directory, names, events=(), retiring=False, skills=None, *, check=False):
     report = []
+    if names or events:
+        # This observer already runs the client imports with -I -S. Verify that
+        # its executable can still be launched, including in a uv installation.
+        try:
+            usable = (os.path.isabs(sys.executable) and os.access(sys.executable, os.X_OK)
+                      and os.path.samefile(sys.executable, "/proc/self/exe"))
+        except OSError:
+            usable = False
+        if not usable:
+            report.append("MiniMax: cannot relaunch the agent-box Python interpreter for browsers and hooks")
+            names = events = ()
     added = []
     for filename, wanted in (("mcp.json", names), ("hooks.json", events)):
         if not wanted and not retiring:
@@ -112,17 +123,51 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, *, check
     return report
 
 
-# A shared profile may be read from either mount namespace, including
-# after a Core restart. The isolated client uses no package or profile path.
-CLIENT = ["/usr/bin/python3", "-I", "-S", "-c", Path(__file__).with_name("browser_client.py").read_text()]
+CLIENT = Path(__file__).with_name("browser_client.py").read_text()
+
+
+def client_command(*args, interpreter=None, source=None):
+    """Bind ownership to the exact command, independently of the current package."""
+    python = interpreter or sys.executable
+    if source is None:
+        source = CLIENT
+    digest = hashlib.sha256(json.dumps([python, source, *args]).encode()).hexdigest()
+    return [python, "-I", "-S", "-c", f"# agent-box mcode {digest}\n{source}", *args]
+
+
+def owned_client(command, *args):
+    if (not isinstance(command, list) or len(command) != 5 + len(args)
+            or not all(isinstance(item, str) for item in command)):
+        return False
+    _, _, source = command[4].partition("\n")
+    return command == client_command(*args, interpreter=command[0], source=source)
 
 
 def hook_entry():
-    return {"hooks": [{"type": "command", "command": "exec " + shlex.join([*CLIENT, "--mcode-event"])}]}
+    return {"hooks": [{"type": "command", "command": "exec " + shlex.join(client_command("--mcode-event"))}]}
+
+
+def owned_hook(item):
+    try:
+        command = item["hooks"][0]["command"]
+        if not isinstance(command, str) or not command.startswith("exec "):
+            return False
+        argv = shlex.split(command[5:])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return (owned_client(argv, "--mcode-event")
+            and item == {"hooks": [{"type": "command", "command": "exec " + shlex.join(argv)}]})
 
 
 def server_entry(name):
-    return {"type": "stdio", "command": CLIENT[0], "args": [*CLIENT[1:], "--mcode-client", name], "enabled": True}
+    python, *args = client_command("--mcode-client", name)
+    return {"type": "stdio", "command": python, "args": args, "enabled": True}
+
+
+def owned_server(entry, name):
+    return (isinstance(entry, dict) and set(entry) == {"type", "command", "args", "enabled"}
+            and entry["type"] == "stdio" and entry["enabled"] is True and isinstance(entry["args"], list)
+            and owned_client([entry["command"], *entry["args"]], "--mcode-client", name))
 
 
 def handler_count(hooks):
@@ -155,12 +200,14 @@ def reconcile_hooks(directory, events, retiring, check):
         items = hooks.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f"expected a list for {event}")
-        if retiring and entry in items:
-            items.remove(entry)
+        installed = next((item for item in items if owned_hook(item)), None)
+        if retiring and installed is not None:
+            items.remove(installed)
+            installed = None
             if not items:
                 del hooks[event]
             changed = True
-        if event in events and entry not in items:
+        if event in events and installed is None:
             if any(uses_command(item, entry["hooks"][0]["command"]) for item in items):
                 report.append(f"MiniMax: preserved customized {event} hook in {path}")
             else:
@@ -192,7 +239,7 @@ def reconcile_servers(directory, names, retiring, check, *, added=None, scope=No
         scope = (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER)
     for name in scope:
         entry = server_entry(name)
-        if retiring and servers.get(name) == entry:
+        if retiring and owned_server(servers.get(name), name):
             del servers[name]
             changed = True
         if name in names:
@@ -200,7 +247,7 @@ def reconcile_servers(directory, names, retiring, check, *, added=None, scope=No
                 servers[name] = entry
                 installing.append(name)
                 changed = True
-            elif servers[name] != entry:
+            elif not owned_server(servers[name], name):
                 report.append(f"MiniMax: preserved existing {name} in {path}. Cannot register this browser.")
     if changed and not check:
         atomicio.write_shared_json(path, doc, data, info)
@@ -277,7 +324,7 @@ def cleanup_profile(directory):
 
 
 def cleanup_profiles(state_root):
-    """Only visit the selected host profile and this installation's private box state."""
+    """Include named native profiles even if the interrupted launch used --profile."""
     report = []
     try:
         selected = mcode_account.profile_directory(os.environ)
@@ -285,6 +332,19 @@ def cleanup_profiles(state_root):
         selected = None
     if selected is not None:
         report.extend(cleanup_profile(selected))
+    try:
+        for name in paths.mcode_profile_names():
+            try:
+                mcode.check_profile(name)
+            except AgentBoxError:
+                continue
+            profile = paths.mcode_profile_home(name)
+            if profile != selected and not profile.is_symlink() and profile.is_dir():
+                report.extend(cleanup_profile(profile))
+    except SharedFileConflict:
+        raise
+    except OSError as exc:
+        report.append(f"MiniMax: preserved native profiles: {exc}")
     try:
         root = paths.mcode_state_root(state_root, "")
         if root.is_dir():
@@ -358,22 +418,23 @@ def serve(pid, life, server, browsers, events):
 
 def watch():
     """A detached observer follows the provider through exec and tmux detach."""
+    from .herdr_identity import pidfd_open
     pid = os.getppid()
     with contextlib.ExitStack() as stack:
-        life = os.pidfd_open(pid)
-        stack.callback(os.close, life)
         request = json.load(sys.stdin)
         if request["pid"] != pid:
             return
-        server = stack.enter_context(socket.socket(socket.AF_UNIX))
-        server.bind(address(pid))
-        server.listen()
         browsers = request["browsers"]
         events = NOTICE_EVENTS if request["notifications"] and all(os.environ.get(k) for k in BOT_KEYS) else ()
         if (request.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
                 and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
             events += herdr.EVENTS
         try:
+            life = pidfd_open(pid)
+            stack.callback(os.close, life)
+            server = stack.enter_context(socket.socket(socket.AF_UNIX))
+            server.bind(address(pid))
+            server.listen()
             report = stack.enter_context(registrations(Path(request["directory"]), browsers, events, request.get("skills")))
         except (AgentBoxError, OSError, ValueError) as exc:
             print(json.dumps({"error": str(exc)}), flush=True)

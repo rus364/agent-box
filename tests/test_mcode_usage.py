@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage
+from agent_box.errors import SharedFileConflict
 
 
 class MiniMaxUsageTests(unittest.TestCase):
@@ -22,6 +23,7 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.cache = self.root / "cache"
         stack.enter_context(mock.patch.object(usage, "XDG_CACHE_HOME", self.cache))
         stack.enter_context(mock.patch.object(paths, "HOST_HOME", self.root))
+        stack.enter_context(mock.patch.object(paths, "MCODE_PROFILES_HOME", self.root))
         stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.root), "MINIMAX_PROFILE": "work"}, clear=True))
         self.http = stack.enter_context(mock.patch.object(usage, "http_json"))
         self.now = int(time.time() * 1000)
@@ -186,6 +188,29 @@ class MiniMaxUsageTests(unittest.TestCase):
                     doc["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 5
                     hooks.write_text(json.dumps(doc))
                     self.assertTrue(mcode_account.user_settings(directory, "hooks.json"))
+
+    def test_transient_hook_conflict_only_allows_the_same_root_to_retry(self):
+        """An interrupted read may delay confirmation but never change the admitted conversation."""
+        session = "mvs_" + "a" * 32
+        other = "mvs_" + "b" * 32
+        marker = ["mcode", "1" * 32]
+        (self.root / marker[1]).write_text(json.dumps({"cwd": str(self.root)}))
+        with (mock.patch.object(herdr, "private_root", return_value=self.root),
+              mock.patch.object(mcode_account, "session_model", return_value="minimax/model")):
+            path = herdr.identity_path(*marker)
+            for followup in (session, other):
+                path.write_bytes(b"")
+                with mock.patch.object(mcode_account, "user_settings", side_effect=SharedFileConflict("raced")):
+                    herdr.save_conversation(marker, session)
+                self.assertEqual(herdr.read_binding(*marker), (None, None, None))
+                herdr.save_conversation(marker, followup)
+                herdr.save_conversation(marker, session)
+                self.assertEqual(herdr.read_binding(*marker)[0], session if followup == session else None)
+            path.write_bytes(b"")
+            with mock.patch.object(mcode_account, "session_model", return_value=None):
+                herdr.save_conversation(marker, session)
+            herdr.save_conversation(marker, session)
+            self.assertEqual(herdr.read_binding(*marker), (None, None, None))
 
     def test_errors_and_unlimited_are_distinct_from_exhaustion(self):
         """Ignore invalid or rejected windows, and never apply a zero count to an unlimited plan."""

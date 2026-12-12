@@ -21,11 +21,12 @@ launching process can use its grants. The last participating observer
 removes unchanged registrations. Empty files and a lock can remain.
 If a whole box stops abruptly, the next integrated launch can reclaim
 abandoned entries. Host `config apply`, package refresh and uninstall
-check the shell-selected host profile and this state directory's private
-workspace profiles. To clean a custom directory, select it in the shell
+check the default and named native profiles and this state directory's
+private workspace profiles. To clean a custom directory, select it in the shell
 when running `agent-box config apply`. Concurrent sessions, edited entries
-and user settings are preserved. Host and box sessions use the same
-standalone Python client in these entries. Each browser grant and hook
+and user settings are preserved. Each environment registers the standalone
+client with its running Python interpreter. A digest identifies unchanged
+commands even after the package changes. Each browser grant and hook
 event belongs to the launching process. Your own server commands still
 need to resolve in each environment where you use the profile.
 
@@ -36,6 +37,10 @@ cancel the first turn (exit 130). Two host processes passed that control.
 Agent-box refused the conflicting launch in both orders before it reached
 the model. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
+
+For Herdr recovery, a concurrent settings replacement or a busy session
+database can delay verification. Only another event from the same root
+conversation can finish that check. Until then automatic recovery is disabled.
 
 ## What has been checked
 

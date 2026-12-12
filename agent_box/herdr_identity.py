@@ -15,6 +15,21 @@ from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
 
 
+def pidfd_open(pid):
+    """Some standalone Python builds omit the wrapper even on a capable Linux host."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "pidfd_open"):
+        raise AgentBoxError("Observing a session requires pidfd_open in Python or libc")
+    fd = libc.pidfd_open(pid, 0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
 def endpoint(key):
     # Created inside the box. The host sees only stdout of its own podman exec.
     return str(CONTAINER_HERDR_IPC / (key + ".sock"))
@@ -122,10 +137,11 @@ def collect(agent, key, initial, environment, route_names):
         else:
             return
         root = int(fields[1])
-        life = os.pidfd_open(root)
+        life = pidfd_open(root)
         cleanup.callback(os.close, life)
         pane = None
         stamped = False
+        verified = bool(initial)
         awaiting_start = True
         lifetimes = [life]
         while True:
@@ -143,7 +159,7 @@ def collect(agent, key, initial, environment, route_names):
                     value = stream.readline(64).rstrip(b"\n").decode("ascii")
                 if (value == "env" and pane is None and parent_pid(pid) == root
                         and owned_command(pid, ["_herdr-pane", agent, key])):
-                    pane_life = os.pidfd_open(pid)
+                    pane_life = pidfd_open(pid)
                     cleanup.callback(os.close, pane_life)
                     lifetimes.append(pane_life)
                     peer.sendall(environment_frame(environment))
@@ -168,9 +184,13 @@ def collect(agent, key, initial, environment, route_names):
                     if initial and value != initial:
                         os.write(1, b"!")
                         return
-                    if not initial:
-                        os.write(1, confirmed_identity(agent, value, Path.cwd(), environment))
+                    if not verified:
                         initial = value
+                        binding = confirmed_identity(agent, value, Path.cwd(), environment)
+                        if binding is None:
+                            continue
+                        os.write(1, binding)
+                        verified = True
                     if not stamped:
                         stamp = process_stamp(parent_pid(pid))
                         os.write(1, stamp)

@@ -42,11 +42,13 @@ def reload_test_paths():
     from agent_box import paths
 
     private_root, lock_root = paths.HOST_PRIVATE_STATE_ROOT, paths.HOST_LOCK_ROOT
+    profiles_home = paths.MCODE_PROFILES_HOME
     try:
         return importlib.reload(paths)
     finally:
         paths.HOST_PRIVATE_STATE_ROOT = private_root
         paths.HOST_LOCK_ROOT = lock_root
+        paths.MCODE_PROFILES_HOME = profiles_home
 
 
 def isolate_fixed_paths():
@@ -57,6 +59,7 @@ def isolate_fixed_paths():
     links.LINKS_RUNTIME_DIR = directory / "links"
     paths.HOST_PRIVATE_STATE_ROOT = directory / "private-host-state"
     paths.HOST_LOCK_ROOT = directory / "host-locks"
+    paths.MCODE_PROFILES_HOME = directory
     # Fixtures may create a handoff before running the launcher's first admission.
     paths.HOST_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
 

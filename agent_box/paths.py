@@ -268,11 +268,20 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 
 CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
+MCODE_PROFILES_HOME = HOST_HOME
 CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 
 
 def mcode_profile_home(profile: str) -> Path:
-    return HOST_HOME / (".minimax" if profile == "default" else f".minimax-{profile}")
+    return MCODE_PROFILES_HOME / (".minimax" if profile == "default" else f".minimax-{profile}")
+
+
+def mcode_profile_names():
+    for path in MCODE_PROFILES_HOME.iterdir():
+        if path.name == ".minimax":
+            yield "default"
+        elif path.name.startswith(".minimax-") and path.name != ".minimax-default":
+            yield path.name.removeprefix(".minimax-")
 
 
 def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:

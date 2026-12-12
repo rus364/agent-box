@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,7 @@ import unittest
 
 from unittest import mock
 
-from agent_box import cli, mcode_bridge as bridge, notify, personal_browser, runtime
+from agent_box import cli, herdr_identity, mcode_bridge as bridge, notify, personal_browser, runtime
 
 ISOLATED = runtime.BROWSER_MCP_SERVER_NAME
 PERSONAL = personal_browser.SERVER
@@ -58,6 +60,24 @@ class MiniMaxBridgeTests(unittest.TestCase):
                     provider.stdin.write(name + "\n")
                     provider.stdin.flush()
                     self.assertEqual(provider.stdout.readline().strip(), str([name] if name == allowed else []))
+
+    def test_standalone_python_still_observes_the_exact_process_exit(self):
+        """A Python build without os.pidfd_open must not disable the lifetime guard."""
+        import ctypes
+        if not hasattr(ctypes.CDLL(None), "pidfd_open"):
+            self.skipTest("libc does not export pidfd_open")
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+            try:
+                with mock.patch.object(herdr_identity, "os", spec=["strerror"]):
+                    fd = herdr_identity.pidfd_open(child.pid)
+                self.addCleanup(os.close, fd)
+                self.assertFalse(os.get_inheritable(fd))
+                self.assertFalse(select.select([fd], [], [], 0)[0])
+                child.communicate(b"exit\n", timeout=5)
+                self.assertEqual(select.select([fd], [], [], 1)[0], [fd])
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
     def test_guard_follows_the_effective_database_on_nested_and_server_launches(self):
         """The inherited alias can name a different account than the CLI will open."""
@@ -118,6 +138,48 @@ class MiniMaxBridgeTests(unittest.TestCase):
             self.assertIn(ISOLATED, self.registry.read_text())
         self.assertEqual(json.loads(hooks.read_text()), original)
         self.assertEqual(json.loads(self.registry.read_text()), self.original)
+
+    def test_client_uses_the_running_interpreter_without_a_system_python_dependency(self):
+        """A uv installation can have Python only in a path containing spaces."""
+        python = self.root / "isolated python"
+        python.symlink_to(sys.executable)
+        with mock.patch.object(sys, "executable", str(python)):
+            with bridge.registrations(self.root, {ISOLATED}, ["Stop"]) as notices:
+                self.assertFalse(notices)
+                server = json.loads(self.registry.read_text())["mcpServers"][ISOLATED]
+                self.assertEqual(server["command"], str(python))
+                event = bridge.hook_entry()["hooks"][0]["command"]
+                self.assertEqual(shlex.split(event)[1], str(python))
+                query = '{"id":1,"method":"tools/list"}\n'
+                reply = subprocess.run([server["command"], *server["args"]], text=True, input=query,
+                                       capture_output=True, check=True)
+                self.assertEqual(json.loads(reply.stdout)["result"]["tools"], [])
+                subprocess.run(["/bin/sh", "-c", event], input=b"{}", check=True)
+            python.unlink()
+            with bridge.registrations(self.root, {ISOLATED}, ["Stop"]) as notices:
+                self.assertIn("interpreter", str(notices))
+                self.assertEqual(json.loads(self.registry.read_text()), self.original)
+                self.assertFalse(json.loads((self.root / "hooks.json").read_text())["hooks"])
+
+    def test_client_update_reclaims_unchanged_registrations_only(self):
+        """Idle registrations must survive source edits by users but retire after package changes."""
+        hooks = self.root / "hooks.json"
+        with mock.patch.object(bridge, "CLIENT", bridge.CLIENT + "\n# another package build"):
+            runtime.apply_config(None, mcode_session=(self.root, {ISOLATED, PERSONAL}, bridge.NOTICE_EVENTS))
+        doc = json.loads(self.registry.read_text())
+        changed = doc["mcpServers"][PERSONAL]
+        changed["args"][3] += "\n# user change"
+        self.registry.write_text(json.dumps(doc))
+        doc = json.loads(hooks.read_text())
+        customized = doc["hooks"]["Stop"][0]
+        customized["hooks"][0]["command"] += " --custom"
+        hooks.write_text(json.dumps(doc))
+        with bridge.registrations(self.root, {ISOLATED}, ["PermissionRequest"]) as notices:
+            self.assertFalse(notices)
+            self.assertEqual(json.loads(self.registry.read_text())["mcpServers"][ISOLATED], bridge.server_entry(ISOLATED))
+            self.assertEqual(json.loads(hooks.read_text())["hooks"]["PermissionRequest"], [bridge.hook_entry()])
+        self.assertEqual(json.loads(self.registry.read_text())["mcpServers"][PERSONAL], changed)
+        self.assertEqual(json.loads(hooks.read_text())["hooks"], {"Stop": [customized]})
 
     def test_check_reports_conflicts_without_credentials_or_edits(self):
         """A diagnostic run cannot enable disabled hooks, create a lock or evaluate a user's command."""

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import mcode, paths
 from .atomicio import read_shared_file
-from .errors import AgentBoxError
+from .errors import AgentBoxError, SharedFileConflict
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,8 @@ def login(directory, environment):
             raise ValueError
         identity = hashlib.sha256(json.dumps([key, epoch, *principal]).encode()).hexdigest()
         return Login(identity, region, token)
+    except SharedFileConflict:
+        raise
     except (OSError, KeyError, TypeError, ValueError, AgentBoxError):
         raise AgentBoxError("MiniMax file login missing, expired or inconsistent. Sign in with mcode login.") from None
 
@@ -150,6 +152,9 @@ def session_model(directory, cwd, session):
                 (session,)).fetchone()
             if row and row[0] == str(cwd):
                 return json.loads(row[1]).get("effectiveModel")
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise BlockingIOError("MiniMax session database busy") from exc
     except (sqlite3.Error, ValueError, TypeError, AttributeError):
         pass
     return None
@@ -167,7 +172,7 @@ def user_settings(directory, filename):
     if filename == "mcp.json":
         servers = doc.get("mcpServers", {})
         for name in (runtime.BROWSER_MCP_SERVER_NAME, mcode_bridge.personal_browser.SERVER):
-            if servers.get(name) == mcode_bridge.server_entry(name):
+            if mcode_bridge.owned_server(servers.get(name), name):
                 del servers[name]
         if not servers:
             doc.pop("mcpServers", None)
@@ -177,8 +182,8 @@ def user_settings(directory, filename):
         hooks = doc.get("hooks", {})
         for event in mcode_bridge.HOOK_EVENTS:
             items = hooks.get(event, [])
-            entry = mcode_bridge.hook_entry()
-            if entry in items:
+            entry = next((item for item in items if mcode_bridge.owned_hook(item)), None)
+            if entry is not None:
                 items.remove(entry)
                 if not items:
                     del hooks[event]
@@ -188,7 +193,7 @@ def user_settings(directory, filename):
     return doc
 
 
-def recovery_policy(cwd, environment, session=None):
+def recovery_policy(cwd, environment, session=None, *, report_contention=False):
     """Bind a native subscription login before launch and confirm its model at the root hook."""
     from . import herdr
     try:
@@ -220,5 +225,9 @@ def recovery_policy(cwd, environment, session=None):
                     return None
                 selection.append([str(path), hashlib.sha256(raw).hexdigest()])
         return hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+    except (SharedFileConflict, BlockingIOError):
+        if report_contention:
+            raise
+        return None
     except (OSError, ValueError, AttributeError, TypeError, AgentBoxError):
         return None

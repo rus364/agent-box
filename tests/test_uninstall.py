@@ -128,20 +128,26 @@ class UninstallTests(UninstallTestCase):
         bridge = runtime.mcode_bridge
         parent = runtime.herdr.paths.mcode_state_root(self.state, "1" * 16)
         host, box, outside = self.root / "host", parent / "work", self.root / "outside"
-        for directory in (box, outside):
+        named = self.root / ".minimax-work"
+        for directory in (box, outside, named):
             directory.mkdir(parents=True)
             (directory / bridge.LOCK).touch()
             entry = bridge.hook_entry()
             (directory / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [entry, dict(entry, custom=True)]}}))
         (parent / "linked").symlink_to(outside, target_is_directory=True)
+        (self.root / ".minimax-linked").symlink_to(outside, target_is_directory=True)
         untouched = (outside / "hooks.json").read_bytes()
         with (mock.patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(host)}),
+              mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root),
               mock.patch.object(runtime, "managed_container_names", return_value=[]),
               mock.patch.object(runtime.k3s, "all_workspaces", return_value=[]),
               mock.patch.object(runtime, "nested_podman_workspaces", return_value=[]),
-              bridge.registrations(host, {}, ["Stop"])):
+              bridge.registrations(host, {}, ["Stop"]),
+              bridge.registrations(self.root / ".minimax-running", {}, ["Stop"])):
             self.assertEqual(self._uninstall(podman="/bin/true"), 0)
             self.assertIn("Stop", (host / "hooks.json").read_text())
+            self.assertIn("Stop", (self.root / ".minimax-running/hooks.json").read_text())
+        self.assertEqual(json.loads((named / "hooks.json").read_text())["hooks"]["Stop"], [dict(entry, custom=True)])
         self.assertEqual(json.loads((box / "hooks.json").read_text())["hooks"]["Stop"], [dict(entry, custom=True)])
         self.assertEqual((outside / "hooks.json").read_bytes(), untouched)
 

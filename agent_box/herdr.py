@@ -478,7 +478,12 @@ def confirmed_identity(agent, session, cwd, environment=None):
     environment = os.environ if environment is None else environment
     if agent == "mcode":
         from .mcode_account import recovery_policy
-        policy = recovery_policy(cwd, environment, session)
+        try:
+            policy = recovery_policy(cwd, environment, session, report_contention=True)
+        except (SharedFileConflict, BlockingIOError):
+            # Only a known concurrent edit or database lock permits another
+            # root event to complete verification. A mismatch is permanent.
+            return None
     else:
         policy = provider_settings(agent, cwd, environment, confirmed=True)
     return identity_bytes(session, policy) if policy else b"!"
@@ -543,11 +548,12 @@ def save_conversation(marker, session):
                 if not stamp or previous.endswith(stamp) or previous.count(b"\n@") >= 2:
                     return
                 value = previous + stamp
-            elif previous:
+            elif previous and previous != b"?" + session.encode():
                 value = b"!"
             else:
                 record = json.loads((private_root() / marker[1]).read_bytes())
-                value = confirmed_identity(marker[0], session, Path(record["cwd"])) + process_stamp(os.getppid())
+                binding = confirmed_identity(marker[0], session, Path(record["cwd"]))
+                value = b"?" + session.encode() if binding is None else binding + process_stamp(os.getppid())
             if value != previous:
                 stream.seek(0)
                 stream.write(value)
