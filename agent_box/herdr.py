@@ -1599,6 +1599,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                  and args[0] not in {"resume", "fork", "continue"})
             if len(args) == 2 and args[0] == "--":
                 plain = True
+            # The picker selects an existing root. Recovery still requires
+            # a confirmed ID and reopens that ID without replaying the picker.
+            picker = agent == "mcode" and args == ["--session"]
             exact = (len(args) == 2 and args[0] == RESUME_SELECTOR[agent]
                      and conversation(args[1], agent))
             same_home = not home_var or paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
@@ -1614,7 +1617,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                   runtime.STATE_ROOT, runtime.workspace_identity(workspace)))
                               for m in admitted.get("Mounts", []))
             cold = (same_home and native is not None
-                    and not api_provider and bot != "unverified" and (plain or exact)
+                    and not api_provider and bot != "unverified" and (plain or exact or picker)
                     and not getattr(getattr(config.agents, agent, None), "remote_control", False)
                     and all(option.name in {"host", "workspace"} or (mcode_state and option.name == "mcode-state")
                             for option in options.given()))

@@ -24,6 +24,23 @@ class Login:
         return f"https://{host}/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode"
 
 
+def configured_environment(config=None):
+    """Select the account of an ordinary launch, without preparing any integrations."""
+    from . import runtime
+    from .launch_options import LaunchOptions
+    config = config or runtime.runtime_config_base()
+    env = {**os.environ, **config.box.env.overlay().set}
+    explicit = runtime.mcode_explicit_env(config, LaunchOptions())
+    if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
+        data = mcode.workspace_environment(paths.CONTAINER_MCODE_ROOT, [], env, explicit=explicit)
+        if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
+            raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+    else:
+        data = mcode.account_environment(env, Path.cwd(), explicit)
+    env.update(data)
+    return env
+
+
 def profile_directory(environment, args=()):
     call = mcode.invocation(args)
     if call.data_dir:

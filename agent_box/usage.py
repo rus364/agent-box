@@ -457,7 +457,8 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         raise AgentBoxError("Unknown usage provider")
     if provider == "mcode":
         try:
-            login = mcode_account.login(mcode_account.profile_directory(os.environ), os.environ)
+            environment = mcode_account.configured_environment()
+            login = mcode_account.login(mcode_account.profile_directory(environment), environment)
         except (OSError, AgentBoxError) as exc:
             return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,
                     "windows": [], "error": f"mcode: {exc}"}

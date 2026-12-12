@@ -4724,7 +4724,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
         report.extend(apply_desktop_settings(config))
-        report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
+        report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
     return report
 
 

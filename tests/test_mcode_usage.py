@@ -53,6 +53,16 @@ class MiniMaxUsageTests(unittest.TestCase):
         path.chmod(0o600)
         return path
 
+    def test_usage_selects_the_same_saved_account_as_host_launch(self):
+        """Misreporting quota from a sibling login can redirect a workflow to the wrong account."""
+        from agent_box.config import Config
+        config = Config()
+        config.box.env.set = {"MINIMAX_DATA_DIR": str(self.root / "configured")}
+        self.login(self.root / "configured", region="cn")
+        with mock.patch("agent_box.runtime.runtime_config_base", return_value=config):
+            self.assertTrue(usage.usage_snapshot("mcode")["fresh"])
+        self.assertTrue(self.http.call_args.args[0].startswith("https://www.minimaxi.com/"))
+
     def test_explicit_cli_and_cache_keep_only_selected_plan_limits(self):
         """The native count is remaining, and raw account details must stay out of reports and caches."""
         with contextlib.redirect_stdout(io.StringIO()) as output:

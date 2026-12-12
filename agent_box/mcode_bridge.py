@@ -364,10 +364,10 @@ def idle(lock):
         return False
 
 
-def selected_directory(args=()):
+def selected_directory(args=(), *, environment=None):
     """Follow an explicitly selected host account without following links in private box state."""
     from . import runtime
-    directory = mcode_account.profile_directory(os.environ, args)
+    directory = mcode_account.profile_directory(os.environ if environment is None else environment, args)
     if directory.is_symlink() and not (runtime.inside_box() and runtime.KEEPER_PATH.is_file()):
         try:
             return directory.resolve(strict=True)
@@ -379,7 +379,7 @@ def selected_directory(args=()):
 def check_profile():
     """Exercise both planners without creating files, starting tools or reading credentials."""
     from .runtime import BROWSER_MCP_SERVER_NAME
-    directory = selected_directory()
+    directory = selected_directory(environment=mcode_account.configured_environment())
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise AgentBoxError(f"MiniMax: expected a regular profile directory at {directory}")
     return directory, reconcile(directory, (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER), HOOK_EVENTS,
@@ -412,11 +412,11 @@ def cleanup_profile(directory):
         return [f"MiniMax: preserved {directory}: {exc}"]
 
 
-def cleanup_profiles(state_root):
+def cleanup_profiles(state_root, config=None):
     """Include named native profiles even if the interrupted launch used --profile."""
     report = []
     try:
-        selected = selected_directory()
+        selected = selected_directory(environment=mcode_account.configured_environment(config))
     except AgentBoxError:
         selected = None
     if selected is not None:
@@ -478,11 +478,19 @@ def serve(pid, life, server, browsers, events):
     sender = ThreadPoolExecutor(max_workers=1)
     children = []
     try:
-        while life not in select.select([server, life], [], [])[0]:
+        # The observer is the provider's direct child. Reparenting also
+        # identifies its exit on kernels without pidfd support.
+        readers = [server] if life is None else [server, life]
+        while os.getppid() == pid:
+            ready = select.select(readers, [], [], 1 if life is None else None)[0]
+            if life in ready or os.getppid() != pid:
+                break
+            if server not in ready:
+                continue
             peer, _ = server.accept()
             with peer, contextlib.suppress(OSError, ValueError):
                 peer.settimeout(2)
-                if parent_pid(peer_pid(peer)) != pid:
+                if parent_pid(peer_pid(peer)) != pid or os.getppid() != pid:
                     continue
                 with peer.makefile("rb") as stream:
                     name = stream.readline(64).rstrip(b"\n").decode("ascii")
@@ -520,8 +528,14 @@ def watch():
                 and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
             events += herdr.EVENTS
         try:
-            life = pidfd_open(pid)
-            stack.callback(os.close, life)
+            try:
+                life = pidfd_open(pid)
+            except (OSError, AgentBoxError):
+                life = None
+            else:
+                stack.callback(os.close, life)
+            if os.getppid() != pid:
+                return
             server = stack.enter_context(socket.socket(socket.AF_UNIX))
             server.bind(address(pid))
             server.listen()
@@ -560,6 +574,9 @@ def start(options, argv):
         settings = json.loads(options)
         session = mcode.interactive(argv[1:], batch=True)
         if session:
+            if settings.get("skills"):
+                # Use one identity for the lifetime claim and every published link.
+                settings["skills"] = os.path.realpath(settings["skills"])
             start_observer(directory, settings)
         else:
             # Account commands share the database but never load session skills.

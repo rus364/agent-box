@@ -135,6 +135,9 @@ class MiniMaxBridgeTests(unittest.TestCase):
 
         with bridge.registrations(self.root, {}, skills=str(first)):
             self.assertEqual(launch(str(first)).stdout, "entered\n")
+            linked = self.root / "linked"
+            linked.symlink_to(first)
+            self.assertEqual(launch(str(linked)).stdout, "entered\n")
             for other in (str(second), None):
                 refused = launch(other)
                 self.assertNotEqual(refused.returncode, 0)
@@ -322,6 +325,36 @@ input()
             self.assertIn("customized Stop", str(notices))
             self.assertEqual(path.read_text(), original)
         self.assertEqual(path.read_text(), original)
+
+    def test_check_uses_the_saved_account_before_inspecting_registration_conflicts(self):
+        """A clean shell profile cannot prove browser availability in the launch profile."""
+        from agent_box.config import Config
+        config = Config()
+        config.box.env.set = {"MAVIS_DATA_DIR": str(self.root)}
+        shell = self.root / "shell"
+        self.registry.write_text(json.dumps({"mcpServers": {PERSONAL: {"command": "mine"}}}))
+        with (mock.patch.object(runtime, "runtime_config_base", return_value=config),
+              mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(shell))):
+            directory, report = bridge.check_profile()
+            self.assertEqual(directory, self.root)
+            self.assertIn(PERSONAL, str(report))
+            with mock.patch.dict(os.environ, AGENT_BOX_ENV_MINIMAX_DATA_DIR=str(shell)):
+                self.assertEqual(bridge.check_profile(), (shell, []))
+        self.assertFalse(shell.exists())
+
+    def test_observer_can_track_its_parent_without_pidfd_support(self):
+        """Kernel restrictions on pidfd must not prevent launch or leave registrations live."""
+        request = {"pid": os.getppid(), "directory": str(self.root), "browsers": {ISOLATED: ["unused"]},
+                   "notifications": False}
+        with (mock.patch.object(herdr_identity, "pidfd_open", side_effect=PermissionError),
+              mock.patch("sys.stdin", io.StringIO(json.dumps(request))),
+              mock.patch("os.getppid", side_effect=[request["pid"]] * 3 + [1]),
+              mock.patch.object(bridge.select, "select", return_value=([], [], [])) as wait,
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            bridge.watch()
+        self.assertEqual(json.loads(out.getvalue()), [])
+        self.assertIsNotNone(wait.call_args.args[3])
+        self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
 
     def test_check_reports_conflicts_without_credentials_or_edits(self):
         """A diagnostic run cannot enable disabled hooks, create a lock or evaluate a user's command."""

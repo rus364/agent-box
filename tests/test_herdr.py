@@ -2120,6 +2120,24 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(herdr_identity.provider_report(hook, pane, "claude"))
 
 
+    def test_minimax_picker_can_restore_only_the_confirmed_conversation(self):
+        """A picker needs no launch options replayed, while a model override would be lost."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        with (mock.patch.dict(os.environ, HC_TERMINAL_SOCKET="/core/socket", HC_TERMINAL_ID="t2"),
+              mock.patch.object(paths, "STATE_ROOT", self.root / "state"),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(herdr, "native_policy", return_value="f" * 64),
+              mock.patch.object(herdr, "observe"), mock.patch.object(herdr, "publish", return_value=True)):
+            for key, extra in (("a" * 32, []), ("b" * 32, ["--model", "some/model"])):
+                herdr.start_record(key, "mcode", Workspace(self.root, self.root), config, LaunchOptions(host=True),
+                                   ["--profile", "work", "--session", *extra], "", created_ms=123)
+                record = herdr.read_receipt(herdr.private_root() / key)
+                self.assertEqual(record["cold"], not extra)
+                self.assertEqual(record["mcode_profile"], "work")
+                self.assertEqual(herdr.identity_path("mcode", key).read_bytes(), b"")
+
     def test_minimax_policy_refusal_and_unconfirmed_exit_preserve_the_selected_profile(self):
         """Picking a conversation from the default profile can send the user to another account."""
         import contextlib
