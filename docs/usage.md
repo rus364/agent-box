@@ -246,9 +246,14 @@ has in your shell without putting it in the process list; use this form for
 anything secret. Both are repeatable and win over the environment lists stored
 in `agent-box config`.
 
-Direct and detachable MiniMax container launches inherit proxy and CA
-settings when transport forwarding is enabled. The Claude and Codex API key
-setting does not forward Anthropic credentials to MiniMax. Use `--env NAME`
+With transport forwarding enabled, workspace launches receive both cases
+of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, plus `SSL_CERT_FILE`
+and `NODE_EXTRA_CA_CERTS`. New boxes keep the creator's proxy settings out
+of the container defaults. Stop and relaunch an older box to clear those
+defaults. Direct and detachable MiniMax launches use the current values.
+
+Enabling `agents.host_env.api_keys` for Claude and Codex leaves Anthropic
+credentials out of MiniMax launches. Use `--env NAME`
 or the saved forwarding list to explicitly share a variable. Processes
 running in the same workspace box still share one trust boundary.
 

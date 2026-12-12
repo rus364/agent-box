@@ -802,6 +802,36 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         self.assertEqual(received.keys() & keys.keys(), set(self.config.box.env.forward))
                         self.assertTrue(transport.items() <= received.items())
 
+    def test_reused_box_uses_current_proxy_and_bypass_only_when_forwarding(self):
+        """A box must not pin proxy credentials or bypass rules from its first launch."""
+        with self.assertRaises(SystemExit):
+            runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
+        spec = self.launch.call_args.args[0]
+        spec.creation_config._box_policy = runtime.workspace_box_policy(spec)
+        transport = {name: ("local.invalid" if name.lower() == "no_proxy" else "http://fixture.invalid")
+                     for name in (*runtime.AGENT_PROXY_VARIABLES, "ALL_PROXY", "all_proxy")}
+        with (mock.patch.dict(os.environ, transport),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=spec),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            for pane in (False, True):
+                for enabled in (True, False):
+                    self.config.agents.host_env.transport = enabled
+                    with (self.subTest(pane=pane, enabled=enabled),
+                          mock.patch.object(runtime, "tmux_enabled", return_value=pane)):
+                        with self.assertRaises(SystemExit):
+                            runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
+                        joined, _, command, flags, environment = self.launch.call_args.args
+                        self.assertIs(joined, spec)
+                        self.assertNotIn("fixture.invalid", str((command, flags)))
+                        received = {name: environment[name] for name in flags if name in transport}
+                        if pane:
+                            self.assertFalse(received)
+                            received = self.launch.call_args.kwargs["pane_env"][2]
+                        self.assertEqual({k: received[k] for k in received.keys() & transport.keys()},
+                                         transport if enabled else {})
+        self.assertIn("--http-proxy=false", spec.create_argv)
+
     def test_pane_drops_credentials_from_the_first_tmux_client(self):
         """A shell may seed tmux with arbitrary API keys, including ones unknown to agent-box."""
         with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),

@@ -1902,7 +1902,7 @@ PROVIDER_API_KEY_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 #: Endpoint and plumbing settings -- where requests go and how. Without them
 #: a container behind a proxy or on a third-party endpoint cannot reach the
 #: network at all, so these default on.
-COMMON_TRANSPORT_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
+COMMON_TRANSPORT_ENV = (*AGENT_PROXY_VARIABLES, "ALL_PROXY", "all_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
 PROVIDER_TRANSPORT_ENV = (
     "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", *COMMON_TRANSPORT_ENV,
 )
@@ -2272,6 +2272,9 @@ def container_lifetime_args(
     audio_env = [f"--env=PULSE_SERVER=unix:{pulse}"] if config.box.audio and PULSE_DIR in binds and pulse.is_socket() else []
     home = HOST_HOME
     args = [
+        # Otherwise Podman pins the creator's proxy credentials and bypass
+        # list in the environment of every later exec, even after opt-out.
+        "--http-proxy=false",
         "--userns=keep-id", *kvm_args(config, kvm), *audio_env,
         "--cap-drop=all", "--security-opt=no-new-privileges", "--hostname=agent-box", "--tz=local",
         *nested_podman_args(config, workspace),

@@ -1291,8 +1291,7 @@ def route_identity(environment, configured_names):
     from . import runtime
     from .external_launch import auth_name
     names = set(configured_names) | set(runtime.PROVIDER_TRANSPORT_ENV)
-    names.update(("PATH", "KUBECONFIG", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "ALL_PROXY", "all_proxy",
-                  *runtime.AGENT_PROXY_VARIABLES))
+    names.update(("PATH", "KUBECONFIG", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"))
     prefixes = ("OPENAI_", "AZURE_", "GOOGLE_", "AWS_", "CLOUD_ML_", "CLAUDE_CODE_USE_", "VERTEX_")
     selected = {k: v for k, v in environment.items() if k in names or auth_name(k) or k.startswith(prefixes)}
     return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
