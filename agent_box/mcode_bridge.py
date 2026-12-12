@@ -63,11 +63,25 @@ def reconcile_skills(directory, source, retiring, check):
     target = directory / "skills"
     if target.is_symlink() or (target.exists() and not target.is_dir()):
         return [f"MiniMax: preserved non-directory or linked skills path {target}"] if source else []
-    if retiring and target.is_dir() and not check:
+    if not target.exists():
+        if not source or check:
+            return []
+        target.mkdir(mode=0o700)
+    fd = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        pinned = Path(f"/proc/self/fd/{fd}")
+        return [notice.replace(str(pinned), str(target))
+                for notice in sync_skill_links(pinned, source, retiring, check)]
+    finally:
+        os.close(fd)
+
+
+def sync_skill_links(target, source, retiring, check):
+    if retiring and not check:
         for link in target.glob("agent-box-shared-*"):
             if link.is_symlink() and link.name == skill_link_name(os.readlink(link)):
                 link.unlink()
-    if not source or (target.exists() and target.samefile(source)):
+    if not source or target.samefile(source):
         return []
     report = []
     for skill in sorted(Path(source).iterdir()):
@@ -80,7 +94,6 @@ def reconcile_skills(directory, source, retiring, check):
         if existing.exists() or existing.is_symlink() or link.exists() or link.is_symlink():
             report.append(f"MiniMax: preserved existing skill entry for {skill.name} in {target}")
         elif not check:
-            target.mkdir(mode=0o700, exist_ok=True)
             link.symlink_to(skill)
     return report
 
@@ -330,11 +343,13 @@ def claim_byte(lock, start, byte, stop, conflict):
     fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, byte)
 
 
-def claim_profile(lock, skills):
+def claim_profile(lock, skills, *, session=True):
     """Both observer and provider keep the claims through exec and release them on exit."""
     # Linux nsfs inode numbers occupy 32 bits. MiniMax can cancel turns from
     # foreign namespaces and loads all profile skills regardless of their owner.
     claim_byte(lock, 0, os.stat("/proc/self/ns/pid").st_ino, 1 << 32, "in another PID namespace")
+    if not session:
+        return
     digest = hashlib.sha256(os.fsencode(skills or "")).digest()
     slot = int.from_bytes(digest[:8], "big") >> 2
     claim_byte(lock, 1 << 32, (1 << 32) + slot, (1 << 32) + (1 << 62),
@@ -371,13 +386,24 @@ def check_profile():
                                 skills=shared_skills(), check=True)
 
 
+def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None):
+    """An account can be renamed while we hold its lock. Never edit the replacement."""
+    from . import runtime
+    pinned = Path(f"/proc/self/fd/{folder}")
+    try:
+        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills))
+    except SharedFileConflict as exc:
+        raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
+    return [notice.replace(str(pinned), str(directory)) for notice in report]
+
+
 def cleanup_profile(directory):
     """A stopped box can leave a registration. Never create state during maintenance."""
     try:
         if not (directory / LOCK).exists():
             return []
-        with profile_lock(directory, create=False) as (_, lock):
-            return reconcile(directory, (), (), True) if idle(lock) else []
+        with profile_lock(directory, create=False) as (folder, lock):
+            return apply_profile(directory, folder) if idle(lock) else []
     except (FileNotFoundError, BlockingIOError):
         return []
     except SharedFileConflict:
@@ -427,7 +453,6 @@ def cleanup_profiles(state_root):
 @contextlib.contextmanager
 def registrations(directory, names, events=(), skills=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
-    from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock):
         claim_profile(lock, skills)
@@ -435,14 +460,16 @@ def registrations(directory, names, events=(), skills=None):
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
         try:
-            report = runtime.apply_config(None, mcode_session=(directory, names, events, retiring, skills))
+            report = apply_profile(directory, folder, names, events, retiring, skills)
             installed = True
+            if not os.path.samestat(os.fstat(folder), directory.stat()):
+                raise AgentBoxError("MiniMax directory changed while registering integrations")
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield report
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
-            if installed and idle(lock) and os.path.samestat(os.fstat(folder), directory.stat()):
-                runtime.apply_config(None, mcode_session=(directory, (), (), True))
+            if installed and idle(lock):
+                apply_profile(directory, folder)
 
 
 def serve(pid, life, server, browsers, events):
@@ -506,33 +533,43 @@ def watch():
         serve(pid, life, server, browsers, events)
 
 
-def start(options, argv):
+def start_observer(directory, settings):
     from .runtime import warn
+    observer = subprocess.Popen([*helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    with observer.stdin:
+        observer.stdin.write(json.dumps({"pid": os.getpid(), "directory": str(directory),
+                                         **settings}).encode())
+    with observer.stdout:
+        if not select.select([observer.stdout], [], [], 10)[0]:
+            observer.terminate()
+            raise AgentBoxError("timed out waiting for the MiniMax profile")
+        line = observer.stdout.readline()
+    if not line:
+        raise AgentBoxError(f"check MiniMax settings and access to {directory}")
+    result = json.loads(line)
+    if isinstance(result, dict):
+        raise AgentBoxError(result["error"])
+    for notice in result:
+        warn(notice)
+
+
+def start(options, argv):
     try:
         directory = selected_directory(argv[1:])
         settings = json.loads(options)
-        observer = subprocess.Popen([*helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
-        with observer.stdin:
-            observer.stdin.write(json.dumps({"pid": os.getpid(), "directory": str(directory),
-                                             **settings}).encode())
-        with observer.stdout:
-            if not select.select([observer.stdout], [], [], 10)[0]:
-                observer.terminate()
-                raise AgentBoxError("timed out waiting for the MiniMax profile")
-            line = observer.stdout.readline()
-        if not line:
-            raise AgentBoxError(f"check MiniMax settings and access to {directory}")
-        result = json.loads(line)
-        if isinstance(result, dict):
-            raise AgentBoxError(result["error"])
-        for notice in result:
-            warn(notice)
+        session = mcode.interactive(argv[1:], batch=True)
+        if session:
+            start_observer(directory, settings)
+        else:
+            # Account commands share the database but never load session skills.
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Keep an independent process lock through exec. Losing the detached
         # observer must not open the active database to another PID namespace.
         with profile_lock(directory, create=True) as (folder, lock):
-            claim_profile(lock, settings.get("skills"))
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            claim_profile(lock, settings.get("skills"), session=session)
+            if session:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(folder, fcntl.LOCK_UN)
             os.set_inheritable(lock, True)
             for key in BOT_KEYS:

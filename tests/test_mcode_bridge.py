@@ -146,6 +146,55 @@ class MiniMaxBridgeTests(unittest.TestCase):
         self.assertEqual(launch(str(second)).stdout, "entered\n")
         self.assertTrue(alias.is_symlink())
 
+    def test_management_commands_share_only_the_namespace_constraint(self):
+        """An account query loads no skills and must not prolong another session's registrations."""
+        custom = self.root / "custom"
+        (custom / "same").mkdir(parents=True)
+        (custom / "same/SKILL.md").write_text("custom")
+        command = bridge.command(["/bin/echo", "provider", "list"], {})
+        with bridge.registrations(self.root, {}, skills=str(custom)):
+            result = subprocess.run(command, env={"MINIMAX_DATA_DIR": str(self.root)},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.stdout, "provider list\n", result.stderr)
+            self.assertEqual(len(list(self.root.glob("skills/*/SKILL.md"))), 1)
+        with (self.root / bridge.LOCK).open("r+") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_SH, 1, os.stat("/proc/self/ns/pid").st_ino - 1)
+            result = subprocess.run(command, env={"MINIMAX_DATA_DIR": str(self.root)},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertIn("another PID namespace", result.stderr)
+
+    def test_cleanup_follows_the_locked_directory_after_profile_replacement(self):
+        """An idle account's lock grants no right to retire a replacement session."""
+        idle = self.root / "idle"
+        busy = self.root / "busy"
+        old = self.root / "old"
+        shared = self.root / "shared"
+        (shared / "skill").mkdir(parents=True)
+        (shared / "skill/SKILL.md").write_text("shared")
+        idle.mkdir()
+        (idle / bridge.LOCK).touch()
+        runtime.apply_config(None, mcode_session=(idle, {ISOLATED}, ["Stop"], True, str(shared)))
+        is_idle = bridge.idle
+
+        def replace(lock):
+            idle.rename(old)
+            idle.symlink_to(busy, target_is_directory=True)
+            return is_idle(lock)
+
+        def entries(profile):
+            return sorted(str(p.relative_to(profile)) for p in profile.rglob("*") if p.is_symlink()), [
+                (profile / name).read_bytes() for name in ("hooks.json", "mcp.json")]
+
+        with bridge.registrations(busy, {PERSONAL}, ["Stop"], str(shared)):
+            expected = entries(busy)
+            with mock.patch.object(bridge, "idle", side_effect=replace):
+                self.assertEqual(bridge.cleanup_profile(idle), [])
+            self.assertEqual(entries(busy), expected)
+            links, (hooks, servers) = entries(old)
+            self.assertFalse(links)
+            self.assertNotIn(b"_mcode-event", hooks)
+            self.assertNotIn(ISOLATED.encode(), servers)
+
     def test_last_exit_preserves_user_edits_and_other_sessions(self):
         """Exiting out of order must not break discovery or remove a user's modified command."""
         with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
@@ -377,7 +426,7 @@ input()
         write = bridge.atomicio.write_shared_json
 
         def save(target, *args):
-            if target == path:
+            if target.name == path.name:
                 path.write_text('{"enabled":true,"hooks":{},"owner":true}')
                 if edited:
                     doc = json.loads(self.registry.read_bytes())
