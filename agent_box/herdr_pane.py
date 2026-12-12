@@ -12,6 +12,7 @@ import sys
 
 from .clipboard import TerminalProxy
 from .errors import AgentBoxError
+from .sessions import shell_status
 
 
 OPEN = b"\x1b]7501;"
@@ -147,7 +148,7 @@ def record(path, command):
         status = 1
         try:
             rc = 0 if os.path.lexists(stop) else wait_for_provider(command, stop)
-            status = 128 - rc if rc < 0 else rc
+            status = shell_status(rc)
         finally:
             try:
                 # An exception still has to cross the tmux client, which may exit zero.
@@ -230,7 +231,7 @@ def run(agent, command):
     try:
         proxy.start(command, env=env)
         rc = proxy.wait()
-        return 128 - rc if rc < 0 else rc
+        return shell_status(rc)
     finally:
         proxy.close()
         if reports.root or reports.children:

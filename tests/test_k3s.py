@@ -352,7 +352,7 @@ class EnsureTests(SidecarTestCase):
                   self.assertRaisesRegex(AgentBoxError, "failed creation")):
                 k3s.ensure(WID, requested, self.state, self.root)
             self.assertFalse(self.podman.volumes or self.podman.networks or self.podman.container)
-            self.assertFalse(k3s.k3s_disposal_path(WID).exists())
+            self.assertFalse(paths.cluster_admission_path(WID).exists())
 
     def test_failed_retry_keeps_a_preexisting_disposable_volume(self):
         """A new sidecar start and new storage are separate ownership decisions."""
@@ -364,6 +364,9 @@ class EnsureTests(SidecarTestCase):
             k3s.ensure(WID, config, self.state, self.root)
         self.assertEqual(self.podman.volumes, {NAME})
         self.assertEqual(k3s.status(WID), "stopped")
+        k3s.ensure(WID, config, self.state, self.root)
+        k3s.stop(WID, config, self.state)
+        self.assertFalse(self.podman.volumes)
 
     def test_failed_box_start_rolls_back_only_its_own_start_and_preserves_prior_data(self):
         """Readiness precedes the new box policy, so an old persistent policy cannot own this start."""
@@ -566,17 +569,21 @@ class StopAndRemoveTests(SidecarTestCase):
         """A missing, corrupt or stale local record cannot identify the original volume."""
         config = K3sConfig(enabled=True, persistent_data=False)
         k3s.ensure(WID, config, self.state, self.root)
-        marker = k3s.k3s_disposal_path(WID)
-        for value in ("a" * 32, "bad", None):
-            with self.subTest(value=value):
-                if value is None:
-                    marker.unlink()
-                else:
-                    marker.write_text(value)
-                k3s.stop(WID, config, self.state)
-                with self.assertRaisesRegex(AgentBoxError, "retained"):
-                    k3s.ensure(WID, config, self.state, self.root)
-                self.assertEqual(self.podman.volumes, {NAME})
+        marker = paths.cluster_admission_path(WID)
+        record = json.loads(marker.read_text())
+        marker.write_text(json.dumps(dict(record, disposal="bad")))
+        with self.assertRaisesRegex(AgentBoxError, "cannot verify"):
+            k3s.stop(WID, config, self.state)
+        self.assertTrue(self.podman.container["running"])
+        marker.write_text(json.dumps(record))
+        self.podman.disposable = "a" * 32
+        for missing in (False, True):
+            if missing:
+                marker.unlink()
+            k3s.stop(WID, config, self.state)
+            with self.assertRaisesRegex(AgentBoxError, "retained"):
+                k3s.ensure(WID, config, self.state, self.root)
+            self.assertEqual(self.podman.volumes, {NAME})
 
     def test_remove_without_data_keeps_the_volume(self):
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)

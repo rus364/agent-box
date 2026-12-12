@@ -200,6 +200,10 @@ class RetainedVolumeTests(K3sRuntimeTest):
                         self.record_box(persistent)
                         host_k3s.record_box(persistent, state.root)
                         runtime.release_k3s(self.workspace, persistent, state)
+                elif failure == "promotion":
+                    with (mock.patch.object(k3s, "atomic_write_json", side_effect=OSError("promotion failed")),
+                          self.assertRaisesRegex(OSError, "promotion failed")):
+                        host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
                 elif failure == "write":
                     save = host_k3s.save
 
@@ -234,6 +238,10 @@ class RetainedVolumeTests(K3sRuntimeTest):
                     return
                 host_k3s.stop(owner[0])
             self.assertEqual(bool(podman.volumes), keep and not failure)
+
+    def test_failed_foreign_promotion_leaves_the_original_planner_in_control(self):
+        """A failed retention commit must allow the first profile to reclaim its start and data."""
+        self.check_adoption_before_rollback(failure="promotion", keep=True, other_profile=True)
 
     def test_exited_host_keeps_its_persistent_cluster_after_box_rollback(self):
         """No live owners remain to witness the transfer of the very same sidecar."""

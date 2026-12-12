@@ -29,6 +29,11 @@ TMUX_SOCKET = "agent-box"
 DESKTOP_RECOVERY_AGENTS = frozenset({"claude", "codex"})
 
 
+def shell_status(returncode: int) -> int:
+    """A negative subprocess status passed to SystemExit would wrap modulo 256."""
+    return 128 - returncode if returncode < 0 else returncode
+
+
 def request_pane_stop(directory, name) -> bool:
     # The recorder must see a new marker for this launch without following a box-supplied link.
     try:

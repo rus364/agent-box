@@ -89,7 +89,7 @@ from .paths import (
     XDG_CACHE_HOME,
 )
 from .sessions import (DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
-                       tmux_argv, tmux_session_exists, tmux_sessions)
+                       shell_status, tmux_argv, tmux_session_exists, tmux_sessions)
 from .workspace import Workspace, resolve_workspace
 
 IMAGE = os.environ.get("AGENT_BOX_IMAGE", "localhost/agent-box:latest")
@@ -5096,7 +5096,7 @@ def _host_main(
         if reservation:
             command = [sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), "--direct", *command]
         try:
-            return subprocess.call(command, cwd=str(workspace.cwd), env=env)
+            return shell_status(subprocess.call(command, cwd=str(workspace.cwd), env=env))
         finally:
             if herdr_terminal:
                 herdr.clear_status()

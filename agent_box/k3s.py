@@ -31,7 +31,7 @@ from .config import K3sConfig
 from .errors import AgentBoxError
 from .host_podman import WORKSPACE_PATH_LABEL
 from . import migrations, networking
-from .paths import cluster_admission_path, k3s_disposal_path
+from .paths import cluster_admission_path
 
 IMAGE = "docker.io/rancher/k3s"
 ADMISSION = migrations.Schema("k3s cluster admission")
@@ -270,15 +270,12 @@ def _ensure_labeled(kind: str, workspace_id: str, *labels: str) -> None:
 
 def _disposable(workspace_id: str) -> bool:
     """Only the original disposable volume qualifies, until a persistent launch revokes it."""
-    try:
-        token = k3s_disposal_path(workspace_id).read_bytes()
-    except FileNotFoundError:
-        return False
-    if not re.fullmatch(rb"[a-f0-9]{32}", token):
+    token = _admission(workspace_id).disposal
+    if not token:
         return False
     label = _checked("volume", "inspect", f'--format={{{{index .Labels "{DISPOSABLE_LABEL}"}}}}',
                      name(workspace_id)).strip()
-    return label == token.decode("ascii")
+    return label == token
 
 
 def confirm_retention(workspace_id: str, k3s: K3sConfig) -> None:
@@ -324,18 +321,46 @@ class PreparedCluster:
         return last_admission(workspace_id)[0] == self.admission
 
 
-def last_admission(workspace_id: str) -> tuple[str | None, Path | None]:
+@dataclass(frozen=True)
+class _Admission:
+    """A disposable volume can outlive its owner or precede the first admission."""
+    id: str | None = None
+    profile: Path | None = None
+    disposal: str | None = None
+
+    def save(self, workspace_id: str) -> None:
+        path = cluster_admission_path(workspace_id)
+        if self.id is None and self.disposal is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_json(path, {"format_version": ADMISSION.version, "id": self.id,
+                                 "profile": str(self.profile) if self.profile else None,
+                                 "disposal": self.disposal}, 0o600)
+
+
+def _admission(workspace_id: str) -> _Admission:
     try:
         data = ADMISSION.prepare(json.loads(cluster_admission_path(workspace_id).read_bytes()))
+        token = data["disposal"]
+        if token is not None and not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError()
+        if data["id"] is None and data["profile"] is None and token:
+            return _Admission(disposal=token)
         profile = Path(data["profile"])
         if (not re.fullmatch(r"[0-9a-f]{32}", data["id"]) or not profile.is_absolute()
                 or profile.name != workspace_id or "\0" in str(profile)):
             raise ValueError()
-        return data["id"], profile
+        return _Admission(data["id"], profile, token)
     except FileNotFoundError:
-        return None, None
+        return _Admission()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise AgentBoxError("k3s: cannot verify the last cluster admission") from exc
+
+
+def last_admission(workspace_id: str) -> tuple[str | None, Path | None]:
+    record = _admission(workspace_id)
+    return record.id, record.profile
 
 
 def foreign_cluster_in_use(root: Path) -> bool:
@@ -346,14 +371,10 @@ def foreign_cluster_in_use(root: Path) -> bool:
 
 def admit(root: Path, settings: K3sConfig) -> None:
     """Commit retention and revoke any pending rollback before the owner can use the API."""
-    if foreign_cluster_in_use(root):
+    record = _admission(root.name)
+    if record.profile is not None and record.profile != root.resolve():
         raise AgentBoxError("another state profile owns this project's k3s cluster")
-    path = cluster_admission_path(root.name)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    atomic_write_json(path, {"format_version": ADMISSION.version, "id": uuid.uuid4().hex,
-                             "profile": str(root.resolve())}, 0o600)
-    if settings.persistent_data:
-        k3s_disposal_path(root.name).unlink(missing_ok=True)
+    _Admission(uuid.uuid4().hex, root.resolve(), None if settings.persistent_data else record.disposal).save(root.name)
 
 
 def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, project_root: Path,
@@ -381,6 +402,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         raise AgentBoxError("; ".join(problems))
     resource = name(workspace_id)
     wanted = spec_hash(workspace_id, k3s, state_dir, project_root)
+    record = _admission(workspace_id)
     container = inspect(workspace_id)
     existing_volume = has_volume(workspace_id)
     if container is not None and not existing_volume:
@@ -409,10 +431,8 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
                 # A matching local token also protects a replacement at the same name.
                 token = None if k3s.persistent_data else uuid.uuid4().hex
                 extra = [f"--label={DISPOSABLE_LABEL}={token}"] if token else []
-                if token:
-                    marker = k3s_disposal_path(workspace_id)
-                    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    atomic_write_text(marker, token, 0o600)
+                if token != record.disposal:
+                    replace(record, disposal=token).save(workspace_id)
                 _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label, *extra, resource)
                 created_disposable = token is not None
             registries = registries_yaml(k3s)
@@ -500,12 +520,12 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
 
     Returns whether anything was running.
     """
-    admission, _ = last_admission(workspace_id)
+    record = _admission(workspace_id)
     container = inspect(workspace_id)
     was_running = _running(container)
     if was_running:
         _checked("stop", "--time=10", name(workspace_id))
-    if rollback and admission:
+    if rollback and record.id:
         # A failed restart owns the process, not the previous profile's volume.
         return was_running
     if not k3s.persistent_data:
@@ -514,7 +534,9 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
             _say("kept retained k3s data despite the disposable stop policy")
         else:
             remove(workspace_id, state_dir, data=True)
-    cluster_admission_path(workspace_id).unlink(missing_ok=True)
+            return was_running
+    if record.id:
+        _Admission(disposal=record.disposal).save(workspace_id)
     return was_running
 
 
@@ -523,7 +545,7 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
 
     Anything already absent is not an error.
     """
-    last_admission(workspace_id)
+    record = _admission(workspace_id)
     resource = name(workspace_id)
     if inspect(workspace_id) is not None:
         _remove_container(resource)
@@ -532,13 +554,12 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
     if data:
         if has_volume(workspace_id):
             _checked("volume", "rm", resource)
-        k3s_disposal_path(workspace_id).unlink(missing_ok=True)
         if state_dir is not None:
             kubeconfig_path(state_dir).unlink(missing_ok=True)
             (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
             with contextlib.suppress(OSError):
                 state_dir.rmdir()
-    cluster_admission_path(workspace_id).unlink(missing_ok=True)
+    _Admission(disposal=None if data else record.disposal).save(workspace_id)
 
 
 def all_workspaces() -> list[str]:

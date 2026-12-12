@@ -98,13 +98,8 @@ HOST_PRIVATE_STATE_ROOT = HOST_HOME / ".local/state/agent-box-private"
 HOST_LOCK_ROOT = Path("/dev/shm") / f"agent-box-locks-{os.getuid()}"
 
 
-def k3s_disposal_path(workspace_id: str) -> Path:
-    """All state profiles share the same Podman volume and its retention decision."""
-    return HOST_PRIVATE_STATE_ROOT / f"k3s-disposable-{workspace_id}"
-
-
 def cluster_admission_path(workspace_id: str) -> Path:
-    """Ownership must survive reboot alongside the volume and its disposal token."""
+    """All profiles share one atomic ownership and retention decision per volume."""
     return HOST_PRIVATE_STATE_ROOT / f"k3s-admission-{workspace_id}"
 
 

@@ -433,6 +433,19 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 selected = mcode.workspace_environment(Path("/state"), [], {name: value})
                 self.assertEqual(Path(selected[mcode.DATA_ENV].strip()), Path.cwd() / value)
 
+    def test_host_signal_status_survives_direct_and_supervised_launch(self):
+        """Shell callers must see SIGTERM as 143 even through the cluster reservation runner."""
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.dict(os.environ, PATH=directory + ":" + os.environ["PATH"]),
+              mock.patch.object(runtime.host_k3s, "local_podman")):
+            cli = Path(directory) / "mcode"
+            cli.write_text("#!/bin/sh\nkill -TERM $$\n")
+            cli.chmod(0o755)
+            for args in (["provider", "list"], ["exec"]):
+                with self.subTest(args=args):
+                    self.assertEqual(runtime.host_main("mcode", args, runtime.LaunchOptions(tmux=False)), 143)
+
     def test_native_exec_preserves_python_settings_only_for_the_agent(self):
         """The host reservation runner must start even if the selected Python home is for a tool."""
         with tempfile.TemporaryDirectory() as directory:

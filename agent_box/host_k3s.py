@@ -22,6 +22,7 @@ from .atomicio import atomic_write_json
 from .config import Config
 from .errors import AgentBoxError
 from .paths import PACKAGE_ROOT, host_admission_lock
+from .sessions import shell_status
 from .workspace import Workspace
 
 FILE = "host-cluster.json"
@@ -432,7 +433,7 @@ def run(command, environment):
             data["owners"][token] = {"process": identity()}
             save(root, data)
             process = _spawn(root, token, data, command, environment)
-        return process.wait()
+        return shell_status(process.wait())
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
