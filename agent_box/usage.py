@@ -451,6 +451,10 @@ def usage_windows(provider, data, observed_at):
     return windows
 
 
+def current_window(window, now):
+    return window.get("unlimited") or window["reset_at"] > now
+
+
 def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
     if provider not in PROVIDERS:
@@ -472,11 +476,13 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     except (OSError, ValueError):
         cached, observed = {}, 0
     ttl = int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
-    if provider == "mcode" and not usage_windows(provider, cached, observed):
+    cached_windows = usage_windows(provider, cached, observed)
+    if provider == "mcode" and not cached_windows:
         cached, observed = {}, 0
-    if not no_cache and cached and now - observed < ttl:
+    if (not no_cache and cached and now - observed < ttl
+            and all(current_window(window, now) for window in cached_windows)):
         return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
-                "windows": usage_windows(provider, cached, observed)}
+                "windows": cached_windows}
     try:
         if provider == "mcode":
             url = login.quota_url
@@ -525,6 +531,8 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         windows = usage_windows(provider, data, now)
         if not windows:
             raise AgentBoxError("No recognizable usage windows")
+        if provider == "mcode" and not all(current_window(window, now) for window in windows):
+            raise AgentBoxError("MiniMax returned an expired quota window")
         try:
             atomic_write_json(cache, data, 0o600)
         except OSError:
@@ -544,13 +552,13 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         else:
             error = "Invalid usage response"
         return {"provider": provider, "fresh": False, "source": "cache" if cached else "unavailable",
-                "observed_at": observed, "windows": usage_windows(provider, cached, observed),
+                "observed_at": observed, "windows": cached_windows,
                 "error": f"{provider}: {error}"}
 
 
 def format_snapshot(snapshot):
     now = time.time()
-    windows = [w for w in snapshot["windows"] if not w["models"] and (w.get("unlimited") or w["reset_at"] > now)]
+    windows = [w for w in snapshot["windows"] if not w["models"] and current_window(w, now)]
     def segment(weekly):
         window = next((w for w in windows if (w["seconds"] > 86400) == weekly), None)
         if window and window.get("unlimited"):

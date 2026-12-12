@@ -258,6 +258,16 @@ class UsageAuthTests(unittest.TestCase):
             self.assertEqual(usage.usage_snapshot('claude')['source'], 'cache')
         http.assert_not_called()
 
+    def test_statusline_rechecks_a_reset_without_renewing_the_login(self):
+        """An elapsed limit must not override the status line's read-only authentication policy."""
+        self.expire()
+        self.cache.write_text(json.dumps({**self.live, "five_hour": {"utilization": 100, "resets_at": time.time() - 1}}))
+        with (mock.patch.object(usage, "http_json", return_value=self.live) as http,
+              mock.patch.object(usage_auth, "refresh") as refresh):
+            self.assertEqual(usage.usage_snapshot("claude", allow_refresh=False)["source"], "live")
+        http.assert_called_once()
+        refresh.assert_not_called()
+
     def test_expired_lock_lease_does_not_persist_refresh(self):
         """A stalled request must not write after Claude may reclaim its lease."""
         self.expire()

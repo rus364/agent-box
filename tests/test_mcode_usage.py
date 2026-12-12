@@ -78,6 +78,36 @@ class MiniMaxUsageTests(unittest.TestCase):
         for text in [output.getvalue(), *(p.read_text() for p in self.cache.rglob("*.json"))]:
             self.assertNotRegex(text, "private|sensitive|first")
 
+    def test_either_reset_invalidates_a_recent_cache_and_failed_refresh_stays_stale(self):
+        """The five-hour and weekly windows can reset independently before the cache TTL."""
+        for field, stale_display in (("end_time", "—/72"), ("weekly_end_time", "20/—")):
+            with self.subTest(field=field), mock.patch.object(time, "time") as clock:
+                clock.return_value = self.now / 1000
+                self.http.reset_mock()
+                self.http.return_value = {"model_remains": [{**self.row, field: self.now + 10000}]}
+                initial = usage.usage_snapshot("mcode", no_cache=True)
+                clock.return_value += 9
+                self.assertEqual(usage.usage_snapshot("mcode")["source"], "cache")
+                self.http.assert_called_once()
+                clock.return_value = (self.now + 10000) / 1000
+                for failure in (OSError("offline"), None):
+                    self.http.side_effect = failure
+                    stale = usage.usage_snapshot("mcode")
+                    self.assertFalse(stale["fresh"])
+                    self.assertEqual(stale["source"], "cache")
+                    self.assertEqual(stale["windows"], initial["windows"])
+                    self.assertTrue(usage.format_snapshot(stale).startswith(stale_display))
+                self.http.return_value = {"model_remains": [{**self.row, "current_interval_usage_count": 20,
+                                                            "current_weekly_remaining_percent": 98}]}
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    cli.usage_command(["mcode", "--json"])
+                renewed = json.loads(output.getvalue())
+                self.assertTrue(renewed["fresh"])
+                self.assertEqual(renewed["source"], "live")
+                self.assertTrue(usage.format_snapshot(renewed).startswith("100/98"))
+                self.assertEqual(usage.usage_snapshot("mcode")["source"], "cache")
+                self.assertEqual(self.http.call_count, 4)
+
     def test_region_directory_and_relogin_separate_cached_evidence(self):
         """A failed fetch can retain stale evidence only for the same login."""
         usage.usage_snapshot("mcode")
@@ -280,3 +310,4 @@ class MiniMaxUsageTests(unittest.TestCase):
                                                     "current_weekly_remaining_percent": 0,
                                                     "weekly_end_time": self.now + 90000}]}
         self.assertTrue(usage.format_snapshot(usage.usage_snapshot("mcode")).startswith("∞/0"))
+        self.assertEqual(usage.usage_snapshot("mcode")["source"], "cache")

@@ -36,6 +36,26 @@ class UsageFormattingTests(unittest.TestCase):
             self.assertIn("error", result)
             self.assertEqual(result["windows"][0]["remaining"], 0)
 
+    def test_relative_codex_reset_is_measured_from_the_cached_observation(self):
+        """Recomputing the reset from each read could keep a spent window fresh indefinitely."""
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "codex/usage.json"
+            cache.parent.mkdir()
+            data = {"rate_limit": {"primary_window": {"used_percent": 100, "limit_window_seconds": 18000,
+                                                       "reset_after_seconds": 5}}}
+            cache.write_text(json.dumps(data))
+            auth = root / "auth.json"
+            auth.write_text(json.dumps({"tokens": {"access_token": "test"}}))
+            with (mock.patch.object(usage, "XDG_CACHE_HOME", root),
+                  mock.patch.dict(os.environ, {"CODEX_AUTH_PATH": str(auth), "CODEX_USAGE_CACHE_TTL": "60"}),
+                  mock.patch.object(usage.time, "time", return_value=cache.stat().st_mtime + 5),
+                  mock.patch.object(usage, "http_json", return_value=data)):
+                self.assertEqual(usage.usage_snapshot("codex")["source"], "live")
+
     def test_compact_time(self):
         self.assertEqual(usage.compact_time(3660), "1h1m")
         self.assertEqual(usage.compact_time(176400), "2d1h")
