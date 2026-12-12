@@ -4184,7 +4184,7 @@ def _runtime_main(
     if config.tracker.enabled or config.workflow.enabled:
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
-    remote = not api_provider and remote_control_invocation(agent, rest)
+    remote = not api_provider and remote_control_invocation(agent, rest, options)
     codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
     scoped_git = fresh_codex and config.workflow.enabled
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
@@ -5154,7 +5154,7 @@ def _host_main(
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
-        remote = not api_provider and remote_control_invocation(agent, rest)
+        remote = not api_provider and remote_control_invocation(agent, rest, options)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
         if agent == "codex":
@@ -5243,8 +5243,14 @@ def remote_control_command(command: list[str], agent: str, config: Config, *, co
     return [*launcher, "_session", agent, *desktop, *local, *command]
 
 
-def remote_control_invocation(agent: str, rest: list[str]) -> bool:
-    return agent in {"claude", "codex"} and interactive_terminal(agent, rest)
+def remote_control_invocation(agent: str, rest: list[str], options: LaunchOptions | None = None) -> bool:
+    if not interactive_terminal(agent, rest):
+        return False
+    if agent in {"claude", "codex"}:
+        return True
+    if options and options.overrides.get("remote-control"):
+        warn(f"Remote Control is unavailable for {agent}. This session is local only.")
+    return False
 
 
 def interactive_terminal(agent: str, rest: list[str]) -> bool:

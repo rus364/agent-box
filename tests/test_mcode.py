@@ -239,6 +239,28 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertTrue(mcode.interactive(["help"]))
         self.assertIn(mcode.PROFILE_DIR_ENV, mcode.workspace_environment(runtime.CONTAINER_MCODE_ROOT, ["help"], {}))
 
+    def test_remote_control_request_reports_local_only_without_changing_minimax(self):
+        """A working terminal alone cannot confirm that the phone can drive the session."""
+        with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime.shutil, "which", side_effect=lambda name: "/native/" + name),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(runtime.subprocess, "call", return_value=7) as call):
+            for host in (False, True):
+                for flags, args, notice in ((["--remote-control"], ["prompt"], True),
+                                            (["--no-remote-control"], [], False),
+                                            ([], [], False), (["--remote-control"], ["exec", "hi"], False)):
+                    options, _ = launch_options.parse(["--no-tmux", *flags])
+                    with self.subTest(host=host, flags=flags, args=args), mock.patch.object(runtime, "warn") as warn:
+                        if host:
+                            self.assertEqual(runtime.host_main(None, args, options), 7)
+                            self.assertEqual(call.call_args.args[0], ["/native/mcode", *args])
+                        else:
+                            with self.assertRaises(SystemExit):
+                                runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                            self.assertEqual(self.launch.call_args.args[2], [mcode.BINARY, *args])
+                        self.assertEqual("Remote Control" in str(warn.call_args_list), notice)
+
     def test_protocol_commands_keep_stderr_separate_even_on_a_terminal(self):
         """A Podman PTY would merge diagnostics into JSON or RPC despite redirection."""
         self.launch.side_effect = self.real_launch

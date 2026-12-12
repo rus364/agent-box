@@ -13,6 +13,19 @@ overrides it for one launch. Off means the ordinary provider command with no
 agent-box involvement. Whenever a launch cannot use Remote Control, it starts
 normally with a short notice.
 
+## MiniMax Code
+
+MiniMax [Remote Control](https://agent.minimax.io/docs/code/automation/remote-control.md)
+connects a phone to a running Desktop app. On Linux, `mcode app` reports
+that Desktop is unavailable. CLI 0.8.8 rejects `mcode --remote-control`.
+Its SSH app-server serves a Desktop client and does not pair the current
+terminal with a phone.
+
+An explicit `agent-box --remote-control mcode` prints a local-only notice
+and starts the usual terminal session. From another terminal on the same
+machine, use `agent-box attach` for a live box session or
+`agent-box --host attach` for a host session. No phone pairing occurs.
+
 ## Claude
 
 agent-box checks CLI support and a first-party claude.ai login, then starts
