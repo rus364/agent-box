@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -243,8 +244,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.launch.side_effect = self.real_launch
         process = mock.Mock()
         process.poll.return_value = process.wait.return_value = 0
+
+        def admitted(spec):
+            labels = dict(item.removeprefix("--label=").split("=", 1) for item in spec.create_argv
+                          if item.startswith("--label="))
+            inspect_box.return_value = {"Id": "admitted", "State": {"Status": "running"}, "Config": {"Labels": labels}}
+
         with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
-              mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container") as inspect_box,
+              mock.patch.object(runtime, "ensure_workspace_container", side_effect=admitted),
+              mock.patch.object(runtime.clipboard, "launcher", side_effect=lambda _: nullcontext(runtime.subprocess.Popen)),
               mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
               mock.patch.object(runtime, "release_nested_podman"),
               mock.patch.object(mcode, "check_image", return_value={}),

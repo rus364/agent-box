@@ -135,7 +135,7 @@ over the global and project configuration and travel in the session snapshot,
 so nested launches inside the session inherit them; `agent-box config show`
 inside the session names them.
 
-In interactive Claude Code and Codex container sessions, press Ctrl+V at
+In interactive Claude Code, Codex and MiniMax Code container sessions, press Ctrl+V at
 the prompt to paste a PNG image. The built-in bridge also works with
 `--no-tmux`. See [clipboard images](integrations/clipboard.md) for host
 dependencies and limits.
@@ -181,7 +181,7 @@ agent-box attach mcode-a1b2c3d4e5f6    # a named session
 ```
 
 The [clipboard image bridge](integrations/clipboard.md) works automatically
-when attaching to Codex or Claude sessions from a host terminal. Previously
+when attaching to an agent session from a host terminal. Previously
 pasted images stay in the box across detach, until that container is removed.
 
 A detached session keeps its box alive. Only real terminals are wrapped:
@@ -292,7 +292,7 @@ Run Claude Code or Codex in a Herdr Desktop terminal for automatic live status
 and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr.md).
 
 Host clipboard input stays native to each CLI; the automatic image bridge
-serves Claude Code and Codex container terminals.
+serves interactive agent terminals in the box.
 
 Interactive host sessions run under your installed `tmux` and `bash`, with
 agent-box's own configuration and one private tmux server per project. They

@@ -270,7 +270,9 @@ class ClipboardRoutingTests(IsolatedRuntimeTest):
         root = Path(self._state_tmp.name) / "project"
         root.mkdir()
         workspace = Workspace(root, root)
-        cases = [(["codex"], True, ""), (["claude"], True, ""),
+        cases = [(["codex"], True, ""), (["claude"], True, ""), (["mcode"], True, ""),
+                 (["mcode", "exec", "hi"], False, ""), (["mcode", "acp"], False, ""),
+                 (["mcode", "--help"], False, ""),
                  (["codex", "exec", "hi"], False, ""), (["claude", "-p", "hi"], False, ""),
                  (["claude", "--background"], False, ""), (["shell"], False, ""),
                  (["codex", "--model", "external-small"], True, "deepseek"),

@@ -1,6 +1,6 @@
 # Clipboard images
 
-Paste PNG images into interactive container Codex and Claude sessions with
+Paste PNG images into interactive container Codex, Claude Code and MiniMax Code sessions with
 **Ctrl+V**. The bridge is built in: no setting, enable step, launch flag or
 container rebuild is required. New launches and `agent-box attach` use it
 automatically; an already attached terminal needs reattaching to use updated
@@ -15,8 +15,8 @@ formats need a source application that also offers PNG.
 
 ## Terminal and remote behavior
 
-- Interactive Codex and Claude launches, including external API sessions, work
-  with tmux or `--no-tmux`. Reattaching a `codex-*` or `claude-*` session enables
+- Interactive agent launches, including external API sessions, work
+  with tmux or `--no-tmux`. Reattaching a `codex-*`, `claude-*` or `mcode-*` session enables
   the bridge automatically. Use it while the agent's prompt has focus, rather
   than a shell, editor or tmux scroll mode.
 - Raw Ctrl+V, CSI-u Ctrl+V and xterm modifyOtherKeys Ctrl+V are recognized.
@@ -73,7 +73,8 @@ not make it detachable.
 
 Synthetic, isolated input probes with Codex 0.168.0 and Claude Code 2.1.322
 recognized a bracketed PNG path as `[Image #1]`, without submitting a prompt or
-reading a real clipboard. Tests cover transfer bounds, private storage,
+reading a real clipboard. MiniMax Code 0.8.8 showed the PNG dimensions and
+confirmed the attachment was ready to send. Tests cover transfer bounds, private storage,
 the absence of a configuration switch, automatic launch/attach routing and
 native PTY input, resize and cleanup.
 Desktop clipboard → Podman → provider delivery still needs live acceptance in

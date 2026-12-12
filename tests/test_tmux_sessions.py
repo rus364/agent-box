@@ -608,6 +608,7 @@ class AttachAndStopTests(unittest.TestCase):
     def test_attach_automatically_bridges_agent_sessions_only_from_the_host(self):
         """Reattach needs no saved setting and cannot grant a nested box desktop access."""
         for session, nested, expected in (("codex-9", False, True), ("claude-9", False, True),
+                ("mcode-9", False, True), ("mcode-9", True, False),
                 ("shell-9", False, False), ("codex-9", True, False), ("claude-9", True, False)):
             process = mock.Mock(wait=mock.Mock(return_value=0))
             @contextlib.contextmanager

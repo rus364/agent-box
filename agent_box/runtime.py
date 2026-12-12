@@ -4355,7 +4355,7 @@ def _runtime_main(
             roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
             return invocation_for(roots)
 
-        bridge = not inside_box() and remote_control_invocation(agent, rest)
+        bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
@@ -4484,7 +4484,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
                 reservation = ordinary.reserve_attachment(attachment)
             # The old client can still hold the pane because conmon keeps its PTY open.
             command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
-            bridge = not inside_box() and session.startswith(("claude-", "codex-"))
+            agent, separator, _ = session.partition("-")
+            bridge = not inside_box() and bool(separator) and agent in LAUNCH_AGENTS
             try:
                 links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:

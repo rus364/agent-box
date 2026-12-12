@@ -6,6 +6,11 @@ them into the shared tree `~/.agents/skills` (override with
 that tree is also linked into `~/.claude/skills`, so host and container agents
 read one copy.
 
+MiniMax Code 0.8.8 reads `~/.agents/skills` and workspace `AGENTS.md`
+directly. Keep external skill discovery enabled in its settings. A custom
+`AGENT_BOX_AGENTS_DIR` changes where agent-box installs the skills, while
+MiniMax Code still looks under `~/.agents`.
+
 | Skill | Installed when |
 | --- | --- |
 | `ab-tracker` | Tracker or workflow enabled |

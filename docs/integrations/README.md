@@ -9,7 +9,7 @@ only after an explicit Ctrl+V.
 
 | Integration | Default | What it is |
 | --- | --- | --- |
-| [Shared skills](skills.md) | links on, workflow off | One skill tree both agents read, plus the owned workflow skills |
+| [Shared skills](skills.md) | links on, workflow off | One skill tree for Claude Code, Codex and MiniMax Code, including the owned workflow skills |
 | [Tracker](tracker.md) | off | Task commands for Vikunja, Jira and GitHub Projects |
 | [Workflow](workflow.md) | off | Sequential tasks, model routing, fresh review and parent PRs |
 | [External API providers](external-providers.md) | off | Named API keys, separate CLI endpoints, explicit launches and workflow candidates |
@@ -17,7 +17,7 @@ only after an explicit Ctrl+V.
 | [Web links and CLI callbacks](links.md) | host access off | Display CLI links; optionally route localhost callbacks through the host and SSH/Coder |
 | [k3s cluster](k3s.md) | off | A per-project Kubernetes cluster in a rootless sidecar next to the box |
 | [Host audio](audio.md) | off | The host microphone and speakers in the box, e.g. for Claude Code `/voice` |
-| [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into container Codex and Claude terminals |
+| [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into container agent terminals |
 | [Telegram](telegram.md) | off | Anthropic's official channel for control, plus one-way notifications |
 | [Herdr Desktop](herdr.md) | automatic in Desktop | Launch Claude Code or Codex on the host or in Podman and see when a session needs input |
 | [Remote Control](remote-control.md) | off | Native Claude/Codex remote access for new interactive sessions |
