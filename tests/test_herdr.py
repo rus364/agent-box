@@ -2085,6 +2085,23 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(herdr_identity.provider_report(hook, pane, "claude"))
 
 
+    def test_minimax_policy_refusal_and_unconfirmed_exit_preserve_the_selected_profile(self):
+        """Picking a conversation from the default profile can send the user to another account."""
+        import contextlib
+        import io
+        key = "a" * 32
+        record = dict(agent="mcode", host=True, root=str(self.root), mcode_profile="research", api_provider="")
+        token = herdr._replacing.set(record)
+        try:
+            error = herdr.manual_recovery_error(True, str(self.root), "mcode", "account changed")
+            self.assertIn("mcode --profile research --session", str(error))
+        finally:
+            herdr._replacing.reset(token)
+        with (mock.patch.object(herdr, "read_receipt", return_value=record),
+              mock.patch.object(herdr, "retire"), contextlib.redirect_stderr(io.StringIO()) as output):
+            herdr.retire_after_exit("mcode", key, 1, host=True)
+        self.assertIn("mcode --profile research --session", output.getvalue())
+
     def test_failed_receipt_read_suggests_both_manual_routes(self):
         """Unreadable, malformed or missing metadata must not hide the route back to a live pane."""
         key = "1" * 32

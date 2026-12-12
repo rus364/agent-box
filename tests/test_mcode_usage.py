@@ -160,6 +160,33 @@ class MiniMaxUsageTests(unittest.TestCase):
             db.commit()
             self.assertIsNone(binding())
 
+    def test_core_copy_and_live_host_sibling_use_the_same_profile_entries(self):
+        """Core restart must ignore the sibling's registration but detect a real command edit."""
+        from agent_box import runtime_bundle
+        key = "1" * 32
+        directory = self.root / ".minimax-work"
+        with (mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"),
+              mock.patch.dict(os.environ, {herdr.RUN_ENV: "mcode/" + key})):
+            package = runtime_bundle.prepare(paths.PACKAGE_ROOT, paths.host_private_state() / "launcher")
+            launch = herdr.isolated_box_launcher({"Mounts": []}, package, search=os.defpath)
+            herdr.private_root().mkdir(parents=True)
+            (herdr.private_root() / key).write_text(json.dumps({"resume_launcher": launch}))
+            with mcode_bridge.registrations(directory, {"agent_box_browser"}, herdr.EVENTS):
+                hooks = directory / "hooks.json"
+                self.assertIn(str(package / "__main__.py"), hooks.read_text())
+                with mock.patch.dict(os.environ, {herdr.RUN_ENV: ""}), mcode_bridge.registrations(
+                        directory, {"agent_box_browser"}, herdr.EVENTS) as notices:
+                    self.assertFalse(notices)
+                    self.assertEqual(len(json.loads(hooks.read_bytes())["hooks"]["SessionStart"]), 1)
+                with (mock.patch.object(paths, "PACKAGE_ROOT", package),
+                      mock.patch.object(paths, "HOST_LAUNCHER", package / "__main__.py")):
+                    for filename in ("hooks.json", "mcp.json"):
+                        self.assertEqual(mcode_account.user_settings(directory, filename), {})
+                    doc = json.loads(hooks.read_bytes())
+                    doc["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 5
+                    hooks.write_text(json.dumps(doc))
+                    self.assertTrue(mcode_account.user_settings(directory, "hooks.json"))
+
     def test_errors_and_unlimited_are_distinct_from_exhaustion(self):
         """Ignore invalid or rejected windows, and never apply a zero count to an unlimited plan."""
         for bad in ({"base_resp": {"status_code": 1}, "model_remains": [self.row]},

@@ -98,6 +98,32 @@ class MiniMaxBridgeTests(unittest.TestCase):
         self.assertIn("disabled", err.getvalue())
         self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
 
+    def test_conflicting_hook_write_retracts_only_this_launches_new_servers(self):
+        """Rollback must preserve a sibling's server and any settings edited after publication."""
+        path = self.root / "hooks.json"
+        write = bridge.atomicio.write_shared_json
+
+        def save(target, *args):
+            if target == path:
+                path.write_text('{"hooks":{},"owner":true}')
+                if edited:
+                    doc = json.loads(self.registry.read_bytes())
+                    doc["mcpServers"][PERSONAL]["enabled"] = False
+                    self.registry.write_text(json.dumps(doc))
+                raise bridge.SharedFileConflict("concurrent save")
+            write(target, *args)
+
+        with bridge.registrations(self.root, {ISOLATED}):
+            for edited in (False, True):
+                with (mock.patch.object(bridge.atomicio, "write_shared_json", side_effect=save),
+                      self.assertRaises(bridge.SharedFileConflict),
+                      bridge.registrations(self.root, {ISOLATED, PERSONAL}, ["Stop"])):
+                    self.fail("startup continued after an editor conflict")
+                servers = json.loads(self.registry.read_bytes())["mcpServers"]
+                self.assertEqual(servers[ISOLATED], bridge.server_entry(ISOLATED))
+                self.assertEqual(PERSONAL in servers, edited)
+                self.assertEqual(path.read_bytes(), b'{"hooks":{},"owner":true}')
+
     def test_hook_lifetime_respects_disablement_and_edits(self):
         """Never enable another hook, restore a deleted one or remove customized actions."""
         path = self.root / "hooks.json"

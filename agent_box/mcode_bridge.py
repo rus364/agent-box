@@ -28,6 +28,32 @@ def helper():
     return [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER)]
 
 
+def desktop_helper():
+    """Use the same protected entry before and after Core replaces the launcher."""
+    from . import runtime_bundle
+    root = paths.host_private_state() / "launcher"
+    if not root.is_dir():
+        return None
+    entry = root / runtime_bundle.identity(paths.PACKAGE_ROOT) / "agent_box/__main__.py"
+    if entry.is_file():
+        python = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
+        return [str(python), "-B", "-I", "-S", str(entry)]
+    return None
+
+
+def registration_helper():
+    current = helper()
+    marker = os.environ.get(herdr.RUN_ENV, "")
+    if current != BOX_HELPER and re.fullmatch("mcode/[0-9a-f]{32}", marker):
+        with contextlib.suppress(OSError, ValueError):
+            record = herdr.read_receipt(herdr.private_root() / marker.split("/")[1])
+            protected = desktop_helper()
+            launch = record.get("resume_launcher")
+            if protected and isinstance(launch, list) and launch[-len(protected):] == protected:
+                return protected
+    return current
+
+
 NOTICE_EVENTS = ("Stop", "PermissionRequest")
 HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
 BOT_KEYS = (notify.NOTIFY_TOKEN_ENV, notify.NOTIFY_CHAT_ID_ENV)
@@ -47,12 +73,21 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
 
 def reconcile(directory, names, events=(), retiring=(), *, check=False):
     report = []
-    for filename, edit, wanted in (("mcp.json", reconcile_servers, names), ("hooks.json", reconcile_hooks, events)):
+    added = []
+    launcher = registration_helper()
+    for filename, wanted in (("mcp.json", names), ("hooks.json", events)):
         if not wanted and not retiring:
             continue
         try:
-            report.extend(edit(directory, wanted, retiring, check))
+            if filename == "mcp.json":
+                report.extend(reconcile_servers(directory, names, retiring, check, launcher, added=added))
+            else:
+                report.extend(reconcile_hooks(directory, events, retiring, check, launcher))
         except SharedFileConflict:
+            if added:
+                # A sibling can still need other registrations, even when
+                # this launch failed before acquiring its observer.
+                reconcile_servers(directory, (), [launcher], False, launcher, scope=added)
             raise
         except (ValueError, OSError, AgentBoxError) as exc:
             report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
@@ -73,7 +108,7 @@ def server_entry(name, launcher=None):
     return {"type": "stdio", "command": executable, "args": [*args, "_mcode-client", name], "enabled": True}
 
 
-def reconcile_hooks(directory, events, retiring, check):
+def reconcile_hooks(directory, events, retiring, check, launcher):
     from .claude_settings import uses_command
     path = directory / "hooks.json"
     data, info = atomicio.read_shared_file(path)
@@ -81,8 +116,8 @@ def reconcile_hooks(directory, events, retiring, check):
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
         raise ValueError("expected a hooks object")
     hooks = doc["hooks"]
-    entry = hook_entry()
-    command = entry["hooks"][0]["command"]
+    entry = hook_entry(launcher)
+    local = [hook_entry(command) for command in local_launchers()] if events else []
     changed = False
     report = []
     if events and doc.get("enabled", True) is not True:
@@ -92,15 +127,15 @@ def reconcile_hooks(directory, events, retiring, check):
         items = hooks.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f"expected a list for {event}")
-        for launcher in retiring:
-            old = hook_entry(launcher)
+        for retired in retiring:
+            old = hook_entry(retired)
             if old in items:
                 items.remove(old)
                 if not items:
                     del hooks[event]
                 changed = True
-        if event in events and entry not in items:
-            if any(uses_command(item, command) for item in items):
+        if event in events and not any(candidate in items for candidate in local):
+            if any(uses_command(item, candidate["hooks"][0]["command"]) for item in items for candidate in local):
                 report.append(f"MiniMax: preserved customized {event} hook in {path}")
             else:
                 hooks[event] = [*items, entry]
@@ -113,7 +148,7 @@ def reconcile_hooks(directory, events, retiring, check):
     return report
 
 
-def reconcile_servers(directory, names, retiring, check):
+def reconcile_servers(directory, names, retiring, check, launcher, *, added=None, scope=None):
     """Only the last launch removes exact registrations. Preserve edited entries."""
     from .runtime import BROWSER_MCP_SERVER_NAME
     path = directory / "mcp.json"
@@ -124,19 +159,26 @@ def reconcile_servers(directory, names, retiring, check):
     servers = doc["mcpServers"]
     report = []
     changed = False
-    for name in (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER):
-        entry = server_entry(name)
-        if any(servers.get(name) == server_entry(name, launcher) for launcher in retiring):
+    installing = []
+    if scope is None:
+        scope = (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER)
+    local = local_launchers() if names else ()
+    for name in scope:
+        entry = server_entry(name, launcher)
+        if any(servers.get(name) == server_entry(name, retired) for retired in retiring):
             del servers[name]
             changed = True
         if name in names:
             if name not in servers:
                 servers[name] = entry
+                installing.append(name)
                 changed = True
-            elif servers[name] != entry:
+            elif not any(servers[name] == server_entry(name, command) for command in local):
                 report.append(f"MiniMax: preserved existing {name} in {path}. Cannot register this browser.")
     if changed and not check:
         atomicio.write_shared_json(path, doc, data, info)
+        if added is not None:
+            added.extend(installing)
     return report
 
 
@@ -157,11 +199,19 @@ def profile_lock(directory, *, create):
         yield folder, lock
 
 
-def known_launchers():
-    # Only the host knows both launcher paths. Never derive an ownership
-    # claim from arbitrary commands in a mounted settings file.
+def local_launchers():
+    # A Desktop pane may overlap an ordinary host session. Both helpers
+    # reach the observer identified by the provider PID, so register once.
     current = helper()
-    return [current] if current == BOX_HELPER else [current, BOX_HELPER]
+    if current == BOX_HELPER:
+        return [current]
+    protected = desktop_helper()
+    return [current, protected] if protected and protected != current else [current]
+
+
+def known_launchers():
+    local = local_launchers()
+    return local if BOX_HELPER in local else [*local, BOX_HELPER]
 
 
 def idle(lock):

@@ -278,7 +278,12 @@ RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"
 
 
 def resume_hint(host, workspace, agent, profile=None):
-    selection = ["--profile", profile] if agent == "mcode" and profile else []
+    selection = []
+    if agent == "mcode" and isinstance(profile, str) and profile:
+        from .mcode import check_profile
+        with suppress(AgentBoxError):
+            check_profile(profile)
+            selection = ["--profile", profile]
     return launcher_hint(host, workspace, agent, *selection, RESUME_SELECTOR[agent])
 
 
@@ -289,8 +294,10 @@ def manual_recovery_action(host, workspace, agent, api_provider="", *, profile=N
     return f"use {resume_hint(host, workspace, agent, profile)} and select the original conversation"
 
 
-def manual_recovery_error(host, workspace, agent, reason):
-    action = manual_recovery_action(host, workspace, agent)
+def manual_recovery_error(host, workspace, agent, reason, *, profile=None):
+    if profile is None and (previous := _replacing.get()):
+        profile = previous.get("mcode_profile")
+    action = manual_recovery_action(host, workspace, agent, profile=profile)
     return AgentBoxError(f"Herdr recovery: {reason}. In the original worktree and provider environment, "
                          f"{action}.")
 
@@ -1474,7 +1481,8 @@ def native_policy(agent, workspace, environment, container, *, confirmed=False, 
 def state_unavailable(directory, exc):
     reason = f"Herdr recovery state is unavailable at {directory} ({exc.strerror or exc})"
     if previous := _replacing.get():
-        action = manual_recovery_action(previous["host"], previous["root"], previous["agent"])
+        action = manual_recovery_action(previous["host"], previous["root"], previous["agent"],
+                                        profile=previous.get("mcode_profile"))
         return HerdrStateUnavailable(f"{reason}. Restore access or {action}.")
     return HerdrStateUnavailable(f"{reason}. Restore access or use agent-box to resume from the original worktree.")
 
@@ -1503,7 +1511,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         args, profile = recovery_arguments(args)
 
     def manual(reason):
-        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason)
+        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, profile=profile)
 
     check_recovery_admission()
     check_admitted_access(config)
@@ -1747,7 +1755,8 @@ def admit_box_provider(collector, key, cwd):
             raise AgentBoxError("Herdr workspace launch was stopped before the provider started")
         route = admission[2].decode("ascii")
         if previous and route != previous["route"]:
-            raise manual_recovery_error(False, record["root"], record["agent"], "provider routing changed")
+            raise manual_recovery_error(False, record["root"], record["agent"], "provider routing changed",
+                                        profile=record.get("mcode_profile"))
         record["route"] = route
         atomic_write_json(receipt, record, 0o600)
         observe(key, record)
@@ -1895,11 +1904,11 @@ def retire_after_exit(agent, key, status, *, host=None, scope=None, workspace=""
         if host is not None:
             workspace = workspace or record.get("root", "")
             if isinstance(api_provider := record.get("api_provider"), str):
-                action = manual_recovery_action(host, workspace, agent, api_provider)
+                action = manual_recovery_action(host, workspace, agent, api_provider, profile=record.get("mcode_profile"))
                 print(f"agent-box: Herdr could not confirm the conversation. In the original worktree, {action}.",
                       file=sys.stderr)
             else:
-                native = manual_recovery_action(host, workspace, agent)
+                native = manual_recovery_action(host, workspace, agent, profile=record.get("mcode_profile"))
                 external = manual_recovery_action(host, workspace, agent, "NAME")
                 print(f"agent-box: Herdr recovery route is unavailable. In the original worktree, {native} for a native launch. "
                       f"For an external launch, {external}, substituting the original API provider for NAME.", file=sys.stderr)
