@@ -131,12 +131,18 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
     atomic_write_bytes(path, text.encode("utf-8"), mode)
 
 
-def atomic_write_json(path: Path, value: Any, mode: int | None = None,
-                      *, before_replace: Callable[[], None] | None = None) -> None:
+def json_bytes(value: Any) -> bytes:
     data = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     # Escape filesystem surrogates inside JSON strings while keeping ordinary Unicode readable.
+    return data.encode("utf-8", "backslashreplace")
+
+
+def atomic_write_json(path: Path, value: Any, mode: int | None = None,
+                      *, before_replace: Callable[[], None] | None = None) -> None:
+    data = json_bytes(value)
+
     def write(stream):
-        stream.write(data.encode("utf-8", "backslashreplace"))
+        stream.write(data)
 
     atomic_write_file(path, write, mode, before_replace=before_replace)
 

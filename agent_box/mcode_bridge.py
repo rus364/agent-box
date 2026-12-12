@@ -337,7 +337,7 @@ def reconcile_hooks(directory, events, retiring, check):
     if handler_count(hooks) > 64 and events:
         raise ValueError("hook settings would exceed 64 handlers per file")
     if changed:
-        if events and len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:
+        if events and len(atomicio.json_bytes(doc)) > 256 * 1024:
             raise ValueError("hook settings would exceed 256 KiB")
         if not check:
             write_registry(path, doc, data, info, publishing=bool(events))

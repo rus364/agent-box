@@ -535,6 +535,33 @@ input()
                 self.assertEqual(json.loads(self.registry.read_text()), self.original)
                 self.assertEqual(json.loads((self.root / "hooks.json").read_text())["hooks"], {})
 
+    def test_hook_byte_limit_matches_the_published_unicode_registry(self):
+        """Count actual UTF-8 bytes, including the final newline, in both check and launch."""
+        path = self.root / "hooks.json"
+        limit = 256 * 1024
+        handler = {"type": "command", "command": "true # " + "я" * 900}
+        original = {"enabled": True, "hooks": {"PreToolUse": [{"hooks": [handler] * 45}]}, "note": ""}
+        path.write_text(json.dumps(original, ensure_ascii=False))
+        with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as report:
+            self.assertFalse(report)
+            room = limit - path.stat().st_size
+        self.assertGreater(room, 0)
+        for extra in (0, 1):
+            original["note"] = "x" * (room + extra)
+            before = json.dumps(original, ensure_ascii=False).encode()
+            path.write_bytes(before)
+            with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)):
+                self.assertEqual("256 KiB" in str(bridge.check_profile()[1]), bool(extra))
+            self.assertEqual(path.read_bytes(), before)
+            with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as report:
+                self.assertEqual("256 KiB" in str(report), bool(extra))
+                if extra:
+                    self.assertEqual(path.read_bytes(), before)
+                else:
+                    self.assertEqual(path.stat().st_size, limit)
+                    self.assertIn("Stop", json.loads(path.read_bytes())["hooks"])
+            self.assertEqual(json.loads(path.read_bytes()), original)
+
     def test_hook_capacity_is_shared_across_groups_and_events(self):
         """The diagnostic and launch must agree before publishing even one excess handler."""
         path = self.root / "hooks.json"
