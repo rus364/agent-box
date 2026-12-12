@@ -25,11 +25,17 @@ class Login:
 
 
 def profile_directory(environment, args=()):
-    for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
-        value = environment.get(name, "").strip()
-        if value:
-            return Path(os.path.abspath(paths.expand_user(value)))
-    profile = mcode.invocation(args).profile or environment.get("MINIMAX_PROFILE") or "default"
+    call = mcode.invocation(args)
+    if call.data_dir:
+        return Path(os.path.abspath(call.data_dir))
+    # Native children selecting another profile ignore the parent's directory.
+    # The launch path clears this marker for explicit directory overrides.
+    if call.profile is None or environment.get("__MAVIS_RUNTIME_MANAGED") != "1":
+        for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
+            value = environment.get(name, "").strip()
+            if value:
+                return Path(os.path.abspath(paths.expand_user(value)))
+    profile = call.profile or environment.get("MINIMAX_PROFILE") or "default"
     mcode.check_profile(profile)
     from . import runtime
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():

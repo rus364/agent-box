@@ -40,11 +40,12 @@ class Invocation(NamedTuple):
     profile: str | None
     info: bool
     json: bool
+    data_dir: str | None
 
 
 def invocation(args):
     """Read launch metadata without taking ownership of the CLI's arguments."""
-    command = subcommand = profile = None
+    command = subcommand = profile = data_dir = None
     info = json_output = False
     index = 0
     while index < len(args):
@@ -62,6 +63,8 @@ def invocation(args):
             index += 1
         if option == "--profile":
             profile = value
+        elif option == "--data-dir" and command == "app-server":
+            data_dir = value
         elif arg == "--json":
             json_output = True
         elif arg in INFO_OPTIONS:
@@ -71,7 +74,7 @@ def invocation(args):
                 command = arg
             elif subcommand is None:
                 subcommand = arg
-    return Invocation(command if command in COMMANDS else None, subcommand, profile, info, json_output)
+    return Invocation(command if command in COMMANDS else None, subcommand, profile, info, json_output, data_dir)
 
 
 def check_bundled_command(args):

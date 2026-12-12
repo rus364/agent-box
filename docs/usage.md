@@ -59,6 +59,17 @@ Save active sessions and run `agent-box stop` before changing this choice.
 For a shared account, explicitly mount a dedicated directory on a filesystem
 that supports hard links and select it on each launch. Include the mount
 when creating the box. An explicit data directory overrides profile selection.
+Use the same database on the host and in a box **in turn**. MiniMax Code
+0.8.8 checks ownership by process ID. A process in another PID namespace
+can mistake an active turn for an abandoned one and cancel it. Agent-box
+refuses that second launch until the first group exits. You can run
+several sessions on one host or in one box, or use separate data directories
+to work in both modes at once. Direct `mcode` launches outside agent-box
+do not participate in this check.
+The guard follows the directory selected by the CLI, including an
+`app-server --data-dir` override. It lasts for the launched process.
+Keep a detached daemon on a separate database.
+
 For `MINIMAX_DATA_DIR` and its alias `MAVIS_DATA_DIR`, a launch flag takes
 priority over an `AGENT_BOX_ENV_*` override, then saved assignments, then
 inherited values. At equal priority, `MINIMAX_DATA_DIR` wins.

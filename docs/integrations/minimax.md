@@ -29,6 +29,14 @@ standalone Python client in these entries. Each browser grant and hook
 event belongs to the launching process. Your own server commands still
 need to resolve in each environment where you use the profile.
 
+Use different data directories for simultaneous host and box sessions.
+With the same database, starting a second raw MiniMax 0.8.8 process in
+another PID namespace while the first waited for a model response could
+cancel the first turn (exit 130). Two host processes passed that control.
+Agent-box refused the conflicting launch in both orders before it reached
+the model. Two host sessions and two sessions inside one box each retained
+their browser tools. Sequential host and box access remains available.
+
 ## What has been checked
 
 Both modes apply unless a row specifies one. The Claude and Codex columns

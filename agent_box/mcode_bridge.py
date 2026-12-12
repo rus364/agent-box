@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 from .browser_client import address, peer_pid
-from . import atomicio, herdr, mcode_account, notify, paths, personal_browser
+from . import atomicio, herdr, mcode, mcode_account, notify, paths, personal_browser
 from .errors import AgentBoxError, SharedFileConflict
 
 
@@ -45,7 +45,7 @@ def shared_skills():
 
 
 def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None):
-    if not browsers and not notifications and not desktop and not skills:
+    if mcode.invocation(argv[1:]).info:
         return argv
     launcher = BOX_HELPER if container else helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
@@ -214,7 +214,7 @@ def profile_lock(directory, *, create):
     with contextlib.ExitStack() as stack:
         folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
-        lock = os.open(LOCK, (os.O_CREAT if create else 0) | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        lock = os.open(LOCK, (os.O_CREAT | os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK,
                        0o600, dir_fd=folder)
         stack.callback(os.close, lock)
         info = os.fstat(lock)
@@ -224,6 +224,23 @@ def profile_lock(directory, *, create):
             raise ValueError("MiniMax directory changed")
         fcntl.flock(folder, fcntl.LOCK_EX | (0 if create else fcntl.LOCK_NB))
         yield folder, lock
+
+
+def claim_namespace(lock):
+    """MiniMax checks owner PIDs in its own namespace and can cancel a foreign turn."""
+    # Each live observer holds a shared byte-range lock at its namespace inode.
+    # Directory flock serializes admission. Probe both sides of our byte without
+    # writing a PID, exposing host processes or leaving stale ownership on crash.
+    namespace = os.stat("/proc/self/ns/pid").st_ino
+    for offset, length in ((0, namespace), (namespace + 1, 0)):
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, length, offset)
+        except BlockingIOError:
+            raise AgentBoxError(
+                "MiniMax data directory already in use by agent-box in another PID namespace. "
+                "Finish the other session or choose a separate MINIMAX_DATA_DIR.") from None
+        fcntl.lockf(lock, fcntl.LOCK_UN, length, offset)
+    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, namespace)
 
 
 def idle(lock):
@@ -290,6 +307,7 @@ def registrations(directory, names, events=(), skills=None):
     from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock):
+        claim_namespace(lock)
         retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
@@ -355,7 +373,11 @@ def watch():
         if (request.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
                 and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
             events += herdr.EVENTS
-        report = stack.enter_context(registrations(Path(request["directory"]), browsers, events, request.get("skills")))
+        try:
+            report = stack.enter_context(registrations(Path(request["directory"]), browsers, events, request.get("skills")))
+        except (AgentBoxError, OSError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}), flush=True)
+            return
         print(json.dumps(report), flush=True)
         serve(pid, life, server, browsers, events)
 
@@ -376,10 +398,13 @@ def start(options, argv):
             line = observer.stdout.readline()
         if not line:
             raise AgentBoxError(f"check MiniMax settings and access to {directory}")
-        for notice in json.loads(line):
+        result = json.loads(line)
+        if isinstance(result, dict):
+            raise AgentBoxError(result["error"])
+        for notice in result:
             warn(notice)
     except (OSError, ValueError, AgentBoxError) as exc:
-        warn(f"MiniMax integrations unavailable: {exc}")
+        raise SystemExit(f"agent-box: cannot start MiniMax safely: {exc}") from None
     for key in BOT_KEYS:
         os.environ.pop(key, None)
     os.execvp(argv[0], argv)

@@ -1,7 +1,9 @@
 """MiniMax reads a profile-wide registry even for simultaneous launches."""
 import contextlib
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -56,6 +58,38 @@ class MiniMaxBridgeTests(unittest.TestCase):
                     provider.stdin.write(name + "\n")
                     provider.stdin.flush()
                     self.assertEqual(provider.stdout.readline().strip(), str([name] if name == allowed else []))
+
+    def test_guard_follows_the_effective_database_on_nested_and_server_launches(self):
+        """The inherited alias can name a different account than the CLI will open."""
+        env = {"MINIMAX_DATA_DIR": str(self.root), "__MAVIS_RUNTIME_MANAGED": "1"}
+        directory = bridge.mcode_account.profile_directory
+        with mock.patch.object(runtime, "inside_box", return_value=False):
+            self.assertEqual(directory(env, ["--profile=work"]), bridge.paths.mcode_profile_home("work"))
+            self.assertEqual(directory(env, ["exec", "--", "--profile=work"]), self.root)
+        for args in (["--data-dir", "server"], ["--data-dir=server"]):
+            self.assertEqual(directory(env, ["app-server", *args]), Path.cwd() / "server")
+        self.assertEqual(directory(env, ["exec", "--", "app-server", "--data-dir=prompt"]), self.root)
+
+    def test_busy_foreign_namespace_never_reaches_the_provider_even_without_integrations(self):
+        """A conflict on either side of our namespace byte must protect the first turn."""
+        namespace = os.stat("/proc/self/ns/pid").st_ino
+        command = bridge.command([sys.executable, "-c", "print('entered')"], {})
+
+        def run(directory):
+            return subprocess.run(command, env={"MINIMAX_DATA_DIR": str(directory)},
+                                  capture_output=True, text=True, timeout=10)
+
+        with (self.root / bridge.LOCK).open("w+") as lock:
+            for owner in (namespace - 1, namespace + 1, namespace):
+                fcntl.lockf(lock, fcntl.LOCK_SH, 1, owner)
+                result = run(self.root)
+                self.assertEqual(result.returncode == 0, owner == namespace, result.stderr)
+                self.assertEqual("entered" in result.stdout, owner == namespace)
+                self.assertEqual("another PID namespace" in result.stderr, owner != namespace)
+                if owner < namespace:
+                    self.assertEqual(run(self.root / "other").stdout, "entered\n")
+                fcntl.lockf(lock, fcntl.LOCK_UN, 1, owner)
+        self.assertEqual(run(self.root).stdout, "entered\n")
 
     def test_last_exit_preserves_user_edits_and_other_sessions(self):
         """Exiting out of order must not break discovery or remove a user's modified command."""

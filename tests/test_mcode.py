@@ -30,6 +30,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.real_launch = runtime.launch_in_workspace_container
         self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))
 
+    def guarded_argv(self, command):
+        """Check the provider arguments after admission without depending on launcher installation paths."""
+        start = command.index("_mcode-start")
+        self.assertIsInstance(json.loads(command[start + 1]), dict)
+        return command[start + 2:]
+
     def test_box_batch_keeps_argv_status_and_private_profile(self):
         """A TTY must not redirect a machine-readable result through tmux or use ambient host data."""
         args = ["--profile", "work", "exec", "--output-format", "json", "--", "--profile=prompt"]
@@ -41,7 +47,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(status.exception.code, 3)
         _, _, command, flags, env = self.launch.call_args.args
         self.assertIs(self.launch.call_args.kwargs["image_probe"], mcode.check_image)
-        self.assertEqual(command, [mcode.BINARY, *args])
+        self.assertEqual(self.guarded_argv(command), [mcode.BINARY, *args])
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
         self.assertEqual(env["MINIMAX_DATA_DIR"], str(runtime.CONTAINER_MCODE_ROOT / "work"))
@@ -254,11 +260,11 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     with self.subTest(host=host, flags=flags, args=args), mock.patch.object(runtime, "warn") as warn:
                         if host:
                             self.assertEqual(runtime.host_main(None, args, options), 7)
-                            self.assertEqual(call.call_args.args[0], ["/native/mcode", *args])
+                            self.assertEqual(self.guarded_argv(call.call_args.args[0]), ["/native/mcode", *args])
                         else:
                             with self.assertRaises(SystemExit):
                                 runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
-                            self.assertEqual(self.launch.call_args.args[2], [mcode.BINARY, *args])
+                            self.assertEqual(self.guarded_argv(self.launch.call_args.args[2]), [mcode.BINARY, *args])
                         self.assertEqual("Remote Control" in str(warn.call_args_list), notice)
 
     def test_protocol_commands_keep_stderr_separate_even_on_a_terminal(self):
@@ -365,8 +371,9 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             runtime.write_session_environment(path, values)
             runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
             command[command.index(str(paths.CONTAINER_LAUNCH_ENV / path.name))] = str(path)
+            target = runtime.mcode_bridge.BOX_HELPER[0] if interactive else mcode.BINARY
             output = subprocess.check_output([
-                sys.executable, str(runtime.HOST_SESSION_RUNNER), *command[runner + 1:command.index(mcode.BINARY)],
+                sys.executable, str(runtime.HOST_SESSION_RUNNER), *command[runner + 1:command.index(target, runner + 1)],
                 sys.executable, "-c", "import os; print(os.environ['PATH'], os.environ['KEY'], os.environ['TERM'])",
             ], env={"TERM": "pane"})
             self.assertEqual(output, b"/only-in-box one\ntwo " + (b"pane\n" if interactive else b"dumb\n"))
@@ -545,7 +552,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         with self.assertRaises(SystemExit) as status:
             runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
         self.assertEqual(status.exception.code, 3)
-        self.assertEqual(self.launch.call_args.args[2], [mcode.BINARY, *args])
+        self.assertEqual(self.guarded_argv(self.launch.call_args.args[2]), [mcode.BINARY, *args])
         for empty in (["--profile", ""], ["--profile="]):
             with self.subTest(empty=empty), self.assertRaisesRegex(AgentBoxError, "Invalid MiniMax Code profile"):
                 mcode.workspace_environment(Path("/state"), empty, {})
@@ -711,7 +718,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch("sys.stderr.isatty", return_value=True), self.assertRaises(SystemExit)):
             runtime.runtime_main(["mcode", "--json"], runtime.PACKAGE_ROOT)
         self.assertFalse(self.launch.call_args.kwargs["tty"])
-        self.assertEqual(self.launch.call_args.args[2], [mcode.BINARY, "--json"])
+        self.assertEqual(self.guarded_argv(self.launch.call_args.args[2]), [mcode.BINARY, "--json"])
 
     def test_json_values_and_positional_prompts_do_not_disable_interactive_terminals(self):
         """An option value or quoted prompt cannot request machine-readable output."""
@@ -747,7 +754,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.dict(os.environ, MINIMAX_DATA_DIR="/native"),
               mock.patch.object(runtime.subprocess, "call", return_value=7) as call):
             self.assertEqual(runtime.host_main(None, ["provider", "list"]), 7)
-        self.assertEqual(call.call_args.args[0], ["/bin/mcode", "provider", "list"])
+        self.assertEqual(self.guarded_argv(call.call_args.args[0]), ["/bin/mcode", "provider", "list"])
         self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], "/native")
 
     def test_host_protocol_servers_reserve_managed_k3s_without_taking_over_stdio(self):
@@ -766,7 +773,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(runtime.host_main("mcode", args), 7)
                 reserve.assert_called_once()
                 release.assert_called_once_with(*owner, pending=True)
-                self.assertEqual(call.call_args.args[0][-len(args)-2:], ["--direct", "/bin/mcode", *args])
+                self.assertIn("--direct", call.call_args.args[0])
+                self.assertEqual(self.guarded_argv(call.call_args.args[0]), ["/bin/mcode", *args])
                 self.assertEqual(call.call_args.kwargs["env"]["KUBECONFIG"],
                                  str(runtime.k3s.kubeconfig_path(owner[0] / "k3s")))
                 reserve.side_effect = AgentBoxError("managed API unavailable")
@@ -825,7 +833,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                   mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
                 runtime.host_main("mcode", args)
                 reserve.assert_not_called()
-                self.assertEqual(call.call_args.args[0], [mcode.BINARY, *args])
+                self.assertEqual(self.guarded_argv(call.call_args.args[0]), [mcode.BINARY, *args])
                 self.assertEqual(call.call_args.kwargs["env"]["KUBECONFIG"], source["KUBECONFIG"])
                 self.assertNotIn(runtime.host_k3s.ENV, call.call_args.kwargs["env"])
 
@@ -837,7 +845,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.dict(os.environ, {"AGENT_BOX_MCODE_ROOT": "/project"}, clear=True),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
             runtime.host_main("mcode", ["--profile", "demo", "provider", "list"])
-            self.assertEqual(call.call_args.args[0][0], mcode.BINARY)
+            self.assertEqual(self.guarded_argv(call.call_args.args[0]), [mcode.BINARY, "--profile", "demo", "provider", "list"])
             self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], str(runtime.CONTAINER_MCODE_ROOT / "demo"))
             with self.assertRaisesRegex(AgentBoxError, "agent-box build"):
                 runtime.host_main("mcode", ["update"])
@@ -859,7 +867,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
                 _, _, command, flags, env = self.launch.call_args.args
                 self.assertNotIn("sensitive-", str((command, flags)))
-                self.assertEqual("_mcode-start" in str(command), expected)
+                self.assertEqual(json.loads(command[command.index("_mcode-start") + 1])["notifications"], expected)
                 if pane and not args:
                     self.assertTrue(set(flags).isdisjoint(runtime.mcode_bridge.BOT_KEYS))
                     sent = self.launch.call_args.kwargs["pane_env"][2]
@@ -941,7 +949,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.write_session_environment(path, {"HOME": "/box"} | values)
                 runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
                 command[command.index(str(paths.CONTAINER_LAUNCH_ENV / path.name))] = str(path)
-                args = command[runner + 1:command.index(mcode.BINARY)]
+                args = command[runner + 1:command.index(runtime.mcode_bridge.BOX_HELPER[0], runner + 1)]
                 output = subprocess.check_output([
                     sys.executable, str(runtime.HOST_SESSION_RUNNER), *args, sys.executable,
                     "-c", "import json, os; print(json.dumps(dict(os.environ)))",
