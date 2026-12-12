@@ -99,6 +99,7 @@ class MiniMaxUsageTests(unittest.TestCase):
     def test_box_uses_only_the_mounted_profile(self):
         """A missing mount cannot select a native host login in a home workspace."""
         with mock.patch("agent_box.runtime.inside_box", return_value=True), \
+                mock.patch("agent_box.runtime.KEEPER_PATH", Path(__file__)), \
                 mock.patch("agent_box.mcode.profiles_mounted", return_value=False) as mounted, \
                 mock.patch.object(paths, "CONTAINER_MCODE_ROOT", self.root / "box"):
             self.assertFalse(usage.usage_snapshot("mcode")["fresh"])

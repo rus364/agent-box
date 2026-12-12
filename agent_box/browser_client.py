@@ -17,19 +17,23 @@ def main():
             print(f"agent-box browser unavailable: {exc}; restart this agent session", file=sys.stderr)
             return 1
 
-        def send():
-            try:
-                while data := os.read(0, 65536):
-                    connection.sendall(data)
-                connection.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-
-        threading.Thread(target=send, daemon=True).start()
-        while data := connection.recv(65536):
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
+        relay(connection)
     return 0
+
+
+def relay(connection):
+    def send():
+        try:
+            while data := os.read(0, 65536):
+                connection.sendall(data)
+            connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    threading.Thread(target=send, daemon=True).start()
+    while data := connection.recv(65536):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":

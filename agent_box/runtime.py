@@ -38,7 +38,7 @@ from . import personal_browser, clipboard, herdr, workflow_state
 from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
-from . import k3s, browser, host_k3s, mcode
+from . import k3s, browser, host_k3s, mcode, mcode_bridge
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
@@ -118,7 +118,7 @@ KEEPER_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/keeper.sh"
 #: script whose output belongs on the caller's stdout.
 TMUX_AGENTS = frozenset((*LAUNCH_AGENTS, "shell"))
 BOX_COMMANDS = TMUX_AGENTS | {"doctor"}
-BROWSER_AGENTS = frozenset({"claude", "codex"})
+BROWSER_AGENTS = frozenset(LAUNCH_AGENTS)
 CONTAINER_RUNTIME_PATH = (
     f"{HOST_HOME}/.local/share/mise/shims:{HOST_HOME}/.cargo/bin:/usr/local/bin:{HOST_HOME}/.local/bin:"
     "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -4150,7 +4150,8 @@ def _runtime_main(
     if session is None:
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    browser_dir = browser_session(config, workspace, runtime_state, agent)
+    use_browser = agent != "mcode" or mcode.interactive(rest, batch=True)
+    browser_dir = browser_session(config, workspace, runtime_state, agent) if use_browser else None
     if browser_dir is not None:
         try:
             inherited = existing.browser_mounts if existing is not None else extra_mounts
@@ -4161,7 +4162,7 @@ def _runtime_main(
             warn(f"browser unavailable: {exc}; starting without it")
             browser_dir = None
     personal_dir = None
-    if (config.host.personal_browser.enabled and agent in BROWSER_AGENTS
+    if (use_browser and config.host.personal_browser.enabled and agent in BROWSER_AGENTS
             and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)):
         try:
             desktop, notice = personal_browser.prepare(config.host.personal_browser)
@@ -4223,7 +4224,9 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         elif agent == "mcode":
-            command = [mcode.BINARY, *rest]
+            browsers = {name: browser_mcp_args(directory) for name, directory in
+                        ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
+            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True)
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -4656,7 +4659,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
 
 
 def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False,
-                 desktop_app_dir=None) -> list[str]:
+                 desktop_app_dir=None, mcode_session=None) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -4680,6 +4683,8 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     renders the same report instead of each narrating its own.
     """
     report: list[str] = []
+    if mcode_session is not None:
+        return mcode_bridge.reconcile(*mcode_session)
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
@@ -5126,6 +5131,8 @@ def _host_main(
         browser_dir = None
         browser_command = None
         use_browser = agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)
+        if agent == "mcode":
+            use_browser = mcode.interactive(rest, batch=True)
         if use_browser and config.box.browser.active():
             browser_dir = browser_root / uuid.uuid4().hex
             try:
@@ -5158,6 +5165,10 @@ def _host_main(
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
+        if agent == "mcode":
+            browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
+                                                    (personal_browser.SERVER, personal_command)) if cmd}
+            command = mcode_bridge.command(command, browsers)
         remote = not api_provider and remote_control_invocation(agent, rest, options)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []

@@ -1,6 +1,6 @@
 # Agent browser
 
-The optional `agent_box_browser` MCP server gives Claude and Codex an isolated
+The optional `agent_box_browser` MCP server gives Claude, Codex and MiniMax an isolated
 headless Chromium. Playwright MCP and Chromium come together in one official
 image, pinned by digest. Each agent session gets its own browser container and
 in-memory profile, in both ordinary workspace mode and native `--host` mode.
@@ -27,6 +27,14 @@ agent-box --host --no-browser claude
 The server is added only to this invocation. User-owned Claude/Codex configuration
 and other MCP servers remain intact. `--no-browser` does no browser image/start
 work. If setup fails, the launcher explains the error and starts without browsing.
+
+MiniMax Code 0.8.8 reads MCP servers from its profile. For the lifetime of
+the launch, agent-box adds a local client to that profile's `mcp.json`.
+A second session can see the registration but receives only its own tools.
+The client checks the parent process before connecting. On final exit
+agent-box removes its unchanged entries. An empty registry and lock file
+can remain. Existing servers with the same name are preserved and reported.
+Paths in your own server commands must be available where MiniMax runs.
 
 ## What it does and does not touch
 

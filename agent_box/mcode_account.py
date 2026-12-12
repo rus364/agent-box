@@ -31,8 +31,8 @@ def profile_directory(environment, args=()):
             return Path(os.path.abspath(paths.expand_user(value)))
     profile = mcode.invocation(args).profile or environment.get("MINIMAX_PROFILE") or "default"
     mcode.check_profile(profile)
-    from .runtime import inside_box
-    if inside_box():
+    from . import runtime
+    if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
         if not mcode.profiles_mounted():
             raise AgentBoxError(mcode.STATE_UNAVAILABLE)
         return paths.CONTAINER_MCODE_ROOT / profile

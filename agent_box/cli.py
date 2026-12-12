@@ -970,6 +970,17 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 
 @herdr.host_publisher
 def main() -> None:
+    if sys.argv[1:2] in (["_mcode-start"], ["_mcode-watch"], ["_mcode-client"]):
+        from . import mcode_bridge
+        if sys.argv[1] == "_mcode-start" and len(sys.argv) >= 4:
+            mcode_bridge.start(sys.argv[2], sys.argv[3:])
+        elif sys.argv[1:] == ["_mcode-watch"]:
+            mcode_bridge.watch()
+        elif len(sys.argv) == 3 and sys.argv[1] == "_mcode-client":
+            mcode_bridge.client(sys.argv[2])
+        else:
+            die("Invalid MiniMax integration arguments")
+        return
     if sys.argv[1:2] in (["_herdr-restore"], ["_herdr-identity"], ["_herdr-pane"], ["_herdr-watch"],
                          ["_herdr-collect"], ["_herdr-start"], ["_herdr-provider"], ["_herdr-policy"], ["_herdr-process"], ["_herdr-record"]):
         from . import herdr_pane, runtime
