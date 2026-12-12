@@ -27,7 +27,11 @@ are removed when the last participating session exits. After choosing a
 conversation with `--session` or continuing the latest one with
 `--continue` (`-c`), send a message so a root event can confirm the selection.
 Recovery opens that verified ID even if another session has since become
-the most recent one.
+the most recent one. The replacement pane checks the login, conversation
+and settings again just before launching MiniMax.
+If MiniMax reopens an interrupted turn while offline, it may still show
+`Stopping response` after Esc. Wait for the terminal to become idle before
+sending another message. Recovery confirms the conversation ID only.
 
 A changed login, model or permission policy, an unconfirmed ID, a custom
 provider or an unavailable session store requires manual selection. Use

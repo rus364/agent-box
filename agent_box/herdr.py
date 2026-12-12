@@ -1319,6 +1319,13 @@ def recovering():
     return _replacing.get() is not None
 
 
+def mcode_replacement():
+    """Carry only the confirmed identity across the delay before the pane starts."""
+    previous = _replacing.get()
+    if previous:
+        return [previous["session"], previous["binding_policy"]]
+
+
 def require_recovery_terminal():
     if recovering():
         raise AgentBoxError("Herdr recovery requires its original Desktop terminal and tmux; retry the original recovery")

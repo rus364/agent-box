@@ -50,6 +50,8 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
         return argv
     launcher = BOX_HELPER if container else helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
+    if desktop and (replacement := herdr.mcode_replacement()):
+        options["replacement"] = replacement
     if skills:
         options["skills"] = skills
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
@@ -444,11 +446,14 @@ def idle(lock):
 
 
 def selected_directory(args=(), *, environment=None):
-    """Follow an explicitly selected host account without following links in private box state."""
+    """Accept account aliases outside private workspace profile storage."""
     from . import runtime
     directory = mcode_account.profile_directory(os.environ if environment is None else environment, args)
-    if directory.is_symlink() and not (runtime.inside_box() and runtime.KEEPER_PATH.is_file()):
+    if directory.is_symlink():
         try:
+            if (runtime.inside_box() and runtime.KEEPER_PATH.is_file()
+                    and directory.parent.resolve(strict=True).is_relative_to(paths.CONTAINER_MCODE_ROOT)):
+                return directory
             return directory.resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise AgentBoxError(f"Cannot resolve MiniMax account directory {directory}: {exc}") from None
@@ -555,7 +560,8 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
         try:
-            report = apply_profile(directory, folder, names, events, retiring, None if warning else skills)
+            source = SKILLS_VIEW if skills and not warning else None
+            report = apply_profile(directory, folder, names, events, retiring, source)
             if warning:
                 report.append(warning)
             installed = True
@@ -692,6 +698,11 @@ def start(options, argv):
                 start_observer(directory, settings)
             for key in BOT_KEYS:
                 os.environ.pop(key, None)
+            if "replacement" in settings:
+                root, expected = settings["replacement"]
+                if (not expected or argv[-2:] != ["--session", root]
+                        or mcode_account.recovery_policy(Path.cwd(), os.environ, root) != expected):
+                    raise AgentBoxError("MiniMax conversation, account or settings changed during Herdr recovery")
             verify_profile(mcode_account.profile_directory(os.environ, argv[1:]), settings["account"])
             os.execvp(argv[0], argv)
     except (OSError, ValueError, AgentBoxError) as exc:

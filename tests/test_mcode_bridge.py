@@ -169,9 +169,15 @@ class MiniMaxBridgeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(alias)):
             self.assertEqual(bridge.check_profile()[0], self.root.resolve())
             with (mock.patch.object(runtime, "inside_box", return_value=True),
-                  mock.patch.object(runtime, "KEEPER_PATH", Path(__file__)),
-                  self.assertRaisesRegex(bridge.AgentBoxError, "regular profile")):
-                bridge.check_profile()
+                  mock.patch.object(runtime, "KEEPER_PATH", Path(__file__))):
+                self.assertEqual(bridge.check_profile()[0], self.root.resolve())
+                private = self.root / "private"
+                private.mkdir()
+                (private / "work").symlink_to(self.root)
+                with (mock.patch.object(bridge.paths, "CONTAINER_MCODE_ROOT", private),
+                      mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(private / "work")),
+                      self.assertRaisesRegex(bridge.AgentBoxError, "regular profile")):
+                    bridge.check_profile()
 
         def launch(skills, *, directory=alias, conflict=False):
             probe = """import os
@@ -204,6 +210,28 @@ print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/
             self.assertFalse(list(self.root.glob("skills/*/SKILL.md")))
         self.assertEqual(launch(str(second)), "['second']")
         self.assertTrue(alias.is_symlink())
+
+    def test_skill_registration_enumerates_the_admitted_tree(self):
+        """Switching a shared directory alias after admission must not misdirect discovery."""
+        for name in ("first", "second"):
+            skill = self.root / name / name
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(name)
+        alias = self.root / "current"
+        alias.symlink_to(self.root / "first")
+        apply = bridge.apply_profile
+
+        def swap(*args, **kwargs):
+            if alias.resolve() == self.root / "first":
+                alias.unlink()
+                alias.symlink_to(self.root / "second")
+            return apply(*args, **kwargs)
+
+        with (mock.patch.object(bridge, "apply_profile", side_effect=swap),
+              bridge.registrations(self.root, {}, skills=str(alias))):
+            self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["first"])
+        with bridge.registrations(self.root, {}, skills=str(alias)):
+            self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["second"])
 
     def test_unavailable_skill_directory_does_not_disable_an_ordinary_session(self):
         """Deleting the custom tree or limiting open files cannot block account access."""

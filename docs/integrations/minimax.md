@@ -50,8 +50,9 @@ the host observer during a request still blocked a box launch until the
 provider exited. A paused observer did not delay reuse once the provider
 exited. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
-On the host, a symlink to an existing account directory shares the same
-lock as its target. Agent-box rechecks the account and lock immediately
+On the host and for explicitly mounted accounts in a box, a symlink to
+an existing account directory shares the same lock as its target. Private
+workspace profiles must be real directories. Agent-box rechecks the account and lock immediately
 before starting MiniMax. Leave both paths and any links in place until it
 exits. MiniMax opens the account by name and uses that name for login.
 

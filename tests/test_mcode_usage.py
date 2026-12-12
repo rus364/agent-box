@@ -172,6 +172,30 @@ class MiniMaxUsageTests(unittest.TestCase):
             db.commit()
             self.assertIsNone(binding())
 
+    def test_replacement_checks_the_original_binding_in_the_new_pane(self):
+        """A replacement can reach its pane after another account takes over the profile."""
+        session = "mvs_" + "a" * 32
+        directory = self.root / ".minimax-work"
+        argv = ["mcode", "--profile", "work", "--session", session]
+        with (contextlib.chdir(self.root),
+              mock.patch.object(mcode_account, "session_model", return_value="minimax/model"),
+              mock.patch.object(mcode_bridge, "start_observer"), mock.patch.object(os, "execvp") as launch):
+            binding = mcode_account.recovery_policy(self.root, os.environ, session)
+            self.assertIsNotNone(binding)
+            token = herdr._replacing.set({"session": session, "binding_policy": binding})
+            try:
+                command = mcode_bridge.command(argv, {}, desktop=True)
+            finally:
+                herdr._replacing.reset(token)
+            options = command[command.index("_mcode-start") + 1]
+            mcode_bridge.start(options, argv)
+            launch.assert_called_once_with("mcode", argv)
+            launch.reset_mock()
+            self.login(directory, epoch="another-user")
+            with self.assertRaisesRegex(SystemExit, "account or settings changed"):
+                mcode_bridge.start(options, argv)
+            launch.assert_not_called()
+
     def test_core_copy_and_live_host_sibling_use_the_same_profile_entries(self):
         """Core restart must ignore the sibling's registration but detect a real command edit."""
         from agent_box import runtime_bundle
