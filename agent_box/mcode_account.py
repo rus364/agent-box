@@ -181,12 +181,7 @@ def user_settings(directory, filename):
             raise ValueError
         hooks = doc.get("hooks", {})
         for event in mcode_bridge.HOOK_EVENTS:
-            items = hooks.get(event, [])
-            entry = next((item for item in items if mcode_bridge.owned_hook(item)), None)
-            if entry is not None:
-                items.remove(entry)
-                if not items:
-                    del hooks[event]
+            mcode_bridge.remove_owned_hook(hooks, event)
         if not hooks:
             doc.pop("hooks", None)
         doc.pop("enabled", None)

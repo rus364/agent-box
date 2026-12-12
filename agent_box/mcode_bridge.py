@@ -143,8 +143,15 @@ def owned_client(command, *args):
     return command == client_command(*args, interpreter=command[0], source=source)
 
 
-def hook_entry():
-    return {"hooks": [{"type": "command", "command": "exec " + shlex.join(client_command("--mcode-event"))}]}
+def hook_group(command):
+    return {"hooks": [{"type": "command", "command": command}]}
+
+
+def hook_entry(*, preserve_empty=False):
+    # Keep the original key's presence in the digest-bound command so a
+    # later cleanup can restore it even after the installer was interrupted.
+    args = ["--mcode-event", "--preserve-empty"] if preserve_empty else ["--mcode-event"]
+    return hook_group("exec " + shlex.join(client_command(*args)))
 
 
 def registered_hook(item):
@@ -161,13 +168,21 @@ def registered_hook(item):
                 argv = shlex.split(command[5:])
             except ValueError:
                 continue
-            if owned_client(argv, "--mcode-event") and command == "exec " + shlex.join(argv):
+            if ((owned_client(argv, "--mcode-event") or owned_client(argv, "--mcode-event", "--preserve-empty"))
+                    and command == "exec " + shlex.join(argv)):
                 return command
 
 
-def owned_hook(item):
-    command = registered_hook(item)
-    return command is not None and item == {"hooks": [{"type": "command", "command": command}]}
+def remove_owned_hook(hooks, event):
+    items = hooks.get(event, [])
+    for item in items:
+        command = registered_hook(item)
+        if command and item == hook_group(command):
+            items.remove(item)
+            if not items and not command.endswith(" --preserve-empty"):
+                del hooks[event]
+            return True
+    return False
 
 
 def server_entry(name):
@@ -200,7 +215,6 @@ def reconcile_hooks(directory, events, retiring, check):
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
         raise ValueError("expected a hooks object")
     hooks = doc["hooks"]
-    entry = hook_entry()
     changed = False
     report = []
     if events and doc.get("enabled", True) is not True:
@@ -210,18 +224,17 @@ def reconcile_hooks(directory, events, retiring, check):
         items = hooks.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f"expected a list for {event}")
-        installed = next((item for item in items if owned_hook(item)), None)
-        if retiring and installed is not None:
-            items.remove(installed)
-            installed = None
-            if not items:
-                del hooks[event]
+        if retiring and remove_owned_hook(hooks, event):
             changed = True
-        if event in events and installed is None:
-            if any(registered_hook(item) for item in items):
-                report.append(f"MiniMax: preserved customized {event} hook in {path}")
+        if event in events:
+            for item in items:
+                command = registered_hook(item)
+                if command:
+                    if item != hook_group(command):
+                        report.append(f"MiniMax: preserved customized {event} hook in {path}")
+                    break
             else:
-                hooks[event] = [*items, entry]
+                hooks[event] = [*items, hook_entry(preserve_empty=event in hooks and not items)]
                 changed = True
     if events and handler_count(hooks) > 64:
         raise ValueError("hook settings would exceed 64 handlers per file")
@@ -285,7 +298,7 @@ def profile_lock(directory, *, create):
 
 def claim_namespace(lock):
     """MiniMax checks owner PIDs in its own namespace and can cancel a foreign turn."""
-    # Each live observer holds a shared byte-range lock at its namespace inode.
+    # Each provider and observer holds a shared byte at its namespace inode.
     # Directory flock serializes admission. Probe both sides of our byte without
     # writing a PID, exposing host processes or leaving stale ownership on crash.
     namespace = os.stat("/proc/self/ns/pid").st_ino
@@ -474,8 +487,15 @@ def start(options, argv):
             raise AgentBoxError(result["error"])
         for notice in result:
             warn(notice)
+        # Keep an independent process lock through exec. Losing the detached
+        # observer must not open the active database to another PID namespace.
+        with profile_lock(directory, create=True) as (folder, lock):
+            claim_namespace(lock)
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(folder, fcntl.LOCK_UN)
+            os.set_inheritable(lock, True)
+            for key in BOT_KEYS:
+                os.environ.pop(key, None)
+            os.execvp(argv[0], argv)
     except (OSError, ValueError, AgentBoxError) as exc:
         raise SystemExit(f"agent-box: cannot start MiniMax safely: {exc}") from None
-    for key in BOT_KEYS:
-        os.environ.pop(key, None)
-    os.execvp(argv[0], argv)

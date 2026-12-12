@@ -35,7 +35,9 @@ With the same database, starting a second raw MiniMax 0.8.8 process in
 another PID namespace while the first waited for a model response could
 cancel the first turn (exit 130). Two host processes passed that control.
 Agent-box refused the conflicting launch in both orders before it reached
-the model. Two host sessions and two sessions inside one box each retained
+the model. The provider keeps its own lock through exec. Terminating only
+the host observer during a request still blocked a box launch until the
+provider exited. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
 
 For Herdr recovery, a concurrent settings replacement or a busy session

@@ -10,7 +10,7 @@ import threading
 
 
 def main():
-    if sys.argv[1:] == ["--mcode-event"]:
+    if sys.argv[1:] in (["--mcode-event"], ["--mcode-event", "--preserve-empty"]):
         return event()
     if len(sys.argv) == 3 and sys.argv[1] == "--mcode-client":
         return client(sys.argv[2])

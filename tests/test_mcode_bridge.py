@@ -126,6 +126,51 @@ class MiniMaxBridgeTests(unittest.TestCase):
         del doc["mcpServers"][ISOLATED]
         self.assertEqual(json.loads(self.registry.read_text()), doc)
 
+    def test_provider_retains_database_lock_after_observer_loss(self):
+        """The provider must retain its own namespace claim until the outstanding turn finishes."""
+        provider = """
+import os, signal
+from pathlib import Path
+pid, = Path('/proc/thread-self/children').read_text().split()
+assert b'_mcode-watch' in Path('/proc', pid, 'cmdline').read_bytes().split(b'\\0')
+os.kill(int(pid), signal.SIGKILL)
+os.waitpid(int(pid), 0)
+print('alone', flush=True)
+input()
+"""
+        cmd = bridge.command([sys.executable, "-c", provider], {ISOLATED: ["unused"]})
+        with subprocess.Popen(cmd, env={"MINIMAX_DATA_DIR": str(self.root)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), "alone\n")
+                with (self.root / bridge.LOCK).open("r+") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(bridge.cleanup_profile(self.root), [])
+                self.assertIn(ISOLATED, self.registry.read_text())
+            finally:
+                child.communicate("finish\n", timeout=5)
+        self.assertEqual(child.returncode, 0)
+        with (self.root / bridge.LOCK).open("r+") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(bridge.cleanup_profile(self.root), [])
+        self.assertEqual(json.loads(self.registry.read_text()), self.original)
+
+    def test_empty_user_event_lists_survive_overlap_and_abandoned_hook_cleanup(self):
+        """The original empty key matters both to the user and to the Herdr policy digest."""
+        path = self.root / "hooks.json"
+        original = {"enabled": True, "hooks": {"Stop": [], "SessionStart": []}}
+        path.write_text(json.dumps(original))
+        policy = bridge.mcode_account.user_settings(self.root, "hooks.json")
+        with mock.patch.object(bridge, "CLIENT", bridge.CLIENT + "\n# changed build"):
+            runtime.apply_config(None, mcode_session=(self.root, {}, bridge.HOOK_EVENTS))
+        with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS):
+            with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as notices:
+                self.assertFalse(notices)
+                self.assertEqual(bridge.mcode_account.user_settings(self.root, "hooks.json"), policy)
+                self.assertEqual(len(json.loads(path.read_text())["hooks"]["Stop"]), 1)
+        self.assertEqual(json.loads(path.read_text()), original)
+
     def test_host_launch_reclaims_only_abandoned_box_entries(self):
         """A killed workspace observer cannot leave a broken hook or block a host browser."""
         hooks = self.root / "hooks.json"
