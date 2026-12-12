@@ -748,6 +748,42 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "different creation policy"):
                 runtime.host_k3s.box_policy(self.spec.runtime_state.root, self.workspace)
 
+    def test_publication_failure_removes_only_the_unadmitted_keeper_before_cluster_rollback(self):
+        """A live keeper would block the failed start's release until after the caller exits."""
+        state = self.spec.runtime_state
+        self.spec.creation_config.box.k3s.enabled = True
+        self.spec.creation_config.box.k3s.lifetime = "box"
+        runtime.k3s_state_dir(state).mkdir(parents=True, exist_ok=True)
+        start = runtime.k3s.PreparedCluster(("sidecar", "started"), False, True)
+        for replaced in (False, True):
+            current = {}
+
+            def run(argv, **kwargs):
+                if argv[:2] == ["podman", "start"]:
+                    current.update(self._container(), Id="new-id")
+                    if replaced:
+                        current["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_POLICY_LABEL] = "different"
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with (self.subTest(replaced=replaced),
+                  mock.patch.object(runtime, "inspect_workspace_container", side_effect=lambda name: current or None),
+                  mock.patch.object(runtime, "prepare_container_lifetime_state"),
+                  mock.patch.object(runtime.subprocess, "run", side_effect=run),
+                  mock.patch.object(runtime.migrations, "write", side_effect=OSError("disk full")),
+                  mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent",
+                                    side_effect=lambda *args, **kwargs: current.clear()) as remove,
+                  mock.patch.object(runtime.k3s, "running_instance", return_value=start.instance),
+                  mock.patch.object(runtime.k3s, "stop", return_value=False) as stop):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    runtime.ensure_workspace_container(self.spec)
+                runtime.release_k3s(self.workspace, self.spec.creation_config, state, failed_start=start)
+                if replaced:
+                    remove.assert_not_called()
+                    stop.assert_not_called()
+                else:
+                    remove.assert_called_once_with("new-id", workspace_id=self.spec.workspace_id)
+                    stop.assert_called_once()
+
     def test_replacement_publishes_one_policy_only_after_start(self):
         """An interruption must never leave cleanup choosing between random policy IDs."""
         self._live_box()

@@ -1698,6 +1698,7 @@ def workspace_binds(
         # The directory keeps the endpoint reachable after an audio server restart.
         # A read-only bind prevents replacing the socket while allowing connections.
         binds[PULSE_DIR] = (PULSE_DIR, True)
+    mcode.check_image_mounts(binds)
     if mount_workspace_runtime_state and getattr(config, "_mcode_state", False):
         if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
@@ -2254,7 +2255,6 @@ def container_lifetime_args(
         f"--env=HOME={home}",
         f"--env=PATH={CONTAINER_RUNTIME_PATH}",
         f"--env=CODEX_HOME={CODEX_HOME}",
-        f"--env={mcode.WORKSPACE_ENV}={CONTAINER_MCODE_ROOT if CONTAINER_MCODE_ROOT in binds else ''}",
         # A whole-home mount may expose host ~/.gitconfig. Pin the private
         # standard XDG snapshot for both Git reads and atomic global writes.
         f"--env=GIT_CONFIG_GLOBAL={box_global_git_config()}",
@@ -2589,7 +2589,9 @@ def protect_mounts(binds):
 
 
 def protect_container_mounts(container):
-    protect_mounts(inspected_bind_mounts(container))
+    binds = inspected_bind_mounts(container)
+    mcode.check_image_mounts(binds)
+    protect_mounts(binds)
 
 
 @contextmanager
@@ -3062,7 +3064,19 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         raise AgentBoxError(detail)
     # Joiners take the same lock and verify the container label against the
     # record. A crash before publication leaves the new box unjoinable.
-    migrations.write(published, policy, migrations.BOX_POLICY)
+    try:
+        migrations.write(published, policy, migrations.BOX_POLICY)
+    except BaseException:
+        # No client can have joined this new keeper under the transition
+        # lock. Remove only our instance before the caller rolls back k3s.
+        try:
+            failed = inspect_workspace_container(spec.name)
+            if failed and failed.get("Id") and _container_matches(failed, spec):
+                _confirm_creation_policy(failed, spec)
+                remove_workspace_container_then_confirm_absent(failed["Id"], workspace_id=spec.workspace_id)
+        except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+            warn(f"could not remove the unpublished workspace box: {exc}")
+        raise
 
 
 def exec_argv(name: str, workspace: Workspace, command: list[str], extra_env: list[str], *, tty=True) -> list[str]:
@@ -4949,10 +4963,9 @@ def _host_main(
         # the values are present already.
         env.update(config.box.env.set)
         if bundled_mcode:
-            mcode_root = os.environ.get(mcode.WORKSPACE_ENV, "")
             explicit = config.box.env.set.keys() | dict(options.env).keys()
-            data = mcode.workspace_environment(Path(mcode_root), rest, env, cwd=workspace.cwd, explicit=explicit)
-            if not mcode_root and mcode.PROFILE_DIR_ENV in data:
+            data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, env, cwd=workspace.cwd, explicit=explicit)
+            if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
                 raise AgentBoxError(mcode.STATE_UNAVAILABLE)
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.

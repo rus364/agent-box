@@ -8,11 +8,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .errors import AgentBoxError
-from .paths import expand_user
+from .paths import CONTAINER_MCODE_ROOT, expand_user
 
 VERSION = "0.8.8"
 BINARY = "/usr/local/bin/mcode"
-WORKSPACE_ENV = "AGENT_BOX_MCODE_ROOT"
 STATE_UNAVAILABLE = ("This box has no MiniMax profiles. Save active sessions, run agent-box stop on the host, "
                      "then create the box with agent-box mcode or agent-box --mcode-state shell.")
 
@@ -79,6 +78,27 @@ def check_bundled_command(args):
         raise AgentBoxError("MiniMax Code is bundled with the workspace image. Run agent-box build and restart the box.")
 
 
+def check_image_mounts(destinations):
+    """A matching version does not authenticate an executable supplied by a bind."""
+    protected = (Path(BINARY), Path("/usr/local/bin/mcode-tools"), Path("/usr/bin/node"),
+                 Path("/bin/node"), Path("/opt/agent-box-mcode"))
+    for destination in map(Path, destinations):
+        if any(destination.is_relative_to(path) or path.is_relative_to(destination) for path in protected):
+            raise AgentBoxError(f"Mount at {destination} overlaps the bundled MiniMax Code runtime. "
+                                "Choose a narrower workspace or mount.")
+
+
+def profiles_mounted():
+    """Linux bind mounts may share the parent filesystem's device number."""
+    target = os.fsencode(CONTAINER_MCODE_ROOT)
+    try:
+        with open("/proc/self/mountinfo", "rb") as mounts:
+            return any(len(parts) > 5 and parts[4] == target and b"rw" in parts[5].split(b",")
+                       for parts in map(bytes.split, mounts))
+    except OSError as exc:
+        raise AgentBoxError(f"Cannot verify the MiniMax profile mount: {exc}") from exc
+
+
 def interactive(args, *, batch=False):
     call = invocation(args)
     if call.info:
@@ -124,8 +144,11 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=()):
     profile = call.profile
     if profile is None:
         if inherited and environment.get(DATA_ENV) == inherited and "MINIMAX_PROFILE" not in explicit:
-            return {DATA_ENV: inherited, PROFILE_DIR_ENV: inherited}
-        profile = environment.get("MINIMAX_PROFILE") or "default"
+            profile = Path(inherited).name
+            if inherited != str(root / profile):
+                raise AgentBoxError("Invalid inherited MiniMax Code profile directory")
+        else:
+            profile = environment.get("MINIMAX_PROFILE") or "default"
     # The same profile becomes a directory name, so validate before crossing
     # into the workspace state or letting the CLI use an alternate path.
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", profile)
