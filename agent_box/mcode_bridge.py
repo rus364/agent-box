@@ -315,21 +315,30 @@ def profile_lock(directory, *, create):
         yield folder, lock
 
 
-def claim_namespace(lock):
-    """MiniMax checks owner PIDs in its own namespace and can cancel a foreign turn."""
-    # Each provider and observer holds a shared byte at its namespace inode.
-    # Directory flock serializes admission. Probe both sides of our byte without
-    # writing a PID, exposing host processes or leaving stale ownership on crash.
-    namespace = os.stat("/proc/self/ns/pid").st_ino
-    for offset, length in ((0, namespace), (namespace + 1, 0)):
+def claim_byte(lock, start, byte, stop, conflict):
+    """Directory flock serializes admission. Probe both sides of the shared byte."""
+    for offset, length in ((start, byte - start), (byte + 1, stop - byte - 1)):
+        if not length:
+            continue  # A zero length lock would reach the end of the file.
         try:
             fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, length, offset)
         except BlockingIOError:
             raise AgentBoxError(
-                "MiniMax data directory already in use by agent-box in another PID namespace. "
+                f"MiniMax data directory already in use by agent-box {conflict}. "
                 "Finish the other session or choose a separate MINIMAX_DATA_DIR.") from None
         fcntl.lockf(lock, fcntl.LOCK_UN, length, offset)
-    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, namespace)
+    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, byte)
+
+
+def claim_profile(lock, skills):
+    """Both observer and provider keep the claims through exec and release them on exit."""
+    # Linux nsfs inode numbers occupy 32 bits. MiniMax can cancel turns from
+    # foreign namespaces and loads all profile skills regardless of their owner.
+    claim_byte(lock, 0, os.stat("/proc/self/ns/pid").st_ino, 1 << 32, "in another PID namespace")
+    digest = hashlib.sha256(os.fsencode(skills or "")).digest()
+    slot = int.from_bytes(digest[:8], "big") >> 2
+    claim_byte(lock, 1 << 32, (1 << 32) + slot, (1 << 32) + (1 << 62),
+               "with a different shared skills directory (AGENT_BOX_AGENTS_DIR)")
 
 
 def idle(lock):
@@ -340,10 +349,22 @@ def idle(lock):
         return False
 
 
+def selected_directory(args=()):
+    """Follow an explicitly selected host account without following links in private box state."""
+    from . import runtime
+    directory = mcode_account.profile_directory(os.environ, args)
+    if directory.is_symlink() and not (runtime.inside_box() and runtime.KEEPER_PATH.is_file()):
+        try:
+            return directory.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise AgentBoxError(f"Cannot resolve MiniMax account directory {directory}: {exc}") from None
+    return directory
+
+
 def check_profile():
     """Exercise both planners without creating files, starting tools or reading credentials."""
     from .runtime import BROWSER_MCP_SERVER_NAME
-    directory = mcode_account.profile_directory(os.environ)
+    directory = selected_directory()
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise AgentBoxError(f"MiniMax: expected a regular profile directory at {directory}")
     return directory, reconcile(directory, (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER), HOOK_EVENTS,
@@ -369,7 +390,7 @@ def cleanup_profiles(state_root):
     """Include named native profiles even if the interrupted launch used --profile."""
     report = []
     try:
-        selected = mcode_account.profile_directory(os.environ)
+        selected = selected_directory()
     except AgentBoxError:
         selected = None
     if selected is not None:
@@ -409,7 +430,7 @@ def registrations(directory, names, events=(), skills=None):
     from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock):
-        claim_namespace(lock)
+        claim_profile(lock, skills)
         retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
@@ -488,12 +509,13 @@ def watch():
 def start(options, argv):
     from .runtime import warn
     try:
-        directory = mcode_account.profile_directory(os.environ, argv[1:])
+        directory = selected_directory(argv[1:])
+        settings = json.loads(options)
         observer = subprocess.Popen([*helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
         with observer.stdin:
             observer.stdin.write(json.dumps({"pid": os.getpid(), "directory": str(directory),
-                                             **json.loads(options)}).encode())
+                                             **settings}).encode())
         with observer.stdout:
             if not select.select([observer.stdout], [], [], 10)[0]:
                 observer.terminate()
@@ -509,7 +531,7 @@ def start(options, argv):
         # Keep an independent process lock through exec. Losing the detached
         # observer must not open the active database to another PID namespace.
         with profile_lock(directory, create=True) as (folder, lock):
-            claim_namespace(lock)
+            claim_profile(lock, settings.get("skills"))
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(folder, fcntl.LOCK_UN)
             os.set_inheritable(lock, True)

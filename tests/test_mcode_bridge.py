@@ -113,6 +113,39 @@ class MiniMaxBridgeTests(unittest.TestCase):
                 fcntl.lockf(lock, fcntl.LOCK_UN, 1, owner)
         self.assertEqual(run(self.root).stdout, "entered\n")
 
+    def test_one_profile_cannot_mix_skill_sources_across_host_aliases(self):
+        """Incompatible launches must stop before publishing a second copy of a skill."""
+        alias = self.root / "account"
+        alias.symlink_to(self.root, target_is_directory=True)
+        first, second = (self.root / name for name in ("first", "second"))
+        for source in (first, second):
+            (source / "same").mkdir(parents=True)
+            (source / "same" / "SKILL.md").write_text(source.name)
+        with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(alias)):
+            self.assertEqual(bridge.check_profile()[0], self.root.resolve())
+            with (mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(runtime, "KEEPER_PATH", Path(__file__)),
+                  self.assertRaisesRegex(bridge.AgentBoxError, "regular profile")):
+                bridge.check_profile()
+
+        def launch(skills):
+            command = bridge.command([sys.executable, "-c", "print('entered')"], {}, skills=skills)
+            return subprocess.run(command, env={"MINIMAX_DATA_DIR": str(alias)},
+                                  capture_output=True, text=True, timeout=10)
+
+        with bridge.registrations(self.root, {}, skills=str(first)):
+            self.assertEqual(launch(str(first)).stdout, "entered\n")
+            for other in (str(second), None):
+                refused = launch(other)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("AGENT_BOX_AGENTS_DIR", refused.stderr)
+                self.assertEqual(refused.stdout, "")
+            self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["first"])
+        with bridge.registrations(self.root, {}):
+            self.assertIn("AGENT_BOX_AGENTS_DIR", launch(str(second)).stderr)
+        self.assertEqual(launch(str(second)).stdout, "entered\n")
+        self.assertTrue(alias.is_symlink())
+
     def test_last_exit_preserves_user_edits_and_other_sessions(self):
         """Exiting out of order must not break discovery or remove a user's modified command."""
         with contextlib.ExitStack() as first, contextlib.ExitStack() as second:

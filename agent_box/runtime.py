@@ -5163,6 +5163,7 @@ def _host_main(
             except (AgentBoxError, OSError) as exc:
                 warn(f"browser unavailable: {exc}; starting without it")
                 browser_dir = None
+                browser_command = None
         personal_dir = None
         personal_command = None
         if session_tools and config.host.personal_browser.enabled:
@@ -5177,6 +5178,7 @@ def _host_main(
             except (AgentBoxError, OSError) as exc:
                 warn(f"personal browser unavailable: {exc}")
                 personal_dir = None
+                personal_command = None
         workflow_overrides = codex_workflow_overrides(rest, config) if agent == "codex" else []
         if agent == "codex":
             workflow_overrides += browser_codex_overrides(browser_dir, browser_command)

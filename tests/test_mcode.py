@@ -679,6 +679,25 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.host_main("mcode", ["exec"], runtime.LaunchOptions(tmux=False)), 7)
         self.assertIn("owner write failed", warn.call_args.args[0])
 
+    def test_host_browser_registration_requires_a_recorded_workspace(self):
+        """A failed preparation must revoke only the affected browser command."""
+        self.config.box.browser.enabled = self.config.host.personal_browser.enabled = True
+        for failed in (0, 1):
+            results = [None, None]
+            results[failed] = OSError("cannot record path")
+            with (mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+                  mock.patch.object(runtime.browser, "prepare", side_effect=[["isolated"], ["personal"]]),
+                  mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+                  mock.patch.object(runtime.personal_browser, "prepare", return_value=({}, "fixture")),
+                  mock.patch.object(runtime, "record_workspace_path", side_effect=results),
+                  mock.patch.object(runtime.mcode_bridge, "command", return_value=["fixture"]) as command,
+                  mock.patch.object(runtime.subprocess, "call", return_value=0)):
+                runtime.host_main("mcode", ["exec"], runtime.LaunchOptions(tmux=False))
+                expected = ({runtime.personal_browser.SERVER: ["personal"]} if failed == 0
+                            else {runtime.BROWSER_MCP_SERVER_NAME: ["isolated"]})
+                self.assertEqual(command.call_args.args[1], expected)
+
     def test_native_exec_preserves_python_settings_only_for_the_agent(self):
         """The host reservation runner must start even if the selected Python home is for a tool."""
         with tempfile.TemporaryDirectory() as directory:

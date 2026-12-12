@@ -9,8 +9,11 @@ read one copy.
 MiniMax Code 0.8.8 reads `~/.agents/skills` and workspace `AGENTS.md`
 directly. Keep external skill discovery enabled in its settings. With a
 custom `AGENT_BOX_AGENTS_DIR`, agent-box links each shared skill into the
-selected MiniMax profile during host and box sessions. Other sessions using
-that profile can see these skills too. The last session removes intact links.
+selected MiniMax profile during host and box sessions. MiniMax discovers
+skills across the whole profile. Concurrent agent-box sessions sharing it
+must select the same skills directory. To use a different one, choose a
+separate `MINIMAX_DATA_DIR` or wait for the last session to exit and remove
+intact links. Direct MiniMax launches bypass this check.
 An existing skill of the same directory name or a symlinked profile skills
 directory is preserved with a warning.
 

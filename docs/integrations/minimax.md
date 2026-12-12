@@ -42,6 +42,9 @@ the model. The provider keeps its own lock through exec. Terminating only
 the host observer during a request still blocked a box launch until the
 provider exited. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
+On the host, a symlink to an existing account directory shares the same
+lock as its target. Within a profile use the same [shared skills](skills.md)
+directory for all simultaneous launches to avoid conflicting instructions.
 
 For Herdr recovery, a concurrent settings replacement or a busy session
 database can delay verification. Only another event from the same root
