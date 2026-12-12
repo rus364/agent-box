@@ -544,8 +544,18 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     record = _admission(workspace_id)
     container = inspect(workspace_id)
     was_running = _running(container)
-    if was_running:
-        _checked("stop", "--time=10", name(workspace_id))
+    # A disabled launch must be able to publish withdrawal before interrupting
+    # the old API. The workspace lock excludes another admission until stop returns.
+    withdraw = not rollback and record.id is not None and k3s.persistent_data
+    if withdraw:
+        _Admission(disposal=record.disposal).save(workspace_id)
+    try:
+        if was_running:
+            _checked("stop", "--time=10", name(workspace_id))
+    except BaseException:
+        if withdraw:
+            record.save(workspace_id)
+        raise
     if rollback and record.profile:
         # A failed restart owns the process, not the previous profile's volume.
         return was_running
@@ -556,7 +566,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
         else:
             remove(workspace_id, state_dir, data=True)
             return was_running
-    if record.id and not rollback:
+    if record.id and not rollback and not withdraw:
         _Admission(disposal=record.disposal).save(workspace_id)
     return was_running
 

@@ -404,6 +404,28 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertTrue(podman.container["running"])
             self.assertEqual(k3s.last_admission(podman.owner), admission)
             self.record_box(Config())
+            checked = k3s._checked
+
+            def reject_stop(*args, **kwargs):
+                if args[0] == "stop":
+                    raise AgentBoxError("podman stop")
+                return checked(*args, **kwargs)
+
+            for source in ("host", "box"):
+                for failure in ("ownership write", "podman stop"):
+                    fault = (mock.patch.object(k3s, "atomic_write_json", side_effect=OSError(failure))
+                             if failure == "ownership write" else
+                             mock.patch.object(k3s, "_checked", side_effect=reject_stop))
+                    with self.subTest(source=source, failure=failure), fault:
+                        with self.assertRaisesRegex((AgentBoxError, OSError), failure):
+                            if source == "host":
+                                host_k3s.reserve(Config(), LaunchOptions(overrides={"k3s": False}), self.workspace)
+                            else:
+                                host_k3s.record_box(Config(), state.root)
+                        self.assertTrue(podman.container["running"])
+                        self.assertEqual(k3s.last_admission(podman.owner), admission)
+                        self.assertFalse(host_k3s.load(state.root)["owners"])
+                        self.assertTrue(podman.volumes)
             host_k3s.record_box(Config(), state.root)
             self.assertFalse(podman.container["running"])
             self.assertIsNone(k3s.last_admission(podman.owner)[1])
