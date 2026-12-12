@@ -113,8 +113,8 @@ class MiniMaxBridgeTests(unittest.TestCase):
                 fcntl.lockf(lock, fcntl.LOCK_UN, 1, owner)
         self.assertEqual(run(self.root).stdout, "entered\n")
 
-    def test_one_profile_cannot_mix_skill_sources_across_host_aliases(self):
-        """Incompatible launches must stop before publishing a second copy of a skill."""
+    def test_concurrent_providers_see_only_their_own_skill_source(self):
+        """One profile can serve different same-name skills, aliases and the default tree."""
         alias = self.root / "account"
         alias.symlink_to(self.root, target_is_directory=True)
         first, second = (self.root / name for name in ("first", "second"))
@@ -129,25 +129,37 @@ class MiniMaxBridgeTests(unittest.TestCase):
                 bridge.check_profile()
 
         def launch(skills):
-            command = bridge.command([sys.executable, "-c", "print('entered')"], {}, skills=skills)
-            return subprocess.run(command, env={"MINIMAX_DATA_DIR": str(alias)},
-                                  capture_output=True, text=True, timeout=10)
+            probe = """import os
+from pathlib import Path
+print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/*/SKILL.md')])
+"""
+            command = bridge.command([sys.executable, "-c", probe], {}, skills=skills)
+            return subprocess.run(command, env={"MINIMAX_DATA_DIR": str(alias)}, check=True,
+                                  capture_output=True, text=True, timeout=10).stdout.strip()
 
         with bridge.registrations(self.root, {}, skills=str(first)):
-            self.assertEqual(launch(str(first)).stdout, "entered\n")
+            self.assertEqual(launch(str(first)), "['first']")
             linked = self.root / "linked"
             linked.symlink_to(first)
-            self.assertEqual(launch(str(linked)).stdout, "entered\n")
-            for other in (str(second), None):
-                refused = launch(other)
-                self.assertNotEqual(refused.returncode, 0)
-                self.assertIn("AGENT_BOX_AGENTS_DIR", refused.stderr)
-                self.assertEqual(refused.stdout, "")
+            self.assertEqual(launch(str(linked)), "['first']")
+            self.assertEqual(launch(str(second)), "['second']")
+            self.assertEqual(launch(None), "[]")
             self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["first"])
         with bridge.registrations(self.root, {}):
-            self.assertIn("AGENT_BOX_AGENTS_DIR", launch(str(second)).stderr)
-        self.assertEqual(launch(str(second)).stdout, "entered\n")
+            self.assertEqual(launch(str(second)), "['second']")
+            self.assertFalse(list(self.root.glob("skills/*/SKILL.md")))
+        self.assertEqual(launch(str(second)), "['second']")
         self.assertTrue(alias.is_symlink())
+
+    def test_unavailable_skill_directory_does_not_disable_an_ordinary_session(self):
+        """Deleting the custom tree or limiting open files cannot block account access."""
+        with bridge.registrations(self.root, {}, skills=str(self.root / "missing")) as report:
+            self.assertIn("cannot open shared skills", str(report))
+        with mock.patch.object(bridge.resource, "getrlimit", return_value=(64, 64)):
+            with bridge.registrations(self.root, {}) as report:
+                self.assertFalse(report)
+            with bridge.registrations(self.root, {}, skills=str(self.root)) as report:
+                self.assertIn("file descriptor limit", str(report))
 
     def test_management_commands_share_only_the_namespace_constraint(self):
         """An account query loads no skills and must not prolong another session's registrations."""

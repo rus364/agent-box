@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import select
 import shlex
 import socket
@@ -54,6 +55,42 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
+# Every process resolves the same profile links against its own directory.
+# Reserve the slot even for the default tree so it cannot later point at
+# an unrelated directory opened by MiniMax.
+SKILLS_FD = 192
+SKILLS_VIEW = Path(f"/proc/self/fd/{SKILLS_FD}")
+
+
+@contextlib.contextmanager
+def skill_view(source, inherit):
+    warning = None
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    if limit != resource.RLIM_INFINITY and limit <= SKILLS_FD:
+        yield f"MiniMax: shared skills need a file descriptor limit above {SKILLS_FD}" if source else None
+        return
+    try:
+        fd = os.open(source or os.devnull, os.O_PATH | (os.O_DIRECTORY if source else 0))
+    except OSError as exc:
+        warning = f"MiniMax: cannot open shared skills: {exc}"
+        fd = os.open(os.devnull, os.O_PATH)
+    try:
+        if fd != SKILLS_FD:
+            slot = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, SKILLS_FD)
+            if slot != SKILLS_FD:
+                os.close(slot)
+                if not os.path.samestat(os.fstat(fd), os.fstat(SKILLS_FD)):
+                    raise AgentBoxError("MiniMax shared skills descriptor is already in use")
+                yield warning
+                return
+            os.close(fd)
+            fd = slot
+        os.set_inheritable(fd, inherit)
+        yield warning
+    finally:
+        os.close(fd)
+
+
 def skill_link_name(source):
     return "agent-box-shared-" + hashlib.sha256(os.fsencode(source)).hexdigest()
 
@@ -87,6 +124,7 @@ def sync_skill_links(target, source, retiring, check):
     for skill in sorted(Path(source).iterdir()):
         if not (skill / "SKILL.md").is_file():
             continue
+        skill = SKILLS_VIEW / skill.name
         link = target / skill_link_name(skill)
         if link.is_symlink() and os.readlink(link) == str(skill):
             continue
@@ -349,32 +387,18 @@ def profile_lock(directory, *, create):
         yield folder, lock
 
 
-def claim_byte(lock, start, byte, stop, conflict):
-    """Directory flock serializes admission. Probe both sides of the shared byte."""
-    for offset, length in ((start, byte - start), (byte + 1, stop - byte - 1)):
-        if not length:
-            continue  # A zero length lock would reach the end of the file.
+def claim_namespace(lock):
+    """The provider holds a shared byte at its namespace inode until process exit."""
+    namespace = os.stat("/proc/self/ns/pid").st_ino
+    for offset, length in ((0, namespace), (namespace + 1, 0)):
         try:
             fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, length, offset)
         except BlockingIOError:
             raise AgentBoxError(
-                f"MiniMax data directory already in use by agent-box {conflict}. "
+                "MiniMax data directory already in use by agent-box in another PID namespace. "
                 "Finish the other session or choose a separate MINIMAX_DATA_DIR.") from None
         fcntl.lockf(lock, fcntl.LOCK_UN, length, offset)
-    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, byte)
-
-
-def claim_profile(lock, skills, *, session=True):
-    """Only the provider retains the claims across exec. Observer shutdown can lag."""
-    # Linux nsfs inode numbers occupy 32 bits. MiniMax can cancel turns from
-    # foreign namespaces and loads all profile skills regardless of their owner.
-    claim_byte(lock, 0, os.stat("/proc/self/ns/pid").st_ino, 1 << 32, "in another PID namespace")
-    if not session:
-        return
-    digest = hashlib.sha256(os.fsencode(skills or "")).digest()
-    slot = int.from_bytes(digest[:8], "big") >> 2
-    claim_byte(lock, 1 << 32, (1 << 32) + slot, (1 << 32) + (1 << 62),
-               "with a different shared skills directory (AGENT_BOX_AGENTS_DIR)")
+    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, namespace)
 
 
 def idle(lock):
@@ -475,19 +499,22 @@ def cleanup_profiles(state_root, config=None):
 def registrations(directory, names, events=(), skills=None, *, session=True, inherit=False):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with profile_lock(directory, create=True) as (folder, lock):
-        claim_profile(lock, skills, session=session)
+    with profile_lock(directory, create=True) as (folder, lock), contextlib.ExitStack() as stack:
+        claim_namespace(lock)
         if inherit:
             os.set_inheritable(lock, True)
         if not session:
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield []
             return
+        warning = stack.enter_context(skill_view(skills, inherit))
         retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
         try:
-            report = apply_profile(directory, folder, names, events, retiring, skills)
+            report = apply_profile(directory, folder, names, events, retiring, None if warning else skills)
+            if warning:
+                report.append(warning)
             installed = True
             if not os.path.samestat(os.fstat(folder), directory.stat()):
                 raise AgentBoxError("MiniMax directory changed while registering integrations")
@@ -610,7 +637,7 @@ def start(options, argv):
         directory = selected_directory(argv[1:])
         settings = json.loads(options)
         session = mcode.interactive(argv[1:], batch=True)
-        skills = os.path.realpath(settings["skills"]) if settings.get("skills") else None
+        skills = settings.get("skills")
         events = session_events(settings, os.getpid())
         # A successful exec leaves the claim on the provider. The observer
         # retires registrations after exit. A failed exec unwinds them here.

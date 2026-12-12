@@ -49,8 +49,10 @@ provider exited. A paused observer did not delay reuse once the provider
 exited. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
 On the host, a symlink to an existing account directory shares the same
-lock as its target. Within a profile use the same [shared skills](skills.md)
-directory for all simultaneous launches to avoid conflicting instructions.
+lock as its target. Concurrent sessions can select different
+[shared skills](skills.md) directories. Two simultaneous requests with
+the same skill name returned the description and body from each process's
+own directory.
 
 For Herdr recovery, a concurrent settings replacement or a busy session
 database can delay verification. Only another event from the same root
