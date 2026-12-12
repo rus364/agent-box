@@ -153,8 +153,9 @@ Host and workspace sessions share the same volume. A new launch with
 whose disposable status cannot be verified. Keep `persistent_data: true`
 to use that data. An existing disposable volume becomes persistent when
 a host reservation succeeds or a box is created with retention enabled.
-Readiness checks alone leave the policy unchanged. A later settings change
-cannot undo retention.
+The cluster's lifetime and retention take effect together. A failed admission
+leaves the previous policy in force, even if the launcher has already saved
+new box settings. A later settings change cannot undo retention.
 
 To start over, first save any data you need and end the project's sessions.
 **`agent-box stop --cluster-data` permanently deletes the cluster and its data.**

@@ -186,7 +186,21 @@ class RetainedVolumeTests(K3sRuntimeTest):
             spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config, cluster_start=started)
             runtime.confirm_k3s(spec)
             with mock.patch.object(runtime, "STATE_ROOT", profile):
-                if failure == "create":
+                if failure == "box-admission":
+                    attempted = k3s_config(lifetime="box", persistent_data=False)
+                    target = runtime.workspace_runtime_state(self.workspace)
+                    prepared = runtime.prepare_k3s(attempted, self.workspace, target)
+                    spec2 = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), attempted,
+                                                            cluster_start=prepared)
+                    with (mock.patch.object(runtime, "ensure_workspace_container",
+                                            side_effect=lambda spec: self.record_box(attempted)),
+                          mock.patch.object(runtime, "stop_workspace_browser"),
+                          mock.patch.object(runtime, "release_nested_podman"),
+                          mock.patch.object(k3s, "atomic_write_json", side_effect=OSError("disk full")),
+                          self.assertRaisesRegex(OSError, "disk full")):
+                        runtime.launch_in_workspace_container(spec2, self.workspace)
+                    runtime.release_k3s(self.workspace, runtime_state=target)
+                elif failure == "create":
                     prepared = runtime.prepare_k3s(persistent, self.workspace, state)
                     self.assertFalse(prepared.rollback)
                     other = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), persistent,
@@ -238,6 +252,10 @@ class RetainedVolumeTests(K3sRuntimeTest):
                     return
                 host_k3s.stop(owner[0])
             self.assertEqual(bool(podman.volumes), keep and not failure)
+
+    def test_unadmitted_box_cannot_collect_another_pending_start(self):
+        """The other profile's volume has a disposal token but no admitted cleanup policy yet."""
+        self.check_adoption_before_rollback(failure="box-admission", other_profile=True)
 
     def test_failed_foreign_promotion_leaves_the_original_planner_in_control(self):
         """A failed retention commit must allow the first profile to reclaim its start and data."""
@@ -314,6 +332,48 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertFalse(k3s.foreign_cluster_in_use(state.root))
             self.assertIsNone(k3s.last_admission(state.root.name)[1])
             self.assertEqual(len(podman.did("volume", "rm")), 1)
+            self.assertFalse(podman.volumes)
+
+    def test_failed_lifetime_change_cannot_delete_an_admitted_volume(self):
+        """Publishing host or box settings before admission must not authorize idle cleanup."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        original = k3s_config(lifetime="persistent", persistent_data=False)
+        proposed = k3s_config(lifetime="box", persistent_data=False)
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "stop_workspace_browser"),
+              mock.patch.object(runtime, "release_nested_podman"),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", ""))):
+            for host in (False, True):
+                with self.subTest(host=host):
+                    if host:
+                        host_k3s.release(*host_k3s.reserve(original, LaunchOptions(), self.workspace))
+                    else:
+                        runtime.prepare_k3s(original, self.workspace, state)
+                        self.record_box(original)
+                        host_k3s.record_box(original, state.root)
+                    with (mock.patch.object(k3s, "atomic_write_json", side_effect=OSError("admission failed")),
+                          self.assertRaisesRegex(OSError, "admission failed")):
+                        if host:
+                            host_k3s.reserve(proposed, LaunchOptions(), self.workspace)
+                        else:
+                            start = runtime.prepare_k3s(proposed, self.workspace, state)
+                            spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), proposed,
+                                                                   cluster_start=start)
+                            with mock.patch.object(runtime, "ensure_workspace_container",
+                                                   side_effect=lambda spec: self.record_box(proposed)):
+                                runtime.launch_in_workspace_container(spec, self.workspace)
+                    runtime.release_k3s(self.workspace, runtime_state=state)
+                    if host:
+                        host_k3s.cleanup(state.root, host_k3s.load(state.root))
+                    self.assertTrue(podman.volumes)
+                    self.assertTrue(podman.container["running"])
+            # A successful change must still apply the new lifetime and remove temporary data.
+            host_k3s.release(*host_k3s.reserve(proposed, LaunchOptions(), self.workspace))
             self.assertFalse(podman.volumes)
 
     def check_existing_disposable_after_refusal(self, *, original_box=False, next_box=False):
@@ -489,6 +549,9 @@ class SharedPolicyTests(K3sRuntimeTest):
 
     def ensure(self, workspace_id, settings, state, project):
         started = self.sidecar is None
+        if started and not settings.persistent_data and not paths.cluster_admission_path(workspace_id).exists():
+            # The real ensure publishes a matching token when creating a disposable volume.
+            k3s._Admission(disposal="a" * 32).save(workspace_id)
         self.sidecar = {"Id": "cluster", "State": {"Status": "running", "StartedAt": "now"}, "Config": {"Labels": {
             k3s.SPEC_LABEL: k3s.spec_hash(workspace_id, settings, state, project)}}}
         state.mkdir(parents=True, exist_ok=True)
@@ -554,6 +617,7 @@ class SharedPolicyTests(K3sRuntimeTest):
         created = k3s_config(lifetime="box", persistent_data=False)
         self.record_box(created)
         self.ensure(self.root.name, created.box.k3s, self.state, self.workspace.host_root)
+        host_k3s.record_box(created, self.root)
         events = []
         ensure = self.ensure
 
@@ -572,6 +636,7 @@ class SharedPolicyTests(K3sRuntimeTest):
         created = k3s_config(lifetime="box", persistent_data=False)
         self.record_box(created)
         self.ensure(self.root.name, created.box.k3s, self.state, self.workspace.host_root)
+        host_k3s.record_box(created, self.root)
         self.reserve(Config())
         k3s.stop.assert_called_once()
         self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
@@ -923,6 +988,9 @@ class SharedPolicyTests(K3sRuntimeTest):
 
         data["box"]["k3s"]["lifetime"] = "box"
         host_k3s.save(self.root, data)
+        runtime.release_k3s(self.workspace, k3s_config(lifetime="box", persistent_data=False))
+        k3s.stop.assert_not_called()
+        k3s.admit(self.root, k3s_config(lifetime="box", persistent_data=True).box.k3s)
         runtime.release_k3s(self.workspace, k3s_config(lifetime="box", persistent_data=False))
         k3s.stop.assert_called_once()
         self.assertTrue(k3s.stop.call_args.args[1].persistent_data)

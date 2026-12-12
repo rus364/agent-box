@@ -331,7 +331,8 @@ def register_tmux(reservation, session, host_root):
 def cleanup(root, data, *, explicit=False):
     from . import runtime
     config = Config.from_dict({"box": data["box"]})
-    if not config.box.k3s.enabled or k3s.foreign_cluster_in_use(root):
+    settings = k3s.cleanup_policy(root, config.box.k3s)
+    if not settings.enabled or k3s.foreign_cluster_in_use(root):
         return
     if not (root / "k3s").is_dir():
         return
@@ -340,8 +341,8 @@ def cleanup(root, data, *, explicit=False):
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
     if not runtime.workspace_box_recreatable(box):
         return
-    if explicit or config.box.k3s.lifetime == "box":
-        k3s.stop(root.name, config.box.k3s, root / "k3s")
+    if explicit or settings.lifetime == "box":
+        k3s.stop(root.name, settings, root / "k3s")
 
 
 def record_box(config, root):

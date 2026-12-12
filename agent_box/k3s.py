@@ -327,6 +327,7 @@ class _Admission:
     id: str | None = None
     profile: Path | None = None
     disposal: str | None = None
+    lifetime: str | None = None
 
     def save(self, workspace_id: str) -> None:
         path = cluster_admission_path(workspace_id)
@@ -336,7 +337,7 @@ class _Admission:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_json(path, {"format_version": ADMISSION.version, "id": self.id,
                                  "profile": str(self.profile) if self.profile else None,
-                                 "disposal": self.disposal}, 0o600)
+                                 "disposal": self.disposal, "lifetime": self.lifetime}, 0o600)
 
 
 def _admission(workspace_id: str) -> _Admission:
@@ -345,13 +346,14 @@ def _admission(workspace_id: str) -> _Admission:
         token = data["disposal"]
         if token is not None and not re.fullmatch(r"[0-9a-f]{32}", token):
             raise ValueError()
-        if data["id"] is None and data["profile"] is None and token:
+        if data["id"] is None and data["profile"] is None and data["lifetime"] is None and token:
             return _Admission(disposal=token)
         profile = Path(data["profile"])
         if (not re.fullmatch(r"[0-9a-f]{32}", data["id"]) or not profile.is_absolute()
-                or profile.name != workspace_id or "\0" in str(profile)):
+                or profile.name != workspace_id or "\0" in str(profile)
+                or data["lifetime"] not in ("box", "persistent")):
             raise ValueError()
-        return _Admission(data["id"], profile, token)
+        return _Admission(data["id"], profile, token, data["lifetime"])
     except FileNotFoundError:
         return _Admission()
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -369,12 +371,25 @@ def foreign_cluster_in_use(root: Path) -> bool:
     return profile is not None and profile != root.resolve()
 
 
+def cleanup_policy(root: Path, fallback: K3sConfig) -> K3sConfig:
+    """Host and box settings can be published before a failed cluster admission."""
+    record = _admission(root.name)
+    if record.id is None and record.disposal:
+        # A token identifies the volume, not the planner that may still be
+        # starting it. Only its rollback or explicit stop can collect it.
+        return replace(fallback, enabled=True, lifetime="persistent")
+    if record.profile != root.resolve():
+        return fallback
+    return replace(fallback, enabled=True, lifetime=record.lifetime, persistent_data=record.disposal is None)
+
+
 def admit(root: Path, settings: K3sConfig) -> None:
     """Commit retention and revoke any pending rollback before the owner can use the API."""
     record = _admission(root.name)
     if record.profile is not None and record.profile != root.resolve():
         raise AgentBoxError("another state profile owns this project's k3s cluster")
-    _Admission(uuid.uuid4().hex, root.resolve(), None if settings.persistent_data else record.disposal).save(root.name)
+    token = None if settings.persistent_data else record.disposal
+    _Admission(uuid.uuid4().hex, root.resolve(), token, settings.lifetime).save(root.name)
 
 
 def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, project_root: Path,

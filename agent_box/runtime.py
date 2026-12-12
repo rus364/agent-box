@@ -2056,7 +2056,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
                 last_box_config(runtime_state, config))
     if recorded is None and (failed_start is None or config is None):
         return
-    settings = (recorded or config).box.k3s
+    settings = k3s.cleanup_policy(runtime_state.root, (recorded or config).box.k3s)
     if failed_start is not None:
         # A failed plan may predate publication of its own box policy. It
         # owns this start, never the prior volume or a replacement cluster.
