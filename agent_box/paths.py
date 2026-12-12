@@ -117,8 +117,26 @@ def herdr_scope_root() -> Path:
     return host_private_state() / "herdr-scopes"
 
 
-def private_host_launch_root() -> Path:
-    return host_private_state() / "host-launch-env"
+def _private_workspace_path(profile: Path, kind: str, workspace_id: str) -> Path:
+    """Neither an intermediate link nor a workspace link grants access to another profile."""
+    from .errors import AgentBoxError
+    directory = profile / kind / workspace_id
+    try:
+        if _unredirected_private_path(directory, directory.resolve()):
+            return directory
+    except (OSError, RuntimeError):
+        pass
+    label = "launch" if kind == "launch-env" else kind
+    raise AgentBoxError(f"cannot verify workspace {label} directory: {directory}")
+
+
+def _unredirected_private_path(source: Path, resolved: Path) -> bool:
+    root = HOST_PRIVATE_STATE_ROOT
+    return resolved == root.parent.resolve() / root.name / source.relative_to(root)
+
+
+def private_host_launch_root(workspace_id: str = "") -> Path:
+    return _private_workspace_path(host_private_state(), "host-launch-env", workspace_id)
 
 
 def private_host_tmux_socket(host_root: Path) -> Path | None:
@@ -247,12 +265,12 @@ CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 
 
 def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:
-    return host_private_state(state_root) / "launch-env" / workspace_id
+    return _private_workspace_path(host_private_state(state_root), "launch-env", workspace_id)
 
 
 def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
     # A different profile may already have mounted state_root or a parent.
-    return host_private_state(state_root) / "mcode" / workspace_id
+    return _private_workspace_path(host_private_state(state_root), "mcode", workspace_id)
 
 
 def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -> bool:
@@ -261,7 +279,7 @@ def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -
         return False
     relative = source.relative_to(HOST_PRIVATE_STATE_ROOT)
     return (bool(re.fullmatch(r"[0-9a-f]{64}/" + re.escape(destination.name) + r"/[0-9a-f]{16}", str(relative)))
-            and resolved == HOST_PRIVATE_STATE_ROOT.resolve() / relative)
+            and _unredirected_private_path(source, resolved))
 
 
 def host_admission_lock() -> Path:

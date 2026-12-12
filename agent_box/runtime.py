@@ -959,7 +959,7 @@ def workspace_state_dirs(workspace_id: str) -> list[Path]:
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
             HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
             links.directory(workspace_id), *workspace_private_mounts(workspace_id).values(),
-            private_host_launch_root() / workspace_id]
+            private_host_launch_root(workspace_id)]
 
 
 def record_workspace_path(workspace_id: str, path: str) -> None:
@@ -4542,6 +4542,8 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     runtime_state = workspace_runtime_state(workspace)
     config = effective_config(runtime_config_base())
     with workspace_transition_lock(workspace), ExitStack() as reservations:
+        # Refuse a redirected handoff directory before revoking recovery or stopping the box.
+        workspace_launch_root(STATE_ROOT, workspace_id)
         current = inspect_workspace_container(name)
         require_workspace_state(current)
         foreign_recovery = herdr.has_foreign_recovery(workspace_id, host=False)
@@ -4828,7 +4830,9 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
     host_k3s.refuse_foreign_clusters()
-    verify_shutdown = any(uninstall_workspace_mounts())
+    # Check all private roots before revoking recovery, including the last one.
+    verify_shutdown = bool(list(uninstall_workspace_mounts()))
+    private_host_launch_root()
     for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
         if root.is_dir():
             host_k3s.refuse_owners(root)
@@ -5302,7 +5306,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     name = tmux_session_name(agent, herdr_key)
     # A writable project may contain the configurable state root. The shell
     # recorder must never follow a directory entry a box can replace.
-    private = private_host_launch_root() / root.name
+    private = private_host_launch_root(root.name)
     session = TmuxSession(name, (root if herdr_key else private) / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
@@ -5388,6 +5392,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
 
 def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
     """Stop the workspace tmux servers once their Desktop recorders have exited."""
+    private = private_host_launch_root(root.name)
     tmux = shutil.which("tmux")
     names = tmux_sessions(None, host_root=root) if tmux else []
     if (root / "browser").exists():
@@ -5398,7 +5403,6 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
         if result.returncode:
             raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
     names = list(dict.fromkeys([*names, *previously_stopped]))
-    private = private_host_launch_root() / root.name
     for name in names:
         agent, _, key = name.partition("-")
         if agent in LAUNCH_AGENTS and re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{32})", key):
@@ -5429,6 +5433,7 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         # Revoke recovery and deliver stop markers before shared owner shutdown.
         with ExitStack() as reservations:
             with lock():
+                private_host_launch_root(root.name)
                 recorded = herdr.request_host_recorder_stops(root, reservations)
             herdr.wait_host_recorder_stops(root, recorded)
             owned = host_k3s.stop(workspace_runtime_state(workspace).root)
@@ -5444,7 +5449,7 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     names = tmux_sessions(None, host_root=root, desktop=target_server, on_partial=warn)
     name = choose_session(names, args[0] if args else None, location="this project's host server")
     argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root, desktop=desktop_session(name))
-    ordinary = ordinary_session(name, private_host_launch_root() / root.name)
+    ordinary = ordinary_session(name, private_host_launch_root(root.name))
     if not preserve_status and desktop_session(name):
         process = herdr.start_attachment(subprocess.Popen, argv, name, root.name, host=True, env=host_tmux_env())
         rc = process.wait()

@@ -275,6 +275,24 @@ class RemovalTests(WorkspacesTestCase):
         self.removed.links.assert_not_called()
         self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 0)
 
+    def test_redirected_private_parents_cannot_delete_a_different_profiles_workspace(self):
+        """rmtree skips a final symlink but follows symlinks earlier in the path."""
+        for directory in (runtime.mcode_state_root, runtime.workspace_launch_root):
+            local = directory(runtime.STATE_ROOT, STATE_ONLY)
+            other = directory(self.tmp / "other-state", STATE_ONLY)
+            other.mkdir(parents=True)
+            account = other / "account"
+            account.touch()
+            local.parent.parent.mkdir(parents=True, exist_ok=True)
+            local.parent.symlink_to(other.parent, target_is_directory=True)
+            for command in (["rm", STATE_ONLY], ["prune"]):
+                with self.subTest(command=command, directory=directory), self.assertRaises(AgentBoxError):
+                    workspaces.main([*command, "--yes"])
+                self.assertTrue(account.is_file())
+            self.removed.herdr.assert_not_called()
+            self.removed.links.assert_not_called()
+            local.parent.unlink()
+
     def test_a_box_created_while_confirming_is_removed_too(self):
         def launch_meanwhile(items, assume_yes):
             self.podman.containers.append({"Names": ["late-box"], "State": "running", "Labels": {

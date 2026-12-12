@@ -456,6 +456,23 @@ class AttachAndStopTests(unittest.TestCase):
             self.assertEqual(runtime.host_session_main([]), 42)
         self.assertFalse(session.status_path.exists())
 
+    def test_host_stop_refuses_to_retire_another_profiles_status(self):
+        """A redirected host directory cannot identify the owner of a pane's status."""
+        workspace_id = runtime.workspace_identity(self.workspace)
+        with mock.patch.object(paths, "STATE_ROOT", runtime.STATE_ROOT):
+            directory = paths.private_host_launch_root(workspace_id)
+            foreign = paths.host_private_state(runtime.STATE_ROOT / "other") / "host-launch-env" / workspace_id
+            foreign.mkdir(parents=True)
+            status = foreign / "mcode-aabbccddeeff.status"
+            status.touch()
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            directory.symlink_to(foreign, target_is_directory=True)
+            with (mock.patch.object(runtime.herdr, "request_host_recorder_stops") as stop,
+                  self.assertRaises(AgentBoxError)):
+                runtime.host_session_main([], stop=True)
+            self.assertTrue(status.exists())
+            stop.assert_not_called()
+
     def test_host_stop_retires_only_the_stopped_panes_private_status(self):
         """A stopped pane cannot consume its status and a sibling may still need its own."""
         root = runtime.STATE_ROOT / "host" / runtime.workspace_identity(self.workspace)
@@ -623,6 +640,23 @@ class AttachAndStopTests(unittest.TestCase):
             self.assertEqual(runtime.stop_main([]), 0)
         remove.assert_called_once_with(self.name)
         self.assertFalse(sessions.exists())
+
+    def test_stop_cannot_retire_launch_files_through_a_redirected_directory(self):
+        """A valid handoff filename grants no authority over another profile's files."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        directory = state.launch_env
+        foreign = paths.workspace_launch_root(Path(self.tmp.name) / "other", state.root.name)
+        foreign.mkdir(parents=True)
+        handoff = foreign / "mcode-123456789abc.123.1.env.json"
+        handoff.touch()
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        directory.symlink_to(foreign, target_is_directory=True)
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.herdr, "retire_records") as retire,
+              self.assertRaises(AgentBoxError)):
+            runtime.stop_main([])
+        self.assertTrue(handoff.exists())
+        retire.assert_not_called()
 
     def test_stop_without_a_box_is_not_an_error(self):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=None), \

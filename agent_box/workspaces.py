@@ -161,7 +161,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     """
     root = runtime.workspace_state_root(item.id)
     sessions = runtime.HOST_SESSIONS_ROOT / item.id
-    private = runtime.private_host_launch_root() / item.id
+    private = runtime.private_host_launch_root(item.id)
     host_paths = {sessions, private, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)}
     left = []
     boxes = []
@@ -172,7 +172,9 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
         nonlocal boxes
         if only_vanished and not item.vanished:
             return False
-        if not podman and runtime.workspace_has_box_state(root):
+        # Resolve every mount under the lock before stopping sessions or deleting data.
+        has_box_state = runtime.workspace_has_box_state(root)
+        if has_box_state and not podman:
             raise AgentBoxError(f"cannot verify shutdown of workspace {item.id} without Podman. "
                                 "Restore podman to PATH and retry.")
         runtime.host_k3s.refuse_owners(root)
