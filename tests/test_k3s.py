@@ -72,7 +72,7 @@ class FakePodman:
                 self.inspect_timeouts.append(_.get("timeout"))
                 return ok() if self.container is not None else fail
             case ["container", "inspect", _]:
-                return ok(json.dumps([{"Id": "sidecar", "State": {"StartedAt": "now",
+                return ok(json.dumps([{"Id": "sidecar", "State": {"StartedAt": self.container.get("started", "now"),
                                        "Status": "running" if self.container["running"] else "exited"},
                                        "Config": {"Labels": {k3s.LABEL: self.owner,
                                                              k3s.SPEC_LABEL: self.container["spec"]}}}]))
@@ -319,7 +319,7 @@ class ManifestsTests(unittest.TestCase):
 
 class EnsureTests(SidecarTestCase):
     def test_first_start_creates_network_volume_and_container_and_renders_kubeconfig(self):
-        self.assertIsNone(k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root))
+        self.assertFalse(k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root).rollback)
         self.assertEqual(k3s.api_port(WID), 41234)
         self.assertEqual((self.podman.networks, self.podman.volumes), ({NAME}, {NAME}))
         self.assertTrue(self.podman.container["running"])
@@ -334,8 +334,8 @@ class EnsureTests(SidecarTestCase):
     def test_only_the_launcher_starting_a_box_cluster_can_undo_it(self):
         """A second caller joining the running instance cannot claim the same rollback."""
         config = K3sConfig(enabled=True, lifetime="box")
-        self.assertEqual(k3s.ensure(WID, config, self.state, self.root), k3s.ClusterStart(("sidecar", "now"), False))
-        self.assertIsNone(k3s.ensure(WID, config, self.state, self.root))
+        self.assertEqual(k3s.ensure(WID, config, self.state, self.root), k3s.PreparedCluster(("sidecar", "now"), False, True))
+        self.assertFalse(k3s.ensure(WID, config, self.state, self.root).rollback)
 
     def test_box_start_failure_removes_only_new_disposable_storage(self):
         """Before admission there may be no owner record to clean up a failed start."""
@@ -483,6 +483,14 @@ class EnsureTests(SidecarTestCase):
         with self.assertRaisesRegex(AgentBoxError, "stopped while starting"):
             k3s.ensure(WID, K3sConfig(enabled=True, ready_timeout=1800), self.state, self.root)
 
+    def test_a_restart_during_readiness_invalidates_the_probe_and_rollback(self):
+        """The replacement never passed the original probe and cannot be stopped by its rollback."""
+        settings = K3sConfig(enabled=True, lifetime="box", persistent_data=False)
+        with (mock.patch.object(k3s, "wait_ready", side_effect=lambda *_: self.podman.container.update(started="new")),
+              self.assertRaisesRegex(AgentBoxError, "changed during readiness")):
+            k3s.ensure(WID, settings, self.state, self.root)
+        self.assertFalse(self.podman.did("stop") or self.podman.did("volume", "rm"))
+
     def test_a_failed_start_still_marks_the_workspace_as_having_a_sidecar(self):
         """Without the mark, switching the cluster off would never stop what the failed start left."""
         self.podman.ready, self.podman.dies = False, True
@@ -532,7 +540,7 @@ class StopAndRemoveTests(SidecarTestCase):
         other_profile = self.state.parent / "other" / "k3s"
         other_profile.mkdir(parents=True)
         k3s.ensure(WID, K3sConfig(enabled=True), other_profile, self.root)
-        k3s.admit(WID, K3sConfig(enabled=True))
+        k3s.admit(other_profile.parent / WID, K3sConfig(enabled=True))
         k3s.stop(WID, disposable, self.state)
         with self.assertRaisesRegex(AgentBoxError, "retained"):
             k3s.ensure(WID, disposable, self.state, self.root)

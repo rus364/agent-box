@@ -19,6 +19,77 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_persistent_and_reused_preparations_check_the_instance_without_owning_rollback(self):
+        """A restart can reuse both the sidecar recipe and port after readiness succeeds."""
+        podman = FakePodman()
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman.owner = state.root.name
+        config = k3s_config(lifetime="persistent", persistent_data=False)
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            for network in ("host", "default"):
+                config.box.network.mode = network
+                for attempt in ("new", "reused"):
+                    with self.subTest(network=network, attempt=attempt):
+                        prepared = runtime.prepare_k3s(config, self.workspace, state)
+                        spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config,
+                                                                cluster_start=prepared)
+                        runtime.confirm_k3s(spec)
+                        podman.container["started"] = network + attempt
+                        with self.assertRaisesRegex(AgentBoxError, "run the command again"):
+                            runtime.confirm_k3s(spec)
+                        self.assertFalse(prepared.rollback)
+                k3s.stop(podman.owner, config.box.k3s, self.state)
+
+    def check_foreign_persistent_cluster(self, *, host):
+        podman = FakePodman()
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman.owner = state.root.name
+        config = k3s_config(lifetime="box", persistent_data=False)
+        persistent = k3s_config(lifetime="persistent", persistent_data=False)
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", ""))):
+            runtime.prepare_k3s(config, self.workspace, state)
+            self.record_box(config)
+            host_k3s.record_box(config, state.root)
+            with mock.patch.object(runtime, "STATE_ROOT", self.workspace.host_root.parent / "other-state"):
+                other = runtime.workspace_runtime_state(self.workspace)
+                if host:
+                    owner = host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
+                    host_k3s.release(*owner)
+                else:
+                    runtime.prepare_k3s(persistent, self.workspace, other)
+                    self.record_box(persistent)
+                    host_k3s.record_box(persistent, other.root)
+                    runtime.release_k3s(self.workspace, persistent, other)
+                self.assertFalse(host_k3s.foreign_cluster_in_use(other.root))
+            with runtime.workspace_transition_lock(self.workspace):
+                runtime.release_k3s(self.workspace, config, state)
+            self.assertFalse(podman.did("stop") or podman.did("volume", "rm"))
+            with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                runtime.prepare_k3s(config, self.workspace, state)
+            with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                host_k3s.refuse_foreign_clusters()
+            self.assertTrue(podman.container["running"])
+            self.assertTrue(podman.volumes)
+            if host:
+                host_k3s.stop(owner[0])
+            else:
+                k3s.stop(other.root.name, persistent.box.k3s, runtime.k3s_state_dir(other))
+            self.assertFalse(podman.volumes)
+            self.assertTrue(runtime.prepare_k3s(config, self.workspace, state).rollback)
+
+    def test_exited_host_blocks_stale_disposal_until_its_persistent_cluster_stops(self):
+        """A detached box can leave a stale disposal policy behind when a host adopts its cluster."""
+        self.check_foreign_persistent_cluster(host=True)
+
+    def test_exited_box_blocks_stale_disposal_until_its_persistent_cluster_stops(self):
+        """An adopter in another workspace profile needs the same protection without a host session."""
+        self.check_foreign_persistent_cluster(host=False)
+
     def check_adoption_before_rollback(self, *, other_profile=False, failure=None, box=False, keep=False):
         state = runtime.workspace_runtime_state(self.workspace)
         config = k3s_config(lifetime="box", persistent_data=False)
@@ -38,13 +109,15 @@ class RetainedVolumeTests(K3sRuntimeTest):
             runtime.confirm_k3s(spec)
             with mock.patch.object(runtime, "STATE_ROOT", profile):
                 if failure == "create":
-                    self.assertIsNone(runtime.prepare_k3s(persistent, self.workspace, state))
-                    other = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), persistent)
+                    prepared = runtime.prepare_k3s(persistent, self.workspace, state)
+                    self.assertFalse(prepared.rollback)
+                    other = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), persistent,
+                                                             cluster_start=prepared)
                     with (mock.patch.object(runtime, "ensure_workspace_container", side_effect=AgentBoxError("refused")),
                           self.assertRaisesRegex(AgentBoxError, "refused")):
                         runtime.launch_in_workspace_container(other, self.workspace)
                 elif box:
-                    self.assertIsNone(runtime.prepare_k3s(persistent, self.workspace, state))
+                    self.assertFalse(runtime.prepare_k3s(persistent, self.workspace, state).rollback)
                     with runtime.workspace_transition_lock(self.workspace):
                         self.record_box(persistent)
                         host_k3s.record_box(persistent, state.root)
@@ -328,13 +401,14 @@ class SharedPolicyTests(K3sRuntimeTest):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def ensure(self, workspace_id, settings, state, project, *, defer_admission=False):
+    def ensure(self, workspace_id, settings, state, project):
         started = self.sidecar is None
         self.sidecar = {"Id": "cluster", "State": {"Status": "running", "StartedAt": "now"}, "Config": {"Labels": {
             k3s.SPEC_LABEL: k3s.spec_hash(workspace_id, settings, state, project)}}}
         state.mkdir(parents=True, exist_ok=True)
         (state / "kubeconfig").write_text("test managed kubeconfig")
-        return k3s.ClusterStart(("cluster", "now"), False) if started and settings.lifetime == "box" else None
+        return k3s.PreparedCluster(("cluster", "now"), False, started and settings.lifetime == "box",
+                                   k3s.last_admission(workspace_id)[0])
 
     def reserve(self, config=None, options=None):
         return host_k3s.reserve(config or k3s_config(), options or LaunchOptions(), self.workspace)

@@ -281,7 +281,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             owners = {"owners": {"host": {}}} if case == "host" else None
             box = {"State": {"Status": "running"}} if case == "box" else None
             with (self.subTest(case=case), mock.patch.object(runtime, "prepare_k3s",
-                  return_value=None if case == "reused" else runtime.k3s.ClusterStart(instance, False)),
+                  return_value=None if case == "reused" else runtime.k3s.PreparedCluster(instance, False, True)),
                   mock.patch.object(runtime, "workspace_container_spec", side_effect=AgentBoxError("mount refused")),
                   mock.patch.object(runtime, "last_box_config", return_value=None if case == "unreadable" else prior),
                   mock.patch.object(runtime.host_k3s, "inherit"),

@@ -52,7 +52,6 @@ from .launch_options import LaunchOptions
 from .mounts import MountError, MountSpec, check_mount_boundaries, inspected_bind_mounts, plan_mounts
 from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
-    pending_cluster_start_path,
     AGENT_SKILLS_DIR,
     AGENTS_DIR,
     BUILD_STATE,
@@ -1976,7 +1975,7 @@ def k3s_box_args(
             f"--env=KUBECONFIG={kubeconfigs.CONTAINER_K3S_KUBECONFIG}"]
 
 
-def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> k3s.ClusterStart | None:
+def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> k3s.PreparedCluster | None:
     """Bring this workspace's cluster up, or release one a new box no longer needs.
 
     Before the box is specified, because the sidecar's published port is
@@ -2005,14 +2004,14 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
                 host_k3s.cleanup(runtime_state.root, retained)
             else:
                 release_k3s(workspace, config, runtime_state)
-            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root, defer_admission=True)
+            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
         else:
             release_k3s(workspace, config, runtime_state)
 
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
                 runtime_state: WorkspaceRuntimeState | None = None, *,
-                failed_start: k3s.ClusterStart | None = None) -> None:
+                failed_start: k3s.PreparedCluster | None = None) -> None:
     """Stop the sidecar once no box uses it, unless the configuration keeps it.
 
     ``persistent`` keeps a running cluster between boxes. A cluster the
@@ -2039,7 +2038,8 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         # A failed plan may predate publication of its own box policy. It
         # owns this start, never the prior volume or a replacement cluster.
         workspace_id = workspace_identity(workspace)
-        if not failed_start.still_pending(workspace_id) or k3s.running_instance(workspace_id) != failed_start.instance:
+        if (not failed_start.rollback or not failed_start.still_pending(workspace_id)
+                or k3s.running_instance(workspace_id) != failed_start.instance):
             return
         settings = replace(settings, enabled=True, lifetime="box", persistent_data=not failed_start.created_disposable)
     if config is not None and not config.box.k3s.enabled:
@@ -2058,8 +2058,6 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         return
     if k3s.stop(workspace_identity(workspace), settings, state_dir):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
-    if failed_start is not None and failed_start.pending:
-        pending_cluster_start_path(workspace_id).unlink(missing_ok=True)
 
 
 def last_box_config(runtime_state: WorkspaceRuntimeState, current: Config | None = None,
@@ -2345,7 +2343,7 @@ class WorkspaceContainerSpec:
     binds: dict = field(default_factory=dict, repr=False)
     workflow_seed: Path | None = None
     recovery_config_hash: str = ""
-    cluster_start: k3s.ClusterStart | None = field(default=None, repr=False, compare=False)
+    cluster_start: k3s.PreparedCluster | None = field(default=None, repr=False, compare=False)
 
 
 def explicit_mounts_hash(mounts):
@@ -2357,7 +2355,7 @@ def explicit_mounts_hash(mounts):
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
     kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
-    cluster_start: k3s.ClusterStart | None = None,
+    cluster_start: k3s.PreparedCluster | None = None,
 ) -> WorkspaceContainerSpec:
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
@@ -4260,7 +4258,7 @@ def _runtime_main(
             rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root))
     except BaseException as exc:
         herdr_rollback.close()
-        if started_cluster is not None:
+        if started_cluster is not None and started_cluster.rollback:
             # Planning can refuse a replacement after the port and sidecar
             # were prepared, before there is a box for exec cleanup to own.
             try:

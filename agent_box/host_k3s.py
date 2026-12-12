@@ -115,7 +115,9 @@ def cluster_profile(root):
 
 
 def foreign_cluster_in_use(root):
-    """Follow the shared pointer under the workspace lock. Only live owners count."""
+    """Check both persistent lifetime and live host reservations under the workspace lock."""
+    if k3s.foreign_persistent_cluster(root):
+        return True
     other = cluster_profile(root)
     if other is None or other == root.resolve():
         return False
@@ -125,15 +127,16 @@ def foreign_cluster_in_use(root):
 
 def require_cluster_profile(root):
     if foreign_cluster_in_use(root):
-        raise AgentBoxError("host sessions in another state profile use this project's k3s cluster. "
-                            "Use the original AGENT_BOX_STATE_DIR or end those sessions first.")
+        raise AgentBoxError("another state profile owns this project's running k3s cluster. "
+                            "Use its original AGENT_BOX_STATE_DIR or stop the cluster there first.")
 
 
 def refuse_foreign_clusters():
     """Uninstall operates on the whole Podman engine, including projects absent locally."""
     from . import paths, runtime
-    for path in paths.HOST_LOCK_ROOT.glob("k3s-owner-*"):
-        require_cluster_profile(runtime.workspace_state_root(path.name.removeprefix("k3s-owner-")))
+    for prefix in ("k3s-owner-", "k3s-admission-"):
+        for path in paths.HOST_LOCK_ROOT.glob(prefix + "*"):
+            require_cluster_profile(runtime.workspace_state_root(path.name.removeprefix(prefix)))
 
 
 def refuse_owners(root):
@@ -304,7 +307,7 @@ def _reserve(config, options, workspace):
             save(root, data)
             if config.box.k3s.enabled:
                 try:
-                    k3s.admit(root.name, config.box.k3s)
+                    k3s.admit(root, config.box.k3s)
                 except BaseException:
                     # No runner has received this token yet. Do not leave a
                     # live reservation if the ownership transfer failed.
@@ -312,7 +315,7 @@ def _reserve(config, options, workspace):
                     save(root, data)
                     raise
         except BaseException:
-            if started_cluster is not None:
+            if started_cluster is not None and started_cluster.rollback:
                 try:
                     runtime.release_k3s(workspace, config, state, failed_start=started_cluster)
                 except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
@@ -370,7 +373,7 @@ def cleanup(root, data, *, explicit=False):
 def record_box(config, root):
     """Keep a former host environment's cleanup policy current after box creation."""
     if config.box.k3s.enabled:
-        k3s.admit(root.name, config.box.k3s)
+        k3s.admit(root, config.box.k3s)
     data = load(root)
     if data and not data["owners"]:
         data["box"] = {"k3s": config.box.k3s.to_dict()}

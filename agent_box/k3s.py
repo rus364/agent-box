@@ -26,12 +26,12 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .atomicio import atomic_write_text
+from .atomicio import atomic_write_json, atomic_write_text
 from .config import K3sConfig
 from .errors import AgentBoxError
 from .host_podman import WORKSPACE_PATH_LABEL
 from . import networking
-from .paths import k3s_disposal_path, pending_cluster_start_path
+from .paths import cluster_admission_path, k3s_disposal_path
 
 IMAGE = "docker.io/rancher/k3s"
 #: The stable channel's release when last updated; pinned by its multi-arch
@@ -312,31 +312,46 @@ def running_instance(workspace_id: str) -> tuple[str, str] | None:
 
 
 @dataclass(frozen=True)
-class ClusterStart:
-    """The failed launch owns only this start and any disposable volume it created."""
+class PreparedCluster:
+    """All plans bind readiness to an instance. Only a new box-scoped start can roll back."""
     instance: tuple[str, str]
     created_disposable: bool
-    pending: str | None = None
+    rollback: bool
+    admission: str | None = None
 
     def still_pending(self, workspace_id: str) -> bool:
-        # Host probes never release the lock between start and rollback.
-        if self.pending is None:
-            return True
-        try:
-            return pending_cluster_start_path(workspace_id).read_bytes() == self.pending.encode()
-        except FileNotFoundError:
-            return False
+        return last_admission(workspace_id)[0] == self.admission
 
 
-def admit(workspace_id: str, settings: K3sConfig) -> None:
+def last_admission(workspace_id: str) -> tuple[str | None, Path | None]:
+    try:
+        data = json.loads(cluster_admission_path(workspace_id).read_bytes())
+        profile = data["persistent_profile"]
+        if not isinstance(data["id"], str) or profile is not None and not Path(profile).is_absolute():
+            raise ValueError()
+        return data["id"], Path(profile) if profile is not None else None
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise AgentBoxError("k3s: cannot verify the last cluster admission") from exc
+
+
+def foreign_persistent_cluster(root: Path) -> bool:
+    """An idle persistent cluster still belongs to its last admitted profile."""
+    _, profile = last_admission(root.name)
+    return profile is not None and profile != root.resolve() and _running(inspect(root.name))
+
+
+def admit(root: Path, settings: K3sConfig) -> None:
     """Commit retention and revoke any pending rollback before the owner can use the API."""
+    profile = str(root.resolve()) if settings.lifetime == "persistent" else None
+    atomic_write_json(cluster_admission_path(root.name), {"id": uuid.uuid4().hex, "persistent_profile": profile}, 0o600)
     if settings.persistent_data:
-        k3s_disposal_path(workspace_id).unlink(missing_ok=True)
-    pending_cluster_start_path(workspace_id).unlink(missing_ok=True)
+        k3s_disposal_path(root.name).unlink(missing_ok=True)
 
 
 def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, project_root: Path,
-                    start: ClusterStart | None = None) -> bool:
+                    start: PreparedCluster | None = None) -> bool:
     """Host networking and reused ports can hide sidecar replacement between locks."""
     sidecar = inspect(workspace_id)
     if not _running(sidecar):
@@ -347,9 +362,8 @@ def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, pro
     return labels.get(SPEC_LABEL) == spec_hash(workspace_id, settings, state_dir, project_root)
 
 
-def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path, *,
-           defer_admission: bool = False) -> ClusterStart | None:
-    """Bring the cluster up and return any new box-scoped start for rollback.
+def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> PreparedCluster:
+    """Bring the cluster up and identify the start that passed readiness.
 
     A container whose definition changed (version, components, limits,
     ports, mounts, recipe) is recreated on the same volume, so the cluster's
@@ -372,6 +386,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         _remove_container(resource)
         container = None
     started = not _running(container)
+    instance = None
     created_disposable = created_container = False
     try:
         if container is None:
@@ -401,27 +416,27 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
                      f"--label={SPEC_LABEL}={wanted}", *container_args(workspace_id, k3s, state_dir, project_root))
             created_container = True
         if started:
+            cluster_admission_path(workspace_id).unlink(missing_ok=True)
             _say(f"starting the k3s cluster {resource}")
             _checked("start", resource)
+        instance = running_instance(workspace_id)
+        if instance is None:
+            raise AgentBoxError(f"k3s: the cluster {resource} stopped while starting; its log ends with:\n"
+                                + _log_tail(workspace_id))
         wait_ready(workspace_id, k3s.ready_timeout)
         port = api_port(workspace_id)
         render_kubeconfig(workspace_id, port, state_dir)
-        if started and k3s.lifetime == "box":
-            instance = running_instance(workspace_id)
-            if instance is None:
-                raise AgentBoxError("k3s: cluster stopped during startup")
-            pending = None
-            if defer_admission:
-                pending = uuid.uuid4().hex
-                atomic_write_text(pending_cluster_start_path(workspace_id), pending, 0o600)
-            return ClusterStart(instance, created_disposable, pending)
-        return None
+        if running_instance(workspace_id) != instance:
+            raise AgentBoxError("k3s: cluster changed during readiness checks")
+        return PreparedCluster(instance, created_disposable, started and k3s.lifetime == "box",
+                               last_admission(workspace_id)[0])
     except BaseException:
         # Both callers hold the workspace lock here. The previous box policy
         # may still own the volume, but it cannot describe this new start.
         if started and k3s.lifetime == "box" and (container is not None or created_disposable or created_container):
             try:
-                stop(workspace_id, replace(k3s, persistent_data=not created_disposable), state_dir)
+                if instance is None or running_instance(workspace_id) in (None, instance):
+                    stop(workspace_id, replace(k3s, persistent_data=not created_disposable), state_dir)
             except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                 _say(f"could not stop the failed k3s startup: {exc}")
         raise
@@ -484,6 +499,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path) -> bool:
     was_running = _running(container)
     if was_running:
         _checked("stop", "--time=10", name(workspace_id))
+    cluster_admission_path(workspace_id).unlink(missing_ok=True)
     if not k3s.persistent_data:
         # Recovery may see a stale policy or only the new launch defaults.
         if has_volume(workspace_id) and not _disposable(workspace_id):
@@ -501,6 +517,7 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
     resource = name(workspace_id)
     if inspect(workspace_id) is not None:
         _remove_container(resource)
+    cluster_admission_path(workspace_id).unlink(missing_ok=True)
     if _owned_exists("network", workspace_id):
         _checked("network", "rm", resource)
     if data:

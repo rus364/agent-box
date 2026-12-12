@@ -162,8 +162,8 @@ class CreationCheckTests(K3sRuntimeTest):
             for instance in (("cluster", "earlier"), ("other", "now")):
                 with (self.subTest(network=network, instance=instance),
                       self.assertRaisesRegex(AgentBoxError, "run the command again")):
-                    self.confirm(config=config, start=runtime.k3s.ClusterStart(instance, False))
-            self.confirm(config=config, start=runtime.k3s.ClusterStart(("cluster", "now"), False))
+                    self.confirm(config=config, start=runtime.k3s.PreparedCluster(instance, False, True))
+            self.confirm(config=config, start=runtime.k3s.PreparedCluster(("cluster", "now"), False, True))
 
     def test_a_concurrent_promotion_blocks_a_prepared_disposable_box(self):
         """The same sidecar port does not prove that storage is still disposable."""

@@ -187,9 +187,10 @@ prune and uninstall likewise refuse to remove resources beneath tracked host
 sessions. An exit of one session never stops a cluster used by another.
 
 The same project has one Podman cluster across `AGENT_BOX_STATE_DIR`
-profiles. While a host session uses that cluster, use its original state
-profile for other launches and stop commands. A different profile refuses
-conflicting launches or destructive operations until the owner exits.
+profiles. While a host session uses that cluster or a persistent cluster
+keeps running, use its original state profile for launches and stop commands.
+Before switching profiles, end those sessions and stop the persistent
+cluster from its original profile. Its storage policy applies on stop.
 
 With `lifetime: box`, a box that ends on its own (its last detached session
 finished) is noticed at the next agent-box command for the project. An abruptly killed host runner is likewise recovered by the next project
