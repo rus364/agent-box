@@ -32,6 +32,7 @@ def helper():
 
 NOTICE_EVENTS = ("Stop", "PermissionRequest")
 HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
+HOOK_BYTES = 256 * 1024
 BOT_KEYS = (notify.NOTIFY_TOKEN_ENV, notify.NOTIFY_CHAT_ID_ENV)
 
 
@@ -145,7 +146,7 @@ def pending_registration(path):
     return path.with_name(f".agent-box-{path.name}.pending")
 
 
-def write_registry(path, doc, data, info, *, publishing):
+def write_registry(path, doc, data, info, *, publishing, compact=False):
     # If an editor subsequently corrupts this registry we need to distinguish
     # unfinished cleanup from an unrelated user file in a login-only profile.
     marker = pending_registration(path)
@@ -153,7 +154,7 @@ def write_registry(path, doc, data, info, *, publishing):
         marker.symlink_to(path.name)
     if publishing and os.readlink(marker) != path.name:
         raise ValueError(f"conflicting registration marker {marker}")
-    atomicio.write_shared_json(path, doc, data, info)
+    atomicio.write_shared_json(path, doc, data, info, compact=compact)
 
 
 def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, *, check=False):
@@ -304,7 +305,7 @@ def handler_count(hooks):
 def reconcile_hooks(directory, events, retiring, check):
     path = directory / "hooks.json"
     data, info = atomicio.read_shared_file(path)
-    if data is not None and len(data) > 256 * 1024:
+    if data is not None and len(data) > HOOK_BYTES:
         # Reformatting an ignored file could activate unrelated commands.
         raise ValueError("hook settings exceed 256 KiB")
     doc = atomicio.parse_shared_json(data) if data is not None else {"enabled": True, "hooks": {}}
@@ -337,10 +338,12 @@ def reconcile_hooks(directory, events, retiring, check):
     if handler_count(hooks) > 64 and events:
         raise ValueError("hook settings would exceed 64 handlers per file")
     if changed:
-        if events and len(atomicio.json_bytes(doc)) > 256 * 1024:
+        # Even removing a hook can grow a file edited compactly during a session.
+        compact = len(atomicio.json_bytes(doc)) > HOOK_BYTES
+        if compact and len(atomicio.json_bytes(doc, compact=True)) > HOOK_BYTES:
             raise ValueError("hook settings would exceed 256 KiB")
         if not check:
-            write_registry(path, doc, data, info, publishing=bool(events))
+            write_registry(path, doc, data, info, publishing=bool(events), compact=compact)
     return report
 
 

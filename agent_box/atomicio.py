@@ -131,8 +131,9 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
     atomic_write_bytes(path, text.encode("utf-8"), mode)
 
 
-def json_bytes(value: Any) -> bytes:
-    data = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+def json_bytes(value: Any, *, compact=False) -> bytes:
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, indent=None if compact else 2,
+                      separators=(",", ":") if compact else None) + "\n"
     # Escape filesystem surrogates inside JSON strings while keeping ordinary Unicode readable.
     return data.encode("utf-8", "backslashreplace")
 
@@ -278,7 +279,7 @@ def _require_shared_snapshot(path, original_stat, conflict):
         raise SharedFileConflict(conflict)
 
 
-def write_shared_json(path, data, original, original_stat):
+def write_shared_json(path, data, original, original_stat, *, compact=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
     staged = directory / path.name
@@ -293,7 +294,10 @@ def write_shared_json(path, data, original, original_stat):
                 raise SharedFileConflict(conflict) from None
             _require_shared_snapshot(path, original_stat, conflict)
         try:
-            atomic_write_json(staged, data, 0o600)
+            if compact:
+                atomic_write_bytes(staged, json_bytes(data, compact=True), 0o600)
+            else:
+                atomic_write_json(staged, data, 0o600)
         except RecursionError:
             raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
         if original_stat is not None:

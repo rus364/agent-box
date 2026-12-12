@@ -544,11 +544,12 @@ input()
         path.write_text(json.dumps(original, ensure_ascii=False))
         with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as report:
             self.assertFalse(report)
-            room = limit - path.stat().st_size
+            published = json.loads(path.read_bytes())
+            room = limit - len(json.dumps(published, ensure_ascii=False, separators=(",", ":")).encode()) - 1
         self.assertGreater(room, 0)
         for extra in (0, 1):
             original["note"] = "x" * (room + extra)
-            before = json.dumps(original, ensure_ascii=False).encode()
+            before = json.dumps(original, ensure_ascii=False, separators=(",", ":")).encode()
             path.write_bytes(before)
             with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)):
                 self.assertEqual("256 KiB" in str(bridge.check_profile()[1]), bool(extra))
@@ -561,6 +562,29 @@ input()
                     self.assertEqual(path.stat().st_size, limit)
                     self.assertIn("Stop", json.loads(path.read_bytes())["hooks"])
             self.assertEqual(json.loads(path.read_bytes()), original)
+
+    def test_compact_user_edit_survives_hook_retirement_and_relaunch(self):
+        """Indentation on last exit or uninstall must not disable the user's remaining hooks."""
+        path = self.root / "hooks.json"
+        limit = 256 * 1024
+        group = {"hooks": [{"type": "command", "command": "true"}]}
+        with bridge.registrations(self.root, {}, ["Stop"]):
+            doc = json.loads(path.read_bytes())
+            doc["hooks"]["PreToolUse"] = [group] * 63
+            doc["note"] = ""
+            doc["note"] = "x" * (limit - len(json.dumps(doc, separators=(",", ":"))) - 1)
+            compact = json.dumps(doc, separators=(",", ":")).encode() + b"\n"
+            path.write_bytes(compact)
+        del doc["hooks"]["Stop"]
+        self.assertLessEqual(path.stat().st_size, limit)
+        self.assertEqual(json.loads(path.read_bytes()), doc)
+        with bridge.registrations(self.root, {}, ["Stop"]) as report:
+            self.assertFalse(report)
+            self.assertEqual(path.stat().st_size, limit)
+        path.write_bytes(compact)
+        self.assertFalse(bridge.cleanup_profile(self.root))
+        self.assertLessEqual(path.stat().st_size, limit)
+        self.assertEqual(json.loads(path.read_bytes()), doc)
 
     def test_hook_capacity_is_shared_across_groups_and_events(self):
         """The diagnostic and launch must agree before publishing even one excess handler."""
@@ -606,7 +630,7 @@ input()
         path = self.root / "hooks.json"
         write = bridge.atomicio.write_shared_json
 
-        def save(target, *args):
+        def save(target, *args, **kwargs):
             if target.name == path.name:
                 path.write_text('{"enabled":true,"hooks":{},"owner":true}')
                 if edited:
@@ -614,7 +638,7 @@ input()
                     doc["mcpServers"][PERSONAL]["enabled"] = False
                     self.registry.write_text(json.dumps(doc))
                 raise bridge.SharedFileConflict("concurrent save")
-            write(target, *args)
+            write(target, *args, **kwargs)
 
         with bridge.registrations(self.root, {ISOLATED}):
             for edited in (False, True):
