@@ -53,7 +53,9 @@ def invocation(args):
             break
         option, equals, value = arg.partition("=")
         index += 1
-        if not equals and option in VALUE_OPTIONS and index < len(args):
+        if not equals and option in VALUE_OPTIONS:
+            if index == len(args):
+                break
             value = args[index]
             index += 1
         elif arg in {"--session", "--project"} and index < len(args) and not args[index].startswith("-"):

@@ -457,6 +457,17 @@ class NativeHostSessionsTests(unittest.TestCase):
         os.write(attached[1], b'0\n')
         self.assertEqual(self.wait_client(attached), 0)
 
+    def test_tmux_command_separators_reach_the_agent_as_literal_arguments(self):
+        """tmux parses a trailing semicolon even after the new-session option terminator."""
+        output = self.root / 'argv.json'
+        args = ['--system-prompt', ';', 'two words;', r'\;', r'\\;', ';;', 'a;b', '', 'tail']
+        script = ('import json,sys; from pathlib import Path; '
+                  'Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))')
+        client = self.spawn(self.projects[0], argv=[sys.executable, '-c', script, str(output), *args],
+                            environment={'PATH': os.defpath, 'TERM': 'xterm'})
+        self.assertEqual(self.wait_client(client), 0)
+        self.assertEqual(json.loads(output.read_text()), args)
+
     def test_non_latin_pane_text_reaches_a_utf8_client_verbatim(self):
         """A client that declares a UTF-8 locale must see the pane's text, not underscores.
 

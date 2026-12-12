@@ -157,6 +157,9 @@ def desktop_session(name: str) -> bool:
 
 
 def tmux_argv(*args: str, host_root: Path | None = None, desktop: bool = False) -> list[str]:
+    # Even after "--", tmux treats a final semicolon as a command separator
+    # and consumes one escaping backslash. Append deliberate chains afterwards.
+    args = tuple(arg[:-1] + r"\;" if arg.endswith(";") else arg for arg in args)
     if host_root is not None:
         if desktop:
             address = paths.private_host_tmux_socket(host_root)

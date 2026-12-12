@@ -436,6 +436,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(env[mcode.DATA_ENV], "/b")
                 self.assertNotIn("MAVIS_DATA_DIR", env)
 
+    def test_missing_profile_argument_reaches_the_cli_without_accepting_an_empty_name(self):
+        """MiniMax diagnoses missing arguments, but supplied names must be safe path components."""
+        args = ["exec", "--profile"]
+        with self.assertRaises(SystemExit) as status:
+            runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
+        self.assertEqual(status.exception.code, 3)
+        self.assertEqual(self.launch.call_args.args[2], [mcode.BINARY, *args])
+        for empty in (["--profile", ""], ["--profile="]):
+            with self.subTest(empty=empty), self.assertRaisesRegex(AgentBoxError, "Invalid MiniMax Code profile"):
+                mcode.workspace_environment(Path("/state"), empty, {})
+
     def test_invalid_profile_starts_no_workspace_resources(self):
         """A rejected launch has no consumer to release a box-scoped cluster."""
         self.config.box.k3s.enabled = True
