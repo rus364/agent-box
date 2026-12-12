@@ -214,7 +214,7 @@ class RetainedVolumeTests(K3sRuntimeTest):
             with self.assertRaisesRegex(AgentBoxError, "another state profile"):
                 runtime.prepare_k3s(config, self.workspace, state)
             with self.assertRaisesRegex(AgentBoxError, "another state profile"):
-                host_k3s.refuse_foreign_clusters()
+                host_k3s.uninstall_admissions()
             self.assertTrue(podman.container["running"])
             self.assertTrue(podman.volumes)
             podman.container["running"] = False
@@ -423,7 +423,7 @@ class RetainedVolumeTests(K3sRuntimeTest):
                                               "project": str(self.workspace.host_root)}, explicit=True)
                 for operation in (lambda: host_k3s.verify(config, state.root),
                                   lambda: host_k3s.refuse_owners(state.root),
-                                  host_k3s.refuse_foreign_clusters):
+                                  host_k3s.uninstall_admissions):
                     with self.assertRaisesRegex(AgentBoxError, "another state profile"):
                         operation()
             with self.assertRaisesRegex(AgentBoxError, "another state profile"):

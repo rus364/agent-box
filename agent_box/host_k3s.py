@@ -12,6 +12,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -109,11 +110,17 @@ def require_cluster_profile(root):
                             "Use its original AGENT_BOX_STATE_DIR or stop the cluster there first.")
 
 
-def refuse_foreign_clusters():
-    """Uninstall operates on the whole Podman engine, including projects absent locally."""
+def uninstall_admissions() -> set[str]:
+    """Find unfinished releases and refuse ownership by any other state profile."""
     from . import paths, runtime
+    workspaces = set()
     for path in paths.HOST_PRIVATE_STATE_ROOT.glob("k3s-admission-*"):
-        require_cluster_profile(runtime.workspace_state_root(path.name.removeprefix("k3s-admission-")))
+        workspace_id = path.name.removeprefix("k3s-admission-")
+        if not re.fullmatch(r"[0-9a-f]{16}", workspace_id):
+            continue
+        require_cluster_profile(runtime.workspace_state_root(workspace_id))
+        workspaces.add(workspace_id)
+    return workspaces
 
 
 def refuse_owners(root):
@@ -147,7 +154,6 @@ def box_policy(root, workspace):
             or labels.get(runtime.WORKSPACE_CONTAINER_LABEL) != "true"):
         raise AgentBoxError("running workspace uses an incompatible runtime; stop and relaunch before joining from --host")
     policy_id = labels.get(runtime.WORKSPACE_CONTAINER_POLICY_LABEL, "")
-    import re
     if not re.fullmatch("[0-9a-f]{32}", policy_id):
         raise AgentBoxError("running workspace has no readable creation policy; stop and relaunch")
     return runtime.read_box_policy(root, policy_id)["box"]

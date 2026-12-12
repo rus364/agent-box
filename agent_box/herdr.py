@@ -1547,10 +1547,11 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
                       f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
             # A plain launch may have joined a box that already shared its profiles.
-            profiles = paths.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(workspace))
             mcode_state = any(m.get("Type") == "bind" and m.get("RW") is True
                               and m.get("Destination") == str(paths.CONTAINER_MCODE_ROOT)
-                              and m.get("Source") == str(profiles) for m in admitted.get("Mounts", []))
+                              and m.get("Source") == str(paths.mcode_state_root(
+                                  runtime.STATE_ROOT, runtime.workspace_identity(workspace)))
+                              for m in admitted.get("Mounts", []))
             cold = (same_home and native is not None
                     and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
                     and all(option.name in {"host", "workspace"} or (mcode_state and option.name == "mcode-state")

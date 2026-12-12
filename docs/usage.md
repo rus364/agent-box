@@ -42,7 +42,8 @@ workspace state also removes these profiles.
 The launcher passes per-session settings through a separate private directory.
 Each box mounts only its own handoffs at `/var/lib/agent-box/launch-env`.
 Keep that path free of project mounts. Host tmux sessions use a separate
-directory that boxes cannot mount.
+directory that boxes cannot mount. Keep private directories in place. A
+symbolic link to another profile blocks operations that need that directory.
 
 Starting a new box with MiniMax as the selected agent mounts the workspace's
 profiles unless you supply a custom data directory or request help or the

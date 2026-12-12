@@ -78,6 +78,7 @@ class UninstallTestCase(unittest.TestCase):
         self.addCleanup(cloud_patch.stop)
         # uninstall removes every k3s sidecar Podman lists; the developer's
         # own clusters must never be in reach of the suite.
+        self.remove_cluster = runtime.k3s.remove
         self.clusters = mock.patch.multiple(runtime.k3s, all_workspaces=mock.Mock(return_value=[]),
                                             remove=mock.Mock())
         self.clusters.start()
@@ -796,6 +797,32 @@ Path(sys.argv[4]).write_text(str(root))
                  runtime, "remove_workspace_container_then_confirm_absent") as remove:
             self._uninstall(podman="/usr/bin/podman")
         self.assertEqual([call.args[0] for call in remove.call_args_list], ["a", "b"])
+
+    def test_purge_can_finish_an_interrupted_disposable_stop_after_podman_resources_are_gone(self):
+        """Until the ownership record is released a later state profile cannot start the project."""
+        from agent_box import paths
+        workspace = "a" * 16
+        root = runtime.workspace_state_root(workspace)
+        retry = root / "k3s"
+        retry.mkdir(parents=True)
+        settings = Config().box.k3s
+        settings.enabled = True
+        settings.persistent_data = False
+        runtime.k3s._Admission(disposal="b" * 32).save(workspace)
+        runtime.k3s.admit(root, settings)
+        with (mock.patch.object(runtime, "managed_container_names", return_value=[]),
+              mock.patch.object(runtime.k3s, "inspect", return_value=None),
+              mock.patch.object(runtime.k3s, "_owned_exists", return_value=False),
+              mock.patch.object(runtime.k3s, "has_volume", return_value=False)):
+            runtime.k3s.remove.side_effect = AgentBoxError("interrupted release")
+            with self.assertRaisesRegex(AgentBoxError, "interrupted release"):
+                self._uninstall("--purge", "--yes", podman="/bin/true")
+            self.assertTrue(retry.is_dir())
+            self.assertEqual(runtime.k3s.last_admission(workspace)[1], root.resolve())
+            runtime.k3s.remove.side_effect = self.remove_cluster
+            self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+        self.assertFalse(paths.cluster_admission_path(workspace).exists())
+        self.assertFalse(self.state.exists())
 
     def test_clusters_lose_containers_at_once_but_data_only_after_a_confirmed_purge(self):
         """Cluster data is agent-box state: it goes with --purge and never before the answer."""

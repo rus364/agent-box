@@ -1650,9 +1650,12 @@ class HerdrTests(unittest.TestCase):
                                            "Destination": str(paths.CONTAINER_MCODE_ROOT)}] if ready else []
             stream = mock.Mock()
             gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
-            with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
+            with (mock.patch.object(herdr.subprocess, "Popen", return_value=gate),
+                  mock.patch.object(paths, "mcode_state_root", wraps=paths.mcode_state_root) as profile_path):
                 self.assertIs(herdr.start_record(key, "codex", workspace, admitted, options, [], "",
                                                  created_ms=123, spec=spec), gate)
+            if not ready:
+                profile_path.assert_not_called()
             data = json.loads((herdr.private_root() / key).read_bytes())
             self.assertIs(data["mcode_state"], ready)
             self.assertTrue(data["cold"])

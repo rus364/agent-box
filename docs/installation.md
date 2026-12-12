@@ -191,6 +191,8 @@ If workspace box state exists, keep local Podman available until uninstall
 confirms that all boxes have stopped, even if no agent is currently running.
 Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION` and check that `podman info`
 reports a local rootless engine. Uninstall refuses remote connections.
+If k3s cleanup fails, retry uninstall from the same state profile. Purge
+keeps the profile until cluster cleanup succeeds.
 `--purge` also deletes configuration and state, including stored tokens; it asks
 first unless `--yes` is supplied.
 

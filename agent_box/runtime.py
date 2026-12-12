@@ -4080,7 +4080,6 @@ def _runtime_main(
         from .external_launch import selected_model
         selected_model(config, api_provider, agent, rest)
     runtime_state = workspace_runtime_state(workspace)
-    profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
     requested_profiles = options.mcode_state
     if agent == "mcode":
         mcode.check_bundled_command(rest)
@@ -4092,8 +4091,10 @@ def _runtime_main(
         literals.pop("MAVIS_DATA_DIR", None)
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
-    if existing is not None and requested_profiles and existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
-        raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+    if existing is not None and requested_profiles:
+        profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+        if existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
+            raise AgentBoxError(mcode.STATE_UNAVAILABLE)
     config._mcode_state = requested_profiles
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
@@ -4829,9 +4830,9 @@ def uninstall_main(args: list[str]) -> int:
 def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
-    host_k3s.refuse_foreign_clusters()
+    admissions = host_k3s.uninstall_admissions()
     # Check all private roots before revoking recovery, including the last one.
-    verify_shutdown = bool(list(uninstall_workspace_mounts()))
+    verify_shutdown = bool(list(uninstall_workspace_mounts()) or admissions)
     private_host_launch_root()
     for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
         if root.is_dir():
@@ -4867,16 +4868,14 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     # Containers and networks at both levels; the clusters' data is
     # agent-box state, so its volumes go only after --purge is confirmed.
     clusters: list[str] = []
-    if shutil.which("podman"):
-        try:
-            clusters = k3s.all_workspaces()
-            for workspace_id in clusters:
-                k3s.remove(workspace_id, None, data=False)
-        except AgentBoxError as exc:
-            done.append(f"warning: k3s clusters were not removed: {exc}")
-        else:
-            if clusters:
-                done.append(f"removed {len(clusters)} k3s cluster(s)")
+    if podman:
+        # A stop can remove the last Podman resource before releasing ownership.
+        # Keep the profile and its retry directory until both operations succeed.
+        clusters = sorted(admissions.union(k3s.all_workspaces()))
+        for workspace_id in clusters:
+            k3s.remove(workspace_id, None, data=False)
+        if clusters:
+            done.append(f"removed {len(clusters)} k3s cluster(s)")
     # Nested Podman data is agent-box state like a cluster's, kept until --purge.
     podman_data: list[str] = []
     if shutil.which("podman"):
@@ -4938,14 +4937,10 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                 print("Keeping configuration and state.")
                 purge = False
         if purge:
-            try:
-                for workspace_id in clusters:
-                    k3s.remove(workspace_id, None, data=True)
-            except AgentBoxError as exc:
-                done.append(f"warning: k3s cluster data was not removed: {exc}")
-            else:
-                if clusters:
-                    done.append(f"deleted the data of {len(clusters)} k3s cluster(s)")
+            for workspace_id in clusters:
+                k3s.remove(workspace_id, None, data=True)
+            if clusters:
+                done.append(f"deleted the data of {len(clusters)} k3s cluster(s)")
             try:
                 for workspace_id in podman_data:
                     remove_nested_podman_volume(workspace_id)
@@ -5031,7 +5026,9 @@ def _host_main(
     if api_provider:
         selected_model(config, api_provider, agent, rest)
     nested = inside_box()
-    bundled_mcode = agent == "mcode" and nested
+    # Podman's marker is also present in ordinary development containers.
+    # Every managed box runs the keeper from the mounted launcher package.
+    bundled_mcode = agent == "mcode" and nested and KEEPER_PATH.is_file()
     if nested:
         policy = getattr(config, "_cluster_policy", None)
         if policy is not None:

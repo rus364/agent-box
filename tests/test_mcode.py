@@ -25,6 +25,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                             ("ensure_workspace_image", "sha256:test-image")):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"))
         self.real_launch = runtime.launch_in_workspace_container
         self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))
 
@@ -43,6 +44,32 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
         self.assertEqual(env["MINIMAX_DATA_DIR"], str(runtime.CONTAINER_MCODE_ROOT / "work"))
+
+    def test_unrequested_minimax_directory_cannot_block_unrelated_boxes(self):
+        """Only a launch requesting the private account mount needs a usable directory."""
+        directory = paths.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        directory.symlink_to(self.workspace.cwd, target_is_directory=True)
+        for args in (["claude", "--help"], ["codex", "--version"], ["shell"], ["doctor"],
+                     ["mcode", "--version"], ["mcode", "provider", "list"]):
+            settings = {mcode.DATA_ENV: "/custom"} if "provider" in args else {}
+            with self.subTest(args=args), mock.patch.dict(self.config.box.env.set, settings):
+                with self.assertRaises(SystemExit) as status:
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT)
+                self.assertEqual(status.exception.code, 3)
+        with self.assertRaisesRegex(AgentBoxError, "cannot verify workspace mcode"):
+            runtime.runtime_main(["mcode", "login"], runtime.PACKAGE_ROOT)
+
+    def test_host_in_a_plain_podman_container_uses_the_installed_minimax(self):
+        """A generic container marker alone says nothing about the workspace image."""
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", Path("/missing/agent-box/keeper.sh")),
+              mock.patch.object(runtime.shutil, "which", return_value="/native/mcode"),
+              mock.patch.object(mcode, "check_image") as probe,
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            self.assertEqual(runtime.host_main("mcode", ["--version"]), 0)
+        probe.assert_not_called()
+        self.assertEqual(call.call_args.args[0], ["/native/mcode", "--version"])
 
     def test_herdr_accepts_a_new_publication_only_with_the_same_profile_mount(self):
         """A fresh keeper changes its publication ID even when all access choices match."""
