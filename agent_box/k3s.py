@@ -581,15 +581,15 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
         _remove_container(resource)
     if _owned_exists("network", workspace_id):
         _checked("network", "rm", resource)
-    if data:
-        if has_volume(workspace_id):
-            _checked("volume", "rm", resource)
-        if state_dir is not None:
-            kubeconfig_path(state_dir).unlink(missing_ok=True)
-            (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
-            with contextlib.suppress(OSError):
-                state_dir.rmdir()
+    if data and has_volume(workspace_id):
+        _checked("volume", "rm", resource)
+    # Ordinary stop uses this directory to discover unfinished cleanup.
     _Admission(disposal=None if data else record.disposal).save(workspace_id)
+    if data and state_dir is not None:
+        kubeconfig_path(state_dir).unlink(missing_ok=True)
+        (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            state_dir.rmdir()
 
 
 def all_workspaces() -> list[str]:

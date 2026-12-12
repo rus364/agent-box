@@ -473,6 +473,43 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertIsNone(k3s.last_admission(podman.owner)[1])
             self.assertTrue(podman.volumes)
 
+    def test_disposable_stop_keeps_its_retry_directory_until_ownership_is_released(self):
+        """Even after volume deletion an ordinary stop must be able to finish releasing its profile."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        original = k3s_config(lifetime="persistent", persistent_data=False)
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "effective_config", return_value=Config()),
+              mock.patch.object(runtime, "_nested_podman_volume_owner", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            runtime.prepare_k3s(original, self.workspace, state)
+            self.record_box(original)
+            host_k3s.record_box(original, state.root)
+            admission = k3s.last_admission(podman.owner)
+            checked = k3s._checked
+
+            def interrupted(*args, **kwargs):
+                if args[:len(step)] == step:
+                    raise AgentBoxError("interrupted removal")
+                return checked(*args, **kwargs)
+
+            for step in (("rm",), ("network", "rm"), ("volume", "rm")):
+                with mock.patch.object(k3s, "_checked", interrupted), self.assertRaisesRegex(AgentBoxError, "interrupted"):
+                    runtime.stop_main([])
+                self.assertEqual(k3s.last_admission(podman.owner), admission)
+                self.assertTrue(self.state.is_dir())
+            with mock.patch.object(k3s._Admission, "save", side_effect=OSError("busy")), self.assertRaisesRegex(OSError, "busy"):
+                runtime.stop_main([])
+            self.assertFalse(podman.volumes)
+            self.assertEqual(k3s.last_admission(podman.owner), admission)
+            self.assertTrue(self.state.is_dir())
+            runtime.stop_main([])
+            self.assertIsNone(k3s.last_admission(podman.owner)[1])
+            self.assertFalse(self.state.exists())
+
     def test_ordinary_stop_ignores_failed_promotion_after_box_policy_publication(self):
         """A stopped disposable cluster must not silently reappear after a rejected retention change."""
         state = runtime.workspace_runtime_state(self.workspace)
