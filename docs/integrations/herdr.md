@@ -21,7 +21,17 @@ MiniMax Code reports terminal status directly. Leave `tui.programStatus`
 enabled in MiniMax settings to see it in Desktop. A kept terminal can
 reattach to the live pane. For automatic recovery after a crash, use a
 native subscription with a valid file login and leave MiniMax hooks enabled.
-A leading `--profile NAME` is retained. Session hooks confirm the exact root
+You can start with `--profile NAME` or `--profile=NAME`. After that, use one
+of these forms for automatic recovery:
+
+- No arguments, one plain prompt, or `-- PROMPT`.
+- `--session`, `--continue` or `-c`.
+- `--session ID`, `--session=ID`, `--resume ID` or `--resume=ID`.
+
+Other MiniMax options, including `--model` even with the current model and
+permission overrides, allow live reattachment only. After a crash, select
+the conversation manually with `--session` in the original profile and
+working directory. Session hooks confirm the exact root
 conversation in the original working directory. The temporary hook entries
 are removed when the last participating session exits. After choosing a
 conversation with `--session` or continuing the latest one with

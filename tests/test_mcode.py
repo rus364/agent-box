@@ -914,6 +914,33 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.host_main("mcode", ["update"])
             call.assert_called_once()
 
+    def test_nested_notification_keys_cannot_bypass_opt_out_or_reach_information_commands(self):
+        """A parent client or literal session setting can carry another client's bot credentials."""
+        bot = self.config.host.notifications
+        bot.enabled = True
+        bot.telegram_token, bot.telegram_chat_id = "configured-token", "configured-chat"
+        keys = runtime.mcode_bridge.BOT_KEYS
+        self.config.box.env.forward = list(keys)
+        self.config.box.env.set[keys[0]] = "literal"
+        for args in (["--version"], ["--help"], ["login"], ["exec", "prompt"]):
+            source = dict.fromkeys(keys, "inherited")
+            if args[0] == "exec":
+                source[runtime.notify_module.NOTIFY_OFF_ENV] = "1"
+            with (self.subTest(args=args), mock.patch.dict(os.environ, source),
+                  mock.patch.object(runtime, "tmux_enabled", return_value=False)):
+                with (mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+                      mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                    runtime.host_main("mcode", args)
+                self.assertTrue(set(keys).isdisjoint(call.call_args.kwargs["env"]))
+                with self.assertRaises(SystemExit):
+                    runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
+                _, _, command, flags, env = self.launch.call_args.args
+                self.assertTrue(set(keys).isdisjoint(env))
+                self.assertTrue(set(keys).isdisjoint(item.partition("=")[0] for item in flags))
+                self.assertFalse(self.launch.call_args.kwargs.get("pane_env"))
+                if args[0].startswith("--"):
+                    self.assertNotIn("_mcode-start", command)
+
     def test_notification_secrets_are_scoped_to_the_observer_launch(self):
         """Never send bot keys in public argv, to login commands or to the tmux server."""
         bot = self.config.host.notifications

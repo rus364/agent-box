@@ -643,6 +643,50 @@ input()
         self.assertFalse(links["shared"].is_symlink())
         self.assertEqual((target / "mine" / "SKILL.md").read_text(), "user")
 
+    def test_skill_and_marker_cleanup_restore_a_replacement_during_retirement(self):
+        """An editor can replace a checked link immediately before the launcher claims it."""
+        skills = self.root / "skills"
+        skills.mkdir()
+        destination = bridge.SKILLS_VIEW / "demo"
+        link = skills / bridge.skill_link_name(destination)
+        link.symlink_to(destination)
+        marker = bridge.pending_registration(self.root / "hooks.json")
+        marker.symlink_to("hooks.json")
+        rename = os.rename
+
+        def replace(source, target):
+            source.unlink()
+            source.write_text("edit")
+            rename(source, target)
+
+        with mock.patch.object(os, "rename", side_effect=replace):
+            self.assertEqual(bridge.reconcile(self.root, (), retiring=True), [])
+        for path in (link, marker):
+            self.assertEqual(path.read_text(), "edit")
+            self.assertFalse(list(path.parent.glob(".agent-box-retire-*")))
+
+    def test_second_save_keeps_both_edits_and_reports_a_durable_recovery_path(self):
+        """A second rename can fill the live name before the first save is restored."""
+        skills = self.root / "skills"
+        skills.mkdir()
+        destination = bridge.SKILLS_VIEW / "demo"
+        link = skills / bridge.skill_link_name(destination)
+        link.symlink_to(destination)
+        rename = os.rename
+
+        def replace(source, target):
+            source.unlink()
+            source.symlink_to("first")
+            rename(source, target)
+            source.symlink_to("second")
+
+        with mock.patch.object(os, "rename", side_effect=replace), self.assertRaises(bridge.SharedFileConflict) as error:
+            bridge.reconcile_skills(self.root, None, True, False)
+        self.assertEqual(os.readlink(link), "second")
+        saved, = skills.glob(".agent-box-retire-*/" + link.name)
+        self.assertEqual(os.readlink(saved), "first")
+        self.assertIn(str(saved), str(error.exception))
+
     def test_conflicting_hook_write_retracts_only_this_launches_new_servers(self):
         """Rollback must preserve a sibling's server and any settings edited after publication."""
         path = self.root / "hooks.json"

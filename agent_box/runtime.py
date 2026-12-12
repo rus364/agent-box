@@ -3709,6 +3709,8 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     # MiniMax consumes literal assignments inside the box. In particular a
     # project PATH must never participate in resolving the host Podman client.
     if agent == "mcode":
+        for name in mcode_bridge.BOT_KEYS:
+            env.pop(name, None)
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
         forwarded.extend(user_env(config, environment=env))
@@ -4095,7 +4097,8 @@ def _runtime_main(
         mcode.check_lifetime(rest)
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
-        literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
+        literals = {k: v for k, v in config.box.env.set.items()
+                    if k not in herdr.PRIVATE_ENV and k not in mcode_bridge.BOT_KEYS}
         settings = forwarded_user_values(config, os.environ) | literals
         data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
@@ -4230,7 +4233,9 @@ def _runtime_main(
         elif agent == "mcode":
             browsers = {name: browser_mcp_args(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            mcode_notify = session_tools and config.host.notifications.usable
+            mcode_notify = (session_tools and config.host.notifications.usable
+                            and not settings.get(notify_module.NOTIFY_OFF_ENV)
+                            and not os.environ.get(notify_module.NOTIFY_OFF_ENV))
             command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
                                             desktop=bool(herdr_key),
                                             skills=mcode_bridge.shared_skills() if session_tools else None)
@@ -4274,10 +4279,7 @@ def _runtime_main(
             if agent == "mcode":
                 if mcode_notify:
                     process_env.update(mcode_bridge.bot_environment(config.host.notifications))
-                    for key in mcode_bridge.BOT_KEYS:
-                        literals.pop(key, None)
-                        if key not in invocation:
-                            invocation.append(key)
+                    invocation.extend(mcode_bridge.BOT_KEYS)
                 invocation = [item for item in invocation if item not in data
                               and item not in {"MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED"}]
                 if session:
@@ -5191,7 +5193,10 @@ def _host_main(
         if agent == "mcode":
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
-            mcode_notify = session_tools and config.host.notifications.usable
+            # Information commands exec directly, without the observer wrapper.
+            for key in mcode_bridge.BOT_KEYS:
+                env.pop(key, None)
+            mcode_notify = session_tools and config.host.notifications.usable and not env.get(notify_module.NOTIFY_OFF_ENV)
             if mcode_notify:
                 env.update(mcode_bridge.bot_environment(config.host.notifications))
         remote = not api_provider and remote_control_invocation(agent, rest, options)

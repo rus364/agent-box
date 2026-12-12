@@ -28,6 +28,9 @@ removes unchanged registrations. Empty files and a lock can remain.
 While a shared settings edit is pending, a hidden
 `.agent-box-hooks.json.pending` or `.agent-box-mcp.json.pending` link
 identifies the registry for cleanup. A login alone leaves neither link.
+If two edits race with link cleanup, the latest edit keeps the original
+name. Look for the first edit in a hidden `.agent-box-retire-*` directory
+beside the link. Background cleanup has no terminal to report the path.
 If a whole box stops abruptly, the next integrated launch can reclaim
 abandoned entries. Host `config apply`, package refresh and uninstall
 check the default and named native profiles and this state directory's
@@ -92,7 +95,7 @@ still need separate evidence before claiming parity.
 | Use a [personal browser](browser.md#personal-desktop-browser) | Separate MCP server | Separate MCP server | Separate launch grant | Host and box requests included both Playwright tool sets with test profile metadata. Disabling personal access kept the isolated and user servers. Live extension consent and navigation remain open. |
 | Open [links](links.md) and use [audio](audio.md) | Host facilities or box bridges | Same | Same | Box link broker and test Pulse socket exercised on and off. Physical devices and desktop callbacks remain open. |
 | Paste images | Native host or box Ctrl+V | Same | Same | Two distinct PNGs reached a box TUI across detach and attach with a test clipboard. Physical host clipboard remains open. |
-| Receive [Telegram](telegram.md) notices | Permissions, input and results | Completion | Permission request and turn finish | Actual events reached a local sink. Version 2 permission rules blocked a write. Live bot delivery remains open. |
+| Receive [Telegram](telegram.md) notices | Permissions, input and results | Completion | Permission request and turn finish | Actual events reached a local sink. Version 2 permission rules blocked a write. With `--no-notify`, a host probe saw no inherited bot keys for help, version, login or exec. Live bot delivery remains open. |
 | Control a session from a phone | Native Remote Control and optional Telegram channel | Native Remote Control | Local launch, attach and outbound notices | Accepted Linux limitation. [Reproduction and upstream requirements](remote-control.md#minimax-code). |
 | See budget and status | Claude status line and usage | Native UI and usage | Native UI and `usage mcode --json` | Tested region, cache, expired login and unlimited windows with fixtures. Real plan limits remain open. [Optional aggregate display](../usage.md#usage-limits-and-the-status-line). |
 | Open [Herdr Desktop](herdr.md) and switch terminals | Desktop profiles and hooks | Desktop profiles and hooks | Native program status and observer hooks | Core 0.1.23 showed completion and two simultaneous permission requests. Reattach transferred one pane and its status. Denial left its sibling blocked. Graphical App interaction remains open. |

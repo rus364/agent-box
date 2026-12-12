@@ -112,6 +112,8 @@ def reconcile_skills(directory, source, retiring, check):
         pinned = Path(f"/proc/self/fd/{fd}")
         return [notice.replace(str(pinned), str(target))
                 for notice in sync_skill_links(pinned, source, retiring, check)]
+    except SharedFileConflict as exc:
+        raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
     finally:
         os.close(fd)
 
@@ -119,11 +121,8 @@ def reconcile_skills(directory, source, retiring, check):
 def sync_skill_links(target, source, retiring, check):
     if retiring and not check:
         for link in target.glob("agent-box-shared-*"):
-            if not link.is_symlink():
-                continue
-            destination = os.readlink(link)
-            if Path(destination).parent == SKILLS_VIEW and link.name == skill_link_name(destination):
-                link.unlink()
+            atomicio.retire_shared_symlink(link, lambda dest: Path(dest).parent == SKILLS_VIEW
+                                          and link.name == skill_link_name(dest))
     if not source or target.samefile(source):
         return []
     report = []
@@ -185,7 +184,7 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             else:
                 report.extend(reconcile_hooks(directory, events, retiring, check))
             if retiring and not wanted and pending and not check:
-                marker.unlink()
+                atomicio.retire_shared_symlink(marker, lambda dest: dest == filename)
         except SharedFileConflict:
             if added:
                 # A sibling can still need other registrations, even when

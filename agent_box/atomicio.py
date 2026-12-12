@@ -207,6 +207,37 @@ def _rename_shared_file(source, path, *, exchange):
         raise OSError(err, os.strerror(err), str(path))
 
 
+def retire_shared_symlink(path, owned):
+    """Pin the inspected link. A concurrent save belongs back at its original name."""
+    try:
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        original = os.fstat(fd)
+        if not stat.S_ISLNK(original.st_mode) or not owned(os.readlink("", dir_fd=fd)):
+            return
+        directory = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=path.parent))
+        claimed = directory / path.name
+        try:
+            try:
+                os.rename(path, claimed)
+            except FileNotFoundError:
+                return
+            try:
+                if os.path.samestat(original, claimed.lstat()):
+                    claimed.unlink()
+                else:
+                    _rename_shared_file(claimed, path, exchange=False)
+            except (OSError, AgentBoxError) as exc:
+                raise SharedFileConflict(f"Check {path} and recover the entry at {claimed}: {exc}") from None
+        finally:
+            if not os.path.lexists(claimed):
+                directory.rmdir()
+    finally:
+        os.close(fd)
+
+
 def _exchange_files(staged, path):
     """Exchange both names atomically so an editor's last-second save stays recoverable."""
     _rename_shared_file(staged, path, exchange=True)
