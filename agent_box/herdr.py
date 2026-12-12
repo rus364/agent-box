@@ -713,6 +713,12 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
         homes += ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MINIMAX_PROFILE", "AGENT_BOX_AGENTS_DIR")
     unset = [f"--unset={name}" for name in homes if name not in os.environ]
     selected = [f"{name}={os.environ[name]}" for name in homes if name in os.environ]
+    if agent == "mcode":
+        # Core may have started outside the parent MiniMax session, or vice versa.
+        if os.environ.get("__MAVIS_RUNTIME_MANAGED") == "1":
+            selected.append("__MAVIS_RUNTIME_MANAGED=1")
+        else:
+            unset.append("--unset=__MAVIS_RUNTIME_MANAGED")
     return [str(env_program), *unset, "PATH=" + search, "AGENT_BOX_STATE_DIR=" + str(state_dir),
             "AGENT_BOX_CONFIG_DIR=" + str(config_dir), *selected,
             str(interpreter), *python_flags, str(entry)]

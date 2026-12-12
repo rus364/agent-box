@@ -5123,6 +5123,11 @@ def _host_main(
             if data:
                 if any(key in explicit and env.get(key) for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR")):
                     env.pop("__MAVIS_RUNTIME_MANAGED", None)
+                elif mcode.selects_native_profile(env, mcode.invocation(rest)):
+                    # Herdr checks the account without replaying the CLI arguments.
+                    # Do not let inherited aliases select the parent's database.
+                    env.pop(mcode.DATA_ENV, None)
+                    data = {}
                 env.pop("MAVIS_DATA_DIR", None)
                 env.update(data)
         env.update(proxy)

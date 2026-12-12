@@ -11,7 +11,10 @@ Run `agent-box config check mcode` in the target environment to check for
 conflicting browser names and disabled or malformed hook settings. MiniMax
 limits each hook file to 64 handlers across all groups and 256 KiB. The
 check reserves room for all four agent-box events without changing the
-file, reading login credentials or launching a browser. For a named profile set
+file, reading login credentials or launching a browser. In an existing
+`hooks.json`, MiniMax requires an explicit `"enabled": true` for events.
+Agent-box leaves a disabled file disabled, including when this key is absent.
+Review your other commands before enabling them. For a named profile set
 `MINIMAX_PROFILE`. An explicit `MINIMAX_DATA_DIR` takes precedence.
 For a workspace profile, run the check inside the corresponding box shell.
 

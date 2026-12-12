@@ -174,7 +174,7 @@ input()
     def test_host_launch_reclaims_only_abandoned_box_entries(self):
         """A killed workspace observer cannot leave a broken hook or block a host browser."""
         hooks = self.root / "hooks.json"
-        original = {"hooks": {"Stop": [{"hooks": [{"command": "another tool", "type": "command"}]}]}}
+        original = {"enabled": True, "hooks": {"Stop": [{"hooks": [{"command": "another tool", "type": "command"}]}]}}
         hooks.write_text(json.dumps(original))
         with mock.patch.object(bridge, "helper", return_value=bridge.BOX_HELPER):
             runtime.apply_config(None, mcode_session=(self.root, {ISOLATED}, bridge.NOTICE_EVENTS))
@@ -234,7 +234,7 @@ input()
         with mock.patch.object(bridge, "CLIENT", bridge.CLIENT + "\n# different build"):
             item = bridge.hook_entry()
         item["hooks"][0]["timeout"] = 10
-        original = json.dumps({"hooks": {"Stop": [item]}})
+        original = json.dumps({"enabled": True, "hooks": {"Stop": [item]}})
         path.write_text(original)
         with bridge.registrations(self.root, {}, ["Stop"]) as notices:
             self.assertIn("customized Stop", str(notices))
@@ -253,6 +253,34 @@ input()
             cli.config_command(["check", "mcode"])
         self.assertIn("disabled", err.getvalue())
         self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
+
+    def test_malformed_and_implicitly_disabled_hooks_are_never_published(self):
+        """A clean diagnostic must not promise events that the runtime will discard."""
+        path = self.root / "hooks.json"
+        good = {"type": "command", "command": "true"}
+        for handler in (None, "invalid", {}, dict(good, type="prompt"), dict(good, command=" "),
+                        dict(good, timeout=11), dict(good, enabled=1), dict(good, **{"async": True}), good):
+            with self.subTest(handler=handler), mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)):
+                doc = {"hooks": {"Stop": [{"hooks": [handler]}]}}
+                if handler != good:
+                    doc["enabled"] = True
+                original = json.dumps(doc)
+                path.write_text(original)
+                self.assertTrue(bridge.check_profile()[1])
+                with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as report:
+                    self.assertTrue(report)
+                    self.assertEqual(path.read_text(), original)
+                self.assertEqual(path.read_text(), original)
+
+    def test_oversized_hooks_cannot_be_activated_by_reformatting(self):
+        """Whitespace counts toward MiniMax's read limit even if a new write would fit."""
+        path = self.root / "hooks.json"
+        original = '{"enabled":true,"hooks":{}}' + " " * (256 * 1024)
+        path.write_text(original)
+        with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as report:
+            self.assertIn("256 KiB", str(report))
+            self.assertEqual(path.read_text(), original)
+        self.assertEqual(path.read_text(), original)
 
     def test_mixed_host_and_box_profiles_have_one_portable_client(self):
         """Neither the first launcher path nor its lifetime can constrain the shared profile."""
@@ -317,7 +345,7 @@ input()
 
         def save(target, *args):
             if target == path:
-                path.write_text('{"hooks":{},"owner":true}')
+                path.write_text('{"enabled":true,"hooks":{},"owner":true}')
                 if edited:
                     doc = json.loads(self.registry.read_bytes())
                     doc["mcpServers"][PERSONAL]["enabled"] = False
@@ -334,7 +362,7 @@ input()
                 servers = json.loads(self.registry.read_bytes())["mcpServers"]
                 self.assertEqual(servers[ISOLATED], bridge.server_entry(ISOLATED))
                 self.assertEqual(PERSONAL in servers, edited)
-                self.assertEqual(path.read_bytes(), b'{"hooks":{},"owner":true}')
+                self.assertEqual(path.read_bytes(), b'{"enabled":true,"hooks":{},"owner":true}')
 
     def test_hook_lifetime_respects_disablement_and_edits(self):
         """Never enable another hook, restore a deleted one or remove customized actions."""

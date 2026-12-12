@@ -776,6 +776,21 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertNotIn("__MAVIS_RUNTIME_MANAGED", env.keys())
             self.assertEqual(env[mcode.DATA_ENV], "/selected")
 
+    def test_desktop_child_selects_the_same_account_for_launch_and_root_events(self):
+        """A named child leaves its managed parent's login behind even when Core has no argv."""
+        with (mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+              mock.patch.object(runtime, "desktop_launch", return_value=123),
+              mock.patch.dict(os.environ, {"__MAVIS_RUNTIME_MANAGED": "1", "MAVIS_DATA_DIR": "/parent",
+                                          "MINIMAX_DATA_DIR": "/parent", "HOME": str(paths.HOST_HOME)}),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for args, expected in ((["--profile", "work"], paths.mcode_profile_home("work")),
+                                   ([], Path("/parent"))):
+                runtime.host_main("mcode", args, runtime.LaunchOptions(tmux=False))
+                env = call.call_args.kwargs["env"]
+                for selector in (args, []):
+                    self.assertEqual(runtime.mcode_bridge.mcode_account.profile_directory(env, selector), expected)
+
     def test_host_uses_native_home_and_preserves_exit_status(self):
         """Host account selection belongs to the installed CLI even with a workspace default."""
         with (mock.patch.object(runtime, "inside_box", return_value=False),

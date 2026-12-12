@@ -30,7 +30,7 @@ def profile_directory(environment, args=()):
         return Path(os.path.abspath(call.data_dir))
     # Native children selecting another profile ignore the parent's directory.
     # The launch path clears this marker for explicit directory overrides.
-    if call.profile is None or environment.get("__MAVIS_RUNTIME_MANAGED") != "1":
+    if not mcode.selects_native_profile(environment, call):
         for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
             value = environment.get(name, "").strip()
             if value:
@@ -177,7 +177,7 @@ def user_settings(directory, filename):
         if not servers:
             doc.pop("mcpServers", None)
     else:
-        if doc.get("enabled", True) is not True:
+        if doc.get("enabled") is not True:
             raise ValueError
         hooks = doc.get("hooks", {})
         for event in mcode_bridge.HOOK_EVENTS:

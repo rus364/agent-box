@@ -198,26 +198,45 @@ def owned_server(entry, name):
 
 def handler_count(hooks):
     count = 0
-    for groups in hooks.values():
+    for event, groups in hooks.items():
         if not isinstance(groups, list):
             raise ValueError("expected a list of hook groups")
         for group in groups:
             if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
                 raise ValueError("expected a list of hook handlers")
-            count += len(group["hooks"])
+            matcher = group.get("matcher", "*")
+            if not isinstance(matcher, str) or not matcher.strip() or len(matcher) > 256:
+                raise ValueError(f"invalid {event} hook matcher")
+            for handler in group["hooks"]:
+                if not isinstance(handler, dict) or handler.get("type") != "command":
+                    raise ValueError(f"expected a command handler for {event}")
+                command = handler.get("command")
+                timeout = handler.get("timeout", 5)
+                if (not isinstance(command, str) or not command.strip()
+                        or not isinstance(handler.get("enabled", True), bool)
+                        or type(timeout) not in (int, float) or timeout not in range(1, 11)
+                        or handler.get("async", False) is not False
+                        or {"asyncRewake", "args", "shell", "if"}.intersection(handler)):
+                    raise ValueError(f"invalid {event} hook command, options or timeout")
+                count += 1
     return count
 
 
 def reconcile_hooks(directory, events, retiring, check):
     path = directory / "hooks.json"
     data, info = atomicio.read_shared_file(path)
+    if data is not None and len(data) > 256 * 1024:
+        # Reformatting an ignored file could activate unrelated commands.
+        raise ValueError("hook settings exceed 256 KiB")
     doc = atomicio.parse_shared_json(data) if data is not None else {"enabled": True, "hooks": {}}
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
         raise ValueError("expected a hooks object")
     hooks = doc["hooks"]
     changed = False
     report = []
-    if events and doc.get("enabled", True) is not True:
+    if "enabled" in doc and not isinstance(doc["enabled"], bool):
+        raise ValueError("expected a boolean enabled setting")
+    if events and doc.get("enabled") is not True:
         report.append(f"MiniMax: hooks disabled in {path}. Session events unavailable.")
         events = ()
     for event in HOOK_EVENTS:
@@ -236,7 +255,7 @@ def reconcile_hooks(directory, events, retiring, check):
             else:
                 hooks[event] = [*items, hook_entry(preserve_empty=event in hooks and not items)]
                 changed = True
-    if events and handler_count(hooks) > 64:
+    if handler_count(hooks) > 64 and events:
         raise ValueError("hook settings would exceed 64 handlers per file")
     if changed:
         if events and len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:

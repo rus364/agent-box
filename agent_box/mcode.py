@@ -162,6 +162,11 @@ def account_environment(environment, cwd, explicit, *, inherited=None):
     return {}
 
 
+def selects_native_profile(environment, call):
+    """An explicit child profile overrides the parent's managed data directory."""
+    return call.profile is not None and environment.get("__MAVIS_RUNTIME_MANAGED") == "1"
+
+
 def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
     """Use the workspace's state unless the user explicitly forwards a root."""
     call = invocation(args)
