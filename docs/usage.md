@@ -135,10 +135,10 @@ over the global and project configuration and travel in the session snapshot,
 so nested launches inside the session inherit them; `agent-box config show`
 inside the session names them.
 
-Paste clipboard PNG images into interactive container agents with Ctrl+V at
-the prompt. This built-in feature also works with `--no-tmux` and needs no
-setting; see [clipboard images](integrations/clipboard.md) for host dependencies
-and limits.
+In interactive Claude Code and Codex container sessions, press Ctrl+V at
+the prompt to paste a PNG image. The built-in bridge also works with
+`--no-tmux`. See [clipboard images](integrations/clipboard.md) for host
+dependencies and limits.
 
 ```bash
 agent-box --reviewer claude:opus:high --review always codex
@@ -273,11 +273,15 @@ local Podman and runs in a separate container; disabled host browsing needs no
 Podman. The [k3s cluster](integrations/k3s.md) uses the same enabled setting and managed
 kubeconfig in both modes; host use requires local rootless Podman and kubectl.
 
-Run the same command in a Herdr Desktop terminal for automatic live status
+Inside a managed workspace, `--host` uses that box's cluster policy. In an
+ordinary Podman container, use `--no-k3s` to run the installed CLI without
+a managed cluster.
+
+Run Claude Code or Codex in a Herdr Desktop terminal for automatic live status
 and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr.md).
 
 Host clipboard input stays native to each CLI; the automatic image bridge
-serves container terminals.
+serves Claude Code and Codex container terminals.
 
 Interactive host sessions run under your installed `tmux` and `bash`, with
 agent-box's own configuration and one private tmux server per project. They

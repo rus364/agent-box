@@ -5037,13 +5037,16 @@ def _host_main(
     nested = inside_box()
     # Podman's marker is also present in ordinary development containers.
     # Every managed box runs the keeper from the mounted launcher package.
-    bundled_mcode = agent == "mcode" and nested and KEEPER_PATH.is_file()
-    if nested:
-        policy = getattr(config, "_cluster_policy", None)
+    managed = nested and KEEPER_PATH.is_file()
+    bundled_mcode = agent == "mcode" and managed
+    policy = getattr(config, "_cluster_policy", None) if managed else None
+    if managed:
         if policy is not None:
             host_k3s.apply(config, options, {"k3s": policy})
         elif "k3s" in options.overrides:
             raise AgentBoxError("cannot verify the explicit k3s choice without the workspace policy; relaunch the box")
+    elif nested and options.overrides.get("k3s", config.box.k3s.enabled):
+        raise AgentBoxError("k3s requires the Podman host or a managed workspace. Use --no-k3s in this container")
     if bundled_mcode:
         mcode.check_bundled_command(rest)
         mcode.check_image()
@@ -5052,7 +5055,7 @@ def _host_main(
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)
     reservation = None
-    # Nested agents are already workloads of the box that owns the cluster.
+    # Only the Podman host can reserve a cluster. Managed boxes already own theirs.
     if not nested and host_interactive_invocation(agent, rest, batch=True):
         reservation = host_k3s.reserve(config, options, workspace)
     try:

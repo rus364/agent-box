@@ -64,12 +64,20 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """A generic container marker alone says nothing about the workspace image."""
         with (mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(runtime, "KEEPER_PATH", Path("/missing/agent-box/keeper.sh")),
-              mock.patch.object(runtime.shutil, "which", return_value="/native/mcode"),
+              mock.patch.object(runtime.shutil, "which", side_effect=lambda agent: "/native/" + agent),
+              mock.patch.object(runtime.host_k3s, "reserve") as reserve,
               mock.patch.object(mcode, "check_image") as probe,
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
-            self.assertEqual(runtime.host_main("mcode", ["--version"]), 0)
+            for agent in ("mcode", "claude", "codex"):
+                for overrides in ({}, {"k3s": False}):
+                    with self.subTest(agent=agent, overrides=overrides):
+                        options = runtime.LaunchOptions(overrides=overrides)
+                        self.assertEqual(runtime.host_main(agent, ["--version"], options), 0)
+                        self.assertEqual(call.call_args.args[0], ["/native/" + agent, "--version"])
+                with self.assertRaisesRegex(AgentBoxError, "k3s"):
+                    runtime.host_main(agent, ["--version"], runtime.LaunchOptions(overrides={"k3s": True}))
+        reserve.assert_not_called()
         probe.assert_not_called()
-        self.assertEqual(call.call_args.args[0], ["/native/mcode", "--version"])
 
     def test_herdr_accepts_a_new_publication_only_with_the_same_profile_mount(self):
         """A fresh keeper changes its publication ID even when all access choices match."""
