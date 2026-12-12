@@ -19,6 +19,35 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_same_profile_disable_preserves_rollback_until_the_pending_launch_finishes(self):
+        """Stopping a pending process does not turn its disposable data into retained data."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        plan = k3s_config(lifetime="box", persistent_data=False)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None) as inspect,
+              mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            for winner in ("box", "host"):
+                with self.subTest(winner=winner):
+                    start = runtime.prepare_k3s(plan, self.workspace, state)
+                    if winner == "box":
+                        host_k3s.record_box(Config(), state.root)
+                        inspect.return_value = {"State": {"Status": "running"}, "Config": {"Labels": {
+                            runtime.WORKSPACE_CONTAINER_LABEL: "true",
+                            runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: podman.owner,
+                            runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
+                            runtime.WORKSPACE_CONTAINER_K3S_LABEL: "false"}}}
+                    else:
+                        reservation = host_k3s.reserve(Config(), LaunchOptions(), self.workspace)
+                    self.assertFalse(podman.container["running"])
+                    runtime.release_k3s(self.workspace, plan, state, failed_start=start)
+                    self.assertFalse(podman.volumes)
+                    self.assertIsNone(podman.container)
+                    inspect.return_value = None
+                    if winner == "host":
+                        host_k3s.release(*reservation)
+
     def test_pending_start_can_roll_back_when_another_profile_wins_without_k3s(self):
         """A running box without the API route cannot adopt a losing plan's cluster."""
         state = runtime.workspace_runtime_state(self.workspace)
@@ -1386,7 +1415,7 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
             with self.subTest(nested=nested, environment=environment), \
                  mock.patch.dict(os.environ, environment, clear=True), \
                  mock.patch.object(runtime, "inside_box", return_value=nested), \
-                 mock.patch.object(runtime.host_podman, "require") as require, \
+                 mock.patch.object(runtime.host_podman, "problem") as require, \
                  self.assertRaises(AgentBoxError):
                 host_k3s.local_podman()
             require.assert_not_called()
@@ -1396,7 +1425,7 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
         for host in ({"serviceIsRemote": True, "security": {"rootless": True}},
                      {"serviceIsRemote": False, "security": {"rootless": False}}):
             with self.subTest(host=host), mock.patch.dict(os.environ, {}, clear=True), \
-                 mock.patch.object(runtime.host_podman, "require"), \
+                 mock.patch.object(runtime.host_podman, "problem", return_value=None), \
                  mock.patch.object(host_k3s.subprocess, "run",
                                    return_value=subprocess.CompletedProcess([], 0, json.dumps({"host": host}), "")), \
                  self.assertRaisesRegex(AgentBoxError, "local rootless"):

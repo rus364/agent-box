@@ -31,6 +31,8 @@ class UninstallTestCase(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime.host_podman, "_run", return_value=subprocess.CompletedProcess(
+            [], 0, '{"host":{"serviceIsRemote":false,"security":{"rootless":true}}}', "")))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -118,6 +120,25 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_uninstall_rejects_remote_connections_before_resource_or_profile_cleanup(self):
+        """A local post-removal check cannot undo deletion on a different Podman engine."""
+        self._installed_state()
+        with (mock.patch.object(runtime, "managed_container_names", return_value=[]) as boxes,
+              mock.patch.object(runtime.herdr, "retire_records") as retire):
+            for variable in ("CONTAINER_HOST", "CONTAINER_CONNECTION"):
+                with (self.subTest(variable=variable), mock.patch.dict(os.environ, {variable: "other"}),
+                      self.assertRaisesRegex(AgentBoxError, "local rootless")):
+                    self._uninstall("--purge", "--yes", podman="/bin/true")
+            with (mock.patch.object(runtime.host_podman, "_run", return_value=subprocess.CompletedProcess(
+                    [], 0, '{"host":{"serviceIsRemote":true,"security":{"rootless":true}}}', "")),
+                  self.assertRaisesRegex(AgentBoxError, "local rootless")):
+                self._uninstall("--purge", "--yes", podman="/bin/true")
+            boxes.assert_not_called()
+            retire.assert_not_called()
+            runtime.k3s.all_workspaces.assert_not_called()
+            runtime.nested_podman_workspaces.assert_not_called()
+            self.assertTrue(self.credentials.exists())
+
     def test_uninstall_stops_writing_shared_files_after_a_concurrent_save(self):
         """Uninstall must preserve the editor's bytes and leave the other shared files untouched."""
         from contextlib import redirect_stdout

@@ -8,6 +8,7 @@ diagnosis and the command that fixes it, never a bare "podman not found".
 """
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import re
@@ -236,7 +237,22 @@ def problem() -> str | None:
     return None
 
 
-def require() -> None:
-    message = problem()
-    if message:
-        raise AgentBoxError(message)
+def require(*, cleanup_only=False) -> None:
+    """Cleanup still needs the local engine even if launch prerequisites are gone."""
+    if os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"):
+        raise AgentBoxError("agent-box requires local rootless Podman. Unset CONTAINER_HOST and CONTAINER_CONNECTION")
+    if not cleanup_only:
+        message = problem()
+        if message:
+            raise AgentBoxError(message)
+    # containers.conf can select a remote connection without either variable.
+    result = _run("info", "--format=json")
+    if result.returncode:
+        raise AgentBoxError("cannot inspect local Podman: " + result.stderr.strip())
+    try:
+        host = json.loads(result.stdout)["host"]
+        local = host["serviceIsRemote"] is False and host["security"]["rootless"] is True
+    except (ValueError, TypeError, KeyError):
+        local = False
+    if not local:
+        raise AgentBoxError("agent-box requires local rootless Podman. Check podman info and the active connection")

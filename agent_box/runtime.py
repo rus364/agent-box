@@ -2056,7 +2056,9 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if not state_dir.is_dir():
         return
     retained = host_k3s.load(runtime_state.root)
-    if (retained and retained["owners"]) or k3s.foreign_cluster_in_use(runtime_state.root):
+    if retained and retained["owners"] and (failed_start is None or retained["box"]["k3s"]["enabled"]):
+        return
+    if k3s.foreign_cluster_in_use(runtime_state.root):
         return
     recorded = (Config.from_dict({"box": retained["box"]}) if retained else
                 last_box_config(runtime_state, config))
@@ -4835,6 +4837,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     shutdown_error = "cannot confirm workspace shutdown. Check local Podman and retry agent-box uninstall"
     if verify_shutdown and not podman:
         raise AgentBoxError(shutdown_error)
+    if podman:
+        host_podman.require(cleanup_only=True)
     names = managed_container_names(strict=verify_shutdown) if podman else []
     for name in names:
         require_workspace_state(inspect_workspace_container(name))

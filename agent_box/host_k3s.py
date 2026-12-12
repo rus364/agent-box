@@ -193,17 +193,7 @@ def local_podman():
     from . import runtime
     if runtime.inside_box():
         raise AgentBoxError("host k3s is unavailable inside a workspace box; launch on the Linux Podman host")
-    # Podman also enables remote mode through containers.conf and connections.
-    if os.environ.get("CONTAINER_HOST") or os.environ.get("CONTAINER_CONNECTION"):
-        raise AgentBoxError("host k3s requires local rootless Podman, not a remote connection")
     runtime.host_podman.require()
-    result = subprocess.run(["podman", "info", "--format=json"], capture_output=True, text=True)
-    if result.returncode:
-        raise AgentBoxError("cannot inspect local Podman: " + result.stderr.strip())
-    info = json.loads(result.stdout)
-    host = info.get("host", {})
-    if host.get("serviceIsRemote") or not host.get("security", {}).get("rootless"):
-        raise AgentBoxError("host k3s requires local rootless Podman")
 
 
 def reserve(config, options, workspace):

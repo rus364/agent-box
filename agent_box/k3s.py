@@ -549,7 +549,10 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
         if was_running:
             _checked("stop", "--time=10", name(workspace_id))
 
-    if not rollback and record.id and k3s.persistent_data:
+    # A disabled launch can stop a concurrent preparation before admission.
+    # Only an admitted profile can withdraw ownership and revoke rollback.
+    withdraw = not rollback and record.profile is not None
+    if withdraw and k3s.persistent_data:
         # Stage and fsync the release before touching Podman. If the launcher
         # dies before publication, only the original profile can finish the stop.
         _Admission(disposal=record.disposal).save(workspace_id, before_replace=stop_sidecar)
@@ -565,7 +568,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
         else:
             remove(workspace_id, state_dir, data=True)
             return was_running
-    if record.id and not rollback:
+    if withdraw:
         _Admission(disposal=record.disposal).save(workspace_id)
     return was_running
 

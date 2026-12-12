@@ -20,6 +20,17 @@ CACHYOS = {"ID": "cachyos", "ID_LIKE": "arch"}
 
 
 class HostPodmanTests(unittest.TestCase):
+    def test_cleanup_requires_positive_local_engine_identification(self):
+        """Cleanup can outlive launch dependencies but must never guess the target engine."""
+        with mock.patch.dict(host_podman.os.environ, {}, clear=True), mock.patch.object(host_podman, "_run") as info:
+            for response in (result(1, error="not available"), result(output="not JSON"),
+                             result(output='{"host":{"security":{"rootless":true}}}')):
+                info.return_value = response
+                with self.subTest(response=response), self.assertRaises(AgentBoxError):
+                    host_podman.require(cleanup_only=True)
+            info.return_value = result(output='{"host":{"serviceIsRemote":false,"security":{"rootless":true}}}')
+            host_podman.require(cleanup_only=True)
+
     def problem(self, found=("podman", "newuidmap", "newgidmap"), responses=(), release=CACHYOS, euid=1000):
         with mock.patch.object(host_podman.os, "geteuid", return_value=euid), \
              mock.patch.object(host_podman.shutil, "which",

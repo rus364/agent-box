@@ -7,7 +7,7 @@
 - For the PyPI/Git route, [uv](https://docs.astral.sh/uv/guides/tools/) or
   [pipx](https://pipx.pypa.io/stable/), which manages the isolated Python environment
   and the command on PATH.
-- Rootless Podman 5.0 or newer, with a subordinate UID/GID range for your user
+- Local rootless Podman 5.0 or newer, with a subordinate UID/GID range for your user
   in `/etc/subuid` and `/etc/subgid` (most distributions add one when the user
   is created).
 - Git. agent-box asks it for the repository root to decide what to mount, and
@@ -189,6 +189,8 @@ uv tool uninstall agent-box-tool
 links, rendered credentials and workspace boxes. User-owned integrations stay.
 If workspace box state exists, keep local Podman available until uninstall
 confirms that all boxes have stopped, even if no agent is currently running.
+Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION` and check that `podman info`
+reports a local rootless engine. Uninstall refuses remote connections.
 `--purge` also deletes configuration and state, including stored tokens; it asks
 first unless `--yes` is supplied.
 
