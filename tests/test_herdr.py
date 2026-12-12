@@ -1526,23 +1526,29 @@ class HerdrTests(unittest.TestCase):
         (package / "__init__.py").touch()
         (package / "cli.py").write_text(
             "import json, os, sys\ndef main():\n"
-            "    names = ('AGENT_BOX_STATE_DIR', 'AGENT_BOX_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR')\n"
+            "    names = ('AGENT_BOX_STATE_DIR', 'AGENT_BOX_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',\n"
+            "             'MINIMAX_DATA_DIR', 'MAVIS_DATA_DIR', 'MINIMAX_PROFILE')\n"
             "    print(json.dumps([sys.path, [os.environ.get(name) for name in names]]))\n")
         profile = self.root / "command scoped state"
         config = self.root / "command scoped config"
         codex = self.root / "command scoped Codex"
         with (mock.patch.object(paths, "PACKAGE_ROOT", package), mock.patch.object(paths, "HOST_LAUNCHER", entry),
               mock.patch.object(paths, "STATE_ROOT", profile), mock.patch.object(paths, "CONFIG_ROOT", config),
-              mock.patch.dict(os.environ, {"CODEX_HOME": str(codex)})):
-            command = herdr.isolated_box_launcher({"Mounts": []}, search=os.defpath)
+              mock.patch.dict(os.environ, {"CODEX_HOME": str(codex), "MINIMAX_DATA_DIR": str(self.root / "MiniMax"),
+                                           "MINIMAX_PROFILE": "research", "MCODE_PROVIDER_API_KEY": "private"})):
+            os.environ.pop("MAVIS_DATA_DIR", None)
+            command = herdr.isolated_box_launcher({"Mounts": []}, search=os.defpath, agent="mcode")
+            self.assertNotIn("MCODE_PROVIDER_API_KEY=private", command)
             output = subprocess.check_output(command, cwd=host_root, text=True, timeout=5,
                                              env={**os.environ, "AGENT_BOX_STATE_DIR": str(self.root / "Core startup state"),
                                                   "AGENT_BOX_CONFIG_DIR": str(self.root / "Core startup config"),
                                                   "CODEX_HOME": str(self.root / "Core startup Codex"),
-                                                  "CLAUDE_CONFIG_DIR": str(self.root / "Core startup Claude")})
+                                                  "CLAUDE_CONFIG_DIR": str(self.root / "Core startup Claude"),
+                                                  "MINIMAX_DATA_DIR": "/other", "MAVIS_DATA_DIR": "/alias",
+                                                  "MINIMAX_PROFILE": "other"})
         import_paths, values = json.loads(output)
         self.assertNotIn(str(host_root), import_paths)
-        self.assertEqual(values, [str(profile), str(config), str(codex), None])
+        self.assertEqual(values, [str(profile), str(config), str(codex), None, str(self.root / "MiniMax"), None, "research"])
 
     def test_identity_update_does_not_retry_a_missing_collector(self):
         """Once admitted, a provider must keep turning even after its identity collector exits."""
@@ -2410,7 +2416,7 @@ class HerdrTests(unittest.TestCase):
             with mock.patch.object(runtime, "host_main" if host else "runtime_main", return_value=0) as launch:
                 for bad in (b"", b"!", herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64)):
                     path.write_bytes(bad)
-                    with self.assertRaisesRegex(AgentBoxError, "cannot safely restore"):
+                    with self.assertRaisesRegex(AgentBoxError, "cannot safely restore.*mcode --profile research --session"):
                         herdr.restore(key)
                     launch.assert_not_called()
                 path.write_bytes(herdr.identity_bytes(session, "1" * 64))

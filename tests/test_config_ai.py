@@ -52,13 +52,14 @@ class ConfigAiTests(unittest.TestCase):
 
     def test_the_session_starts_in_the_box_with_the_skill_and_applies_nothing(self):
         """Launching is not applying: config ai must neither install skills nor apply configuration."""
-        self.run_ai("codex")
-        args, script_dir, _ = self.launch.call_args.args
-        self.assertEqual(args[0], "codex")
-        self.assertIn(str(CONTAINER_LAUNCHER_ROOT / "agent_box/skills/ab-config/SKILL.md"), args[1])
-        self.assertEqual(script_dir, PACKAGE_ROOT)
-        self.assertEqual(self.launch.call_args.kwargs, {"apply_integrations": False})
-        self.assertTrue((script_dir / "skills/ab-config/SKILL.md").is_file(), "the prompt names a shipped file")
+        for agent in ("codex", "claude", "mcode"):
+            self.run_ai(agent)
+            args, script_dir, _ = self.launch.call_args.args
+            self.assertEqual(args[0], agent)
+            self.assertIn(str(CONTAINER_LAUNCHER_ROOT / "agent_box/skills/ab-config/SKILL.md"), args[1])
+            self.assertEqual(script_dir, PACKAGE_ROOT)
+            self.assertEqual(self.launch.call_args.kwargs, {"apply_integrations": False})
+            self.assertTrue((script_dir / "skills/ab-config/SKILL.md").is_file(), "the prompt names a shipped file")
         self.run_ai()
         self.assertEqual(len(self.launch.call_args.args[0]), 1, "without an agent the configured default starts")
         self.apply.assert_not_called()

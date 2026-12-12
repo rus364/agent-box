@@ -335,7 +335,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                 directory.mkdir(parents=True, exist_ok=True)
                 return ["python3", "/test/bridge.py"]
 
-            for agent in ("claude", "codex"):
+            for agent in ("claude", "codex", "mcode"):
                 with self.subTest(agent=agent), \
                         patch.object(runtime, "launch_config", return_value=config), \
                         patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)), \
@@ -353,6 +353,9 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                 if agent == "codex":
                     self.assertIn("mcp_servers.agent_box_browser=", " ".join(argv))
                     self.assertIn("mcp_servers.agent_box_personal_browser=", " ".join(argv))
+                elif agent == "mcode":
+                    settings = json.loads(argv[argv.index("_mcode-start") + 1])
+                    self.assertEqual(set(settings["browsers"]), {"agent_box_browser", "agent_box_personal_browser"})
                 else:
                     files = [argv[i+1] for i, arg in enumerate(argv) if arg == "--mcp-config"]
                     servers = {name for f in files for name in json.loads(Path(f).read_text())["mcpServers"]}

@@ -277,15 +277,16 @@ def launcher_hint(host, workspace, *args):
 RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
 
 
-def resume_hint(host, workspace, agent):
-    return launcher_hint(host, workspace, agent, RESUME_SELECTOR[agent])
+def resume_hint(host, workspace, agent, profile=None):
+    selection = ["--profile", profile] if agent == "mcode" and profile else []
+    return launcher_hint(host, workspace, agent, *selection, RESUME_SELECTOR[agent])
 
 
-def manual_recovery_action(host, workspace, agent, api_provider=""):
+def manual_recovery_action(host, workspace, agent, api_provider="", *, profile=None):
     if api_provider:
         command = launcher_hint(host, workspace, "ext", api_provider, agent)
         return f"start a new session with {command}"
-    return f"use {resume_hint(host, workspace, agent)} and select the original conversation"
+    return f"use {resume_hint(host, workspace, agent, profile)} and select the original conversation"
 
 
 def manual_recovery_error(host, workspace, agent, reason):
@@ -646,7 +647,7 @@ def owns_terminal(pid):
         return False
 
 
-def isolated_box_launcher(container, package=None, *, search=None, dependencies=None):
+def isolated_box_launcher(container, package=None, *, search=None, dependencies=None, agent=None):
     """Use an isolated host package entry only when the admitted box cannot write it."""
     python_flags = ["-I", "-S"] if package is None else ["-B", "-I", "-S"]
     try:
@@ -693,6 +694,8 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
     # Core can restore from its startup environment after a shell selected
     # different agent-box and provider homes. Preserve explicit unset values too.
     homes = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+    if agent == "mcode":
+        homes += ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MINIMAX_PROFILE")
     unset = [f"--unset={name}" for name in homes if name not in os.environ]
     selected = [f"{name}={os.environ[name]}" for name in homes if name in os.environ]
     return [str(env_program), *unset, "PATH=" + search, "AGENT_BOX_STATE_DIR=" + str(state_dir),
@@ -752,7 +755,7 @@ def box_observer_launcher(container, package, *, dependencies=None):
     return isolated_box_launcher(container, package, search=search, dependencies=dependencies)
 
 
-def protected_launchers(mounts, box_package, *, previous_launcher=None):
+def protected_launchers(mounts, box_package, *, previous_launcher=None, agent=None):
     """Copy verified code and reserve the external dependencies of any saved command."""
     from . import runtime_bundle
     if not runtime_bundle.system_bootstrap(Path("/usr/bin/env"), Path(getattr(sys, "_base_executable", sys.executable))):
@@ -768,7 +771,7 @@ def protected_launchers(mounts, box_package, *, previous_launcher=None):
     for source in dict.fromkeys((previous, paths.PACKAGE_ROOT, box_package)):
         if source is None:
             continue
-        launcher = isolated_box_launcher(inventory, source, dependencies=dependencies)
+        launcher = isolated_box_launcher(inventory, source, dependencies=dependencies, agent=agent)
         observer = None if launcher or box_package is None else box_observer_launcher(
             inventory, source, dependencies=dependencies)
         if launcher or observer:
@@ -1617,7 +1620,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             scope = recovery_scope(record, key)
             paths.HOST_PRIVATE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
             launcher, observer_launcher, dependencies = protected_launchers(
-                [*mounts, *admitted.get("Mounts", [])], package,
+                [*mounts, *admitted.get("Mounts", [])], package, agent=agent,
                 previous_launcher=previous.get("resume_launcher") if previous else None)
             record["cold"] = bool(cold and launcher)
             if launcher:
@@ -2132,7 +2135,8 @@ def _restore_record(key, allow_cold, attachment):
         original_root = str(workspace.host_root)
         attach = launcher_hint(options.host, original_root, "attach")
         manual_attach = launcher_hint(options.host, original_root, "attach", name)
-        manual_action = manual_recovery_action(options.host, original_root, agent, record["api_provider"])
+        manual_action = manual_recovery_action(options.host, original_root, agent, record["api_provider"],
+                                               profile=record.get("mcode_profile"))
         after_exit = f"After confirming that the original process exited, {manual_action}."
         # Recovery verifies the saved policies without applying shared files.
         try:
