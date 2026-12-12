@@ -151,6 +151,35 @@ class UninstallTests(UninstallTestCase):
         self.assertEqual(json.loads((box / "hooks.json").read_text())["hooks"]["Stop"], [dict(entry, custom=True)])
         self.assertEqual((outside / "hooks.json").read_bytes(), untouched)
 
+    def test_uninstall_finds_interrupted_linked_native_profiles_only_with_owned_edits(self):
+        """A named profile can be a link even when uninstall runs from a different login."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        original = self.root / "account"
+        original.mkdir()
+        alias = self.root / ".minimax-work"
+        alias.symlink_to(original)
+        (original / bridge.LOCK).touch()
+        path = original / "hooks.json"
+        user = {"enabled": True, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+        path.write_text(json.dumps(user))
+        runtime.apply_config(None, mcode_session=(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"]))
+        self.assertIn("--mcode-event", path.read_text())
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "other")),
+              mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root),
+              mock.patch.object(runtime, "managed_container_names", return_value=[]),
+              mock.patch.object(runtime.k3s, "all_workspaces", return_value=[]),
+              mock.patch.object(runtime, "nested_podman_workspaces", return_value=[])):
+            with bridge.registrations(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"]):
+                self.assertEqual(bridge.cleanup_profiles(self.state), [])
+                self.assertIn("--mcode-event", path.read_text())
+            runtime.apply_config(None, mcode_session=(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"]))
+            self.assertEqual(self._uninstall(podman="/bin/true"), 0)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(json.loads(path.read_text()), user)
+        self.assertEqual(json.loads((original / "mcp.json").read_bytes())["mcpServers"], {})
+        self.assertFalse(list(original.glob(".agent-box-*.pending")))
+
     def test_management_only_minimax_launch_does_not_claim_user_registries(self):
         """A login never published a command, so unrelated unreadable files cannot block purge."""
         self._installed_state()

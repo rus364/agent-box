@@ -116,7 +116,10 @@ def reconcile_skills(directory, source, retiring, check):
 def sync_skill_links(target, source, retiring, check):
     if retiring and not check:
         for link in target.glob("agent-box-shared-*"):
-            if link.is_symlink() and link.name == skill_link_name(os.readlink(link)):
+            if not link.is_symlink():
+                continue
+            destination = os.readlink(link)
+            if Path(destination).parent == SKILLS_VIEW and link.name == skill_link_name(destination):
                 link.unlink()
     if not source or target.samefile(source):
         return []
@@ -151,7 +154,7 @@ def write_registry(path, doc, data, info, *, publishing):
     atomicio.write_shared_json(path, doc, data, info)
 
 
-def reconcile(directory, names, events=(), retiring=False, skills=None, *, check=False):
+def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, *, check=False):
     report = []
     if names or events:
         # This launcher already runs the client imports with -I -S. Verify that
@@ -172,6 +175,8 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, *, check
         pending = False
         try:
             pending = marker.is_symlink() and os.readlink(marker) == filename
+            if only_pending and not pending:
+                continue
             if filename == "mcp.json":
                 report.extend(reconcile_servers(directory, names, retiring, check, added=added))
             else:
@@ -431,24 +436,24 @@ def check_profile():
                                 skills=shared_skills(), check=True)
 
 
-def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None):
+def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False):
     """An account can be renamed while we hold its lock. Never edit the replacement."""
     from . import runtime
     pinned = Path(f"/proc/self/fd/{folder}")
     try:
-        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills))
+        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills, only_pending))
     except SharedFileConflict as exc:
         raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
     return [notice.replace(str(pinned), str(directory)) for notice in report]
 
 
-def cleanup_profile(directory):
+def cleanup_profile(directory, *, only_pending=False):
     """A stopped box can leave a registration. Never create state during maintenance."""
     try:
         if not (directory / LOCK).exists():
             return []
         with profile_lock(directory, create=False) as (folder, lock):
-            return apply_profile(directory, folder) if idle(lock) else []
+            return apply_profile(directory, folder, only_pending=only_pending) if idle(lock) else []
     except (FileNotFoundError, BlockingIOError):
         return []
     except SharedFileConflict:
@@ -473,8 +478,15 @@ def cleanup_profiles(state_root, config=None):
             except AgentBoxError:
                 continue
             profile = paths.mcode_profile_home(name)
-            if profile != selected and not profile.is_symlink() and profile.is_dir():
-                report.extend(cleanup_profile(profile))
+            if not profile.is_dir():
+                continue
+            # An unselected native alias may point outside the profile tree.
+            # Require per-file publication evidence as well as exact ownership.
+            linked = profile.is_symlink()
+            if linked:
+                profile = profile.resolve(strict=True)
+            if profile != selected:
+                report.extend(cleanup_profile(profile, only_pending=linked))
     except SharedFileConflict:
         raise
     except OSError as exc:

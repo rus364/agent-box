@@ -30,7 +30,9 @@ identifies the registry for cleanup. A login alone leaves neither link.
 If a whole box stops abruptly, the next integrated launch can reclaim
 abandoned entries. Host `config apply`, package refresh and uninstall
 check the default and named native profiles and this state directory's
-private workspace profiles. To clean a custom directory, select it in the shell
+private workspace profiles. For a linked native profile, cleanup checks
+pending links and command ownership at the target. Workspace profile
+links are skipped. To clean a custom directory, select it in the shell
 when running `agent-box config apply`. Concurrent sessions, edited entries
 and user settings are preserved. Each environment registers the standalone
 client with its running Python interpreter. A digest identifies unchanged
