@@ -271,6 +271,10 @@ CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
 CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 
 
+def mcode_profile_home(profile: str) -> Path:
+    return HOST_HOME / (".minimax" if profile == "default" else f".minimax-{profile}")
+
+
 def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(launch_state(state_root), "launch-env", workspace_id)
 

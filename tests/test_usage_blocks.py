@@ -27,17 +27,17 @@ class UsageBlockTests(unittest.TestCase):
 
     def test_each_switch_gates_collection_in_both_displays(self):
         """All combinations keep enabled blocks and never touch disabled sources."""
-        for flags in itertools.product((False, True), repeat=3):
+        for flags in itertools.product((False, True), repeat=4):
             config = Config()
             blocks = config.agents.claude.statusline
-            blocks.claude_usage, blocks.codex_usage, blocks.custom_usage = flags
+            blocks.claude_usage, blocks.codex_usage, blocks.mcode_usage, blocks.custom_usage = flags
             for display in ('cli', 'statusline'):
                 with self.subTest(flags=flags, display=display), contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch('agent_box.config.effective_config', return_value=config))
                     stack.enter_context(mock.patch.dict(os.environ, {'NO_COLOR': '1'}))
                     collectors = [stack.enter_context(mock.patch.object(usage, name, return_value=text))
                                   for name, text in (('claude_usage', 'CLAUDE'), ('codex_usage', 'CODEX'),
-                                                     ('custom_usage', 'CUSTOM'))]
+                                                     ('mcode_usage', 'MCODE'), ('custom_usage', 'CUSTOM'))]
                     payload = stack.enter_context(mock.patch.object(usage, 'claude_usage_from_payload', return_value=''))
                     stack.enter_context(mock.patch.object(statusline, 'format_prompt', return_value='PROMPT'))
                     if display == 'cli':
@@ -46,7 +46,7 @@ class UsageBlockTests(unittest.TestCase):
                         line = out.getvalue().strip()
                     else:
                         line = statusline.render('{"rate_limits": {}}')
-                    for enabled, collector, text in zip(flags, collectors, ('CLAUDE', 'CODEX', 'CUSTOM')):
+                    for enabled, collector, text in zip(flags, collectors, ('CLAUDE', 'CODEX', 'MCODE', 'CUSTOM')):
                         self.assertEqual(collector.call_count, int(enabled))
                         self.assertEqual(text in line, enabled)
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
@@ -80,6 +80,7 @@ class UsageBlockTests(unittest.TestCase):
         config = Config()
         blocks = config.agents.claude.statusline
         blocks.claude_usage = blocks.codex_usage = blocks.custom_usage = False
+        blocks.mcode_usage = True
         blocks.command = 'echo balance'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

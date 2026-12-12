@@ -21,6 +21,7 @@ from pathlib import Path
 from .config import EXTERNAL_AGENTS, LAUNCH_AGENTS
 from .launch_options import FLAGS
 from .paths import public_launcher
+from .usage import PROVIDERS as USAGE_PROVIDERS
 
 SHELLS = ("bash", "zsh")
 
@@ -114,7 +115,7 @@ COMMANDS = {
     **dict.fromkeys(LAUNCH_AGENTS, files), "shell": fixed(), "doctor": fixed(), "ext": external_command,
     "attach": fixed(), "stop": fixed("--cluster-data", "--podman-data"), "workspaces": workspaces_words,
     "config": config_words,
-    "usage": fixed("codex", "claude", "all", "--no-cache", "--json"),
+    "usage": fixed(*USAGE_PROVIDERS, "all", "--no-cache", "--json"),
     "notify": fixed("test"),
     "links": fixed("open"),
     "build": fixed(), "update": fixed(), "rebuild": fixed(),

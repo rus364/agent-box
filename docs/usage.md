@@ -322,22 +322,33 @@ agent-box usage                  # enabled usage blocks
 agent-box usage claude
 agent-box usage all --no-cache   # ask enabled providers
 agent-box usage codex --json
+MINIMAX_PROFILE=work agent-box usage mcode --json --no-cache
 ```
 
 ```text
 97/88 · 4h51m/5d23h │ 83/61 · 3h24m/4d11h
 ```
 
-Segments are unlabelled: Claude first, Codex second, each in its own muted
-hue; single-provider output is plain. In `agent-box config`, open
-Agents → Claude → Status line to toggle Claude usage, Codex usage and Custom
-usage. These switches control both the status line and `usage all` (including
+The unlabelled segments show Claude, Codex and MiniMax in order, each in
+its own colour. Single-provider output is plain. In `agent-box config`, open
+Agents → Claude → Status line to toggle Claude, Codex, MiniMax and
+custom usage. These switches control both the status line and `usage all` (including
 `--json` and `--no-cache`): disabled blocks collect no data, make no API calls
-and do not run their custom command. All three start disabled; an empty custom
-command adds no block. Explicit `usage claude` and `usage codex` still query the
-chosen provider. `--no-cache` requests live usage for the selected providers.
+and do not run their custom command. All start disabled. An empty custom
+command adds no block. Explicit `usage claude`, `usage codex` and `usage mcode`
+still query the chosen provider. `--no-cache` requests live usage for the selected providers.
 Claude tokens are renewed on demand, only after expiry or HTTP 401 and at most
 once per call; there is no background refresh.
+
+MiniMax usage reads the selected profile's unexpired file login. On the host
+it uses the native account. For a workspace account, run the same command
+inside `agent-box --mcode-state shell`. Set `MINIMAX_PROFILE` for a named
+profile or `MINIMAX_DATA_DIR` for a custom directory. No extra mount is
+added. The command requests five-hour and weekly plan limits from the
+login region. An unlimited window shows ∞. The cache is separate for each
+login. An expired login, unsupported credential store or rejected request
+can leave limits unavailable. Check `fresh` and `error` in JSON. MiniMax
+credentials are never renewed by agent-box.
 
 `agent-box statusline` renders the workspace, Git state, context usage and
 provider limits in one line for Claude Code. It is on by default, but

@@ -159,13 +159,17 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
                 raise AgentBoxError("Invalid inherited MiniMax Code profile directory")
         else:
             profile = environment.get("MINIMAX_PROFILE") or "default"
+    check_profile(profile)
+    return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
+
+
+def check_profile(profile):
     # The same profile becomes a directory name, so validate before crossing
     # into the workspace state or letting the CLI use an alternate path.
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", profile)
             or ".." in profile or profile.endswith(".")
             or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
         raise AgentBoxError("Invalid MiniMax Code profile name")
-    return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
 
 
 def version_command():

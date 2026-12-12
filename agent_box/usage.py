@@ -1,4 +1,4 @@
-"""Claude/Codex subscription usage reporting (host-side, no container)."""
+"""Subscription usage reporting for the current account."""
 from __future__ import annotations
 
 import hashlib
@@ -18,7 +18,9 @@ from typing import Any
 from .atomicio import atomic_write_json, read_json
 from .errors import AgentBoxError
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
-from . import usage_auth
+from . import mcode_account, usage_auth
+
+PROVIDERS = ("codex", "claude", "mcode")
 
 PLACEHOLDER_USAGE = "—/— · —/—"
 #: Where Claude usage is cached, whether it arrived over OAuth or in a
@@ -27,7 +29,7 @@ CLAUDE_USAGE_CACHE = XDG_CACHE_HOME / "claude-code/rate-limits.json"
 #: Claude Code joins status-line segments nowhere; agent-box owns its own line,
 #: so one separator is used for every segment it prints.
 STATUSLINE_SEPARATOR = " │ "
-#: One muted 256-colour hue per segment, so the three numbers are told apart at
+#: One muted 256-colour hue per segment, so the numbers are told apart at
 #: a glance without competing with the transcript above them. Claude Code
 #: already renders a single-line status dim, which these are chosen to survive.
 #: The segments carry no provider names -- hue is what identifies them, which
@@ -37,6 +39,7 @@ STATUSLINE_SEPARATOR = " │ "
 CONTEXT_COLOR = "38;5;140"   # muted violet
 CLAUDE_COLOR = "38;5;173"    # muted terracotta
 CODEX_COLOR = "38;5;110"     # muted steel blue
+MCODE_COLOR = "38;5;108"     # muted green
 #: Orchid rather than a second violet: next to ``CONTEXT_COLOR`` on the status
 #: line a closer hue would stop telling the two segments apart.
 CUSTOM_COLOR = "38;5;133"    # muted orchid
@@ -277,25 +280,25 @@ def configured_usage_blocks():
         return effective_config(include_project=False).agents.claude.statusline
     except AgentBoxError:
         # A broken snapshot must not turn opted-out network requests back on.
-        return StatuslineConfig(claude_usage=False, codex_usage=False, custom_usage=False)
+        return StatuslineConfig()
 
 
 def usage_segments(payload=None):
     """Collect only enabled aggregate blocks, including payload/cache writes."""
     config = configured_usage_blocks()
     segments = []
-    for enabled, provider, color in (
-        (config.claude_usage, "claude", CLAUDE_COLOR),
-        (config.codex_usage, "codex", CODEX_COLOR),
+    for enabled, collect, color in (
+        (config.claude_usage, claude_usage, CLAUDE_COLOR),
+        (config.codex_usage, codex_usage, CODEX_COLOR),
+        (config.mcode_usage, mcode_usage, MCODE_COLOR),
     ):
         if not enabled:
             continue
         try:
-            if provider == "claude":
-                text = (claude_usage_from_payload(payload) or claude_usage(allow_refresh=False)
-                        if payload is not None else claude_usage())
+            if collect is claude_usage and payload is not None:
+                text = claude_usage_from_payload(payload) or collect(allow_refresh=False)
             else:
-                text = codex_usage()
+                text = collect()
         except Exception:
             text = PLACEHOLDER_USAGE
         segments.append(colorize(text, color))
@@ -380,6 +383,10 @@ def parse_payload(payload: str) -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
+def mcode_usage() -> str:
+    return format_snapshot(usage_snapshot("mcode"))
+
+
 def codex_usage() -> str:
     return format_snapshot(usage_snapshot("codex"))
 
@@ -409,6 +416,8 @@ def usage_windows(provider, data, observed_at):
     windows = []
     if not isinstance(data, dict):
         return windows
+    if provider == "mcode":
+        return mcode_account.windows(mcode_account.quota(data))
     if provider == "codex":
         rates = data.get("rate_limit") or {}
         if not isinstance(rates, dict):
@@ -425,7 +434,7 @@ def usage_windows(provider, data, observed_at):
             if all(isinstance(n, (int, float)) and math.isfinite(n) for n in (used, duration, reset)):
                 windows.append({"seconds": duration, "remaining": max(0, min(100, 100 - used)),
                                 "reset_at": reset, "models": models})
-    else:
+    elif provider == "claude":
         rates = data.get("rate_limits", data)
         if not isinstance(rates, dict):
             return windows
@@ -444,9 +453,17 @@ def usage_windows(provider, data, observed_at):
 
 def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
-    if provider not in ("codex", "claude"):
+    if provider not in PROVIDERS:
         raise AgentBoxError("Unknown usage provider")
-    cache = XDG_CACHE_HOME / "codex/usage.json" if provider == "codex" else CLAUDE_USAGE_CACHE
+    if provider == "mcode":
+        try:
+            login = mcode_account.login(mcode_account.profile_directory(os.environ), os.environ)
+        except (OSError, AgentBoxError) as exc:
+            return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,
+                    "windows": [], "error": f"mcode: {exc}"}
+        cache = XDG_CACHE_HOME / f"agent-box/mcode-usage/{login.identity}.json"
+    else:
+        cache = XDG_CACHE_HOME / "codex/usage.json" if provider == "codex" else CLAUDE_USAGE_CACHE
     now = time.time()
     try:
         cached = read_json(cache)
@@ -454,11 +471,16 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     except (OSError, ValueError):
         cached, observed = {}, 0
     ttl = int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
+    if provider == "mcode" and not usage_windows(provider, cached, observed):
+        cached, observed = {}, 0
     if not no_cache and cached and now - observed < ttl:
         return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
                 "windows": usage_windows(provider, cached, observed)}
     try:
-        if provider == "codex":
+        if provider == "mcode":
+            url = login.quota_url
+            headers = {"Authorization": "Bearer " + login.token, "Accept": "application/json"}
+        elif provider == "codex":
             auth = env_path("CODEX_AUTH_PATH", CODEX_HOME / "auth.json")
             try:
                 credentials = read_json(auth)
@@ -487,7 +509,11 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
                        "Content-Type": "application/json", "User-Agent": "claude-cli (external, cli)"}
             url = os.environ.get("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://api.anthropic.com").rstrip("/") + "/api/oauth/usage"
         try:
-            data = http_json(url, headers=headers)
+            if provider == "mcode":
+                response = http_json(url, headers=headers, timeout=3)
+                data = {"model_remains": [mcode_account.quota(response)]} if isinstance(response, dict) else {}
+            else:
+                data = http_json(url, headers=headers)
         except urllib.error.HTTPError as exc:
             if provider != "claude" or exc.code != 401 or not allow_refresh or renewed:
                 raise
@@ -523,9 +549,11 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
 
 def format_snapshot(snapshot):
     now = time.time()
-    windows = [w for w in snapshot["windows"] if not w["models"] and w["reset_at"] > now]
+    windows = [w for w in snapshot["windows"] if not w["models"] and (w.get("unlimited") or w["reset_at"] > now)]
     def segment(weekly):
         window = next((w for w in windows if (w["seconds"] > 86400) == weekly), None)
+        if window and window.get("unlimited"):
+            return "∞", "—"
         return (str(int(window["remaining"])), compact_time(window["reset_at"] - now)) if window else ("—", "—")
     a, ar = segment(False)
     b, br = segment(True)

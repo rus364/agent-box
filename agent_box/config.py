@@ -85,7 +85,7 @@ class StatuslineConfig:
     #: setting is turned off. A status line someone else configured is never
     #: overwritten -- see ``agent_box.claude_settings.reconcile_statusline``.
     enabled: bool = True
-    #: Shell command whose first output line follows the Claude and Codex usage
+    #: Shell command whose first output line follows the provider usage
     #: segments. Empty shows nothing extra; set, it runs wherever the line is
     #: drawn, which for Claude's status line is inside the workspace box.
     command: str = ""
@@ -93,18 +93,20 @@ class StatuslineConfig:
     #: and the custom command may contact an external API.
     claude_usage: bool = False
     codex_usage: bool = False
+    mcode_usage: bool = False
     custom_usage: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "command": self.command,
                 "claude_usage": self.claude_usage, "codex_usage": self.codex_usage,
-                "custom_usage": self.custom_usage}
+                "mcode_usage": self.mcode_usage, "custom_usage": self.custom_usage}
 
     @classmethod
     def from_dict(cls, data: Any) -> "StatuslineConfig":
         return cls(enabled=_bool(data, "enabled", True), command=_str(data, "command"),
                    claude_usage=_bool(data, "claude_usage", False),
                    codex_usage=_bool(data, "codex_usage", False),
+                   mcode_usage=_bool(data, "mcode_usage", False),
                    custom_usage=_bool(data, "custom_usage", False))
 
 

@@ -44,7 +44,7 @@ def usage_text() -> None:
   agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
   agent-box config ai [{agents}]
-  agent-box usage [codex|claude|all] [--no-cache] [--json]
+  agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
   agent-box notify test
   agent-box links open URL
   agent-box build | update | rebuild
@@ -141,15 +141,15 @@ def usage_command(args: list[str]) -> None:
     rest = [arg for arg in args if arg.startswith("-")]
     positional = [arg for arg in args if not arg.startswith("-")]
     if len(positional) > 1:
-        die("usage accepts one provider: codex, claude, or all")
+        die("usage accepts one provider: codex, claude, mcode, or all")
     provider = positional[0] if positional else "all"
-    if provider not in ("claude", "codex", "all"):
-        die(f"unsupported usage provider '{provider}'; expected codex, claude, or all")
+    if provider != "all" and provider not in usage_module.PROVIDERS:
+        die(f"unsupported usage provider '{provider}'; expected codex, claude, mcode, or all")
     if set(rest) - {"--no-cache", "--json"}:
         die("usage accepts --no-cache and --json")
     if rest:
         import json
-        providers = ("codex", "claude") if provider == "all" else (provider,)
+        providers = usage_module.PROVIDERS if provider == "all" else (provider,)
         if provider == "all":
             blocks = usage_module.configured_usage_blocks()
             providers = tuple(p for p in providers if getattr(blocks, f"{p}_usage"))
@@ -166,8 +166,8 @@ def usage_command(args: list[str]) -> None:
         return
     if provider == "claude":
         print(usage_module.claude_usage())
-    elif provider == "codex":
-        print(usage_module.codex_usage())
+    elif provider != "all":
+        print(getattr(usage_module, f"{provider}_usage")())
     else:
         print(usage_module.join_segments(*usage_module.usage_segments()))
 
