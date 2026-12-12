@@ -7,7 +7,9 @@ import sys
 import tempfile
 import unittest
 
-from agent_box import mcode_bridge as bridge, personal_browser, runtime
+from unittest import mock
+
+from agent_box import mcode_bridge as bridge, notify, personal_browser, runtime
 
 ISOLATED = runtime.BROWSER_MCP_SERVER_NAME
 PERSONAL = personal_browser.SERVER
@@ -67,6 +69,48 @@ class MiniMaxBridgeTests(unittest.TestCase):
         del doc["mcpServers"][ISOLATED]
         self.assertEqual(json.loads(self.registry.read_text()), doc)
 
+    def test_hook_lifetime_respects_disablement_and_edits(self):
+        """Never enable another hook, restore a deleted one or remove customized actions."""
+        path = self.root / "hooks.json"
+        original = {"enabled": False, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}
+        path.write_text(json.dumps(original))
+        with bridge.registrations(self.root, {}, bridge.NOTICE_EVENTS) as report:
+            self.assertIn("disabled", str(report))
+        self.assertEqual(json.loads(path.read_text()), original)
+        original["enabled"] = True
+        path.write_text(json.dumps(original))
+        with bridge.registrations(self.root, {}, bridge.NOTICE_EVENTS):
+            doc = json.loads(path.read_text())
+            self.assertEqual(len(doc["hooks"]["Stop"]), 2)
+            doc["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 7
+            path.write_text(json.dumps(doc))
+        del doc["hooks"]["PermissionRequest"]
+        self.assertEqual(json.loads(path.read_text()), doc)
+
+    def test_provider_does_not_receive_observer_secrets(self):
+        """Even failed registration must leave no bot credentials in the provider environment."""
+        probe = [sys.executable, "-c", "import os;print(sorted(os.environ))"]
+        for invalid in (False, True):
+            if invalid:
+                (self.root / "hooks.json").write_text("broken")
+            args = bridge.command(probe, {}, notifications=True)
+            env = {"MINIMAX_DATA_DIR": str(self.root), **dict.fromkeys(bridge.BOT_KEYS, "test-only")}
+            result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=10, check=True)
+            self.assertNotIn("test-only", result.stderr)
+            self.assertEqual("hooks.json" in result.stderr, invalid)
+            for key in bridge.BOT_KEYS:
+                self.assertNotIn(key, result.stdout)
+
+    def test_notifications_report_status_only(self):
+        """An approval remains local and unknown event names never send anything."""
+        with mock.patch.object(notify, "telegram_send") as send:
+            for event in ("PermissionRequest", "Stop", "SessionStart"):
+                notify.notify_mcode(event, "/private/work<&>")
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("Permission required in the terminal", send.call_args_list[0].args[0])
+        self.assertIn("work&lt;&amp;&gt;", send.call_args.args[0])
+        self.assertNotIn("private", str(send.call_args_list))
+
     def test_disabled_or_conflicting_server_is_not_replaced(self):
         """An existing server name is not authorization to start an agent-box browser."""
         self.original["mcpServers"][PERSONAL] = {"command": "owner", "enabled": False}
@@ -79,12 +123,12 @@ class MiniMaxBridgeTests(unittest.TestCase):
         """A symlink or duplicate key cannot safely carry a temporary registration."""
         bad = '{"a": 1, "a": 2}'
         self.registry.write_text(bad)
-        with self.assertRaises(ValueError), bridge.registrations(self.root, {ISOLATED}):
-            self.fail("accepted duplicate keys")
+        with bridge.registrations(self.root, {ISOLATED}) as report:
+            self.assertIn("duplicate", str(report))
         self.assertEqual(self.registry.read_text(), bad)
         target = self.registry.rename(self.root / "mine")
         self.registry.symlink_to(target)
-        with self.assertRaises(ValueError), bridge.registrations(self.root, {ISOLATED}):
-            self.fail("accepted symlink")
+        with bridge.registrations(self.root, {ISOLATED}) as report:
+            self.assertIn("non-regular", str(report))
         self.assertTrue(self.registry.is_symlink())
         self.assertEqual(target.read_text(), bad)

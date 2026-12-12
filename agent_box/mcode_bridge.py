@@ -4,14 +4,16 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
+import shlex
 import socket
 import stat
 import struct
 import subprocess
 import sys
 
-from . import atomicio, mcode_account, paths, personal_browser
+from . import atomicio, mcode_account, notify, paths, personal_browser
 from .errors import AgentBoxError
 
 
@@ -22,14 +24,72 @@ def helper():
     return [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER)]
 
 
-def command(argv, browsers, *, container=False):
-    if not browsers:
+NOTICE_EVENTS = ("Stop", "PermissionRequest")
+BOT_KEYS = (notify.NOTIFY_TOKEN_ENV, notify.NOTIFY_CHAT_ID_ENV)
+
+
+def bot_environment(config):
+    return {notify.NOTIFY_TOKEN_ENV: config.telegram_token, notify.NOTIFY_CHAT_ID_ENV: config.telegram_chat_id}
+
+
+def command(argv, browsers, *, container=False, notifications=False):
+    if not browsers and not notifications:
         return argv
     launcher = ["/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER)] if container else helper()
-    return [*launcher, "_mcode-start", json.dumps(browsers), *argv]
+    options = {"browsers": browsers, "notifications": notifications}
+    return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
-def reconcile(directory, names):
+def reconcile(directory, names, events=()):
+    report = []
+    for filename, edit, wanted in (("mcp.json", reconcile_servers, names), ("hooks.json", reconcile_hooks, events)):
+        if wanted is not None and not wanted:
+            continue
+        try:
+            report.extend(edit(directory, wanted))
+        except (ValueError, OSError, AgentBoxError) as exc:
+            report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
+    return report
+
+
+def reconcile_hooks(directory, events):
+    from .claude_settings import uses_command
+    path = directory / "hooks.json"
+    data, info = atomicio.read_shared_file(path)
+    doc = atomicio.parse_shared_json(data) if data is not None else {"enabled": True, "hooks": {}}
+    if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
+        raise ValueError("expected a hooks object")
+    if events and doc.get("enabled", True) is not True:
+        return [f"MiniMax: hooks disabled in {path}. Session events unavailable."]
+    hooks = doc["hooks"]
+    command = "exec " + shlex.join([*helper(), "_mcode-event"])
+    entry = {"hooks": [{"type": "command", "command": command}]}
+    changed = False
+    report = []
+    for event in NOTICE_EVENTS:
+        items = hooks.get(event, [])
+        if not isinstance(items, list):
+            raise ValueError(f"expected a list for {event}")
+        if events is None:
+            if entry in items:
+                items.remove(entry)
+                if not items:
+                    del hooks[event]
+                changed = True
+        elif event in events and entry not in items:
+            if any(uses_command(item, command) for item in items):
+                report.append(f"MiniMax: preserved customized {event} hook in {path}")
+            else:
+                hooks[event] = [*items, entry]
+                changed = True
+    if changed:
+        if len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:
+            raise ValueError("hook settings would exceed 256 KiB")
+        atomicio.write_shared_json(path, doc, data, info)
+    return report
+
+
+def reconcile_servers(directory, names):
     """Only the last launch removes exact registrations. Preserve edited entries."""
     from .runtime import BROWSER_MCP_SERVER_NAME
     path = directory / "mcp.json"
@@ -59,7 +119,7 @@ def reconcile(directory, names):
 
 
 @contextlib.contextmanager
-def registrations(directory, names):
+def registrations(directory, names, events=()):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -77,7 +137,7 @@ def registrations(directory, names):
         fcntl.flock(folder, fcntl.LOCK_EX)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         try:
-            report = runtime.apply_config(None, mcode_session=(directory, names))
+            report = runtime.apply_config(None, mcode_session=(directory, names, events))
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield report
         finally:
@@ -85,7 +145,7 @@ def registrations(directory, names):
             with contextlib.suppress(BlockingIOError):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if os.path.samestat(os.fstat(folder), directory.stat()):
-                    runtime.apply_config(None, mcode_session=(directory, None))
+                    runtime.apply_config(None, mcode_session=(directory, None, None))
 
 
 def address(pid):
@@ -141,8 +201,32 @@ def client(name):
             empty_server()
 
 
-def serve(pid, life, server, browsers):
+def event():
+    """MiniMax strips launch variables from hooks. Only the root provider can reach its observer."""
     from .herdr_identity import parent_pid
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return
+        payload = json.loads(raw)
+        kind = payload.get("hook_event_name")
+        session = payload.get("session_id")
+        if (payload.get("agent_id") or kind not in NOTICE_EVENTS or not isinstance(session, str)
+                or not re.fullmatch("mvs_[a-f0-9]{32}", session)):
+            return
+        provider = os.getppid()
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect(address(provider))
+            if parent_pid(peer_pid(sock)) == provider:
+                sock.sendall(f"{kind} {session}\n".encode("ascii"))
+                sock.recv(1)
+
+
+def serve(pid, life, server, browsers, events):
+    from .herdr_identity import parent_pid
+    from concurrent.futures import ThreadPoolExecutor
+    sender = ThreadPoolExecutor(max_workers=1)
     children = []
     try:
         while life not in select.select([server, life], [], [])[0]:
@@ -153,12 +237,18 @@ def serve(pid, life, server, browsers):
                     continue
                 with peer.makefile("rb") as stream:
                     name = stream.readline(64).rstrip(b"\n").decode("ascii")
-                if name in browsers:
+                kind, _, session = name.partition(" ")
+                if kind in events and re.fullmatch("mvs_[a-f0-9]{32}", session):
+                    sender.submit(notify.notify_mcode, kind, os.getcwd())
+                    peer.sendall(b"1")
+                elif name in browsers:
                     peer.sendall(b"1")
                     peer.settimeout(None)
                     children = [child for child in children if child.poll() is None]
-                    children.append(subprocess.Popen(browsers[name], stdin=peer, stdout=peer))
+                    env = {k: v for k, v in os.environ.items() if k not in BOT_KEYS}
+                    children.append(subprocess.Popen(browsers[name], stdin=peer, stdout=peer, env=env))
     finally:
+        sender.shutdown(wait=False)
         for child in children:
             if child.poll() is None:
                 child.terminate()
@@ -177,9 +267,10 @@ def watch():
         server.bind(address(pid))
         server.listen()
         browsers = request["browsers"]
-        report = stack.enter_context(registrations(Path(request["directory"]), browsers))
+        events = NOTICE_EVENTS if request["notifications"] and all(os.environ.get(k) for k in BOT_KEYS) else ()
+        report = stack.enter_context(registrations(Path(request["directory"]), browsers, events))
         print(json.dumps(report), flush=True)
-        serve(pid, life, server, browsers)
+        serve(pid, life, server, browsers, events)
 
 
 def start(options, argv):
@@ -190,7 +281,7 @@ def start(options, argv):
                                     stderr=subprocess.DEVNULL, start_new_session=True)
         with observer.stdin:
             observer.stdin.write(json.dumps({"pid": os.getpid(), "directory": str(directory),
-                                             "browsers": json.loads(options)}).encode())
+                                             **json.loads(options)}).encode())
         with observer.stdout:
             if not select.select([observer.stdout], [], [], 10)[0]:
                 observer.terminate()
@@ -202,4 +293,6 @@ def start(options, argv):
             warn(notice)
     except (OSError, ValueError, AgentBoxError) as exc:
         warn(f"MiniMax integrations unavailable: {exc}")
+    for key in BOT_KEYS:
+        os.environ.pop(key, None)
     os.execvp(argv[0], argv)

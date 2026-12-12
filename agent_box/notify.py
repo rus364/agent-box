@@ -1,4 +1,4 @@
-"""Outbound-only Telegram notifications for Claude and Codex.
+"""Outbound-only Telegram notifications for interactive agents.
 
 Deliberately one-directional: this module only sends Telegram messages. There
 is no polling, no ``getUpdates``, no callback handling and
@@ -633,6 +633,15 @@ def notify_claude() -> None:
             "❌", "Claude", project, "Stopped with an error",
             message or "Claude stopped because of an API error.",
         ))
+
+
+def notify_mcode(event: str, cwd: str) -> None:
+    """A permission prompt is a notice only. Tool input and hook content stay local."""
+    project = notify_project(cwd)
+    if event == "PermissionRequest":
+        telegram_send(telegram_notice("🔐", "MiniMax", project, "Permission required in the terminal"))
+    elif event == "Stop":
+        telegram_send(telegram_notice("✅", "MiniMax", project, "Turn finished"))
 
 
 def notify_codex(payload: str | None) -> None:

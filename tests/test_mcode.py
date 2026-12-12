@@ -843,6 +843,31 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.host_main("mcode", ["update"])
             call.assert_called_once()
 
+    def test_notification_secrets_are_scoped_to_the_observer_launch(self):
+        """Never send bot keys in public argv, to login commands or to the tmux server."""
+        bot = self.config.host.notifications
+        bot.telegram_token, bot.telegram_chat_id = "sensitive-token", "sensitive-chat"
+        for pane in (False, True):
+            for args, enabled, expected in ((["exec", "prompt"], True, True), (["login"], True, False),
+                                            ([], True, True), ([], False, False)):
+                bot.enabled = enabled
+                with (self.subTest(args=args, enabled=enabled, pane=pane),
+                      mock.patch.object(runtime, "announce_existing_sessions"),
+                      mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+                      mock.patch.object(runtime, "tmux_enabled", return_value=pane and not args),
+                      self.assertRaises(SystemExit)):
+                    runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
+                _, _, command, flags, env = self.launch.call_args.args
+                self.assertNotIn("sensitive-", str((command, flags)))
+                self.assertEqual("_mcode-start" in str(command), expected)
+                if pane and not args:
+                    self.assertTrue(set(flags).isdisjoint(runtime.mcode_bridge.BOT_KEYS))
+                    sent = self.launch.call_args.kwargs["pane_env"][2]
+                else:
+                    sent = {key: env[key] for key in flags if "=" not in key}
+                for key, value in runtime.mcode_bridge.bot_environment(bot).items():
+                    self.assertEqual(sent.get(key), value if expected else None)
+
     def test_provider_key_opt_in_does_not_grant_minimax_anthropic_credentials(self):
         """A new launch agent should inherit network access without inheriting provider secrets."""
         self.config.agents.host_env.api_keys = True

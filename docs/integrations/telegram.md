@@ -5,7 +5,7 @@ Two separate things share the name, and both are off by default:
 - **Control** — driving a live Claude session from your phone — is Anthropic's
   official `telegram@claude-plugins-official` plugin. agent-box only starts
   Claude with it and keeps two sessions from fighting over one bot.
-- **Notifications** — one-way messages when a Claude or Codex session needs you
+- **Notifications** — one-way messages when an agent session needs you
   or finishes — are agent-box's own.
 
 For native remote access to Claude or Codex without Telegram, see
@@ -51,8 +51,9 @@ Telegram. `--no-remote-control` also keeps one launch off Telegram.
 | --- | --- |
 | Claude | It waits for input, needs a permission, completes or fails |
 | Codex | A turn completes, with the final assistant message |
+| MiniMax | A permission is requested or a turn finishes, with project name and status only |
 
-Messages carry the agent's own text, sanitized and length-limited; an oversized
+Claude and Codex messages include sanitized, length-limited text. An oversized
 message is replaced by an explicit notice. While a Claude session owns the
 Telegram channel, its interaction notifications are suppressed (the channel
 already relays them), but completion and failure still arrive. Notifications are
@@ -70,6 +71,14 @@ existing different Codex `notify` setting is kept with a warning. Disabling or
 uninstalling removes only agent-box's own hooks and its unchanged block.
 Managed workflow delegates run Codex without your user configuration and send
 no notifications.
+
+MiniMax registers temporary `PermissionRequest` and `Stop` commands in the
+selected profile's `hooks.json` for agent-box sessions. Disabled hooks stay
+disabled. The local observer receives status from that process only and
+removes unchanged commands after the last launch exits. It keeps the bot
+credentials out of the MiniMax process, browser and hook settings. Respond
+to prompts in the terminal. Phone control is unavailable with MiniMax Code
+0.8.8 on Linux.
 
 **Where the token goes.** The bot token stays in
 `~/.config/agent-box/config.json` (mode 0600). Boxes never see that file; they

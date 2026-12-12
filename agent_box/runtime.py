@@ -4150,8 +4150,8 @@ def _runtime_main(
     if session is None:
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    use_browser = agent != "mcode" or mcode.interactive(rest, batch=True)
-    browser_dir = browser_session(config, workspace, runtime_state, agent) if use_browser else None
+    session_tools = agent != "mcode" or mcode.interactive(rest, batch=True)
+    browser_dir = browser_session(config, workspace, runtime_state, agent) if session_tools else None
     if browser_dir is not None:
         try:
             inherited = existing.browser_mounts if existing is not None else extra_mounts
@@ -4162,7 +4162,7 @@ def _runtime_main(
             warn(f"browser unavailable: {exc}; starting without it")
             browser_dir = None
     personal_dir = None
-    if (use_browser and config.host.personal_browser.enabled and agent in BROWSER_AGENTS
+    if (session_tools and config.host.personal_browser.enabled and agent in BROWSER_AGENTS
             and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)):
         try:
             desktop, notice = personal_browser.prepare(config.host.personal_browser)
@@ -4226,7 +4226,8 @@ def _runtime_main(
         elif agent == "mcode":
             browsers = {name: browser_mcp_args(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True)
+            mcode_notify = session_tools and config.host.notifications.usable
+            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify)
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -4265,6 +4266,12 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             pane_settings = {}
             if agent == "mcode":
+                if mcode_notify:
+                    process_env.update(mcode_bridge.bot_environment(config.host.notifications))
+                    for key in mcode_bridge.BOT_KEYS:
+                        literals.pop(key, None)
+                        if key not in invocation:
+                            invocation.append(key)
                 invocation = [item for item in invocation if item not in data
                               and item not in {"MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED"}]
                 if session:
@@ -5130,10 +5137,9 @@ def _host_main(
         browser_output = host_browser_output_root(STATE_ROOT, workspace_id)
         browser_dir = None
         browser_command = None
-        use_browser = agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)
-        if agent == "mcode":
-            use_browser = mcode.interactive(rest, batch=True)
-        if use_browser and config.box.browser.active():
+        session_tools = (mcode.interactive(rest, batch=True) if agent == "mcode" else
+                         agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))
+        if session_tools and config.box.browser.active():
             browser_dir = browser_root / uuid.uuid4().hex
             try:
                 browser_command = browser.prepare(browser_dir, workspace.host_root, workspace.cwd,
@@ -5144,7 +5150,7 @@ def _host_main(
                 browser_dir = None
         personal_dir = None
         personal_command = None
-        if use_browser and config.host.personal_browser.enabled:
+        if session_tools and config.host.personal_browser.enabled:
             try:
                 desktop, notice = personal_browser.prepare(config.host.personal_browser)
                 print(f"agent-box: personal browser: {notice}", file=sys.stderr)
@@ -5168,7 +5174,10 @@ def _host_main(
         if agent == "mcode":
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
-            command = mcode_bridge.command(command, browsers)
+            mcode_notify = session_tools and config.host.notifications.usable
+            if mcode_notify:
+                env.update(mcode_bridge.bot_environment(config.host.notifications))
+            command = mcode_bridge.command(command, browsers, notifications=mcode_notify)
         remote = not api_provider and remote_control_invocation(agent, rest, options)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
