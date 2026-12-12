@@ -51,10 +51,14 @@ provider exited. A paused observer did not delay reuse once the provider
 exited. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
 On the host, a symlink to an existing account directory shares the same
-lock as its target. Concurrent sessions can select different
-[shared skills](skills.md) directories. Two simultaneous requests with
-the same skill name returned the description and body from each process's
-own directory.
+lock as its target. Agent-box rechecks the account and lock immediately
+before starting MiniMax. Leave both paths and any links in place until it
+exits. MiniMax opens the account by name and uses that name for login.
+
+Sessions in one profile must use the same [shared skills](skills.md)
+directory. A conflicting launch stops before inference, including through
+a profile alias. Use separate profiles for different trees or finish the
+first session before switching. Account management remains available.
 
 For Herdr recovery, a concurrent settings replacement or a busy session
 database can delay verification. Only another event from the same root

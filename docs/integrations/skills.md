@@ -11,8 +11,10 @@ directly. Keep external skill discovery enabled in its settings. With a
 custom `AGENT_BOX_AGENTS_DIR`, agent-box links each shared skill into the
 selected MiniMax profile during host and box sessions. Each process
 resolves those temporary links through its own open skills directory
-under `/proc/self/fd`. Two sessions in one profile can use different
-versions of the same skill. The links can look broken in another process
+under `/proc/self/fd`. Concurrent sessions sharing a profile must use
+the same skills directory. Multiple paths to it work. For different
+skill trees, select separate MiniMax profiles with distinct data directories.
+The links can look broken in another process
 and are removed after the last session exits.
 An existing skill of the same directory name or a symlinked profile skills
 directory is preserved with a warning.

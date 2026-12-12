@@ -2120,8 +2120,8 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(herdr_identity.provider_report(hook, pane, "claude"))
 
 
-    def test_minimax_picker_can_restore_only_the_confirmed_conversation(self):
-        """A picker needs no launch options replayed, while a model override would be lost."""
+    def test_minimax_selectors_can_restore_only_the_confirmed_conversation(self):
+        """Selectors are redundant after confirmation, while a model override would be lost."""
         from agent_box.launch_options import LaunchOptions
         from agent_box.workspace import Workspace
         config = Config()
@@ -2130,11 +2130,17 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(runtime, "launch_config", return_value=config),
               mock.patch.object(herdr, "native_policy", return_value="f" * 64),
               mock.patch.object(herdr, "observe"), mock.patch.object(herdr, "publish", return_value=True)):
-            for key, extra in (("a" * 32, []), ("b" * 32, ["--model", "some/model"])):
+            session = "mvs_" + "a" * 32
+            selectors = [["--session"], ["--continue"], ["-c"], ["--session", session],
+                         ["--resume", session], ["--session=" + session], ["--resume=" + session]]
+            unsafe = [["--session", "--model", "some/model"], ["-c", "--permission", "off"],
+                      ["--resume", "unknown"], ["--session="]]
+            for index, args in enumerate(selectors + unsafe):
+                key = f"{index:032x}"
                 herdr.start_record(key, "mcode", Workspace(self.root, self.root), config, LaunchOptions(host=True),
-                                   ["--profile", "work", "--session", *extra], "", created_ms=123)
+                                   ["--profile", "work", *args], "", created_ms=123)
                 record = herdr.read_receipt(herdr.private_root() / key)
-                self.assertEqual(record["cold"], not extra)
+                self.assertEqual(record["cold"], args in selectors, args)
                 self.assertEqual(record["mcode_profile"], "work")
                 self.assertEqual(herdr.identity_path("mcode", key).read_bytes(), b"")
 

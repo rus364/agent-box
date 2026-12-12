@@ -386,24 +386,53 @@ def profile_lock(directory, *, create):
         info = os.fstat(lock)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
             raise ValueError("invalid MiniMax session lock")
-        if not os.path.samestat(os.fstat(folder), directory.stat()):
-            raise ValueError("MiniMax directory changed")
         fcntl.flock(folder, fcntl.LOCK_EX | (0 if create else fcntl.LOCK_NB))
+        verify_profile(directory, profile_identity(folder, lock))
         yield folder, lock
 
 
-def claim_namespace(lock):
-    """The provider holds a shared byte at its namespace inode until process exit."""
-    namespace = os.stat("/proc/self/ns/pid").st_ino
-    for offset, length in ((0, namespace), (namespace + 1, 0)):
+def profile_identity(folder, lock):
+    return [[info.st_dev, info.st_ino] for info in (os.fstat(folder), os.fstat(lock))]
+
+
+def verify_profile(directory, expected):
+    # Keep the spelling of native aliases. MiniMax keys its login by path.
+    try:
+        actual = [directory.stat(), (directory / LOCK).lstat()]
+        if [[info.st_dev, info.st_ino] for info in actual] == expected:
+            return
+    except FileNotFoundError:
+        pass
+    raise ValueError("MiniMax directory changed during launch. Retry with a stable profile path.")
+
+
+def claim_byte(lock, start, byte, stop, conflict):
+    """Directory flock serializes admission. Probe both sides of the shared byte."""
+    for offset, length in ((start, byte - start), (byte + 1, stop - byte - 1)):
+        if not length:
+            continue  # A zero length lock would reach the end of the file.
         try:
             fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB, length, offset)
         except BlockingIOError:
             raise AgentBoxError(
-                "MiniMax data directory already in use by agent-box in another PID namespace. "
+                f"MiniMax data directory already in use by agent-box {conflict}. "
                 "Finish the other session or choose a separate MINIMAX_DATA_DIR.") from None
         fcntl.lockf(lock, fcntl.LOCK_UN, length, offset)
-    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, namespace)
+    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, byte)
+
+
+def claim_skills(lock, skills):
+    # Linux nsfs inodes occupy offsets below 2**32.
+    # Claim by device and inode so two paths to the same tree can coexist.
+    source = Path(skills) if skills else paths.DEFAULT_AGENTS_DIR / "skills"
+    try:
+        info = os.fstat(SKILLS_FD) if skills else source.stat()
+        identity = f"{info.st_dev}/{info.st_ino}".encode()
+    except OSError:
+        identity = os.fsencode(source)
+    slot = int.from_bytes(hashlib.sha256(identity).digest()[:8], "big") >> 2
+    claim_byte(lock, 1 << 32, (1 << 32) + slot, (1 << 32) + (1 << 62),
+               "with a different shared skills directory (AGENT_BOX_AGENTS_DIR)")
 
 
 def idle(lock):
@@ -508,18 +537,20 @@ def cleanup_profiles(state_root, config=None):
 
 
 @contextlib.contextmanager
-def registrations(directory, names, events=(), skills=None, *, session=True, inherit=False):
+def registrations(directory, names, events=(), skills=None, *, session=True, launch=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock), contextlib.ExitStack() as stack:
-        claim_namespace(lock)
-        if inherit:
+        claim_byte(lock, 0, os.stat("/proc/self/ns/pid").st_ino, 1 << 32, "in another PID namespace")
+        if launch is not None:
+            launch["account"] = profile_identity(folder, lock)
             os.set_inheritable(lock, True)
         if not session:
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield []
             return
-        warning = stack.enter_context(skill_view(skills, inherit))
+        warning = stack.enter_context(skill_view(skills, launch is not None))
+        claim_skills(lock, None if warning else skills)
         retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
@@ -528,8 +559,7 @@ def registrations(directory, names, events=(), skills=None, *, session=True, inh
             if warning:
                 report.append(warning)
             installed = True
-            if not os.path.samestat(os.fstat(folder), directory.stat()):
-                raise AgentBoxError("MiniMax directory changed while registering integrations")
+            verify_profile(directory, profile_identity(folder, lock))
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield report
         finally:
@@ -612,6 +642,8 @@ def watch():
             server.bind(address(pid))
             server.listen()
             folder, lock = stack.enter_context(profile_lock(directory, create=True))
+            if profile_identity(folder, lock) != request["account"]:
+                raise AgentBoxError("MiniMax directory changed before observer startup")
             fcntl.flock(folder, fcntl.LOCK_UN)
         except (AgentBoxError, OSError, ValueError) as exc:
             print(json.dumps({"error": str(exc)}), flush=True)
@@ -653,13 +685,14 @@ def start(options, argv):
         events = session_events(settings, os.getpid())
         # A successful exec leaves the claim on the provider. The observer
         # retires registrations after exit. A failed exec unwinds them here.
-        with registrations(directory, settings["browsers"], events, skills, session=session, inherit=True) as report:
+        with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings) as report:
             for notice in report:
                 warn(notice)
             if session:
                 start_observer(directory, settings)
             for key in BOT_KEYS:
                 os.environ.pop(key, None)
+            verify_profile(mcode_account.profile_directory(os.environ, argv[1:]), settings["account"])
             os.execvp(argv[0], argv)
     except (OSError, ValueError, AgentBoxError) as exc:
         raise SystemExit(f"agent-box: cannot start MiniMax safely: {exc}") from None

@@ -24,8 +24,10 @@ native subscription with a valid file login and leave MiniMax hooks enabled.
 A leading `--profile NAME` is retained. Session hooks confirm the exact root
 conversation in the original working directory. The temporary hook entries
 are removed when the last participating session exits. After choosing a
-conversation with `--session`, send a message so a root event can confirm
-that selection. Recovery uses the verified ID without reopening the picker.
+conversation with `--session` or continuing the latest one with
+`--continue` (`-c`), send a message so a root event can confirm the selection.
+Recovery opens that verified ID even if another session has since become
+the most recent one.
 
 A changed login, model or permission policy, an unconfirmed ID, a custom
 provider or an unavailable session store requires manual selection. Use

@@ -113,8 +113,53 @@ class MiniMaxBridgeTests(unittest.TestCase):
                 fcntl.lockf(lock, fcntl.LOCK_UN, 1, owner)
         self.assertEqual(run(self.root).stdout, "entered\n")
 
-    def test_concurrent_providers_see_only_their_own_skill_source(self):
-        """One profile can serve different same-name skills, aliases and the default tree."""
+    def test_retargeted_profile_never_reaches_exec(self):
+        """A login or a session must not open an account other than the locked one."""
+        alias, other = self.root / "alias", self.root / "other"
+        other.mkdir()
+        settings = json.dumps({"browsers": {}, "notifications": False})
+        unlock = fcntl.flock
+
+        def swap():
+            alias.unlink()
+            alias.symlink_to(other)
+
+        def release(fd, mode):
+            unlock(fd, mode)
+            if mode == fcntl.LOCK_UN:
+                swap()
+
+        for args in (["exec"], ["provider", "list"]):
+            alias.symlink_to(self.root)
+            with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(alias)),
+                  mock.patch.object(bridge, "start_observer", side_effect=lambda *_: swap()),
+                  mock.patch.object(fcntl, "flock", release if args[0] == "provider" else unlock),
+                  mock.patch.object(os, "execvp") as launch,
+                  self.assertRaisesRegex(SystemExit, "directory changed")):
+                bridge.start(settings, ["mcode", *args])
+            launch.assert_not_called()
+            self.assertFalse(list(other.iterdir()))
+            alias.unlink()
+
+    def test_replaced_lock_during_admission_rejects_management_command(self):
+        """An open descriptor stops guarding the profile if the lock name now points elsewhere."""
+        lock = self.root / bridge.LOCK
+        flock = fcntl.flock
+
+        def replace(fd, mode):
+            flock(fd, mode)
+            if mode == fcntl.LOCK_EX:
+                lock.unlink()
+                lock.touch()
+
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+              mock.patch.object(fcntl, "flock", replace), mock.patch.object(os, "execvp") as launch,
+              self.assertRaisesRegex(SystemExit, "directory changed")):
+            bridge.start(json.dumps({"browsers": {}, "notifications": False}), ["mcode", "login"])
+        launch.assert_not_called()
+
+    def test_only_a_different_skill_tree_conflicts_in_one_profile(self):
+        """Aliases of either directory must preserve admission and the first session’s skills."""
         alias = self.root / "account"
         alias.symlink_to(self.root, target_is_directory=True)
         first, second = (self.root / name for name in ("first", "second"))
@@ -128,25 +173,34 @@ class MiniMaxBridgeTests(unittest.TestCase):
                   self.assertRaisesRegex(bridge.AgentBoxError, "regular profile")):
                 bridge.check_profile()
 
-        def launch(skills):
+        def launch(skills, *, directory=alias, conflict=False):
             probe = """import os
 from pathlib import Path
 print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/*/SKILL.md')])
 """
             command = bridge.command([sys.executable, "-c", probe], {}, skills=skills)
-            return subprocess.run(command, env={"MINIMAX_DATA_DIR": str(alias)}, check=True,
-                                  capture_output=True, text=True, timeout=10).stdout.strip()
+            result = subprocess.run(command, env={"MINIMAX_DATA_DIR": str(directory)},
+                                    capture_output=True, text=True, timeout=10)
+            if conflict:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("different shared skills directory", result.stderr)
+                self.assertFalse(result.stdout)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
 
         with bridge.registrations(self.root, {}, skills=str(first)):
             self.assertEqual(launch(str(first)), "['first']")
             linked = self.root / "linked"
             linked.symlink_to(first)
             self.assertEqual(launch(str(linked)), "['first']")
-            self.assertEqual(launch(str(second)), "['second']")
-            self.assertEqual(launch(None), "[]")
+            launch(str(second), conflict=True)
+            launch(None, conflict=True)
+            self.assertEqual(launch(str(second), directory=self.root / "other"), "['second']")
             self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["first"])
         with bridge.registrations(self.root, {}):
-            self.assertEqual(launch(str(second)), "['second']")
+            launch(str(second), conflict=True)
+            self.assertEqual(launch(None), "[]")
             self.assertFalse(list(self.root.glob("skills/*/SKILL.md")))
         self.assertEqual(launch(str(second)), "['second']")
         self.assertTrue(alias.is_symlink())
@@ -381,7 +435,9 @@ input()
 
     def test_observer_can_track_its_parent_without_pidfd_support(self):
         """Kernel restrictions on pidfd must not prevent launch or leave registrations live."""
-        request = {"pid": os.getppid(), "directory": str(self.root), "browsers": {ISOLATED: ["unused"]},
+        with bridge.profile_lock(self.root, create=True) as held:
+            account = bridge.profile_identity(*held)
+        request = {"account": account, "pid": os.getppid(), "directory": str(self.root), "browsers": {ISOLATED: ["unused"]},
                    "notifications": False}
         with (mock.patch.object(herdr_identity, "pidfd_open", side_effect=PermissionError),
               mock.patch("sys.stdin", io.StringIO(json.dumps(request))),
