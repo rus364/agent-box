@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -243,10 +244,10 @@ def _reserve(config, options, workspace):
                 runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))):
             raise AgentBoxError("running box has no creation policy in this state profile. "
                                 "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
-        elif needs_cleanup:
+        elif needs_cleanup and config.box.k3s.enabled:
             # A detached box may have ended without a launcher to clean up.
             # Both modes must apply its recorded policy before creating a new one.
-            runtime.release_k3s(workspace, config, state, withdraw_access=not config.box.k3s.enabled)
+            runtime.release_k3s(workspace, config, state)
         if not data or not data["owners"]:
             if not data:
                 host_root = runtime.HOST_SESSIONS_ROOT / root.name
@@ -281,9 +282,9 @@ def _reserve(config, options, workspace):
             data["owners"][token] = {"process": identity(), "pending": True}
             runtime.record_workspace_path(root.name, str(workspace.host_root))
             save(root, data)
-            if config.box.k3s.enabled:
+            if config.box.k3s.enabled or needs_cleanup:
                 try:
-                    k3s.admit(root, config.box.k3s)
+                    _commit_cluster(root, config.box.k3s)
                 except BaseException:
                     # No runner has received this token yet. Do not leave a
                     # live reservation if the ownership transfer failed.
@@ -345,15 +346,23 @@ def cleanup(root, data, *, explicit=False):
         k3s.stop(root.name, settings, root / "k3s")
 
 
+def _commit_cluster(root, settings):
+    """Only a published box or host reservation can withdraw a previous cluster."""
+    if settings.enabled:
+        k3s.admit(root, settings)
+    elif (root / "k3s").is_dir():
+        require_cluster_profile(root)
+        k3s.stop(root.name, replace(settings, persistent_data=True), root / "k3s")
+
+
 def record_box(config, root):
     """Keep a former host environment's cleanup policy current after box creation."""
-    if config.box.k3s.enabled:
-        k3s.admit(root, config.box.k3s)
     data = load(root)
     if data and not data["owners"]:
         data["box"] = {"k3s": config.box.k3s.to_dict()}
         data["runtime"] = runtime_bundle.identity(PACKAGE_ROOT)
         save(root, data)
+    _commit_cluster(root, config.box.k3s)
 
 
 def _spawn(root, token, data, command, environment, *, descendant=False, **kwargs):

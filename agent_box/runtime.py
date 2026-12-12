@@ -1998,7 +1998,7 @@ def k3s_box_args(
 
 
 def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> k3s.PreparedCluster | None:
-    """Bring this workspace's cluster up, or release one a new box no longer needs.
+    """Bring this workspace's cluster up. Only an admitted box can withdraw access.
 
     Before the box is specified, because the sidecar's published port is
     part of the box's identity; under the transition lock, so two launches
@@ -2027,13 +2027,10 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             else:
                 release_k3s(workspace, config, runtime_state)
             return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
-        else:
-            release_k3s(workspace, config, runtime_state, withdraw_access=True)
 
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
                 runtime_state: WorkspaceRuntimeState | None = None, *,
-                withdraw_access: bool = False,
                 failed_start: k3s.PreparedCluster | None = None) -> None:
     """Stop the sidecar once no box uses it, unless the configuration keeps it.
 
@@ -2065,10 +2062,6 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
                 or k3s.running_instance(workspace_id) != failed_start.instance):
             return
         settings = replace(settings, enabled=True, lifetime="box", persistent_data=not failed_start.created_disposable)
-    if withdraw_access:
-        # Only an explicit new disabled environment withdraws access. An
-        # attach/cleanup command's changed defaults cannot erase retained data.
-        settings = replace(settings, enabled=False)
     if settings.enabled and settings.lifetime != "box":
         return
     if not settings.enabled:
@@ -3559,7 +3552,8 @@ def launch_in_workspace_container(
                     raise AgentBoxError("workspace box changed before clipboard access")
                 _confirm_creation_policy(admitted, spec)
                 target = admitted["Id"]
-            host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
+            if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
+                host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.admitted_id and spec.creation_config.box.links.enabled:
                 try:
                     links.reattach(spec.runtime_state.root.name, spec.name)
@@ -4508,6 +4502,8 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         else:
             # An unreadable creation policy cannot authorize deleting data.
             config.box.k3s = replace(config.box.k3s, persistent_data=True)
+        if retained or box_config is not None:
+            config.box.k3s = k3s.cleanup_policy(runtime_state.root, config.box.k3s)
         reservations.enter_context(herdr.keep_workspace_dependencies(workspace_id, host=False))
         herdr.retire_records(workspace_id, host=False)
         if current is not None:

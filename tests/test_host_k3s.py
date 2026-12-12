@@ -334,6 +334,60 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertEqual(len(podman.did("volume", "rm")), 1)
             self.assertFalse(podman.volumes)
 
+    def test_disabled_launch_cannot_withdraw_access_before_admission(self):
+        """A failed --no-k3s must not interrupt the original persistent cluster or free its profile."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        original = k3s_config(lifetime="persistent", persistent_data=False)
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            runtime.prepare_k3s(original, self.workspace, state)
+            self.record_box(original)
+            host_k3s.record_box(original, state.root)
+            admission = k3s.last_admission(podman.owner)
+            with (mock.patch.object(host_k3s, "save", side_effect=OSError("no space")),
+                  self.assertRaisesRegex(OSError, "no space")):
+                host_k3s.reserve(Config(), LaunchOptions(), self.workspace)
+            self.assertTrue(podman.container["running"])
+            self.assertEqual(k3s.last_admission(podman.owner), admission)
+            runtime.prepare_k3s(Config(), self.workspace, state)
+            spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), Config())
+            with (mock.patch.object(runtime, "ensure_workspace_container", side_effect=OSError("cannot publish")),
+                  self.assertRaisesRegex(OSError, "cannot publish")):
+                runtime.launch_in_workspace_container(spec, self.workspace)
+            self.assertTrue(podman.container["running"])
+            self.assertEqual(k3s.last_admission(podman.owner), admission)
+            self.record_box(Config())
+            host_k3s.record_box(Config(), state.root)
+            self.assertFalse(podman.container["running"])
+            self.assertIsNone(k3s.last_admission(podman.owner)[1])
+            self.assertTrue(podman.volumes)
+
+    def test_ordinary_stop_ignores_failed_promotion_after_box_policy_publication(self):
+        """A stopped disposable cluster must not silently reappear after a rejected retention change."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        original = k3s_config(lifetime="persistent", persistent_data=False)
+        proposed = k3s_config(lifetime="persistent", persistent_data=True)
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "effective_config", return_value=Config()),
+              mock.patch.object(runtime, "_nested_podman_volume_owner", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            runtime.prepare_k3s(original, self.workspace, state)
+            self.record_box(original)
+            host_k3s.record_box(original, state.root)
+            self.record_box(proposed)
+            with (mock.patch.object(k3s, "atomic_write_json", side_effect=OSError("no space")),
+                  self.assertRaisesRegex(OSError, "no space")):
+                host_k3s.record_box(proposed, state.root)
+            runtime.stop_main([])
+            self.assertFalse(podman.volumes)
+
     def test_failed_lifetime_change_cannot_delete_an_admitted_volume(self):
         """Publishing host or box settings before admission must not authorize idle cleanup."""
         state = runtime.workspace_runtime_state(self.workspace)
@@ -661,6 +715,7 @@ class SharedPolicyTests(K3sRuntimeTest):
                 self.assertFalse(host_k3s.has_owners(self.root))
                 self.assertFalse(k3s.stop.call_args.args[1].persistent_data)
                 runtime.prepare_k3s(Config(), self.workspace, runtime.workspace_runtime_state(self.workspace))
+                host_k3s.record_box(Config(), self.root)
                 self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
 
     def test_failed_exec_after_gate_releases_a_fresh_disposable_cluster(self):
@@ -1002,6 +1057,8 @@ class SharedPolicyTests(K3sRuntimeTest):
         data["owners"] = {}
         host_k3s.save(self.root, data)
         runtime.prepare_k3s(Config(), self.workspace, runtime.workspace_runtime_state(self.workspace))
+        k3s.stop.assert_not_called()
+        host_k3s.record_box(Config(), self.root)
         k3s.stop.assert_called_once()
         self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
 
