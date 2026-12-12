@@ -257,6 +257,24 @@ class RemovalTests(WorkspacesTestCase):
         self.removed.podman.assert_not_called()
         self.assertFalse((runtime.workspace_state_root(STATE_ONLY) / runtime.WORKSPACE_PATH_FILE).exists())
 
+    def test_missing_podman_keeps_box_mounts_and_recovery_until_shutdown_can_be_verified(self):
+        """A shell without Podman cannot establish that a box stopped using its files."""
+        profile = runtime.mcode_state_root(runtime.STATE_ROOT, STATE_ONLY) / "profile"
+        handoff = runtime.workspace_launch_root(runtime.STATE_ROOT, STATE_ONLY) / "pending.env.json"
+        with mock.patch.object(workspaces.shutil, "which", return_value=None):
+            for path in (profile, handoff):
+                path.parent.mkdir(parents=True)
+                path.touch()
+                for command in (["rm", STATE_ONLY], ["prune"]):
+                    with self.subTest(command=command, path=path), self.assertRaisesRegex(AgentBoxError, "Podman"):
+                        workspaces.main([*command, "--yes"])
+                    self.assertTrue(path.exists())
+                path.unlink()
+                path.parent.rmdir()
+        self.removed.herdr.assert_not_called()
+        self.removed.links.assert_not_called()
+        self.assertEqual(workspaces.main(["rm", STATE_ONLY, "--yes"]), 0)
+
     def test_a_box_created_while_confirming_is_removed_too(self):
         def launch_meanwhile(items, assume_yes):
             self.podman.containers.append({"Names": ["late-box"], "State": "running", "Labels": {

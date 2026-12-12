@@ -112,7 +112,9 @@ Both deletions show what they will remove and ask first; `--yes` skips the
 question and is required without a terminal. A directory shown as
 `(unknown)` was never recorded, because the workspace has not had a box or
 host session since agent-box started recording it; `prune` leaves those
-alone, and `rm ID` removes one.
+alone, and `rm ID` removes one. Host-only workspaces can be removed without
+Podman. If box or cluster state exists, both commands require Podman to
+verify shutdown before deleting workspace files.
 
 How the workspace root is chosen and what the box can reach is described in
 [Workspace and security model](security.md).

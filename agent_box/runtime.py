@@ -107,6 +107,7 @@ WORKSPACE_CONTAINER_BASE_CONFIG_LABEL = "io.agent-box.base-config-hash"
 WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL = "io.agent-box.recovery-config-hash"
 WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL = "io.agent-box.extra-mounts-hash"
 WORKSPACE_CONTAINER_SCHEMA_LABEL = "io.agent-box.schema"
+WORKSPACE_CONTAINER_K3S_LABEL = "io.agent-box.k3s-enabled"
 #: The workspace id that owns a nested Podman volume, as ``io.agent-box.k3s`` for a cluster.
 NESTED_PODMAN_LABEL = "io.agent-box.podman"
 WORKSPACE_PATH_LABEL = host_podman.WORKSPACE_PATH_LABEL
@@ -2056,10 +2057,10 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if recorded is None and (failed_start is None or config is None):
         return
     settings = k3s.cleanup_policy(runtime_state.root, (recorded or config).box.k3s)
+    workspace_id = workspace_identity(workspace)
     if failed_start is not None:
         # A failed plan may predate publication of its own box policy. It
         # owns this start, never the prior volume or a replacement cluster.
-        workspace_id = workspace_identity(workspace)
         if (not failed_start.rollback or not failed_start.still_pending(workspace_id)
                 or k3s.running_instance(workspace_id, include_stopped=True) != failed_start.instance):
             return
@@ -2073,9 +2074,14 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         host_k3s.local_podman()
     box = inspect_workspace_container(workspace_container_name(workspace))
     if not workspace_box_recreatable(box):
-        return
-    if k3s.stop(workspace_identity(workspace), settings, state_dir, rollback=failed_start is not None):
-        print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
+        # Another profile may have won creation without a route to this
+        # cluster. Only its immutable settings can rule it out as a consumer.
+        if failed_start is None or not _container_belongs_to_workspace(box, workspace_id):
+            return
+        if box["Config"]["Labels"].get(WORKSPACE_CONTAINER_K3S_LABEL) != "false":
+            return
+    if k3s.stop(workspace_id, settings, state_dir, rollback=failed_start is not None):
+        print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_id)}", file=sys.stderr)
 
 
 def box_policy_path(root: Path) -> Path:
@@ -2432,6 +2438,7 @@ def workspace_container_spec(
         f"--label={WORKSPACE_CONTAINER_WORKSPACE_LABEL}={workspace_identity(workspace)}",
         f"--label={WORKSPACE_PATH_LABEL}={workspace.host_root.resolve()}",
         f"--label={WORKSPACE_CONTAINER_SCHEMA_LABEL}={WORKSPACE_CONTAINER_SCHEMA}",
+        f"--label={WORKSPACE_CONTAINER_K3S_LABEL}={str(config.box.k3s.enabled).lower()}",
         f"--label={WORKSPACE_CONTAINER_BASE_CONFIG_LABEL}={base_config_hash}",
         f"--label={WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL}={recovery_config_hash}",
         f"--label={WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL}={extra_mounts_hash}",
@@ -2937,20 +2944,15 @@ def remove_workspace_container_then_confirm_absent(name: str, *, workspace_id=No
 
 
 def _container_matches(container: dict, spec: WorkspaceContainerSpec) -> bool:
+    return (_container_belongs_to_workspace(container, spec.workspace_id)
+            and container["Config"]["Labels"].get(WORKSPACE_CONTAINER_BASE_CONFIG_LABEL) == spec.base_config_hash)
+
+
+def _container_belongs_to_workspace(container: dict, workspace_id: str) -> bool:
     labels = container.get("Config", {}).get("Labels", {})
     return isinstance(labels, dict) and (
         labels.get(WORKSPACE_CONTAINER_LABEL) == "true"
-        and labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL) == spec.workspace_id
-        and labels.get(WORKSPACE_CONTAINER_SCHEMA_LABEL) == WORKSPACE_CONTAINER_SCHEMA
-        and labels.get(WORKSPACE_CONTAINER_BASE_CONFIG_LABEL) == spec.base_config_hash
-    )
-
-
-def _container_belongs_to_workspace(container: dict, spec: WorkspaceContainerSpec) -> bool:
-    labels = container.get("Config", {}).get("Labels", {})
-    return isinstance(labels, dict) and (
-        labels.get(WORKSPACE_CONTAINER_LABEL) == "true"
-        and labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL) == spec.workspace_id
+        and labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL) == workspace_id
         and labels.get(WORKSPACE_CONTAINER_SCHEMA_LABEL) == WORKSPACE_CONTAINER_SCHEMA
     )
 
@@ -2986,14 +2988,14 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
     if spec.admitted_id:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
-                or not _container_belongs_to_workspace(current, spec)):
+                or not _container_belongs_to_workspace(current, spec.workspace_id)):
             raise AgentBoxError("the workspace box ended or changed while this launch was starting; run the command again")
         return
     previous = None
     if current is None or current.get("State", {}).get("Status") != "running":
         previous = last_box_config(spec.runtime_state, spec.creation_config, require_readable=True)
     if current is not None:
-        if not _container_belongs_to_workspace(current, spec):
+        if not _container_belongs_to_workspace(current, spec.workspace_id):
             if (
                 _container_is_managed_workspace(current, spec)
                 and current.get("State", {}).get("Status") != "running"
@@ -3589,7 +3591,7 @@ def launch_in_workspace_container(
                 require_workspace_launchable(admitted)
                 if workspace_box_recreatable(admitted) or not admitted.get("Id"):
                     raise AgentBoxError("workspace box disappeared before clipboard access")
-                if not _container_belongs_to_workspace(admitted, spec) or (
+                if not _container_belongs_to_workspace(admitted, spec.workspace_id) or (
                         spec.admitted_id and admitted["Id"] != spec.admitted_id):
                     raise AgentBoxError("workspace box changed before clipboard access")
                 _confirm_creation_policy(admitted, spec)

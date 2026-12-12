@@ -19,6 +19,36 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_pending_start_can_roll_back_when_another_profile_wins_without_k3s(self):
+        """A running box without the API route cannot adopt a losing plan's cluster."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        plan = k3s_config(lifetime="box", persistent_data=False)
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None) as inspect,
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            start = runtime.prepare_k3s(plan, self.workspace, state)
+            with mock.patch.object(runtime, "STATE_ROOT", self.workspace.host_root.parent / "other-state"):
+                winner = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), Config())
+                host_k3s.record_box(winner.creation_config, winner.runtime_state.root)
+            labels = dict(arg.removeprefix("--label=").split("=", 1) for arg in winner.create_argv
+                          if arg.startswith("--label="))
+            inspect.return_value = {"Id": "winner", "State": {"Status": "running"},
+                                    "Config": {"Labels": labels, "CreateCommand": winner.create_argv}}
+            with mock.patch.dict(labels, {runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: "different"}):
+                runtime.release_k3s(self.workspace, plan, state, failed_start=start)
+                self.assertTrue(podman.container["running"])
+            with mock.patch.dict(labels):
+                labels.pop(runtime.WORKSPACE_CONTAINER_K3S_LABEL)
+                runtime.release_k3s(self.workspace, plan, state, failed_start=start)
+                self.assertTrue(podman.container["running"])
+            with mock.patch.dict(labels, {runtime.WORKSPACE_CONTAINER_K3S_LABEL: "true"}):
+                runtime.release_k3s(self.workspace, plan, state, failed_start=start)
+                self.assertTrue(podman.container["running"])
+            runtime.release_k3s(self.workspace, plan, state, failed_start=start)
+            self.assertIsNone(podman.container)
+            self.assertFalse(podman.volumes)
+
     def test_disabling_an_adopted_cluster_cannot_revive_an_old_rollback(self):
         """Ending ownership must not let a delayed planner delete a volume another session used."""
         state = runtime.workspace_runtime_state(self.workspace)
