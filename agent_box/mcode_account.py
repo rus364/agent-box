@@ -205,6 +205,37 @@ def user_settings(directory, filename):
     return doc
 
 
+def token_plan(raw):
+    """The CLI defaults to Token Plan even when an inactive API key is saved.
+
+    Both sources share the same SQLite model ID. Inspect the settings snapshot
+    being hashed without starting a second CLI in a live profile.
+    """
+    from .atomicio import parse_shared_json
+    from .yaml_mapping import fields, scalar_value
+
+    lines = [line for line in raw.decode("utf-8-sig").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if lines and lines[0].split("#", 1)[0].strip() == "---":
+        lines.pop(0)
+    if lines and lines[-1].split("#", 1)[0].strip() == "...":
+        lines.pop()
+    if not lines:
+        return True
+    key = "minimaxModelSource"
+    if lines[0].lstrip().startswith("{"):
+        doc = parse_shared_json("\n".join(lines))
+        return "<<" not in doc and doc.get(key, "token_plan") == "token_plan"
+    indent = len(lines[0]) - len(lines[0].lstrip())
+    mapping = fields(lines, 0, len(lines), indent)
+    if any(item.key.startswith(("---", "...")) for item in mapping):
+        return False
+    for item in mapping:
+        if item.key == key:
+            return scalar_value(lines, item) == "token_plan"
+    return True
+
+
 def recovery_policy(cwd, environment, session=None, *, report_contention=False):
     """Bind a native subscription login before launch and confirm its model at the root hook."""
     from . import herdr
@@ -233,7 +264,7 @@ def recovery_policy(cwd, environment, session=None, *, report_contention=False):
                 raw, _ = read_shared_file(path)
                 if raw is None:
                     continue
-                if path.name == "config.yaml" and b"minimax_api_key" in raw:
+                if path.name == "config.yaml" and not token_plan(raw):
                     return None
                 selection.append([str(path), hashlib.sha256(raw).hexdigest()])
         return hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()

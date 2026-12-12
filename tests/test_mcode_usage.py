@@ -172,6 +172,29 @@ class MiniMaxUsageTests(unittest.TestCase):
             db.commit()
             self.assertIsNone(binding())
 
+    def test_recovery_checks_the_selected_billing_source_and_hashes_the_whole_file(self):
+        """The stored model ID is shared by Token Plan and API key sessions."""
+        session = "mvs_" + "a" * 32
+        config = self.root / ".minimax-work/config.yaml"
+        policies = set()
+        with mock.patch.object(mcode_account, "session_model", return_value="minimax/model"):
+            for text in ("minimaxModelSource: token_plan\n# Use minimax_api_key for API billing",
+                         "minimaxModelSource: token_plan\n# Edited",
+                         "---\n'minimaxModelSource': 'token_plan' # minimax_api_key\n...",
+                         "minimax_api:\n  apiKey: unused\n  note: minimax_api_key",
+                         '{"minimaxModelSource":"token_plan","note":"minimax_api_key"}'):
+                config.write_text(text)
+                binding = mcode_account.recovery_policy(self.root, os.environ, session)
+                self.assertIsNotNone(binding, text)
+                self.assertNotIn(binding, policies)
+                policies.add(binding)
+            for text in ("minimaxModelSource: minimax_api_key", r'"minimaxModelSource": "minimax_api_\u006bey"',
+                         '{"minimaxModelSource":"minimax_api_key"}', "minimaxModelSource: *alias",
+                         "minimaxModelSource: token_plan\nminimaxModelSource: minimax_api_key",
+                         "defaults: &default\n  minimaxModelSource: minimax_api_key\n<<: *default"):
+                config.write_text(text)
+                self.assertIsNone(mcode_account.recovery_policy(self.root, os.environ, session), text)
+
     def test_replacement_checks_the_original_binding_in_the_new_pane(self):
         """A replacement can reach its pane after another account takes over the profile."""
         session = "mvs_" + "a" * 32

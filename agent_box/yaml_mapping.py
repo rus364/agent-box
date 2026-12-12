@@ -1,0 +1,85 @@
+"""Read selected single-line scalars from a YAML block mapping without guessing ambiguous keys."""
+from dataclasses import dataclass
+import json
+import re
+
+
+_PAIR = re.compile(r'''^( *)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s][^\n]*?):(?: +(.*))?$''')
+
+
+@dataclass
+class Field:
+    key: str
+    value: str
+    start: int
+    end: int
+    indent: int
+
+
+class UnsupportedMapping(ValueError):
+    """Expose a location only. Parser input and exceptions may include credentials."""
+
+    def __init__(self, line: int):
+        self.line = line
+        super().__init__(f"Unsupported YAML mapping at line {line + 1}")
+
+
+def _scalar(text: str, line: int) -> str:
+    text = text.strip()
+    if text.startswith('"'):
+        try:
+            value, end = json.JSONDecoder().raw_decode(text)
+        except ValueError:
+            raise UnsupportedMapping(line) from None
+        if not isinstance(value, str) or text[end:].strip()[:1] not in ("", "#"):
+            raise UnsupportedMapping(line)
+        return value
+    if text.startswith("'"):
+        match = re.fullmatch(r"'((?:[^']|'')*)' *(?:#.*)?", text)
+        if not match:
+            raise UnsupportedMapping(line)
+        return match[1].replace("''", "'")
+    text = re.split(r"\s#", text, maxsplit=1)[0].rstrip()
+    if text.startswith("#"):
+        return ""
+    if text[:1] in tuple("|>&*!{[?%@`") or re.search(r":\s|[\x00-\x1f]", text):
+        raise UnsupportedMapping(line)
+    return text
+
+
+def fields(lines: list[str], start: int, end: int, indent: int) -> list[Field]:
+    """Index one block mapping; opaque unselected values keep their original lines.
+
+    Reject ambiguous keys and merges. Nested mappings need no interpretation
+    until the caller selects the field.
+    """
+    fields, keys = [], set()
+    for index in range(start, end):
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        column = len(line) - len(line.lstrip())
+        if "\t" in line[:column] or column < indent:
+            raise UnsupportedMapping(index)
+        if column > indent:
+            if not fields:
+                raise UnsupportedMapping(index)
+            continue
+        pair = _PAIR.fullmatch(line)
+        if not pair:
+            raise UnsupportedMapping(index)
+        key = _scalar(pair[2], index)
+        if not key or key == "<<" or key in keys or "\ufeff" in key:
+            raise UnsupportedMapping(index)
+        keys.add(key)
+        if fields:
+            fields[-1].end = index
+        fields.append(Field(key, pair[3] or "", index, end, indent))
+    return fields
+
+
+def scalar_value(lines: list[str], field: Field) -> str:
+    if any(line.strip() and not line.lstrip().startswith("#")
+           for line in lines[field.start + 1:field.end]):
+        raise UnsupportedMapping(field.start)
+    return _scalar(field.value, field.start)

@@ -21,6 +21,10 @@ MiniMax Code reports terminal status directly. Leave `tui.programStatus`
 enabled in MiniMax settings to see it in Desktop. A kept terminal can
 reattach to the live pane. For automatic recovery after a crash, use a
 native subscription with a valid file login and leave MiniMax hooks enabled.
+In `config.yaml`, omit `minimaxModelSource` or set it to `token_plan`.
+Use a single-line value in a block mapping or a JSON object. Ambiguous
+settings such as aliases for the source require manual selection. Even a
+comment edit after confirmation invalidates the original settings snapshot.
 You can start with `--profile NAME` or `--profile=NAME`. After that, use one
 of these forms for automatic recovery:
 
