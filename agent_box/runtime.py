@@ -2324,7 +2324,6 @@ def container_lifetime_args(
 def base_podman_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None, mount_notifications: bool = True,
-    *, agent: str,
 ) -> list[str]:
     """Legacy disposable-run argv builder retained for compatibility tests.
 
@@ -2344,8 +2343,6 @@ def base_podman_args(
     args += container_lifetime_args(
         workspace, extra_mounts, script_dir, config, mount_notifications, binds=binds,
     )
-    args += github_env(config)
-    args += provider_env(config, agent)
     return args
 
 
@@ -2355,8 +2352,10 @@ def container_argv(
     mount_notifications: bool = True,
 ) -> list[str]:
     """Full ``["podman", ...]`` argv for one disposable container run."""
-    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications,
-                            agent=Path(command[0]).name if command else "")
+    config = effective_config(runtime_config_base()) if config is None else config
+    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications)
+    args += github_env(config)
+    args += provider_env(config, Path(command[0]).name if command else "")
     args += [f"--env={pair}" for pair in (extra_env or [])]
     if sys.stdin.isatty() and sys.stdout.isatty():
         args.append("--tty")
