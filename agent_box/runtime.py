@@ -3300,15 +3300,18 @@ def write_session_environment(path: Path, environment: dict[str, str]) -> None:
         raise
 
 
-def retire_session_environments(directory: Path, *, stopped_sessions=(), active_sessions=(), box_gone=False) -> None:
+SESSION_ENV_FILE = re.compile(r"([a-z]+-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json")
+
+
+def retire_session_environments(directory: Path, *, stopped_sessions=(), active_sessions=()) -> None:
     """Retire handoffs after a confirmed stop or when neither launcher nor pane is live."""
     for path in directory.glob("*.env.json"):
-        match = re.fullmatch(r"([a-z]+-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
+        match = SESSION_ENV_FILE.fullmatch(path.name)
         if match is None:
             continue
         name, pid, identity = match.groups()
         if name.partition("-")[0] in TMUX_AGENTS and (
-                box_gone or name in stopped_sessions or (
+                name in stopped_sessions or (
                     name not in active_sessions and browser.process_identity(int(pid)) != identity)):
             path.unlink(missing_ok=True)
 
@@ -3336,13 +3339,44 @@ def retire_abandoned_host_environments():
     return failures
 
 
+def workspace_launch_files(directory: Path):
+    """Direct and pane handoffs use launcher IDs. Shell proxy files use a UUID."""
+    try:
+        for path in directory.iterdir():
+            if (SESSION_ENV_FILE.fullmatch(path.name) and path.name.partition("-")[0] in TMUX_AGENTS
+                    or re.fullmatch(r"[0-9a-f]{32}\.env\.json", path.name)):
+                yield path
+    except FileNotFoundError:
+        return
+
+
 def retire_workspace_launch_files(runtime_state: WorkspaceRuntimeState) -> None:
-    """The box is gone, so no shell or its descendants can read their file."""
-    # The transition lock excludes new writers. An old attaching client can
-    # still be alive when the next box is created.
-    retire_session_environments(runtime_state.launch_env, box_gone=True)
-    for path in runtime_state.launch_env.glob("*.env.json"):
-        if re.fullmatch(r"[0-9a-f]{32}\.env\.json", path.name):
+    """The transition lock excludes new writers and the previous box is gone."""
+    for path in workspace_launch_files(runtime_state.launch_env):
+        path.unlink(missing_ok=True)
+
+
+def retire_uninstalled_workspace_handoffs():
+    """Uninstall excludes new launches, including on retry after a box disappeared."""
+    from .paths import is_workspace_private_root
+    root = workspace_launch_root(STATE_ROOT, "")
+    try:
+        directories = list(root.iterdir())
+    except FileNotFoundError:
+        return
+    pending = []
+    for directory in directories:
+        if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
+            continue
+        if not is_workspace_private_root(directory, directory.resolve(), CONTAINER_LAUNCH_ENV):
+            raise AgentBoxError(f"cannot verify workspace launch directory: {directory}")
+        pending.extend(workspace_launch_files(directory))
+    if pending:
+        executable = host_podman.mount_inspector()
+        if not executable or managed_container_names(strict=True, executable=executable, local=True):
+            raise AgentBoxError("cannot confirm workspace shutdown; kept pending launch files. "
+                                "Check local Podman and retry agent-box uninstall")
+        for path in pending:
             path.unlink(missing_ok=True)
 
 
@@ -4800,6 +4834,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     for name in names:
         remove_workspace_container_then_confirm_absent(name)
+    retire_uninstalled_workspace_handoffs()
     if names:
         done.append(f"removed {len(names)} workspace box(es)")
     # Containers and networks at both levels; the clusters' data is

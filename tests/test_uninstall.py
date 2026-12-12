@@ -204,6 +204,60 @@ class UninstallTests(UninstallTestCase):
             self._uninstall(podman="/bin/true")
         stop.assert_called_once_with("box")
 
+    def test_uninstall_retires_workspace_handoffs_only_after_confirmed_removal(self):
+        """A removed keeper cannot consume pending credentials, even on a retry with no box left."""
+        workspace = "d" * 16
+        directory = runtime.workspace_launch_root(self.state, workspace)
+        account = runtime.mcode_state_root(self.state, workspace) / "work"
+        other = runtime.workspace_launch_root(self.root / "other", workspace)
+        for path in (directory, account, other):
+            path.mkdir(parents=True)
+        pane = directory / "mcode-abcdef012345.123.1.env.json"
+        direct = directory / "mcode-123.123.1.env.json"
+        proxy = directory / ("a" * 32 + ".env.json")
+        protected = [account / "config.yaml", other / pane.name, directory / "user.env.json"]
+        for path in [pane, direct, proxy, *protected]:
+            path.write_text("isolated fixture")
+        with (mock.patch.object(runtime, "managed_container_names", return_value=["box"]) as boxes,
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent",
+                                side_effect=AgentBoxError("still running")) as remove):
+            with self.assertRaisesRegex(AgentBoxError, "still running"):
+                self._uninstall(podman="/bin/true")
+            self.assertTrue(all(p.exists() for p in (pane, direct, proxy)))
+            remove.side_effect = None
+            boxes.return_value = []
+            with self.assertRaisesRegex(AgentBoxError, "cannot confirm workspace shutdown"):
+                self._uninstall()
+            self.assertTrue(all(p.exists() for p in (pane, direct, proxy)))
+            boxes.side_effect = [[], ["still-live"]]
+            with self.assertRaisesRegex(AgentBoxError, "cannot confirm workspace shutdown"):
+                self._uninstall(podman="/bin/true")
+            self.assertTrue(all(p.exists() for p in (pane, direct, proxy)))
+            boxes.side_effect = None
+            self.assertEqual(self._uninstall(podman="/bin/true"), 0)
+            self.assertFalse(any(p.exists() for p in (pane, direct, proxy)))
+            self.assertTrue(all(p.exists() for p in protected))
+            pane.touch()
+            boxes.side_effect = [["box"], []]
+            self.assertEqual(self._uninstall(podman="/bin/true"), 0)
+            self.assertFalse(pane.exists())
+            self.assertTrue(all(p.exists() for p in protected))
+
+    def test_uninstall_does_not_follow_a_redirected_workspace_launch_directory(self):
+        """A redirected directory cannot make account files eligible for handoff cleanup."""
+        workspace = "b" * 16
+        directory = runtime.workspace_launch_root(self.state, workspace)
+        directory.parent.mkdir(parents=True)
+        account = runtime.mcode_state_root(self.state, workspace)
+        account.mkdir(parents=True)
+        unowned = account / "mcode-123.123.1.env.json"
+        unowned.touch()
+        directory.symlink_to(account, target_is_directory=True)
+        with self.assertRaisesRegex(AgentBoxError, "verify workspace launch directory"):
+            self._uninstall()
+        self.assertTrue(unowned.exists())
+
     def test_uninstall_removes_handoffs_from_a_dead_launcher_without_a_pane(self):
         """Keep data still needed by a live launcher or by a pane about to consume it."""
         from agent_box import paths
