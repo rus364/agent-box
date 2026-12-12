@@ -98,10 +98,25 @@ def sync_skill_links(target, source, retiring, check):
     return report
 
 
+def pending_registration(path):
+    return path.with_name(f".agent-box-{path.name}.pending")
+
+
+def write_registry(path, doc, data, info, *, publishing):
+    # If an editor subsequently corrupts this registry we need to distinguish
+    # unfinished cleanup from an unrelated user file in a login-only profile.
+    marker = pending_registration(path)
+    if publishing and not marker.is_symlink():
+        marker.symlink_to(path.name)
+    if publishing and os.readlink(marker) != path.name:
+        raise ValueError(f"conflicting registration marker {marker}")
+    atomicio.write_shared_json(path, doc, data, info)
+
+
 def reconcile(directory, names, events=(), retiring=False, skills=None, *, check=False):
     report = []
     if names or events:
-        # This observer already runs the client imports with -I -S. Verify that
+        # This launcher already runs the client imports with -I -S. Verify that
         # its executable can still be launched, including in a uv installation.
         try:
             usable = (os.path.isabs(sys.executable) and os.access(sys.executable, os.X_OK)
@@ -115,11 +130,16 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, *, check
     for filename, wanted in (("mcp.json", names), ("hooks.json", events)):
         if not wanted and not retiring:
             continue
+        marker = pending_registration(directory / filename)
+        pending = False
         try:
+            pending = marker.is_symlink() and os.readlink(marker) == filename
             if filename == "mcp.json":
                 report.extend(reconcile_servers(directory, names, retiring, check, added=added))
             else:
                 report.extend(reconcile_hooks(directory, events, retiring, check))
+            if retiring and not wanted and pending and not check:
+                marker.unlink()
         except SharedFileConflict:
             if added:
                 # A sibling can still need other registrations, even when
@@ -127,7 +147,8 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, *, check
                 reconcile_servers(directory, (), True, False, scope=added)
             raise
         except (ValueError, OSError, AgentBoxError) as exc:
-            report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
+            if wanted or pending:
+                report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
     if skills or retiring:
         try:
             report.extend(reconcile_skills(directory, skills, retiring, check))
@@ -274,7 +295,7 @@ def reconcile_hooks(directory, events, retiring, check):
         if events and len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:
             raise ValueError("hook settings would exceed 256 KiB")
         if not check:
-            atomicio.write_shared_json(path, doc, data, info)
+            write_registry(path, doc, data, info, publishing=bool(events))
     return report
 
 
@@ -305,7 +326,7 @@ def reconcile_servers(directory, names, retiring, check, *, added=None, scope=No
             elif not owned_server(servers[name], name):
                 report.append(f"MiniMax: preserved existing {name} in {path}. Cannot register this browser.")
     if changed and not check:
-        atomicio.write_shared_json(path, doc, data, info)
+        write_registry(path, doc, data, info, publishing=bool(installing))
         if added is not None:
             added.extend(installing)
     return report
@@ -344,7 +365,7 @@ def claim_byte(lock, start, byte, stop, conflict):
 
 
 def claim_profile(lock, skills, *, session=True):
-    """Both observer and provider keep the claims through exec and release them on exit."""
+    """Only the provider retains the claims across exec. Observer shutdown can lag."""
     # Linux nsfs inode numbers occupy 32 bits. MiniMax can cancel turns from
     # foreign namespaces and loads all profile skills regardless of their owner.
     claim_byte(lock, 0, os.stat("/proc/self/ns/pid").st_ino, 1 << 32, "in another PID namespace")
@@ -451,11 +472,17 @@ def cleanup_profiles(state_root, config=None):
 
 
 @contextlib.contextmanager
-def registrations(directory, names, events=(), skills=None):
+def registrations(directory, names, events=(), skills=None, *, session=True, inherit=False):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock):
-        claim_profile(lock, skills)
+        claim_profile(lock, skills, session=session)
+        if inherit:
+            os.set_inheritable(lock, True)
+        if not session:
+            fcntl.flock(folder, fcntl.LOCK_UN)
+            yield []
+            return
         retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
@@ -514,6 +541,14 @@ def serve(pid, life, server, browsers, events):
                 child.terminate()
 
 
+def session_events(settings, pid):
+    events = NOTICE_EVENTS if settings["notifications"] and all(os.environ.get(k) for k in BOT_KEYS) else ()
+    if (settings.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
+            and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
+        events += herdr.EVENTS
+    return events
+
+
 def watch():
     """A detached observer follows the provider through exec and tmux detach."""
     from .herdr_identity import pidfd_open
@@ -523,10 +558,8 @@ def watch():
         if request["pid"] != pid:
             return
         browsers = request["browsers"]
-        events = NOTICE_EVENTS if request["notifications"] and all(os.environ.get(k) for k in BOT_KEYS) else ()
-        if (request.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
-                and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
-            events += herdr.EVENTS
+        events = session_events(request, pid)
+        directory = Path(request["directory"])
         try:
             try:
                 life = pidfd_open(pid)
@@ -539,16 +572,21 @@ def watch():
             server = stack.enter_context(socket.socket(socket.AF_UNIX))
             server.bind(address(pid))
             server.listen()
-            report = stack.enter_context(registrations(Path(request["directory"]), browsers, events, request.get("skills")))
+            folder, lock = stack.enter_context(profile_lock(directory, create=True))
+            fcntl.flock(folder, fcntl.LOCK_UN)
         except (AgentBoxError, OSError, ValueError) as exc:
             print(json.dumps({"error": str(exc)}), flush=True)
             return
-        print(json.dumps(report), flush=True)
-        serve(pid, life, server, browsers, events)
+        print("[]", flush=True)
+        try:
+            serve(pid, life, server, browsers, events)
+        finally:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            if idle(lock):
+                apply_profile(directory, folder)
 
 
 def start_observer(directory, settings):
-    from .runtime import warn
     observer = subprocess.Popen([*helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
     with observer.stdin:
@@ -564,31 +602,23 @@ def start_observer(directory, settings):
     result = json.loads(line)
     if isinstance(result, dict):
         raise AgentBoxError(result["error"])
-    for notice in result:
-        warn(notice)
 
 
 def start(options, argv):
+    from .runtime import warn
     try:
         directory = selected_directory(argv[1:])
         settings = json.loads(options)
         session = mcode.interactive(argv[1:], batch=True)
-        if session:
-            if settings.get("skills"):
-                # Use one identity for the lifetime claim and every published link.
-                settings["skills"] = os.path.realpath(settings["skills"])
-            start_observer(directory, settings)
-        else:
-            # Account commands share the database but never load session skills.
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Keep an independent process lock through exec. Losing the detached
-        # observer must not open the active database to another PID namespace.
-        with profile_lock(directory, create=True) as (folder, lock):
-            claim_profile(lock, settings.get("skills"), session=session)
+        skills = os.path.realpath(settings["skills"]) if settings.get("skills") else None
+        events = session_events(settings, os.getpid())
+        # A successful exec leaves the claim on the provider. The observer
+        # retires registrations after exit. A failed exec unwinds them here.
+        with registrations(directory, settings["browsers"], events, skills, session=session, inherit=True) as report:
+            for notice in report:
+                warn(notice)
             if session:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(folder, fcntl.LOCK_UN)
-            os.set_inheritable(lock, True)
+                start_observer(directory, settings)
             for key in BOT_KEYS:
                 os.environ.pop(key, None)
             os.execvp(argv[0], argv)

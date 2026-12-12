@@ -24,6 +24,9 @@ Close editors on `hooks.json` and `mcp.json` before starting or closing
 integrated sessions. MiniMax reads both files across a profile. Only the
 launching process can use its grants. The last participating observer
 removes unchanged registrations. Empty files and a lock can remain.
+While a shared settings edit is pending, a hidden
+`.agent-box-hooks.json.pending` or `.agent-box-mcp.json.pending` link
+identifies the registry for cleanup. A login alone leaves neither link.
 If a whole box stops abruptly, the next integrated launch can reclaim
 abandoned entries. Host `config apply`, package refresh and uninstall
 check the default and named native profiles and this state directory's
@@ -42,7 +45,8 @@ cancel the first turn (exit 130). Two host processes passed that control.
 Agent-box refused the conflicting launch in both orders before it reached
 the model. The provider keeps its own lock through exec. Terminating only
 the host observer during a request still blocked a box launch until the
-provider exited. Two host sessions and two sessions inside one box each retained
+provider exited. A paused observer did not delay reuse once the provider
+exited. Two host sessions and two sessions inside one box each retained
 their browser tools. Sequential host and box access remains available.
 On the host, a symlink to an existing account directory shares the same
 lock as its target. Within a profile use the same [shared skills](skills.md)

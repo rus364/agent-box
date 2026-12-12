@@ -151,6 +151,24 @@ class UninstallTests(UninstallTestCase):
         self.assertEqual(json.loads((box / "hooks.json").read_text())["hooks"]["Stop"], [dict(entry, custom=True)])
         self.assertEqual((outside / "hooks.json").read_bytes(), untouched)
 
+    def test_management_only_minimax_launch_does_not_claim_user_registries(self):
+        """A login never published a command, so unrelated unreadable files cannot block purge."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        host = self.root / "minimax"
+        host.mkdir()
+        hooks = host / "hooks.json"
+        hooks.write_text("{")
+        mcp = host / "mcp.json"
+        mcp.symlink_to(hooks)
+        cmd = bridge.command(["/bin/true", "login"], {})
+        with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(host)):
+            subprocess.run(cmd, check=True, timeout=10)
+            self.assertTrue((host / bridge.LOCK).exists())
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertTrue(mcp.is_symlink())
+        self.assertEqual(hooks.read_text(), "{")
+
     def test_purge_is_retryable_after_minimax_profile_cleanup_failed(self):
         """Preserve state and the profile on an editor conflict or temporarily unreadable settings."""
         self._installed_state()
@@ -159,6 +177,7 @@ class UninstallTests(UninstallTestCase):
         host.mkdir()
         (host / bridge.LOCK).touch()
         path = host / "hooks.json"
+        runtime.apply_config(None, mcode_session=(host, {}, ["Stop"]))
         path.write_text("{")
         with mock.patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(host)}):
             self.assertEqual(self._uninstall("--purge", "--yes"), 1)
@@ -167,6 +186,7 @@ class UninstallTests(UninstallTestCase):
             path.write_text(json.dumps({"hooks": {"Stop": [bridge.hook_entry()]}}))
             self.assertEqual(self._uninstall("--purge", "--yes"), 0)
             self.assertEqual(json.loads(path.read_text())["hooks"], {})
+            self.assertFalse(bridge.pending_registration(path).is_symlink())
             self.assertFalse(self.config_root.exists())
 
     def test_uninstall_rejects_remote_connections_before_resource_or_profile_cleanup(self):
