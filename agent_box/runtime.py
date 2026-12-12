@@ -946,14 +946,20 @@ def workspace_state_root(workspace_id: str) -> Path:
     return STATE_ROOT / "runtime/workspaces" / workspace_id
 
 
+def workspace_private_mounts(workspace_id: str) -> dict[Path, Path]:
+    """Per-workspace mounts outside the state tree also need shutdown checks."""
+    return {CONTAINER_LAUNCH_ENV: workspace_launch_root(STATE_ROOT, workspace_id),
+            CONTAINER_MCODE_ROOT: mcode_state_root(STATE_ROOT, workspace_id)}
+
+
 def workspace_state_dirs(workspace_id: str) -> list[Path]:
     """Every directory agent-box keeps for one workspace, its own state root first."""
     return [workspace_state_root(workspace_id), TRACKER_RUNTIME_DIR / "workspaces" / workspace_id,
             POLICY_RUNTIME_DIR / "workspaces" / workspace_id, registries.runtime_dir(workspace_id),
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
             HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
-            links.directory(workspace_id), mcode_state_root(STATE_ROOT, workspace_id),
-            workspace_launch_root(STATE_ROOT, workspace_id), private_host_launch_root() / workspace_id]
+            links.directory(workspace_id), *workspace_private_mounts(workspace_id).values(),
+            private_host_launch_root() / workspace_id]
 
 
 def record_workspace_path(workspace_id: str, path: str) -> None:
@@ -3358,28 +3364,27 @@ def retire_workspace_launch_files(runtime_state: WorkspaceRuntimeState) -> None:
         path.unlink(missing_ok=True)
 
 
-def retire_uninstalled_workspace_handoffs():
-    """Uninstall excludes new launches, including on retry after a box disappeared."""
+def workspace_has_box_state(root: Path) -> bool:
+    """An empty launch directory can still be mounted between invocations."""
+    return (any(path.exists() for path in workspace_private_mounts(root.name).values())
+            or (root / "k3s").exists() or any(root.glob("box-*.json")))
+
+
+def uninstall_workspace_mounts():
+    """Account and launch mounts survive consumption of the last handoff."""
     from .paths import is_workspace_private_root
-    root = workspace_launch_root(STATE_ROOT, "")
-    try:
-        directories = list(root.iterdir())
-    except FileNotFoundError:
-        return
-    pending = []
-    for directory in directories:
-        if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
+    for target, root in workspace_private_mounts("").items():
+        try:
+            directories = list(root.iterdir())
+        except FileNotFoundError:
             continue
-        if not is_workspace_private_root(directory, directory.resolve(), CONTAINER_LAUNCH_ENV):
-            raise AgentBoxError(f"cannot verify workspace launch directory: {directory}")
-        pending.extend(workspace_launch_files(directory))
-    if pending:
-        executable = host_podman.mount_inspector()
-        if not executable or managed_container_names(strict=True, executable=executable, local=True):
-            raise AgentBoxError("cannot confirm workspace shutdown; kept pending launch files. "
-                                "Check local Podman and retry agent-box uninstall")
-        for path in pending:
-            path.unlink(missing_ok=True)
+        for directory in directories:
+            if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
+                continue
+            if not is_workspace_private_root(directory, directory.resolve(), target):
+                kind = "launch" if target == CONTAINER_LAUNCH_ENV else target.name
+                raise AgentBoxError(f"cannot verify workspace {kind} directory: {directory}")
+            yield directory, target
 
 
 def retire_finished_handoff(path: Path, session: TmuxSession, container: str | None,
@@ -4821,10 +4826,16 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
     host_k3s.refuse_foreign_clusters()
+    verify_shutdown = any(uninstall_workspace_mounts())
     for root in (STATE_ROOT / "runtime/workspaces").glob("*"):
         if root.is_dir():
             host_k3s.refuse_owners(root)
-    names = managed_container_names() if shutil.which("podman") else []
+            verify_shutdown = verify_shutdown or workspace_has_box_state(root)
+    podman = shutil.which("podman")
+    shutdown_error = "cannot confirm workspace shutdown. Check local Podman and retry agent-box uninstall"
+    if verify_shutdown and not podman:
+        raise AgentBoxError(shutdown_error)
+    names = managed_container_names(strict=verify_shutdown) if podman else []
     for name in names:
         require_workspace_state(inspect_workspace_container(name))
     done: list[str] = []
@@ -4836,7 +4847,13 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     for name in names:
         remove_workspace_container_then_confirm_absent(name)
-    retire_uninstalled_workspace_handoffs()
+    if verify_shutdown:
+        if managed_container_names(strict=True, executable=podman, local=True):
+            raise AgentBoxError(shutdown_error)
+        for directory, target in uninstall_workspace_mounts():
+            if target == CONTAINER_LAUNCH_ENV:
+                for path in workspace_launch_files(directory):
+                    path.unlink(missing_ok=True)
     if names:
         done.append(f"removed {len(names)} workspace box(es)")
     # Containers and networks at both levels; the clusters' data is

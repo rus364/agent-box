@@ -172,11 +172,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
         nonlocal boxes
         if only_vanished and not item.vanished:
             return False
-        # A box mounts its launch directory even between invocations. No
-        # Podman in this shell does not mean the mount has been released.
-        if not podman and (runtime.workspace_launch_root(runtime.STATE_ROOT, item.id).exists()
-                           or runtime.mcode_state_root(runtime.STATE_ROOT, item.id).exists()
-                           or (root / "k3s").exists() or any(root.glob("box-*.json"))):
+        if not podman and runtime.workspace_has_box_state(root):
             raise AgentBoxError(f"cannot verify shutdown of workspace {item.id} without Podman. "
                                 "Restore podman to PATH and retry.")
         runtime.host_k3s.refuse_owners(root)

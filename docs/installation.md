@@ -187,6 +187,8 @@ uv tool uninstall agent-box-tool
 
 `agent-box uninstall` removes its status line and hooks, owned skills and skill
 links, rendered credentials and workspace boxes. User-owned integrations stay.
+If workspace box state exists, keep local Podman available until uninstall
+confirms that all boxes have stopped, even if no agent is currently running.
 `--purge` also deletes configuration and state, including stored tokens; it asks
 first unless `--yes` is supplied.
 

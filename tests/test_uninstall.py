@@ -244,6 +244,31 @@ class UninstallTests(UninstallTestCase):
             self.assertFalse(pane.exists())
             self.assertTrue(all(p.exists() for p in protected))
 
+    def test_consumed_handoff_does_not_authorize_purging_a_mounted_account(self):
+        """The pane retains its account mount after consuming the launch file."""
+        workspace = "d" * 16
+        profile = runtime.mcode_state_root(self.state, workspace) / "work/config.yaml"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("isolated fixture")
+        self._installed_state()
+        with mock.patch.object(runtime.herdr, "retire_records") as retire:
+            with self.assertRaisesRegex(AgentBoxError, "cannot confirm workspace shutdown"):
+                self._uninstall("--purge", "--yes")
+            runtime.workspace_launch_root(self.state, workspace).mkdir(parents=True)
+            with mock.patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, "", "engine unavailable")), self.assertRaisesRegex(AgentBoxError, "engine unavailable"):
+                self._uninstall("--purge", "--yes", podman="/bin/true")
+            retire.assert_not_called()
+        self.assertTrue(profile.exists())
+        self.assertTrue(self.credentials.exists())
+        with mock.patch.object(runtime, "managed_container_names", side_effect=[[], ["keeper"]]):
+            with self.assertRaisesRegex(AgentBoxError, "cannot confirm workspace shutdown"):
+                self._uninstall("--purge", "--yes", podman="/bin/true")
+        self.assertTrue(profile.exists())
+        with mock.patch.object(runtime, "managed_container_names", return_value=[]):
+            self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+        self.assertFalse(profile.exists())
+
     def test_uninstall_does_not_follow_a_redirected_workspace_launch_directory(self):
         """A redirected directory cannot make account files eligible for handoff cleanup."""
         workspace = "b" * 16
