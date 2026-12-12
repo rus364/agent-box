@@ -263,7 +263,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
         profiles = runtime.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
-        self.existing.binds[profiles] = (profiles, False)
+        self.existing.binds[runtime.CONTAINER_MCODE_ROOT] = (profiles, False)
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})
         proxy = self.proxy.environment()
         with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),

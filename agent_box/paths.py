@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import pwd
+import re
 import shutil
 from pathlib import Path
 
@@ -107,9 +108,9 @@ def cluster_admission_path(workspace_id: str) -> Path:
     return HOST_PRIVATE_STATE_ROOT / f"k3s-admission-{workspace_id}"
 
 
-def host_private_state() -> Path:
+def host_private_state(state_root: Path | None = None) -> Path:
     """Keep private files discoverable for mount checks across state profiles."""
-    profile = hashlib.sha256(os.fsencode(STATE_ROOT.resolve())).hexdigest()
+    profile = hashlib.sha256(os.fsencode((state_root or STATE_ROOT).resolve())).hexdigest()
     return HOST_PRIVATE_STATE_ROOT / profile
 
 
@@ -246,9 +247,21 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
     return state_root / "runtime/host-browser-output" / workspace_id
 
 
+CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
+
+
 def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
-    # The ordinary workspace runtime tree is writable in every box.
-    return state_root / "runtime/mcode" / workspace_id
+    # A different profile may already have mounted state_root or a parent.
+    return host_private_state(state_root) / "mcode" / workspace_id
+
+
+def is_mcode_state_root(source: Path, resolved: Path) -> bool:
+    """Recognize exactly one workspace across profiles, excluding redirected directories."""
+    if not source.is_relative_to(HOST_PRIVATE_STATE_ROOT):
+        return False
+    relative = source.relative_to(HOST_PRIVATE_STATE_ROOT)
+    return (bool(re.fullmatch(r"[0-9a-f]{64}/mcode/[0-9a-f]{16}", str(relative)))
+            and resolved == HOST_PRIVATE_STATE_ROOT.resolve() / relative)
 
 
 def host_admission_lock() -> Path:

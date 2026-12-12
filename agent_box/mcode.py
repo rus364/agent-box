@@ -17,7 +17,7 @@ STATE_UNAVAILABLE = ("This box has no MiniMax profiles. Save active sessions, ru
                      "then create the box with agent-box mcode or agent-box --mcode-state shell.")
 
 COMMANDS = frozenset({
-    "acp", "app", "app-server", "exec", "help", "init", "login", "logout",
+    "acp", "app", "app-server", "exec", "init", "login", "logout",
     "mcp", "plugin", "ppt", "provider", "update",
 })
 VALUE_OPTIONS = frozenset({
@@ -118,7 +118,10 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=()):
         if value and (name in explicit or value != inherited):
             return {DATA_ENV: account_path(value, cwd or Path.cwd())}
 
-    profile = invocation(args).profile
+    call = invocation(args)
+    if call.info:
+        return {}
+    profile = call.profile
     if profile is None:
         if inherited and environment.get(DATA_ENV) == inherited and "MINIMAX_PROFILE" not in explicit:
             return {DATA_ENV: inherited, PROFILE_DIR_ENV: inherited}

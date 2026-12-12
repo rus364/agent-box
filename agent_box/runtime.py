@@ -63,6 +63,7 @@ from .paths import (
     CONFIG_ROOT,
     CONTAINER_LAUNCHER_ROOT,
     CONTAINER_LAUNCHER,
+    CONTAINER_MCODE_ROOT,
     PACKAGE_ROOT,
     HOST_LAUNCHER,
     CONTAINER_NOTIFY_CREDENTIALS,
@@ -1697,16 +1698,10 @@ def workspace_binds(
         # The directory keeps the endpoint reachable after an audio server restart.
         # A read-only bind prevents replacing the socket while allowing connections.
         binds[PULSE_DIR] = (PULSE_DIR, True)
-    if mount_workspace_runtime_state:
-        profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
-        try:
-            check_mount_boundaries(binds, protected_sources={profiles.parent}, reserved_destinations=())
-        except MountError as exc:
-            raise AgentBoxError(str(exc)) from exc
-        if getattr(config, "_mcode_state", False):
-            if profiles.is_symlink() or profiles.parent.is_symlink():
-                raise AgentBoxError("Refusing a symlink in managed MiniMax state")
-            binds[profiles] = (profiles, False)
+    if mount_workspace_runtime_state and getattr(config, "_mcode_state", False):
+        if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
+            raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
+        binds[CONTAINER_MCODE_ROOT] = (mcode_state_root(STATE_ROOT, runtime_state.root.name), False)
     return binds
 
 
@@ -2252,7 +2247,6 @@ def container_lifetime_args(
     pulse = PULSE_DIR / "native"
     audio_env = [f"--env=PULSE_SERVER=unix:{pulse}"] if config.box.audio and PULSE_DIR in binds and pulse.is_socket() else []
     home = HOST_HOME
-    profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
     args = [
         "--userns=keep-id", *kvm_args(config, kvm), *audio_env,
         "--cap-drop=all", "--security-opt=no-new-privileges", "--hostname=agent-box", "--tz=local",
@@ -2260,7 +2254,7 @@ def container_lifetime_args(
         f"--env=HOME={home}",
         f"--env=PATH={CONTAINER_RUNTIME_PATH}",
         f"--env=CODEX_HOME={CODEX_HOME}",
-        f"--env={mcode.WORKSPACE_ENV}={profiles if profiles in binds else ''}",
+        f"--env={mcode.WORKSPACE_ENV}={CONTAINER_MCODE_ROOT if CONTAINER_MCODE_ROOT in binds else ''}",
         # A whole-home mount may expose host ~/.gitconfig. Pin the private
         # standard XDG snapshot for both Git reads and atomic global writes.
         f"--env=GIT_CONFIG_GLOBAL={box_global_git_config()}",
@@ -4017,9 +4011,9 @@ def _runtime_main(
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
-        data = mcode.workspace_environment(profiles, rest, settings, cwd=workspace.container_cwd)
+        data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
-    if existing is not None and requested_profiles and existing.binds.get(profiles) != (profiles, False):
+    if existing is not None and requested_profiles and existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
         raise AgentBoxError(mcode.STATE_UNAVAILABLE)
     config._mcode_state = requested_profiles
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)

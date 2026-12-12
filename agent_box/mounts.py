@@ -18,6 +18,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import paths
 from .paths import expand_user
 
 
@@ -108,11 +109,20 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             raise MountError(f"mount {target} overlaps private container IPC")
         if not source:
             continue
+        original = Path(source)
         try:
-            source = Path(source).resolve()
+            source = original.resolve()
         except (OSError, RuntimeError) as exc:
             raise MountError(f"could not verify mount source {source}: {exc}") from exc
-        if any(_is_within(path, source) or _is_within(source, path) for path in protected):
+        # Only the launcher maps a directory to this distinct destination.
+        # Explicit mounts, including the browser's, always use identical paths.
+        allowed = ()
+        private = paths.HOST_PRIVATE_STATE_ROOT
+        if target == paths.CONTAINER_MCODE_ROOT:
+            if read_only or original == target or not paths.is_mcode_state_root(original, source):
+                raise MountError("invalid managed MiniMax profile mount")
+            allowed = (private, private.resolve())
+        if any(path not in allowed and (_is_within(path, source) or _is_within(source, path)) for path in protected):
             raise MountError(f"workspace mount {source} overlaps private host state; choose a narrower project or mount")
         if not read_only and any(_is_within(path, source) or _is_within(source, path) for path in executable):
             raise MountError(f"workspace mount {source} is writable and overlaps a host recovery executable or dependency")
