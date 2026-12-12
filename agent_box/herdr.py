@@ -1341,6 +1341,8 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
     """The root hook confirms first-use trust after Codex has admitted the worktree."""
     import tomllib
     from . import runtime
+    if agent not in {"codex", "claude"}:
+        return None
     codex = agent == "codex"
     if not codex and claude_unverified_auth(environment):
         return None
@@ -1428,6 +1430,8 @@ def read_environment(stream):
 
 
 def native_policy(agent, workspace, environment, container, *, confirmed=False):
+    if agent not in {"codex", "claude"}:
+        return None
     try:
         if not container:
             return provider_settings(agent, workspace.cwd, environment, confirmed=confirmed)
@@ -1482,15 +1486,17 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     container = None
     package = None
     admitted = {}
-    home_var = "CODEX_HOME" if agent == "codex" else "CLAUDE_CONFIG_DIR"
-    registered_home = runtime.CODEX_HOME if agent == "codex" else runtime.CLAUDE_HOME
+    home_var, registered_home, native_default = {
+        "codex": ("CODEX_HOME", runtime.CODEX_HOME, paths.DEFAULT_CODEX_HOME),
+        "claude": ("CLAUDE_CONFIG_DIR", runtime.CLAUDE_HOME, paths.DEFAULT_CLAUDE_HOME),
+    }.get(agent, (None, None, None))
     inherited_home = registered_home
     if spec:
         admitted = runtime.inspect_workspace_container(spec.name) or {}
         runtime.protect_container_mounts(admitted)
-        native_default = paths.DEFAULT_CODEX_HOME if agent == "codex" else paths.DEFAULT_CLAUDE_HOME
-        inherited_home = paths.env_path(home_var, native_default, dict(
-            item.split("=", 1) for item in admitted.get("Config", {}).get("Env", []) if item.startswith(home_var + "=")))
+        if home_var:
+            inherited_home = paths.env_path(home_var, native_default, dict(
+                item.split("=", 1) for item in admitted.get("Config", {}).get("Env", []) if item.startswith(home_var + "=")))
         container = admitted.get("Id")
         if not container:
             raise AgentBoxError("Herdr launch: workspace container disappeared")
@@ -1539,7 +1545,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 plain = True
             exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
                      and conversation(args[1]))
-            same_home = paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
+            same_home = not home_var or paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
             if not same_home and not api_provider:
                 if previous:
                     raise manual(f"{home_var} differs from the registered provider home")
@@ -1552,7 +1558,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                   runtime.STATE_ROOT, runtime.workspace_identity(workspace)))
                               for m in admitted.get("Mounts", []))
             cold = (same_home and native is not None
-                    and not api_provider and bot != "unverified" and (plain or exact) and not getattr(config.agents, agent).remote_control
+                    and not api_provider and bot != "unverified" and (plain or exact)
+                    and not getattr(getattr(config.agents, agent, None), "remote_control", False)
                     and all(option.name in {"host", "workspace"} or (mcode_state and option.name == "mcode-state")
                             for option in options.given()))
             if cold and agent == "claude" and linked_claude_hooks_missing(registered_home / "settings.json"):

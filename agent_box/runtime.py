@@ -4272,6 +4272,10 @@ def _runtime_main(
                     invocation = [item for item in invocation if "=" in item]
                     defaults = dict(item.split("=", 1) for item in invocation)
                     pane_settings = defaults | pane_settings | literals | data
+                    if herdr_key:
+                        # The collector replaces the private file and applies
+                        # launch policy after the user's pane environment.
+                        invocation = []
                 else:
                     process_env.update(data)
                     invocation.extend(data)
@@ -4314,7 +4318,7 @@ def _runtime_main(
                 if herdr_key:
                     if not api_provider:
                         invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
-                    route_env = {}
+                    route_env = pane_settings | proxy if pane_settings else {}
                     for item in invocation:
                         key, sep, val = item.partition("=")
                         if sep or key in process_env:
@@ -4624,7 +4628,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
             or not (created_ms := herdr.terminal_created(on_unavailable=unavailable))):
         herdr.require_recovery_terminal()
         return None
-    # Menu registration is shared. Recorders require verified provider identity hooks.
+    # A live recorder can restore an existing pane even without an identity hook.
     recovery = created_ms if agent in DESKTOP_RECOVERY_AGENTS else None
     # Recovery uses the original provider policy and confirmed identity.
     # Optional menu reconciliation belongs to a fresh launch or config apply.

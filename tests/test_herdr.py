@@ -165,7 +165,7 @@ class HerdrTests(unittest.TestCase):
               self.assertRaisesRegex(AgentBoxError, "retry the original recovery")):
             runtime.desktop_launch(config, "codex", ["resume", "thread"])
         self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
-        self.assertIsNone(runtime.desktop_launch(config, "mcode", []))
+        self.assertEqual(runtime.desktop_launch(config, "mcode", []), 123)
         self.assertIn("agent-box-mcode-box", json.loads(self.path.read_bytes())["programs"])
         self.assertTrue(runtime.desktop_launch(config, "codex", []))
         settings = (self.path, codex / "hooks.json", claude / "settings.json")
@@ -1313,6 +1313,16 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(output.startswith(b"hello") and output.endswith(b"bye"))
             self.assertNotIn(b"made-up", output)
             self.assertNotIn(b"bad", output)
+
+    def test_minimax_permission_report_is_attributed_to_the_admitted_pane(self):
+        """An untrusted status field cannot claim another provider's identity after attach."""
+        from agent_box.herdr_pane import END, OPEN, Reports, passthrough_frame
+        reports = Reports("mcode")
+        raw = OPEN + b"state=blocked:kind=permission:app=codex" + END
+        expected = passthrough_frame(b"state=blocked:app=mcode:kind=permission")
+        self.assertEqual(reports.feed(raw, bytearray()), expected)
+        reports.request_replay()
+        self.assertEqual(reports.replay(), passthrough_frame(b"state=clear") + expected)
 
     def test_replay_clears_a_finished_child_for_every_new_client(self):
         """An ordinary attachment can precede the Desktop terminal that still shows an old child."""
@@ -2464,16 +2474,18 @@ class HerdrTests(unittest.TestCase):
             }},
         }))
         herdr.private_root().mkdir(parents=True)
-        for mode, result, key in ((True, 7, "a" * 32), (False, 7, "b" * 32), (False, 0, "c" * 32)):
-            with self.subTest(host=mode, result=result):
-                name = "codex-" + key
+        for agent, mode, result, key in (("codex", True, 7, "a" * 32), ("codex", False, 7, "b" * 32),
+                                         ("codex", False, 0, "c" * 32), ("mcode", True, 7, "d" * 32),
+                                         ("mcode", False, 7, "e" * 32)):
+            with self.subTest(agent=agent, host=mode, result=result):
+                name = agent + "-" + key
                 directory = (runtime.HOST_SESSIONS_ROOT / workspace_id if mode else
                              runtime.workspace_runtime_state(workspace).root / "sessions")
                 directory.mkdir(parents=True, exist_ok=True)
                 status = directory / (name + ".status")
                 location = self.root.stat()
                 receipt = herdr.private_root() / key
-                receipt.write_text(json.dumps(dict(agent="codex", host=mode, workspace_arg=False, api_provider="",
+                receipt.write_text(json.dumps(dict(agent=agent, host=mode, workspace_arg=False, api_provider="",
                                                    container=None if mode else "original",
                                                    workspace=workspace_id, cwd=str(self.root), root=str(self.root),
                                                    location=[location.st_dev, location.st_ino], box_shape=[None, None],
@@ -2497,7 +2509,8 @@ class HerdrTests(unittest.TestCase):
                 self.assertFalse(receipt.exists())
                 self.assertFalse(status.exists())
                 if result:
-                    self.assertIn(herdr.launcher_hint(mode, str(self.root), "codex", "resume"), output.getvalue())
+                    selector = "--session" if agent == "mcode" else "resume"
+                    self.assertIn(herdr.launcher_hint(mode, str(self.root), agent, selector), output.getvalue())
 
     def test_explicit_stop_revokes_only_the_selected_workspace_and_mode(self):
         """Even a parked provider whose server disappeared must not come back after an explicit stop."""

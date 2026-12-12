@@ -12,7 +12,7 @@ import sys
 
 from .clipboard import TerminalProxy
 from .errors import AgentBoxError
-from .sessions import shell_status
+from .sessions import DESKTOP_PROGRAMS, shell_status
 
 
 OPEN = b"\x1b]7501;"
@@ -28,7 +28,7 @@ def status(body, agent):
     state = fields.get(b"state")
     if state not in STATES:
         return None
-    parts = [b"state=" + state, b"app=" + (b"claude-code" if agent == "claude" else b"codex")]
+    parts = [b"state=" + state, b"app=" + DESKTOP_PROGRAMS[agent]]
     if fields.get(b"kind") in KINDS:
         parts.append(b"kind=" + fields[b"kind"])
     if fields.get(b"id"):
@@ -179,7 +179,7 @@ def run(agent, command):
     status_only = command[:1] == ["--status-only"]
     if status_only:
         command = command[1:]
-    if agent not in {"codex", "claude"} or not command:
+    if agent not in DESKTOP_PROGRAMS or not command:
         raise AgentBoxError("Herdr pane needs a provider command")
     pane = os.environ.get("TMUX_PANE", "")
     if not re.fullmatch(r"%\d+", pane):

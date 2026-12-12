@@ -17,11 +17,11 @@ including when agent-box uses default settings.
 | MiniMax Code · agent-box (box) | `agent-box mcode` |
 | MiniMax Code · agent-box (host) | `agent-box --host mcode` |
 
-MiniMax Code uses ordinary tmux sessions. Use `agent-box attach` for a live
-box session or `agent-box --host attach` on the host. After exit, select
-the conversation with `agent-box mcode --session` in the original workspace
-and profile, adding `--host` before `mcode` for a host conversation.
-The status hooks and automatic recovery below apply to Claude and Codex.
+MiniMax Code reports terminal status directly. Leave `tui.programStatus`
+enabled in MiniMax settings to see it in Desktop. A kept terminal can
+reattach to the live pane. After process loss, select the conversation
+with `agent-box mcode --session` in the original workspace and profile,
+adding `--host` before `mcode` for a host conversation.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,

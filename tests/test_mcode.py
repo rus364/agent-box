@@ -296,6 +296,42 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertIn("--interactive", argv)
                 self.assertEqual("--tty" in argv, command is None or (terminal and command == "login"))
 
+    def test_desktop_collector_delivers_only_the_current_minimax_pane_environment(self):
+        """The Desktop admission replaces the ordinary tmux handoff, including profile and proxy."""
+        self.config.box.env.set = {"SELECTED": "fixture", "HTTPS_PROXY": "http://old",
+                                   "HC_TERMINAL_SOCKET": "forbidden"}
+        self.config.box.env.forward = ["MCODE_PROVIDER_API_KEY"]
+        proxy = {"HTTPS_PROXY": "http://selected"}
+
+        def launch(spec, workspace, *, prepare_invocation, **kwargs):
+            command, flags, _, handoff = prepare_invocation()
+            self.assertIn("_herdr-pane", command)
+            self.assertIn("_herdr-start", command)
+            self.assertNotIn("private-key", str((command, flags)))
+            self.assertFalse(any(not value.startswith("TERM=") for value in flags))
+            self.assertIsNone(handoff)
+            return 0
+
+        self.launch.side_effect = launch
+        with (mock.patch.dict(os.environ, MCODE_PROVIDER_API_KEY="private-key"),
+              mock.patch.object(runtime, "desktop_launch", return_value=123),
+              mock.patch.object(runtime, "agent_proxy_environment", return_value=proxy),
+              mock.patch.object(runtime, "tmux_enabled", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.herdr, "start_record") as record,
+              mock.patch.object(runtime.herdr, "recorded_exit", return_value=0),
+              mock.patch.object(runtime.herdr, "clear_status"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+              self.assertRaises(SystemExit)):
+            runtime.runtime_main(["mcode", "--profile", "work"], runtime.PACKAGE_ROOT)
+        env = record.call_args.kwargs["route_env"]
+        self.assertEqual(env[mcode.DATA_ENV], str(runtime.CONTAINER_MCODE_ROOT / "work"))
+        self.assertEqual(env["SELECTED"], "fixture")
+        self.assertEqual(env["HTTPS_PROXY"], proxy["HTTPS_PROXY"])
+        self.assertEqual(env["MCODE_PROVIDER_API_KEY"], "private-key")
+        self.assertNotIn("HC_TERMINAL_SOCKET", env)
+        self.assertIn("AGENT_BOX_RUNTIME_CONFIG", env)
+
     def test_interactive_credentials_belong_to_one_pane(self):
         """A later client must not inherit the first MiniMax account from the shared tmux server."""
         self.config.agents.default = "codex"

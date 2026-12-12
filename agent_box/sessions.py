@@ -25,8 +25,10 @@ TMUX_CONFIG_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf"
 #: A private server socket, so a tmux the user starts by hand inside the box
 #: never shares a server with agent-box's own agent sessions.
 TMUX_SOCKET = "agent-box"
-# A Desktop recorder requires an identity adapter, independently of menu shortcuts.
-DESKTOP_RECOVERY_AGENTS = frozenset({"claude", "codex"})
+# Live recovery needs a status relay. Cold recovery additionally needs a
+# confirmed native conversation and account for the provider.
+DESKTOP_PROGRAMS = {"claude": b"claude-code", "codex": b"codex", "mcode": b"mcode"}
+DESKTOP_RECOVERY_AGENTS = frozenset(DESKTOP_PROGRAMS)
 
 
 def shell_status(returncode: int) -> int:
