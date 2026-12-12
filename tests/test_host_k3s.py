@@ -19,6 +19,44 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_failed_restart_cannot_release_a_crashed_clusters_profile(self):
+        """A retry owns its sidecar start, never the previous admission for that volume."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        persistent = k3s_config(lifetime="persistent")
+        retry = k3s_config(lifetime="box")
+        other = self.workspace.host_root / "other" / state.root.name
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "offline"))):
+            runtime.prepare_k3s(persistent, self.workspace, state)
+            self.record_box(persistent)
+            host_k3s.record_box(persistent, state.root)
+            admission = k3s.last_admission(state.root.name)
+            podman.container["running"] = False
+            for failure in ("readiness", "host probe", "box creation"):
+                with self.subTest(failure=failure):
+                    if failure == "readiness":
+                        with (mock.patch.object(k3s, "wait_ready", side_effect=AgentBoxError("not ready")),
+                              self.assertRaisesRegex(AgentBoxError, "not ready")):
+                            runtime.prepare_k3s(retry, self.workspace, state)
+                    elif failure == "host probe":
+                        with self.assertRaisesRegex(AgentBoxError, "host cannot reach"):
+                            host_k3s.reserve(retry, LaunchOptions(), self.workspace)
+                    else:
+                        start = runtime.prepare_k3s(retry, self.workspace, state)
+                        runtime.release_k3s(self.workspace, retry, state, failed_start=start)
+                    self.assertFalse(podman.container["running"])
+                    self.assertTrue(podman.volumes)
+                    self.assertEqual(k3s.last_admission(state.root.name), admission)
+                    with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                        host_k3s.require_cluster_profile(other)
+            k3s.stop(state.root.name, persistent.box.k3s, self.state)
+            host_k3s.require_cluster_profile(other)
+
     def test_persistent_and_reused_preparations_check_the_instance_without_owning_rollback(self):
         """A restart can reuse both the sidecar recipe and port after readiness succeeds."""
         podman = FakePodman()
@@ -515,7 +553,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             events.append("start")
             return ensure(*args, **kwargs)
 
-        with mock.patch.object(k3s, "stop", side_effect=lambda *args: events.append("stop")) as stop, \
+        with mock.patch.object(k3s, "stop", side_effect=lambda *args, **kwargs: events.append("stop")) as stop, \
              mock.patch.object(k3s, "ensure", side_effect=start):
             self.reserve(k3s_config(lifetime="persistent", persistent_data=True))
         self.assertEqual(events, ["stop", "start"])

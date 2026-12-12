@@ -46,7 +46,7 @@ class K3sRuntimeTest(IsolatedRuntimeTest):
         with mock.patch.object(runtime.k3s, "api_port", return_value=41234):
             spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config)
         spec.runtime_state.root.mkdir(parents=True, exist_ok=True)
-        runtime.atomic_write_json(spec.runtime_state.root / f"box-{spec.policy_id}.json",
+        runtime.atomic_write_json(runtime.box_policy_path(spec.runtime_state.root),
                                   runtime.workspace_box_policy(spec), 0o600)
 
 

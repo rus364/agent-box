@@ -148,7 +148,7 @@ def box_policy(root, workspace):
     import re
     if not re.fullmatch("[0-9a-f]{32}", policy_id):
         raise AgentBoxError("running workspace has no readable creation policy; stop and relaunch")
-    return migrations.read(root / f"box-{policy_id}.json", migrations.BOX_POLICY)["box"]
+    return runtime.read_box_policy(root, policy_id)["box"]
 
 
 def apply(config, options, policy):

@@ -441,7 +441,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         if started and k3s.lifetime == "box" and (container is not None or created_disposable or created_container):
             try:
                 if instance is None or running_instance(workspace_id) in (None, instance):
-                    stop(workspace_id, replace(k3s, persistent_data=not created_disposable), state_dir)
+                    stop(workspace_id, replace(k3s, persistent_data=not created_disposable), state_dir, rollback=True)
             except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                 _say(f"could not stop the failed k3s startup: {exc}")
         raise
@@ -495,16 +495,19 @@ def render_kubeconfig(workspace_id: str, port: int, state_dir: Path) -> Path:
     return path
 
 
-def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path) -> bool:
+def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool = False) -> bool:
     """Stop the sidecar; without ``persistent_data`` also delete its data.
 
     Returns whether anything was running.
     """
-    last_admission(workspace_id)
+    admission, _ = last_admission(workspace_id)
     container = inspect(workspace_id)
     was_running = _running(container)
     if was_running:
         _checked("stop", "--time=10", name(workspace_id))
+    if rollback and admission:
+        # A failed restart owns the process, not the previous profile's volume.
+        return was_running
     if not k3s.persistent_data:
         # Recovery may see a stale policy or only the new launch defaults.
         if has_volume(workspace_id) and not _disposable(workspace_id):

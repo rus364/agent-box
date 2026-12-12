@@ -2059,8 +2059,23 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     box = inspect_workspace_container(workspace_container_name(workspace))
     if not workspace_box_recreatable(box):
         return
-    if k3s.stop(workspace_identity(workspace), settings, state_dir):
+    if k3s.stop(workspace_identity(workspace), settings, state_dir, rollback=failed_start is not None):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
+
+
+def box_policy_path(root: Path) -> Path:
+    """One atomic publication slot per workspace. UUID order cannot establish recency."""
+    records = list(root.glob("box-*.json"))
+    if len(records) > 1:
+        raise AgentBoxError("ambiguous workspace creation policies")
+    return records[0] if records else root / "box-current.json"
+
+
+def read_box_policy(root: Path, policy_id: str) -> dict:
+    policy = migrations.BOX_POLICY.prepare(read_json(box_policy_path(root)))
+    if policy.get("policy_id") != policy_id:
+        raise AgentBoxError("running workspace box has a different creation policy; stop and relaunch")
+    return policy
 
 
 def last_box_config(runtime_state: WorkspaceRuntimeState, current: Config | None = None,
@@ -2072,16 +2087,14 @@ def last_box_config(runtime_state: WorkspaceRuntimeState, current: Config | None
     that never joined the box, must not delete what the box was told to keep,
     nor keep what it was told to discard. Without any box record ``current``
     (by default the current configuration) applies. Recreation requires every
-    record to be readable because it replaces all of them, not just the latest.
+    record to be readable and unambiguous before replacing it.
     """
     config = current or effective_config(runtime_config_base())
-    policies = sorted(runtime_state.root.glob("box-*.json"))
-    if not policies:
-        return config
     try:
-        for policy in policies if require_readable else policies[-1:]:
-            recorded = apply_box_policy(copy.deepcopy(config), read_json(policy))
-        return recorded
+        policy = box_policy_path(runtime_state.root)
+        if not policy.exists():
+            return config
+        return apply_box_policy(copy.deepcopy(config), read_json(policy))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, AgentBoxError):
         if require_readable:
             raise AgentBoxError("cannot recreate workspace: unreadable or unsupported creation policy; "
@@ -2664,6 +2677,7 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     source, destination, read_only = tracker_mounts(config, spec.runtime_state)[0]
     return {
         "format_version": migrations.BOX_POLICY.version,
+        "policy_id": spec.policy_id,
         "box": {"tools": tools, "k3s": config.box.k3s.to_dict(),
                 "network": config.box.network.to_dict(),
                 # Whichever session leaves last deletes or keeps the data by this.
@@ -2707,7 +2721,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         if labels.get(WORKSPACE_CONTAINER_SCHEMA_LABEL) != WORKSPACE_CONTAINER_SCHEMA or not re.fullmatch(r"[0-9a-f]{32}", policy_id):
             raise AgentBoxError("running workspace box has no current creation policy; end it with agent-box stop and rerun")
         try:
-            policy = read_json(state.root / f"box-{policy_id}.json")
+            policy = read_box_policy(state.root, policy_id)
             shared = apply_box_policy(Config(), policy)
             source, destination, read_only = policy["session_mount"]
             if not isinstance(source, str) or not isinstance(destination, str) or not isinstance(read_only, bool):
@@ -2995,8 +3009,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             remove_workspace_container_then_confirm_absent(spec.name)
             current = None
     policy = workspace_box_policy(spec)
-    published = spec.runtime_state.root / f"box-{spec.policy_id}.json"
-    previous_policies = [p for p in spec.runtime_state.root.glob("box-*.json") if p != published]
+    published = box_policy_path(spec.runtime_state.root)
     if current is None:
         # ``inspect_workspace_container`` returns None only after Podman's
         # explicit exists query confirmed absence (including after removal).
@@ -3035,20 +3048,13 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             if winner.get("State", {}).get("Status") == "running":
                 protect_container_mounts(winner)
                 return
-    # The keeper needs a readable policy before start, but a refused start
-    # must leave the previous cluster's storage choice in force.
+    started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
+    if started.returncode:
+        detail = started.stderr.strip() or "podman could not start workspace container"
+        raise AgentBoxError(detail)
+    # Joiners take the same lock and verify the container label against the
+    # record. A crash before publication leaves the new box unjoinable.
     migrations.write(published, policy, migrations.BOX_POLICY)
-    try:
-        started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
-        if started.returncode:
-            detail = started.stderr.strip() or "podman could not start workspace container"
-            raise AgentBoxError(detail)
-    except BaseException:
-        if previous_policies and workspace_box_recreatable(inspect_workspace_container(spec.name)):
-            published.unlink()
-        raise
-    for old in previous_policies:
-        old.unlink()
 
 
 def exec_argv(name: str, workspace: Workspace, command: list[str], extra_env: list[str], *, tty=True) -> list[str]:

@@ -199,7 +199,7 @@ class ReleaseTests(NestedPodmanDataTestCase):
         """What creating a box leaves in the workspace's state, as ensure_workspace_container writes it."""
         spec = runtime.workspace_container_spec(self.workspace, [], Path(__file__).parents[1], config)
         spec.runtime_state.root.mkdir(parents=True, exist_ok=True)
-        runtime.atomic_write_json(spec.runtime_state.root / f"box-{spec.policy_id}.json",
+        runtime.atomic_write_json(runtime.box_policy_path(spec.runtime_state.root),
                                   runtime.workspace_box_policy(spec), 0o600)
 
     def test_a_gone_box_keeps_what_it_was_created_to_keep(self):

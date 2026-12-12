@@ -131,7 +131,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         spec = runtime.workspace_container_spec(self.workspace, list(extra_mounts), self.script_dir, config)
         policy = runtime.workspace_box_policy(spec)
         spec.runtime_state.root.mkdir(parents=True, exist_ok=True)
-        runtime.atomic_write_json(spec.runtime_state.root / f"box-{spec.policy_id}.json", policy, 0o600)
+        runtime.atomic_write_json(runtime.box_policy_path(spec.runtime_state.root), policy, 0o600)
         container = self._container(base_hash=spec.base_config_hash, extra_mounts_hash=spec.extra_mounts_hash)
         container["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_POLICY_LABEL] = spec.policy_id
         container.update(Id="live-container-id", Image="sha256:creation-image", HostConfig={"Devices": [], "NetworkMode": "host" if config.box.network.mode == "host" else "pasta", "PortBindings": {}})
@@ -737,6 +737,38 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 runtime.ensure_workspace_container(self.spec)
             podman_calls = [call.args[0] for call in run.call_args_list if call.args[0][0] == "podman"]
             self.assertEqual(podman_calls[:2], [["podman", "rm", "-f", self.spec.name], self.spec.create_argv])
+
+    def test_unpublished_replacement_cannot_join_under_its_predecessors_policy(self):
+        """Both admission paths must reject a box started just before the launcher died."""
+        box, _ = self._live_box()
+        box["Config"]["Labels"][runtime.WORKSPACE_CONTAINER_POLICY_LABEL] = self.spec.policy_id
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=box):
+            with self.assertRaisesRegex(AgentBoxError, "different creation policy"):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+            with self.assertRaisesRegex(AgentBoxError, "different creation policy"):
+                runtime.host_k3s.box_policy(self.spec.runtime_state.root, self.workspace)
+
+    def test_replacement_publishes_one_policy_only_after_start(self):
+        """An interruption must never leave cleanup choosing between random policy IDs."""
+        self._live_box()
+        state = self.spec.runtime_state
+        self.spec.creation_config.box.k3s.enabled = True
+        self.spec.creation_config.box.k3s.lifetime = "persistent"
+        observed = []
+
+        def run(argv, **kwargs):
+            if argv[:2] == ["podman", "start"]:
+                observed.append(len(list(state.root.glob("box-*.json"))))
+                observed.append(runtime.last_box_config(state, runtime.Config()).box.k3s.enabled)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "prepare_container_lifetime_state"),
+              mock.patch.object(runtime.subprocess, "run", side_effect=run)):
+            runtime.ensure_workspace_container(self.spec)
+        self.assertEqual(observed, [1, False])
+        self.assertTrue(runtime.last_box_config(state, runtime.Config()).box.k3s.enabled)
+        self.assertEqual(len(list(state.root.glob("box-*.json"))), 1)
 
     def test_recreation_preserves_unsupported_policies_before_mutating_workspace_state(self):
         """Rejected records must survive even if a newer readable record masks them."""
