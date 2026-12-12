@@ -154,6 +154,17 @@ class ClaudeConfigDirTests(unittest.TestCase):
             "the relocated config directory must also be bind-mounted at its host path",
         )
 
+    def test_nested_launch_can_find_relocated_shared_skills(self):
+        """An in-box launch needs the host's shared root to discover the mounted tree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp) / "shared"
+            (shared / "skills").mkdir(parents=True)
+            project = Path(tmp) / "project"
+            project.mkdir()
+            argv = self._argv({"AGENT_BOX_AGENTS_DIR": str(shared)}, project)
+        self.assertIn(f"--env=AGENT_BOX_AGENTS_DIR={shared}", argv)
+        self.assertTrue(any(f"src={shared},dst={shared}" in a for a in argv))
+
     def test_unset_claude_config_dir_is_not_forwarded(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "project"

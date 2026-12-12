@@ -7,9 +7,12 @@ that tree is also linked into `~/.claude/skills`, so host and container agents
 read one copy.
 
 MiniMax Code 0.8.8 reads `~/.agents/skills` and workspace `AGENTS.md`
-directly. Keep external skill discovery enabled in its settings. A custom
-`AGENT_BOX_AGENTS_DIR` changes where agent-box installs the skills, while
-MiniMax Code still looks under `~/.agents`.
+directly. Keep external skill discovery enabled in its settings. With a
+custom `AGENT_BOX_AGENTS_DIR`, agent-box links each shared skill into the
+selected MiniMax profile during host and box sessions. Other sessions using
+that profile can see these skills too. The last session removes intact links.
+An existing skill of the same directory name or a symlinked profile skills
+directory is preserved with a warning.
 
 | Skill | Installed when |
 | --- | --- |

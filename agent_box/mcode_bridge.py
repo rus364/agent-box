@@ -1,6 +1,7 @@
 """Tie MiniMax's profile-wide registrations to one live provider process."""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,11 @@ def helper():
     return [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER)]
 
 
+def protected_command(entry):
+    python = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
+    return [str(python), "-B", "-I", "-S", str(entry)]
+
+
 def desktop_helper():
     """Use the same protected entry before and after Core replaces the launcher."""
     from . import runtime_bundle
@@ -36,8 +42,7 @@ def desktop_helper():
         return None
     entry = root / runtime_bundle.identity(paths.PACKAGE_ROOT) / "agent_box/__main__.py"
     if entry.is_file():
-        python = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
-        return [str(python), "-B", "-I", "-S", str(entry)]
+        return protected_command(entry)
     return None
 
 
@@ -63,15 +68,54 @@ def bot_environment(config):
     return {notify.NOTIFY_TOKEN_ENV: config.telegram_token, notify.NOTIFY_CHAT_ID_ENV: config.telegram_chat_id}
 
 
-def command(argv, browsers, *, container=False, notifications=False, desktop=False):
-    if not browsers and not notifications and not desktop:
+def shared_skills():
+    source = paths.AGENT_SKILLS_DIR
+    if source.parent != paths.DEFAULT_AGENTS_DIR and source.is_dir():
+        return str(source.absolute())
+
+
+def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None):
+    if not browsers and not notifications and not desktop and not skills:
         return argv
     launcher = BOX_HELPER if container else helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
+    if skills:
+        options["skills"] = skills
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
-def reconcile(directory, names, events=(), retiring=(), *, check=False):
+def skill_link_name(source):
+    return "agent-box-shared-" + hashlib.sha256(os.fsencode(source)).hexdigest()
+
+
+def reconcile_skills(directory, source, retiring, check):
+    """MiniMax only follows immediate skill links. Bind ownership to the exact target."""
+    target = directory / "skills"
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        return [f"MiniMax: preserved non-directory or linked skills path {target}"] if source else []
+    if retiring and target.is_dir() and not check:
+        for link in target.glob("agent-box-shared-*"):
+            if link.is_symlink() and link.name == skill_link_name(os.readlink(link)):
+                link.unlink()
+    if not source or (target.exists() and target.samefile(source)):
+        return []
+    report = []
+    for skill in sorted(Path(source).iterdir()):
+        if not (skill / "SKILL.md").is_file():
+            continue
+        link = target / skill_link_name(skill)
+        if link.is_symlink() and os.readlink(link) == str(skill):
+            continue
+        existing = target / skill.name
+        if existing.exists() or existing.is_symlink() or link.exists() or link.is_symlink():
+            report.append(f"MiniMax: preserved existing skill entry for {skill.name} in {target}")
+        elif not check:
+            target.mkdir(mode=0o700, exist_ok=True)
+            link.symlink_to(skill)
+    return report
+
+
+def reconcile(directory, names, events=(), retiring=(), skills=None, *, check=False):
     report = []
     added = []
     launcher = registration_helper()
@@ -91,6 +135,11 @@ def reconcile(directory, names, events=(), retiring=(), *, check=False):
             raise
         except (ValueError, OSError, AgentBoxError) as exc:
             report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
+    if skills or retiring:
+        try:
+            report.extend(reconcile_skills(directory, skills, retiring, check))
+        except (ValueError, OSError) as exc:
+            report.append(f"MiniMax: cannot update shared skills in {directory}: {exc}")
     return report
 
 
@@ -205,8 +254,25 @@ def local_launchers():
     current = helper()
     if current == BOX_HELPER:
         return [current]
-    protected = desktop_helper()
-    return [current, protected] if protected and protected != current else [current]
+    from . import runtime_bundle
+    result = [current]
+    # The last observer may belong to a different installed package. Match
+    # only complete, retained copies under this account's private bundle root.
+    root = paths.host_private_state() / "launcher"
+    for bundle in root.glob("*"):
+        if not re.fullmatch(r"[0-9a-f]{64}", bundle.name) or bundle.is_symlink():
+            continue
+        marker = bundle / runtime_bundle.RETENTION_MARKER
+        package = bundle / "agent_box"
+        entry = package / "__main__.py"
+        with contextlib.suppress(OSError):
+            if (not marker.is_symlink() and marker.is_file() and marker.read_bytes() == b"1\n"
+                    and not package.is_symlink() and not entry.is_symlink() and entry.is_file()
+                    and runtime_bundle.identity(package) == bundle.name):
+                protected = protected_command(entry)
+                if protected != current:
+                    result.append(protected)
+    return result
 
 
 def known_launchers():
@@ -228,7 +294,8 @@ def check_profile():
     directory = mcode_account.profile_directory(os.environ)
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise AgentBoxError(f"MiniMax: expected a regular profile directory at {directory}")
-    return directory, reconcile(directory, (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER), HOOK_EVENTS, check=True)
+    return directory, reconcile(directory, (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER), HOOK_EVENTS,
+                                skills=shared_skills(), check=True)
 
 
 def cleanup_profile(directory):
@@ -272,7 +339,7 @@ def cleanup_profiles(state_root):
 
 
 @contextlib.contextmanager
-def registrations(directory, names, events=()):
+def registrations(directory, names, events=(), skills=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -281,7 +348,7 @@ def registrations(directory, names, events=()):
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
         try:
-            report = runtime.apply_config(None, mcode_session=(directory, names, events, retiring))
+            report = runtime.apply_config(None, mcode_session=(directory, names, events, retiring, skills))
             installed = True
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield report
@@ -416,7 +483,7 @@ def watch():
         if (request.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
                 and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
             events += herdr.EVENTS
-        report = stack.enter_context(registrations(Path(request["directory"]), browsers, events))
+        report = stack.enter_context(registrations(Path(request["directory"]), browsers, events, request.get("skills")))
         print(json.dumps(report), flush=True)
         serve(pid, life, server, browsers, events)
 

@@ -353,7 +353,8 @@ CODEX_PLUGIN_CACHE = CODEX_HOME / "plugins/cache"
 # The shared agent tree. ``skills/`` under it is the canonical location both
 # Claude and Codex read, and the place agent-box installs the skills it ships
 # (see runtime.install_managed_skills).
-AGENTS_DIR = env_path("AGENT_BOX_AGENTS_DIR", HOST_HOME / ".agents")
+DEFAULT_AGENTS_DIR = HOST_HOME / ".agents"
+AGENTS_DIR = env_path("AGENT_BOX_AGENTS_DIR", DEFAULT_AGENTS_DIR)
 AGENT_SKILLS_DIR = AGENTS_DIR / "skills"
 
 # The skills agent-box ships and installs itself, inside the package.

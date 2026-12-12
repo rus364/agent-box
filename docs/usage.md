@@ -291,7 +291,7 @@ Inside a managed workspace, `--host` uses that box's cluster policy. In an
 ordinary Podman container, use `--no-k3s` to run the installed CLI without
 a managed cluster.
 
-Run Claude Code or Codex in a Herdr Desktop terminal for automatic live status
+Run Claude Code, Codex or MiniMax Code in a Herdr Desktop terminal for automatic live status
 and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr.md).
 
 Host clipboard input stays native to each CLI; the automatic image bridge

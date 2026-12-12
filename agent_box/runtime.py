@@ -55,6 +55,7 @@ from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
     AGENT_SKILLS_DIR,
     AGENTS_DIR,
+    DEFAULT_AGENTS_DIR,
     BUILD_STATE,
     CLAUDE_HOME,
     DEFAULT_CLAUDE_HOME,
@@ -2318,6 +2319,8 @@ def container_lifetime_args(
     # a tilde or relative setting means the same thing on both sides.
     if os.environ.get("CLAUDE_CONFIG_DIR", "").strip():
         args.append(f"--env=CLAUDE_CONFIG_DIR={CLAUDE_HOME}")
+    if AGENTS_DIR != DEFAULT_AGENTS_DIR and AGENTS_DIR.is_dir():
+        args.append(f"--env=AGENT_BOX_AGENTS_DIR={AGENTS_DIR.absolute()}")
     return args
 
 
@@ -4228,7 +4231,8 @@ def _runtime_main(
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
             mcode_notify = session_tools and config.host.notifications.usable
             command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
-                                            desktop=bool(herdr_key))
+                                            desktop=bool(herdr_key),
+                                            skills=mcode_bridge.shared_skills() if session_tools else None)
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -5195,7 +5199,8 @@ def _host_main(
         desktop_created = desktop_launch(config, agent, rest)
         herdr_terminal = bool(desktop_created)
         if agent == "mcode":
-            command = mcode_bridge.command(command, browsers, notifications=mcode_notify, desktop=herdr_terminal)
+            command = mcode_bridge.command(command, browsers, notifications=mcode_notify, desktop=herdr_terminal,
+                                            skills=mcode_bridge.shared_skills() if session_tools else None)
             if herdr_terminal:
                 _, profile = mcode.recovery_arguments(rest)
                 if profile:
