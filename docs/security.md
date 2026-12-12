@@ -27,10 +27,13 @@ workspace resolves to such a parent, such as the whole home directory, launch
 from the project folder or use `--workspace PATH` to select it. A native
 `--host` launch can run from the whole home directory.
 
-The host coordination locks are shared across state profiles and use Linux's
-local runtime filesystem so a relocated state profile can launch with a
-read-only home. Their directory must remain outside directories that
-`agent-box uninstall --purge` can remove.
+Host coordination locks and transient launch files use a private directory
+in `/dev/shm` so a relocated state profile can launch with a read-only home.
+Only a workspace's own handoff directory is mounted in its box. Host tmux
+files, locks and sibling profiles stay outside the mount. Persistent MiniMax
+accounts still need writable private storage under the user's home or an
+explicit custom account directory. Purge refuses configuration or state
+roots that overlap the shared runtime or private state directories.
 
 ## Container hardening
 

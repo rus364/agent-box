@@ -330,6 +330,29 @@ class RemovalTests(WorkspacesTestCase):
 
 
 class PathRecordTests(unittest.TestCase):
+    def test_relocated_workspace_can_create_its_handoff_mount_with_read_only_home(self):
+        """An ordinary box should only require writable state and the protected runtime filesystem."""
+        from agent_box import paths
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", Path("/proc/agent-box-private/state")),
+              mock.patch.object(paths, "HOST_LOCK_ROOT", Path(tmp) / "locks"),
+              mock.patch.object(runtime, "STATE_ROOT", Path(tmp) / "state"),
+              mock.patch.object(runtime, "_nested_podman_volume_owner", return_value=None),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "prepare_container_lifetime_state"),
+              mock.patch.object(runtime, "image_tool_groups", return_value=None),
+              mock.patch.object(runtime.subprocess, "run", return_value=CompletedProcess([], 0, "", ""))):
+            root = Path(tmp) / "project"
+            root.mkdir()
+            workspace = runtime.Workspace(root, root)
+            spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, runtime.Config())
+            with runtime.workspace_transition_lock(workspace):
+                runtime.ensure_workspace_container(spec)
+            directory = spec.runtime_state.launch_env
+            self.assertTrue(directory.is_dir())
+            with self.assertRaisesRegex(AgentBoxError, "private host state"):
+                runtime.protect_mounts({directory.parent: (directory.parent, True)})
+
     def test_a_directory_name_that_is_not_utf8_survives_the_record(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(runtime, "STATE_ROOT", Path(tmp)):
             path = "/home/u/" + bytes([0xFF, 0x41]).decode("utf-8", "surrogateescape") + "\n"

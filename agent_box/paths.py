@@ -103,10 +103,18 @@ def cluster_admission_path(workspace_id: str) -> Path:
     return HOST_PRIVATE_STATE_ROOT / f"k3s-admission-{workspace_id}"
 
 
+def _profile_key(state_root: Path | None) -> str:
+    return hashlib.sha256(os.fsencode((state_root or STATE_ROOT).resolve())).hexdigest()
+
+
 def host_private_state(state_root: Path | None = None) -> Path:
     """Keep private files discoverable for mount checks across state profiles."""
-    profile = hashlib.sha256(os.fsencode((state_root or STATE_ROOT).resolve())).hexdigest()
-    return HOST_PRIVATE_STATE_ROOT / profile
+    return HOST_PRIVATE_STATE_ROOT / _profile_key(state_root)
+
+
+def launch_state(state_root: Path | None = None) -> Path:
+    """Handoffs live only as long as the local processes and need no writable home."""
+    return HOST_LOCK_ROOT / _profile_key(state_root)
 
 
 def herdr_state_root() -> Path:
@@ -122,7 +130,7 @@ def _private_workspace_path(profile: Path, kind: str, workspace_id: str) -> Path
     from .errors import AgentBoxError
     directory = profile / kind / workspace_id
     try:
-        if _unredirected_private_path(directory, directory.resolve()):
+        if _unredirected_private_path(profile.parent, directory, directory.resolve()):
             return directory
     except (OSError, RuntimeError):
         pass
@@ -130,13 +138,12 @@ def _private_workspace_path(profile: Path, kind: str, workspace_id: str) -> Path
     raise AgentBoxError(f"cannot verify workspace {label} directory: {directory}")
 
 
-def _unredirected_private_path(source: Path, resolved: Path) -> bool:
-    root = HOST_PRIVATE_STATE_ROOT
+def _unredirected_private_path(root: Path, source: Path, resolved: Path) -> bool:
     return resolved == root.parent.resolve() / root.name / source.relative_to(root)
 
 
 def private_host_launch_root(workspace_id: str = "") -> Path:
-    return _private_workspace_path(host_private_state(), "host-launch-env", workspace_id)
+    return _private_workspace_path(launch_state(), "host-launch-env", workspace_id)
 
 
 def private_host_tmux_socket(host_root: Path) -> Path | None:
@@ -265,7 +272,7 @@ CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 
 
 def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:
-    return _private_workspace_path(host_private_state(state_root), "launch-env", workspace_id)
+    return _private_workspace_path(launch_state(state_root), "launch-env", workspace_id)
 
 
 def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
@@ -273,13 +280,18 @@ def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(host_private_state(state_root), "mcode", workspace_id)
 
 
+def workspace_mount_boundary(destination: Path) -> Path:
+    return HOST_LOCK_ROOT if destination == CONTAINER_LAUNCH_ENV else HOST_PRIVATE_STATE_ROOT
+
+
 def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -> bool:
     """Recognize exactly one workspace across profiles, excluding redirected directories."""
-    if not source.is_relative_to(HOST_PRIVATE_STATE_ROOT):
+    root = workspace_mount_boundary(destination)
+    if not source.is_relative_to(root):
         return False
-    relative = source.relative_to(HOST_PRIVATE_STATE_ROOT)
+    relative = source.relative_to(root)
     return (bool(re.fullmatch(r"[0-9a-f]{64}/" + re.escape(destination.name) + r"/[0-9a-f]{16}", str(relative)))
-            and _unredirected_private_path(source, resolved))
+            and _unredirected_private_path(root, source, resolved))
 
 
 def host_admission_lock() -> Path:

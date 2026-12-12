@@ -56,6 +56,8 @@ def isolate_fixed_paths():
     links.LINKS_RUNTIME_DIR = directory / "links"
     paths.HOST_PRIVATE_STATE_ROOT = directory / "private-host-state"
     paths.HOST_LOCK_ROOT = directory / "host-locks"
+    # Fixtures may create a handoff before running the launcher's first admission.
+    paths.HOST_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
 
 
 def run_child(arguments):

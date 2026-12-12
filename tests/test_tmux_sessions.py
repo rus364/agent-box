@@ -461,7 +461,7 @@ class AttachAndStopTests(unittest.TestCase):
         workspace_id = runtime.workspace_identity(self.workspace)
         with mock.patch.object(paths, "STATE_ROOT", runtime.STATE_ROOT):
             directory = paths.private_host_launch_root(workspace_id)
-            foreign = paths.host_private_state(runtime.STATE_ROOT / "other") / "host-launch-env" / workspace_id
+            foreign = paths.launch_state(runtime.STATE_ROOT / "other") / "host-launch-env" / workspace_id
             foreign.mkdir(parents=True)
             status = foreign / "mcode-aabbccddeeff.status"
             status.touch()

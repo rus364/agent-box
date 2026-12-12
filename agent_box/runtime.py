@@ -4816,9 +4816,15 @@ def uninstall_main(args: list[str]) -> int:
 
     if inside_box() or os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         raise AgentBoxError("Run agent-box uninstall from a host terminal outside an agent-box session")
-    from .paths import HOST_LOCK_ROOT
-    if purge and any(HOST_LOCK_ROOT.resolve().is_relative_to(root.resolve()) for root in (CONFIG_ROOT, STATE_ROOT)):
-        raise AgentBoxError("Cannot purge a configuration or state directory containing the host coordination locks")
+    if purge:
+        from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
+        for directory in (CONFIG_ROOT, STATE_ROOT):
+            root = directory.resolve()
+            for boundary, purpose in ((HOST_LOCK_ROOT, "host coordination locks"),
+                                      (HOST_PRIVATE_STATE_ROOT, "private state")):
+                protected = boundary.resolve()
+                if protected.is_relative_to(root) or root.is_relative_to(protected):
+                    raise AgentBoxError(f"Cannot purge {directory}: it overlaps the shared {purpose} directory")
     try:
         with host_k3s.admission_lock(exclusive=True), mount_admission_lock(shared=False, timeout=5):
             return _uninstall(purge, assume_yes)
@@ -4925,10 +4931,11 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         print("Keeping agent-box configuration and state until profile cleanup succeeds.")
         purge = False
     if purge:
-        from .paths import host_private_state
+        from .paths import host_private_state, launch_state
         private = host_private_state()
+        transient = launch_state()
         if not assume_yes:
-            print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT} and {private}, including any stored tokens.")
+            print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT}, {private} and {transient}, including any stored tokens.")
             try:
                 answer = input("Delete agent-box's configuration and state? [y/N]: ").strip().lower()
             except (KeyboardInterrupt, EOFError):
@@ -4950,6 +4957,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                 if podman_data:
                     done.append(f"deleted the nested Podman data of {len(podman_data)} workspace(s)")
             shutil.rmtree(CONFIG_ROOT, ignore_errors=True)
+            with suppress(FileNotFoundError):
+                shutil.rmtree(transient)
             try:
                 with suppress(FileNotFoundError):
                     shutil.rmtree(private)
@@ -5368,7 +5377,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             else:
                 rc = subprocess.call(attach, env=host_tmux_env())
         else:
-            write_session_environment(env_path, environment)
+            with host_k3s.admission_lock():
+                write_session_environment(env_path, environment)
             rc = subprocess.call(wrapped, cwd=str(workspace.cwd), env=host_tmux_env(server_env))
         if herdr_key:
             herdr.clear_status()

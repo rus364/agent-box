@@ -546,8 +546,15 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     container = inspect(workspace_id)
     was_running = _running(container)
     def stop_sidecar():
+        current = container
         if was_running:
             _checked("stop", "--time=10", name(workspace_id))
+            current = inspect(workspace_id)
+        if current is not None:
+            status = current.get("State", {}).get("Status")
+            if status not in {"exited", "stopped", "created", "configured", "initialized"}:
+                raise AgentBoxError(f"k3s: cannot confirm stop of {name(workspace_id)} "
+                                    f"({status or 'unknown state'}). Check local Podman and retry")
 
     # A disabled launch can stop a concurrent preparation before admission.
     # Only an admitted profile can withdraw ownership and revoke rollback.

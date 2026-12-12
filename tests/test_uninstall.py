@@ -43,6 +43,7 @@ class UninstallTestCase(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime.herdr.paths, "STATE_ROOT", self.state))
         self.enterContext(mock.patch.object(runtime.herdr.paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private-host-state"))
         self.enterContext(mock.patch.object(runtime.herdr.paths, "HOST_LOCK_ROOT", self.root / "host-locks"))
+        runtime.herdr.paths.HOST_LOCK_ROOT.mkdir(mode=0o700)
         self.config_root = self.root / "config"
         self.credentials = self.state / "runtime/tracker"
         self.notify_credentials = self.state / "runtime/notify.json"
@@ -340,6 +341,24 @@ class UninstallTests(UninstallTestCase):
         self.assertTrue(scope.is_file())
         self.assertTrue(self.notify_credentials.is_file())
         self.assertIn("statusLine", json.loads(settings.read_text()))
+
+    def test_purge_cannot_erase_private_accounts_below_a_relocated_root(self):
+        """Neither a state nor a config override authorizes deleting a different profile."""
+        from agent_box import paths
+        self._installed_state()
+        for name in ("CONFIG_ROOT", "STATE_ROOT"):
+            root = getattr(runtime, name)
+            with (self.subTest(root=name),
+                  mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", root / "agent-box-private"),
+                  mock.patch.object(runtime.herdr, "retire_records") as retire):
+                other = paths.mcode_state_root(self.root / "other", "f" * 16) / "work/config.yaml"
+                other.parent.mkdir(parents=True)
+                other.touch()
+                with self.assertRaisesRegex(AgentBoxError, "private state"):
+                    self._uninstall("--purge", "--yes")
+                retire.assert_not_called()
+                self.assertTrue(other.is_file())
+                self.assertTrue(self.credentials.exists())
 
     def test_purge_cannot_remove_the_directory_that_coordinates_other_profiles(self):
         """Replacing a locked inode could admit new launches while purge is still running."""
@@ -755,15 +774,22 @@ Path(sys.argv[4]).write_text(str(root))
         self._installed_state()
         private = paths.host_private_state()
         private.mkdir(parents=True)
+        transient = paths.launch_state()
+        transient.mkdir()
         with mock.patch.object(paths, "STATE_ROOT", self.root / "other-state"):
             other = paths.host_private_state()
             other.mkdir()
             self.addCleanup(other.rmdir)
+            other_transient = paths.launch_state()
+            other_transient.mkdir()
         self._uninstall("--purge", "--yes")
         self.assertFalse(self.config_root.exists())
         self.assertFalse(self.state.exists())
         self.assertFalse(private.exists())
         self.assertTrue(other.is_dir())
+        self.assertFalse(transient.exists())
+        self.assertTrue(other_transient.is_dir())
+        self.assertTrue(paths.host_admission_lock().exists())
 
     def test_purge_asks_first_and_a_refusal_keeps_everything(self):
         self._installed_state()

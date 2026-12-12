@@ -505,6 +505,22 @@ class EnsureTests(SidecarTestCase):
 
 
 class StopAndRemoveTests(SidecarTestCase):
+    def test_paused_and_unconfirmed_stops_preserve_the_original_owner_until_retry(self):
+        """A paused kubelet may resume and cannot surrender its volume to another profile."""
+        config = K3sConfig(enabled=True)
+        k3s.ensure(WID, config, self.state, self.root)
+        k3s.admit(self.root / WID, config)
+        original = k3s.last_admission(WID)
+        for status in ("paused", "stopping", "unknown", "running"):
+            with (self.subTest(status=status), mock.patch.object(k3s, "inspect", return_value={
+                    "State": {"Status": status}}), self.assertRaisesRegex(AgentBoxError, "stop")):
+                k3s.stop(WID, config, self.state)
+            self.assertEqual(k3s.last_admission(WID), original)
+            self.assertTrue(k3s.foreign_cluster_in_use(self.state / WID))
+        k3s.stop(WID, config, self.state)
+        self.assertIsNone(k3s.last_admission(WID)[1])
+        self.assertTrue(self.podman.volumes)
+
     def test_future_admission_cannot_be_replaced_or_retired(self):
         """An unknown ownership format must block both admission and destructive cleanup."""
         path = paths.cluster_admission_path(WID)
