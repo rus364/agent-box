@@ -1207,13 +1207,16 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         """An image check runs after admission but before any client can own cleanup."""
         from dataclasses import replace
         for case in ("fresh", "busy", "replaced", "unknown"):
-            spec = replace(self.spec, admitted_id="" if case == "fresh" else "admitted")
+            endpoint = ("sidecar", "first", 12345)
+            spec = replace(self.spec, admitted_id="" if case == "fresh" else "admitted",
+                           joined_cluster=None if case == "fresh" else endpoint)
             spec.creation_config.box.k3s.enabled = True
             spec.creation_config.box.k3s.lifetime = "box"
             runtime.k3s_state_dir(spec.runtime_state).mkdir(parents=True, exist_ok=True)
             current = {**self._container(), "Id": "replacement" if case == "replaced" else "admitted"}
             probe = mock.Mock(side_effect=AgentBoxError("image rejected"))
             with (self.subTest(case=case), mock.patch.object(runtime, "confirm_k3s"),
+                  mock.patch.object(runtime, "joined_cluster_endpoint", return_value=endpoint),
                   mock.patch.object(runtime.kubeconfigs, "sync", return_value=[]),
                   mock.patch.object(runtime, "ensure_workspace_container"),
                   mock.patch.object(runtime.host_k3s, "record_box"),
