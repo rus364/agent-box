@@ -158,7 +158,9 @@ In-flight commands and unsubmitted input belong to the lost process.
   with `--no-tmux` as its first option to start a direct session.
 - If the public `agent-box` command is absent from `PATH`, an absolute or
   Python module invocation can still start the session. Use the same launcher
-  with `attach` to return to it. Automatic recovery requires the public command.
+  with `attach` to return to it. Automatic recovery requires the public command
+  on the launcher's `PATH`. Claude and Codex host hooks also need it on
+  the provider's `PATH`. MiniMax invokes its hook client by absolute path.
   For host sessions, use manual attachment if Core cannot represent the
   working directory. Podman needs a UTF-8 working directory. If a box can
   write to the host launcher or its dependencies, use manual attachment.

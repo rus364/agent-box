@@ -483,12 +483,26 @@ class HerdrTests(unittest.TestCase):
     def test_provider_without_public_launcher_skips_its_identity_hook(self):
         """A working TUI must not emit hook failures for an unavailable command."""
         from agent_box import herdr_pane
-        with (mock.patch.dict(os.environ, {herdr.RUN_ENV: "codex/" + "a" * 32, "PATH": str(self.root)}),
+        for agent in ("codex", "claude"):
+            with (mock.patch.dict(os.environ, {herdr.RUN_ENV: agent + "/" + "a" * 32, "PATH": str(self.root)}),
+                  mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch("os.execvp") as execute):
+                herdr_pane.exec_provider([agent])
+                self.assertNotIn(herdr.RUN_ENV, os.environ)
+                execute.assert_called_once_with(agent, [agent])
+
+    def test_minimax_host_pane_can_bind_with_only_the_absolute_hook_launcher(self):
+        """The provider PATH can be narrower than the PATH used to publish recovery."""
+        from agent_box import herdr_pane, mcode_bridge
+        env = {herdr.RUN_ENV: "mcode/" + "a" * 32, "PATH": str(self.root)}
+        with (mock.patch.dict(os.environ, env, clear=True),
               mock.patch.object(runtime, "inside_box", return_value=False),
               mock.patch("os.execvp") as execute):
-            herdr_pane.exec_provider(["codex"])
-            self.assertNotIn(herdr.RUN_ENV, os.environ)
-            execute.assert_called_once_with("codex", ["codex"])
+            command = mcode_bridge.command(["/tools/mcode"], {}, desktop=True)
+            herdr_pane.exec_provider(command)
+            execute.assert_called_once_with(command[0], command)
+            settings = json.loads(command[command.index("_mcode-start") + 1])
+            self.assertEqual(mcode_bridge.session_events(settings, os.getpid()), herdr.EVENTS)
 
     def test_boxed_identity_hook_uses_the_collectors_interpreter(self):
         """A workspace Python or launcher on PATH must not break or intercept the private hook."""

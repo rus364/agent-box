@@ -338,6 +338,7 @@ HOST_ADMISSION_ENV = "AGENT_BOX_HERDR_HOST_ADMISSION"
 IDENTITY_ENV = {RUN_ENV, BOX_HOOK_ENV, ROOT_PID_ENV}
 PRIVATE_ENV = CORE_ENV | IDENTITY_ENV | {HELPERS_ENV, HOST_ADMISSION_ENV}
 TOKEN = "OSC7577_TOKEN"
+IDENTITY_HOOK_AGENTS = frozenset({"claude", "codex"})
 HOOK = (
     'test -z "${AGENT_BOX_HERDR_RUN:-}" || '
     'if test "${AGENT_BOX_HERDR_BOX_HOOK:-}" = 1; then '
@@ -526,7 +527,8 @@ def identity_hook():
     if len(marker) != 2:
         return
     try:
-        if marker[0] not in {"claude", "codex"} or not root_hook(marker[0], int(os.environ.get(ROOT_PID_ENV, "0")), os.getppid()):
+        if (marker[0] not in IDENTITY_HOOK_AGENTS
+                or not root_hook(marker[0], int(os.environ.get(ROOT_PID_ENV, "0")), os.getppid())):
             return
         # An identity hook is silent, including in unrelated or untrusted sessions.
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)

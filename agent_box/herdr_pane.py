@@ -165,11 +165,11 @@ def exec_provider(command):
     if marker := os.environ.pop(herdr.HOST_ADMISSION_ENV, ""):
         herdr.prepare_host_provider(marker)
     os.environ.pop(herdr.BOX_HOOK_ENV, None)
-    if herdr.RUN_ENV in os.environ:
+    if run := os.environ.get(herdr.RUN_ENV):
         if runtime.inside_box():
             # The collector verifies the interpreter as well as hook ancestry.
             os.environ[herdr.BOX_HOOK_ENV] = "1"
-        elif shutil.which("agent-box") is None:
+        elif run.partition("/")[0] in herdr.IDENTITY_HOOK_AGENTS and shutil.which("agent-box") is None:
             del os.environ[herdr.RUN_ENV]
     os.environ[herdr.ROOT_PID_ENV] = str(os.getpid())
     os.execvp(command[0], command)
