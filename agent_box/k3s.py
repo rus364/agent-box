@@ -325,6 +325,8 @@ class PreparedCluster:
 @dataclass(frozen=True)
 class _Admission:
     """A disposable volume can outlive its owner or precede the first admission."""
+    # A new disposable start also gets a generation, before it has a profile.
+    # Otherwise a later admission followed by stop restores the initial None.
     id: str | None = None
     profile: Path | None = None
     disposal: str | None = None
@@ -347,10 +349,12 @@ def _admission(workspace_id: str) -> _Admission:
         token = data["disposal"]
         if token is not None and not re.fullmatch(r"[0-9a-f]{32}", token):
             raise ValueError()
-        if data["id"] is None and data["profile"] is None and data["lifetime"] is None and token:
-            return _Admission(disposal=token)
+        if data["id"] is not None and not re.fullmatch(r"[0-9a-f]{32}", data["id"]):
+            raise ValueError()
+        if data["profile"] is None and data["lifetime"] is None and token:
+            return _Admission(id=data["id"], disposal=token)
         profile = Path(data["profile"])
-        if (not re.fullmatch(r"[0-9a-f]{32}", data["id"]) or not profile.is_absolute()
+        if (data["id"] is None or not profile.is_absolute()
                 or profile.name != workspace_id or "\0" in str(profile)
                 or data["lifetime"] not in ("box", "persistent")):
             raise ValueError()
@@ -375,7 +379,7 @@ def foreign_cluster_in_use(root: Path) -> bool:
 def cleanup_policy(root: Path, fallback: K3sConfig) -> K3sConfig:
     """Host and box settings can be published before a failed cluster admission."""
     record = _admission(root.name)
-    if record.id is None and record.disposal:
+    if record.profile is None and record.disposal:
         # A token identifies the volume, not the planner that may still be
         # starting it. Only its rollback or explicit stop can collect it.
         return replace(fallback, enabled=True, lifetime="persistent")
@@ -448,7 +452,8 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
                 token = None if k3s.persistent_data else uuid.uuid4().hex
                 extra = [f"--label={DISPOSABLE_LABEL}={token}"] if token else []
                 if token != record.disposal:
-                    replace(record, disposal=token).save(workspace_id)
+                    generation = record.id if record.profile else (uuid.uuid4().hex if token else None)
+                    replace(record, id=generation, disposal=token).save(workspace_id)
                 _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label, *extra, resource)
                 created_disposable = token is not None
             registries = registries_yaml(k3s)
@@ -541,7 +546,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     was_running = _running(container)
     if was_running:
         _checked("stop", "--time=10", name(workspace_id))
-    if rollback and record.id:
+    if rollback and record.profile:
         # A failed restart owns the process, not the previous profile's volume.
         return was_running
     if not k3s.persistent_data:
@@ -551,7 +556,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
         else:
             remove(workspace_id, state_dir, data=True)
             return was_running
-    if record.id:
+    if record.id and not rollback:
         _Admission(disposal=record.disposal).save(workspace_id)
     return was_running
 

@@ -19,6 +19,33 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_disabling_an_adopted_cluster_cannot_revive_an_old_rollback(self):
+        """Ending ownership must not let a delayed planner delete a volume another session used."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        plan = k3s_config(lifetime="box", persistent_data=False)
+        adopter = k3s_config(lifetime="persistent", persistent_data=False)
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", ""))):
+            started = runtime.prepare_k3s(plan, self.workspace, state)
+            host_k3s.release(*host_k3s.reserve(adopter, LaunchOptions(), self.workspace))
+            self.assertEqual(k3s.running_instance(podman.owner), started.instance)
+            disabled = LaunchOptions(overrides={"k3s": False})
+            host_k3s.release(*host_k3s.reserve(Config(), disabled, self.workspace))
+            self.assertFalse(podman.container["running"])
+            self.assertIsNone(k3s.last_admission(podman.owner)[1])
+            self.assertTrue(podman.volumes)
+            runtime.release_k3s(self.workspace, plan, state, failed_start=started)
+            self.assertTrue(podman.volumes)
+            self.assertFalse(started.still_pending(podman.owner))
+            # A later authorized disposable launch can still collect its volume.
+            host_k3s.release(*host_k3s.reserve(plan, LaunchOptions(), self.workspace))
+            self.assertFalse(podman.volumes)
+
     def test_rollback_collects_only_the_same_crashed_disposable_start(self):
         """An exit after readiness must not leak storage or authorize collecting a restart."""
         state = runtime.workspace_runtime_state(self.workspace)

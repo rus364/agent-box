@@ -131,7 +131,7 @@ def box_policy(root, workspace):
     """Avoid requiring Podman for a host project that never created a box."""
     from . import runtime
     local_policy = any(root.glob("box-*.json"))
-    if not local_policy and not k3s.last_admission(root.name)[0]:
+    if not local_policy and not k3s.last_admission(root.name)[1]:
         return None
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
     if runtime.workspace_box_recreatable(box):
