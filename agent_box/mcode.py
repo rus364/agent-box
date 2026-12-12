@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -129,6 +130,11 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=()):
     return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
 
 
+def version_command():
+    """Project preloads must not affect the installed image version."""
+    return f"/usr/bin/env -i PATH=/usr/bin:/bin {shlex.quote(BINARY)} --version"
+
+
 def check_image(container=None, cwd=None):
     """Probe inside the admitted box and capture its clean environment before tmux."""
     error = (f"Workspace needs MiniMax Code {VERSION}. Run agent-box build, then "
@@ -137,8 +143,8 @@ def check_image(container=None, cwd=None):
     try:
         probe = subprocess.run(
             [*prefix, "/bin/sh", "-c",
-             'version=$(/usr/bin/env -i PATH=/usr/bin:/bin "$1" --version) && [ "$version" = "$2" ] && exec /usr/bin/env -0',
-             "agent-box", BINARY, VERSION],
+             f'version=$({version_command()}) && [ "$version" = "$1" ] && exec /usr/bin/env -0',
+             "agent-box", VERSION],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

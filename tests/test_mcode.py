@@ -149,14 +149,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(output, b"private\n")
         self.assertFalse(path.exists())
 
-    def test_idle_keeper_removes_abandoned_direct_environment(self):
+    def test_idle_keeper_removes_abandoned_direct_and_pane_environments(self):
         """The last launcher may die before the box process consumes the private file."""
         self.config.box.env.set = {"KEY": "private"}
         with self.assertRaises(SystemExit):
             runtime.runtime_main(["mcode", "--help"], runtime.PACKAGE_ROOT)
         path, _, values = self.launch.call_args.kwargs["pane_env"]
         runtime.write_session_environment(path, values)
-        unrelated = path.with_name("other.env.json")
+        session = runtime.TmuxSession("mcode-abcdef012345", path.parent / "unused.status")
+        pane = runtime.session_environment_path(session, path.parent)
+        runtime.write_session_environment(pane, values)
+        unrelated = pane.with_name(pane.name.replace("abcdef", "unowned"))
         unrelated.touch()
         keeper = Path(runtime.__file__).with_name("keeper.sh").read_text()
         # Give the real idle loop only PID 1 and skip its sleeps.
@@ -165,6 +168,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         "keeper", str(path.parent.parent / "test.lock")],
                        cwd=path.parent, check=True, timeout=5)
         self.assertFalse(path.exists())
+        self.assertFalse(pane.exists())
         self.assertTrue(unrelated.exists())
 
     def test_nested_profile_switch_preserves_only_explicit_roots(self):
@@ -531,6 +535,23 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         with self.assertRaisesRegex(AgentBoxError, "agent-box build.*agent-box stop"):
                             runtime.host_main("mcode", ["--version"])
                         call.assert_not_called()
+
+    def test_doctor_checks_the_image_independently_of_project_preloads(self):
+        """A missing project preload must not trigger a rebuild of a healthy image."""
+        lines = runtime.DOCTOR_SCRIPT.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("mcode_version="))
+        end = next(i for i, line in enumerate(lines) if '"mcode:"' in line)
+        probe = "\n".join(lines[start:end + 1]).replace(mcode.BINARY, "./mcode")
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(directory) / "mcode"
+            for version in (None, "0.8.5", mcode.VERSION):
+                if version:
+                    cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {version}\n')
+                    cli.chmod(0o755)
+                report = subprocess.check_output(["bash", "-c", probe], cwd=directory, text=True,
+                                                 env={"NODE_OPTIONS": "--require=/missing.cjs"})
+                self.assertEqual(report.split()[:2], ["mcode:", version or "missing"])
+                self.assertEqual("agent-box build" in report, version != mcode.VERSION)
 
     def test_admitted_image_requires_the_pinned_binary(self):
         """Probe the actual launch target before a disappearing pane can hide a version error."""

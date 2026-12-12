@@ -1087,6 +1087,30 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertEqual(remove.call_count, int(not sibling))
             release.assert_called_once_with(self.workspace, self.spec.creation_config, self.spec.runtime_state)
 
+    def test_delayed_box_exit_respects_a_newer_persistent_host_cluster(self):
+        """A launcher reaped after its box vanished cannot withdraw a later host policy."""
+        state = self.spec.runtime_state
+        self.assertFalse(self.spec.creation_config.box.k3s.enabled)
+
+        def wait():
+            runtime.k3s_state_dir(state).mkdir(parents=True, exist_ok=True)
+            runtime.host_k3s.save(state.root, {
+                "box": {"k3s": {"enabled": True, "lifetime": "persistent"}},
+                "runtime": "test", "owners": {}, "project": str(self.workspace.host_root),
+            })
+            return 0
+
+        process = mock.Mock()
+        process.wait.side_effect = wait
+        with (mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime, "cleanup_workspace_container_if_idle", return_value=True),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(mock.Mock(return_value=process))),
+              mock.patch.object(runtime.host_k3s, "local_podman"),
+              mock.patch.object(runtime.k3s, "stop", return_value=False) as stop):
+            self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["mcode"], []), 0)
+            stop.assert_not_called()
+
     def test_rejected_image_releases_only_an_idle_box_and_cluster(self):
         """An image check runs after admission but before any client can own cleanup."""
         from dataclasses import replace

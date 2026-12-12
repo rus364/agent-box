@@ -549,7 +549,7 @@ class SharedPolicyTests(K3sRuntimeTest):
                         self.run_reserved(reservation)
                 self.assertFalse(host_k3s.has_owners(self.root))
                 self.assertFalse(k3s.stop.call_args.args[1].persistent_data)
-                runtime.release_k3s(self.workspace, Config())
+                runtime.prepare_k3s(Config(), self.workspace, runtime.workspace_runtime_state(self.workspace))
                 self.assertTrue(k3s.stop.call_args.args[1].persistent_data)
 
     def test_failed_exec_after_gate_releases_a_fresh_disposable_cluster(self):

@@ -2008,11 +2008,12 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
                 release_k3s(workspace, config, runtime_state)
             return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
         else:
-            release_k3s(workspace, config, runtime_state)
+            release_k3s(workspace, config, runtime_state, withdraw_access=True)
 
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
                 runtime_state: WorkspaceRuntimeState | None = None, *,
+                withdraw_access: bool = False,
                 failed_start: k3s.PreparedCluster | None = None) -> None:
     """Stop the sidecar once no box uses it, unless the configuration keeps it.
 
@@ -2044,7 +2045,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
                 or k3s.running_instance(workspace_id) != failed_start.instance):
             return
         settings = replace(settings, enabled=True, lifetime="box", persistent_data=not failed_start.created_disposable)
-    if config is not None and not config.box.k3s.enabled:
+    if withdraw_access:
         # Only an explicit new disabled environment withdraws access. An
         # attach/cleanup command's changed defaults cannot erase retained data.
         settings = replace(settings, enabled=False)
@@ -3625,7 +3626,7 @@ printf "%-20s %s\n" "user:" "$(id)"
 printf "%-20s %s\n" "workdir:" "$PWD"
 printf "%-20s %s\n" "claude:" "$(claude --version)"
 printf "%-20s %s\n" "codex:" "$(codex --version)"
-mcode_version=$(/usr/local/bin/mcode --version 2>/dev/null) || mcode_version=missing
+mcode_version=$(''' + mcode.version_command() + r''' 2>/dev/null) || mcode_version=missing
 if [[ "$mcode_version" != ''' + mcode.VERSION + r''' ]]; then
   mcode_version="$mcode_version (expected ''' + mcode.VERSION + r''', run agent-box build and restart the box)"
 fi
