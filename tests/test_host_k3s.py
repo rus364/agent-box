@@ -10,7 +10,7 @@ import sys
 import time
 from unittest import mock
 
-from agent_box import host_k3s, k3s, runtime
+from agent_box import host_k3s, k3s, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -52,9 +52,10 @@ class RetainedVolumeTests(K3sRuntimeTest):
               mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
               mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
               mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", ""))):
-            runtime.prepare_k3s(config, self.workspace, state)
+            # A former box's policy survives stop. The second profile can
+            # acquire the cluster only once that ownership has been released.
             self.record_box(config)
-            host_k3s.record_box(config, state.root)
+            self.state.mkdir(parents=True, exist_ok=True)
             with mock.patch.object(runtime, "STATE_ROOT", self.workspace.host_root.parent / "other-state"):
                 other = runtime.workspace_runtime_state(self.workspace)
                 if host:
@@ -65,7 +66,7 @@ class RetainedVolumeTests(K3sRuntimeTest):
                     self.record_box(persistent)
                     host_k3s.record_box(persistent, other.root)
                     runtime.release_k3s(self.workspace, persistent, other)
-                self.assertFalse(host_k3s.foreign_cluster_in_use(other.root))
+                self.assertFalse(k3s.foreign_cluster_in_use(other.root))
             with runtime.workspace_transition_lock(self.workspace):
                 runtime.release_k3s(self.workspace, config, state)
             self.assertFalse(podman.did("stop") or podman.did("volume", "rm"))
@@ -76,6 +77,7 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertTrue(podman.container["running"])
             self.assertTrue(podman.volumes)
             podman.container["running"] = False
+            self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", self.workspace.host_root.parent / "reboot"))
             with runtime.workspace_transition_lock(self.workspace):
                 runtime.release_k3s(self.workspace, config, state)
             with self.assertRaisesRegex(AgentBoxError, "another state profile"):
@@ -107,6 +109,26 @@ class RetainedVolumeTests(K3sRuntimeTest):
             for overrides in ({}, {"k3s": False}, {"k3s": True}):
                 with self.subTest(overrides=overrides), self.assertRaisesRegex(AgentBoxError, "state profile"):
                     host_k3s.reserve(Config(), LaunchOptions(overrides=overrides), self.workspace)
+
+    def test_foreign_stop_cannot_remove_a_box_and_leave_its_cluster_running(self):
+        """The second profile has no local sidecar directory and cannot clean up the first one's box."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        with runtime.workspace_transition_lock(self.workspace):
+            host_k3s.record_box(k3s_config(lifetime="box"), state.root)
+        with (mock.patch.object(runtime, "STATE_ROOT", self.workspace.host_root.parent / "other-state"),
+              mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "effective_config", return_value=Config()),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove,
+              mock.patch.object(runtime, "_nested_podman_volume_owner", return_value=None),
+              mock.patch.object(k3s, "remove") as purge):
+            for flags in ([], ["--cluster-data"]):
+                with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                    runtime.stop_main(flags)
+            remove.assert_not_called()
+            purge.assert_not_called()
 
     def check_adoption_before_rollback(self, *, other_profile=False, failure=None, box=False, keep=False):
         state = runtime.workspace_runtime_state(self.workspace)
@@ -243,8 +265,8 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertEqual(podman.volumes, {k3s.name(podman.owner)})
             self.assertFalse(podman.did("stop") or podman.did("volume", "rm"))
             host_k3s.release(*owner)
-            self.assertFalse(host_k3s.foreign_cluster_in_use(state.root))
-            self.assertIsNone(host_k3s.cluster_profile(state.root))
+            self.assertFalse(k3s.foreign_cluster_in_use(state.root))
+            self.assertIsNone(k3s.last_admission(state.root.name)[1])
             self.assertEqual(len(podman.did("volume", "rm")), 1)
             self.assertFalse(podman.volumes)
 

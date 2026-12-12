@@ -102,6 +102,11 @@ def k3s_disposal_path(workspace_id: str) -> Path:
     return HOST_PRIVATE_STATE_ROOT / f"k3s-disposable-{workspace_id}"
 
 
+def cluster_admission_path(workspace_id: str) -> Path:
+    """Ownership must survive reboot alongside the volume and its disposal token."""
+    return HOST_PRIVATE_STATE_ROOT / f"k3s-admission-{workspace_id}"
+
+
 def host_private_state() -> Path:
     """Keep private files discoverable for mount checks across state profiles."""
     profile = hashlib.sha256(os.fsencode(STATE_ROOT.resolve())).hexdigest()
@@ -248,16 +253,6 @@ def host_admission_lock() -> Path:
 
 def mount_admission_lock_path() -> Path:
     return HOST_LOCK_ROOT / "mount-admission.lock"
-
-
-def host_cluster_profile_path(workspace_id: str) -> Path:
-    """A live host owner's profile is shared across state roots until reboot."""
-    return HOST_LOCK_ROOT / f"k3s-owner-{workspace_id}"
-
-
-def cluster_admission_path(workspace_id: str) -> Path:
-    """Last admission across profiles sharing a Podman sidecar, until reboot."""
-    return HOST_LOCK_ROOT / f"k3s-admission-{workspace_id}"
 
 
 def shared_workspace_lock_path(workspace_id: str) -> Path:

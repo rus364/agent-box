@@ -157,7 +157,7 @@ purpose with `Ctrl-\ d` and come back with:
 
 ```bash
 agent-box attach                 # the only session; with several, lists them to name one
-agent-box attach claude-31337    # a named session
+agent-box attach mcode-a1b2c3d4e5f6    # a named session
 ```
 
 The [clipboard image bridge](integrations/clipboard.md) works automatically

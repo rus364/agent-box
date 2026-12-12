@@ -502,6 +502,19 @@ class EnsureTests(SidecarTestCase):
 
 
 class StopAndRemoveTests(SidecarTestCase):
+    def test_future_admission_cannot_be_replaced_or_retired(self):
+        """An unknown ownership format must block both admission and destructive cleanup."""
+        path = paths.cluster_admission_path(WID)
+        path.parent.mkdir(mode=0o700)
+        path.write_text('{"format_version": 999}')
+        for operation in (lambda: k3s.admit(self.root / WID, K3sConfig(enabled=True)),
+                          lambda: k3s.stop(WID, K3sConfig(enabled=True), self.state),
+                          lambda: k3s.remove(WID, self.state, data=True)):
+            with self.assertRaisesRegex(AgentBoxError, "newer schema"):
+                operation()
+            self.assertEqual(path.read_text(), '{"format_version": 999}')
+            self.assertFalse(self.podman.calls)
+
     def test_stop_keeps_the_data_of_a_persistent_cluster(self):
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
         self.assertTrue(k3s.stop(WID, K3sConfig(enabled=True), self.state))

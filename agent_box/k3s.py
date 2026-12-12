@@ -30,10 +30,11 @@ from .atomicio import atomic_write_json, atomic_write_text
 from .config import K3sConfig
 from .errors import AgentBoxError
 from .host_podman import WORKSPACE_PATH_LABEL
-from . import networking
+from . import migrations, networking
 from .paths import cluster_admission_path, k3s_disposal_path
 
 IMAGE = "docker.io/rancher/k3s"
+ADMISSION = migrations.Schema("k3s cluster admission")
 #: The stable channel's release when last updated; pinned by its multi-arch
 #: index digest so a moved tag cannot change the cluster under a user.
 PINNED_TAG = "v1.36.4-k3s1"
@@ -325,18 +326,19 @@ class PreparedCluster:
 
 def last_admission(workspace_id: str) -> tuple[str | None, Path | None]:
     try:
-        data = json.loads(cluster_admission_path(workspace_id).read_bytes())
-        profile = data["persistent_profile"]
-        if not isinstance(data["id"], str) or profile is not None and not Path(profile).is_absolute():
+        data = ADMISSION.prepare(json.loads(cluster_admission_path(workspace_id).read_bytes()))
+        profile = Path(data["profile"])
+        if (not re.fullmatch(r"[0-9a-f]{32}", data["id"]) or not profile.is_absolute()
+                or profile.name != workspace_id or "\0" in str(profile)):
             raise ValueError()
-        return data["id"], Path(profile) if profile is not None else None
+        return data["id"], profile
     except FileNotFoundError:
         return None, None
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise AgentBoxError("k3s: cannot verify the last cluster admission") from exc
 
 
-def foreign_persistent_cluster(root: Path) -> bool:
+def foreign_cluster_in_use(root: Path) -> bool:
     """A crash is not an explicit stop and cannot release the volume to a stale policy."""
     _, profile = last_admission(root.name)
     return profile is not None and profile != root.resolve()
@@ -344,8 +346,12 @@ def foreign_persistent_cluster(root: Path) -> bool:
 
 def admit(root: Path, settings: K3sConfig) -> None:
     """Commit retention and revoke any pending rollback before the owner can use the API."""
-    profile = str(root.resolve()) if settings.lifetime == "persistent" else None
-    atomic_write_json(cluster_admission_path(root.name), {"id": uuid.uuid4().hex, "persistent_profile": profile}, 0o600)
+    if foreign_cluster_in_use(root):
+        raise AgentBoxError("another state profile owns this project's k3s cluster")
+    path = cluster_admission_path(root.name)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_json(path, {"format_version": ADMISSION.version, "id": uuid.uuid4().hex,
+                             "profile": str(root.resolve())}, 0o600)
     if settings.persistent_data:
         k3s_disposal_path(root.name).unlink(missing_ok=True)
 
@@ -494,17 +500,18 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path) -> bool:
 
     Returns whether anything was running.
     """
+    last_admission(workspace_id)
     container = inspect(workspace_id)
     was_running = _running(container)
     if was_running:
         _checked("stop", "--time=10", name(workspace_id))
-    cluster_admission_path(workspace_id).unlink(missing_ok=True)
     if not k3s.persistent_data:
         # Recovery may see a stale policy or only the new launch defaults.
         if has_volume(workspace_id) and not _disposable(workspace_id):
             _say("kept retained k3s data despite the disposable stop policy")
         else:
             remove(workspace_id, state_dir, data=True)
+    cluster_admission_path(workspace_id).unlink(missing_ok=True)
     return was_running
 
 
@@ -513,10 +520,10 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
 
     Anything already absent is not an error.
     """
+    last_admission(workspace_id)
     resource = name(workspace_id)
     if inspect(workspace_id) is not None:
         _remove_container(resource)
-    cluster_admission_path(workspace_id).unlink(missing_ok=True)
     if _owned_exists("network", workspace_id):
         _checked("network", "rm", resource)
     if data:
@@ -528,6 +535,7 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
             (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
             with contextlib.suppress(OSError):
                 state_dir.rmdir()
+    cluster_admission_path(workspace_id).unlink(missing_ok=True)
 
 
 def all_workspaces() -> list[str]:

@@ -2029,7 +2029,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if not state_dir.is_dir():
         return
     retained = host_k3s.load(runtime_state.root)
-    if (retained and retained["owners"]) or host_k3s.foreign_cluster_in_use(runtime_state.root):
+    if (retained and retained["owners"]) or k3s.foreign_cluster_in_use(runtime_state.root):
         return
     recorded = (Config.from_dict({"box": retained["box"]}) if retained else
                 last_box_config(runtime_state, config))
@@ -3187,12 +3187,15 @@ class TmuxSession:
         return rc
 
 
+def tmux_session_name(agent: str, key: str | None = None) -> str:
+    # Detached status files outlive launcher PIDs. Desktop keys use all 32 hex digits.
+    return f"{agent}-{key or uuid.uuid4().hex[:12]}"
+
+
 def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState, *, key=None) -> TmuxSession:
     sessions = runtime_state.root / "sessions"
     sessions.mkdir(parents=True, exist_ok=True)
-    # The launcher's PID is unique among the live launches of one workspace,
-    # which is all the uniqueness a session name needs.
-    name = f"{agent}-{key or os.getpid()}"
+    name = tmux_session_name(agent, key)
     return TmuxSession(name=name, status_path=sessions / f"{name}.status", workspace_id=runtime_state.root.name)
 
 
@@ -4374,8 +4377,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
     elif not desktop_session(session):
         # A tmux server can also contain user-created names. Only launcher
         # sessions have a status file in the host-visible state directory.
-        agent, _, pid = session.partition("-")
-        if agent in TMUX_AGENTS and re.fullmatch(r"[0-9]+", pid):
+        agent, _, key = session.partition("-")
+        if agent in TMUX_AGENTS and re.fullmatch(r"[0-9a-f]{12}", key):
             status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
             recorded = TmuxSession(session, status).recorded_status()
             if recorded is not None:
@@ -5142,7 +5145,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     if existing:
         print(f"agent-box: host sessions already running ({', '.join(existing)}); "
               "return with 'agent-box --host attach'", file=sys.stderr)
-    name = f"{agent}-{herdr_key or uuid.uuid4().hex[:12]}"
+    name = tmux_session_name(agent, herdr_key)
     session = TmuxSession(name, root / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)

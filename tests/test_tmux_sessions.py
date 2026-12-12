@@ -53,9 +53,19 @@ class TmuxSessionCommandTests(unittest.TestCase):
     def test_session_is_per_launch_not_per_agent(self):
         """Two `agent-box claude` runs stay two independent Claude sessions."""
         session = runtime.tmux_session("claude", self.state)
-        self.assertEqual(session.name, f"claude-{os.getpid()}")
+        self.assertTrue(session.name.startswith("claude-"))
+        self.assertNotEqual(session.name, runtime.tmux_session("claude", self.state).name)
         self.assertEqual(session.status_path.parent, self.state.root / "sessions")
         self.assertTrue(session.status_path.parent.is_dir())
+
+    def test_recycled_launcher_pid_cannot_replay_a_detached_panes_exit(self):
+        """An old pane can finish without a client to consume its status file."""
+        previous = runtime.tmux_session("mcode", self.state)
+        previous.status_path.write_text("42\n")
+        current = runtime.tmux_session("mcode", self.state)
+        with mock.patch.object(runtime, "tmux_session_exists", return_value=True):
+            self.assertEqual(current.finish("box", 0), 0)
+        self.assertEqual(previous.recorded_status(), 42)
 
     def test_wrapped_command_survives_the_client_and_keeps_arguments_verbatim(self):
         session = runtime.tmux_session("claude", self.state)
