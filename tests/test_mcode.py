@@ -402,6 +402,27 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     self.assertEqual(env[mcode.DATA_ENV], str(runtime.CONTAINER_MCODE_ROOT / "personal"))
                     self.assertNotIn(mcode.PROFILE_DIR_ENV, env)
 
+    def test_directory_aliases_respect_launch_precedence_in_every_mode(self):
+        """A forwarded or saved primary directory must not win over a more specific alias."""
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR="/old", MAVIS_DATA_DIR="/new"),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+              mock.patch.object(mcode, "check_image"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for saved, value in ((False, "/new"), (True, "/new"), (True, None)):
+                self.config.box.env.set = {mcode.DATA_ENV: "/old"} if saved else {}
+                self.config.box.env.forward = [] if saved else [mcode.DATA_ENV]
+                options = runtime.LaunchOptions(env=[("MAVIS_DATA_DIR", value)])
+                self.config.box.env = self.config.box.env.overlay(options.env)
+                with self.subTest(mode="workspace", saved=saved, value=value):
+                    with self.assertRaises(SystemExit):
+                        runtime.runtime_main(["mcode", "provider", "list"], runtime.PACKAGE_ROOT, options)
+                    self.assertEqual(self.launch.call_args.args[4][mcode.DATA_ENV], "/new")
+                for nested in (False, True):
+                    with (self.subTest(nested=nested, saved=saved, value=value),
+                          mock.patch.object(runtime, "inside_box", return_value=nested)):
+                        runtime.host_main("mcode", ["provider", "list"], options)
+                        self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], "/new")
+
     def test_nested_explicit_alias_overrides_inherited_custom_account(self):
         """A management command must not update the parent's account when the alias changes."""
         parent = {mcode.DATA_ENV: "/a", "MAVIS_DATA_DIR": "/a"}

@@ -49,6 +49,7 @@ class WorkspacesTestCase(unittest.TestCase):
         self.podman = FakePodman()
         for patch in (
             mock.patch.object(runtime, "STATE_ROOT", state),
+            mock.patch.object(runtime.herdr.paths, "STATE_ROOT", state),
             mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"),
             mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"),
             mock.patch.object(runtime, "HOST_SESSIONS_ROOT", state / "runtime/host-sessions"),
@@ -133,10 +134,14 @@ class RemovalTests(WorkspacesTestCase):
         self.populate()
 
     def test_rm_by_path_deletes_the_box_cluster_podman_data_and_every_state_directory(self):
+        status = runtime.private_host_launch_root() / self.box / "mcode-012345abcdef.status"
+        status.parent.mkdir(parents=True)
+        status.write_text("42")
         output = runtime.host_browser_output_root(runtime.STATE_ROOT, self.box) / "browser-session"
         output.mkdir(parents=True)
         (output / "artifact.txt").write_text("test output")
         self.assertEqual(workspaces.main(["rm", str(self.live), "--yes"]), 0)
+        self.assertFalse(status.exists())
         self.removed.herdr.assert_any_call(self.box, host=False)
         self.removed.box.assert_called_once_with("agent-box-live-" + self.box)
         self.removed.cluster.assert_called_once_with(self.box, runtime.workspace_state_root(self.box) / "k3s", data=True)

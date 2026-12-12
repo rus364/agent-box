@@ -43,6 +43,7 @@ from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS
+from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
@@ -74,6 +75,7 @@ from .paths import (
     HOST_HOME,
     glab_config_dir,
     host_browser_output_root,
+    private_host_launch_root,
     mcode_state_root,
     workspace_launch_root,
     HOST_RUNTIME_DIR,
@@ -950,7 +952,7 @@ def workspace_state_dirs(workspace_id: str) -> list[Path]:
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
             HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
             links.directory(workspace_id), mcode_state_root(STATE_ROOT, workspace_id),
-            workspace_launch_root(STATE_ROOT, workspace_id)]
+            workspace_launch_root(STATE_ROOT, workspace_id), private_host_launch_root() / workspace_id]
 
 
 def record_workspace_path(workspace_id: str, path: str) -> None:
@@ -3306,7 +3308,6 @@ def retire_session_environments(directory: Path, *, stopped_sessions=(), active_
 
 def retire_abandoned_host_environments():
     """Uninstall can discard private handoffs left behind by an interrupted launch."""
-    from .paths import private_host_launch_root
     root = private_host_launch_root()
     failures = []
     try:
@@ -4033,7 +4034,9 @@ def _runtime_main(
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
-        data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd)
+        data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
+                                           explicit=mcode_explicit_env(config, options))
+        literals.pop("MAVIS_DATA_DIR", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
     if existing is not None and requested_profiles and existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
         raise AgentBoxError(mcode.STATE_UNAVAILABLE)
@@ -4197,7 +4200,7 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             pane_settings = {}
             if agent == "mcode":
-                invocation = [item for item in invocation if item not in data]
+                invocation = [item for item in invocation if item not in data and item != "MAVIS_DATA_DIR"]
                 if session:
                     # The first client seeds a shared tmux server. Deliver the
                     # account, API keys and proxy only to the intended pane.
@@ -4921,6 +4924,12 @@ def prepare_repository_guidance(config, workspace, agent, rest):
             warn(report["message"])
 
 
+def mcode_explicit_env(config, options):
+    """Directory aliases compete by source before the CLI's native spelling decides a tie."""
+    layers = (config.box.env.set, environment_overrides(), dict(options.env))
+    return {key: priority for priority, layer in enumerate(layers, start=1) for key in layer}
+
+
 def host_main(agent: str | None, rest: list[str], options: LaunchOptions | None = None,
               *, api_provider: str = "") -> int:
     with separate_agent_proxy() as inherited_proxy:
@@ -4982,7 +4991,7 @@ def _host_main(
             if policy is not None and config.box.k3s.enabled:
                 env["KUBECONFIG"] = str(kubeconfigs.CONTAINER_K3S_KUBECONFIG)
         if bundled_mcode:
-            explicit = config.box.env.set.keys() | dict(options.env).keys()
+            explicit = mcode_explicit_env(config, options)
             data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, env, cwd=workspace.cwd, explicit=explicit)
             if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
                 raise AgentBoxError(mcode.STATE_UNAVAILABLE)
@@ -4992,9 +5001,10 @@ def _host_main(
                 env.pop(key, None)
             env.update(data)
         elif agent == "mcode":
-            for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
-                if env.get(name):
-                    env[name] = mcode.account_path(env[name], workspace.cwd)
+            data = mcode.account_environment(env, workspace.cwd, mcode_explicit_env(config, options))
+            if data:
+                env.pop("MAVIS_DATA_DIR", None)
+                env.update(data)
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
@@ -5201,7 +5211,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None, on_started=None) -> int:
-    from .paths import private_host_launch_root, private_host_tmux_socket
+    from .paths import private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
         raise AgentBoxError("host tmux requires bash on PATH; install it or use --no-tmux")
@@ -5217,10 +5227,13 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         print(f"agent-box: host sessions already running ({', '.join(existing)}); "
               "return with 'agent-box --host attach'", file=sys.stderr)
     name = tmux_session_name(agent, herdr_key)
-    session = TmuxSession(name, root / f"{name}.status", root.name)
+    # A writable project may contain the configurable state root. The shell
+    # recorder must never follow a directory entry a box can replace.
+    private = private_host_launch_root() / root.name
+    session = TmuxSession(name, (root if herdr_key else private) / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
-    env_path = session_environment_path(session, private_host_launch_root() / root.name)
+    env_path = session_environment_path(session, private)
     wrapped = session.wrap([sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable
@@ -5311,14 +5324,15 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
         if result.returncode:
             raise AgentBoxError(f"could not stop host sessions: {result.stderr.strip()}")
     names = list(dict.fromkeys([*names, *previously_stopped]))
+    private = private_host_launch_root() / root.name
     for name in names:
         agent, _, key = name.partition("-")
         if agent in LAUNCH_AGENTS and re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{32})", key):
-            (root / f"{name}.status").unlink(missing_ok=True)
+            directory = root if desktop_session(name) else private
+            (directory / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
     retire_session_environments(root, stopped_sessions=names)
-    from .paths import private_host_launch_root
-    retire_session_environments(private_host_launch_root() / root.name, stopped_sessions=names)
+    retire_session_environments(private, stopped_sessions=names)
     return names
 
 
@@ -5355,7 +5369,7 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     names = tmux_sessions(None, host_root=root, desktop=target_server, on_partial=warn)
     name = choose_session(names, args[0] if args else None, location="this project's host server")
     argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root, desktop=desktop_session(name))
-    ordinary = ordinary_session(name, root)
+    ordinary = ordinary_session(name, private_host_launch_root() / root.name)
     if not preserve_status and desktop_session(name):
         process = herdr.start_attachment(subprocess.Popen, argv, name, root.name, host=True, env=host_tmux_env())
         rc = process.wait()

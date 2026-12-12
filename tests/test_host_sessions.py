@@ -155,6 +155,9 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
                 self.assertFalse(list(Path(tmp).rglob('*.env.json')))
                 payload, = paths.private_host_launch_root().joinpath(runtime.workspace_identity(
                     Workspace(Path(tmp), Path(tmp)))).glob('*.env.json')
+                status = Path(argv[argv.index("agent-box-session") + 1])
+                self.assertEqual(status.parent, payload.parent)
+                self.assertFalse(status.is_relative_to(Path(tmp)))
                 self.assertEqual(payload.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(json.loads(payload.read_text())['TOKEN'], 'private test value')
                 self.assertEqual(os.fsencode(json.loads(payload.read_text())['BYTE_VALUE']), b'\xff')

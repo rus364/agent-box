@@ -437,9 +437,13 @@ class AttachAndStopTests(unittest.TestCase):
         """The evicted launch wrapper may finalize while the new client is still waiting."""
         root = runtime.STATE_ROOT / "host" / runtime.workspace_identity(self.workspace)
         root.mkdir(parents=True)
-        session = runtime.ordinary_session("mcode-abcdef012345", root)
+        private = paths.private_host_launch_root() / root.name
+        private.mkdir(parents=True, exist_ok=True)
+        session = runtime.ordinary_session("mcode-abcdef012345", private)
 
         def takeover(*args, **kwargs):
+            self.assertTrue(session.status_path.exists())
+            self.assertFalse(list(root.glob("*.status")))
             session.status_path.write_text("42")
             self.assertEqual(session.finish(None, 0, host_root=root), 42)
             return 0
@@ -451,6 +455,20 @@ class AttachAndStopTests(unittest.TestCase):
               mock.patch.object(runtime, "tmux_session_exists", return_value=False)):
             self.assertEqual(runtime.host_session_main([]), 42)
         self.assertFalse(session.status_path.exists())
+
+    def test_host_stop_retires_only_the_stopped_panes_private_status(self):
+        """A stopped pane cannot consume its status and a sibling may still need its own."""
+        root = runtime.STATE_ROOT / "host" / runtime.workspace_identity(self.workspace)
+        private = paths.private_host_launch_root() / root.name
+        private.mkdir(parents=True, exist_ok=True)
+        status = private / "mcode-aabbccddeeff.status"
+        sibling = private / "codex-001122334455.status"
+        for path in (status, sibling):
+            path.touch()
+        with mock.patch.object(runtime, "tmux_sessions", return_value=[]):
+            runtime.stop_host_sessions(root, previously_stopped=[status.stem])
+        self.assertFalse(status.exists())
+        self.assertTrue(sibling.exists())
 
     def test_attach_evicts_the_ghost_client_of_a_dead_terminal(self):
         """Refresh host link policy before a resumed CLI can request a browser over SSH."""

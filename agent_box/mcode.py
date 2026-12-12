@@ -129,14 +129,22 @@ def account_path(value, cwd):
     return path + "/." if path != path.rstrip() else path
 
 
-def workspace_environment(root, args, environment, *, cwd=None, explicit=()):
-    """Use the workspace's state unless the user explicitly forwards a root."""
-    inherited = environment.get(PROFILE_DIR_ENV)
+def account_environment(environment, cwd, explicit, *, inherited=None):
     names = (DATA_ENV, "MAVIS_DATA_DIR")
-    for name in sorted(names, key=lambda key: key not in explicit):
+    for name in sorted(names, key=lambda key: explicit.get(key, 0), reverse=True):
         value = environment.get(name, "")
         if value and (name in explicit or value != inherited):
-            return {DATA_ENV: account_path(value, cwd or Path.cwd())}
+            return {DATA_ENV: account_path(value, cwd)}
+    return {}
+
+
+def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
+    """Use the workspace's state unless the user explicitly forwards a root."""
+    inherited = environment.get(PROFILE_DIR_ENV)
+    explicit = explicit or {}
+    selected = account_environment(environment, cwd or Path.cwd(), explicit, inherited=inherited)
+    if selected:
+        return selected
 
     call = invocation(args)
     if call.info:
