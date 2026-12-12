@@ -518,6 +518,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 with self.subTest(args=args):
                     self.assertEqual(runtime.host_main("mcode", args, runtime.LaunchOptions(tmux=False)), 143)
 
+    def test_pending_host_release_failure_cannot_replace_the_agent_result(self):
+        """The launcher also releases a reservation after the runner has returned."""
+        with (mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+              mock.patch.object(runtime.subprocess, "call", return_value=7),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=(Path("/state"), "token")),
+              mock.patch.object(runtime.host_k3s, "release", side_effect=OSError("owner write failed")),
+              mock.patch.object(runtime, "warn") as warn):
+            self.assertEqual(runtime.host_main("mcode", ["exec"], runtime.LaunchOptions(tmux=False)), 7)
+        self.assertIn("owner write failed", warn.call_args.args[0])
+
     def test_native_exec_preserves_python_settings_only_for_the_agent(self):
         """The host reservation runner must start even if the selected Python home is for a tool."""
         with tempfile.TemporaryDirectory() as directory:

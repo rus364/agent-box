@@ -317,6 +317,15 @@ def release(root, token, *, pending=False):
             cleanup(root, data)
 
 
+def release_after_launch(root, token, *, pending=False):
+    """Keep cleanup diagnostics separate from the agent status or launch error."""
+    from . import runtime
+    try:
+        release(root, token, pending=pending)
+    except (AgentBoxError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        runtime.warn(f"could not release the host session: {exc}")
+
+
 def register_tmux(reservation, session, host_root):
     from . import runtime
     root_text, token = json.loads(reservation)
@@ -447,7 +456,7 @@ def run(command, environment):
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        release(root, token)
+        release_after_launch(root, token)
 
 
 def stop(root):

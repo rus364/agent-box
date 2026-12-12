@@ -5198,7 +5198,7 @@ def _host_main(
 
     finally:
         if reservation:
-            host_k3s.release(*reservation, pending=True)
+            host_k3s.release_after_launch(*reservation, pending=True)
 
 
 def external_command(command: list[str], agent: str, name: str, *, container: bool, herdr_desktop=False) -> list[str]:

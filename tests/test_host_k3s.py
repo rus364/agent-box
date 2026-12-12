@@ -876,6 +876,21 @@ class SharedPolicyTests(K3sRuntimeTest):
         env = {host_k3s.ENV: json.dumps([str(root), token])}
         self.assertEqual(host_k3s.run([sys.executable, "-c", "pass"], env), 0)
 
+    def test_sidecar_stop_failure_preserves_the_runner_result_and_can_be_retried(self):
+        """Both direct and pane runners owe the caller the actual process status."""
+        root, token = self.reserve(k3s_config(lifetime="box"))
+        env = {host_k3s.ENV: json.dumps([str(root), token])}
+        k3s.stop.side_effect = AgentBoxError("stop failed")
+        with mock.patch.object(runtime, "warn") as warn:
+            self.assertEqual(host_k3s.run([sys.executable, "-c", "raise SystemExit(7)"], env), 7)
+        self.assertIn("stop failed", warn.call_args.args[0])
+        self.assertFalse(host_k3s.has_owners(root))
+        with self.assertRaisesRegex(AgentBoxError, "stop failed"):
+            host_k3s.stop(root)
+        k3s.stop.side_effect = None
+        host_k3s.stop(root)
+        self.assertEqual(k3s.stop.call_count, 3)
+
     def test_failed_handoff_releases_a_fresh_disposable_cluster(self):
         """A reservation can fail before the tmux pane claims it or while the runner starts."""
         for stage in ("handoff", "spawn"):
