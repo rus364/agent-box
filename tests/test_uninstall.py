@@ -122,6 +122,29 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_uninstall_cleans_only_idle_owned_minimax_commands(self):
+        """Cleanup after a box crash cannot touch active sessions, linked profiles or edited hooks."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        parent = runtime.herdr.paths.mcode_state_root(self.state, "1" * 16)
+        host, box, outside = self.root / "host", parent / "work", self.root / "outside"
+        for directory in (box, outside):
+            directory.mkdir(parents=True)
+            (directory / bridge.LOCK).touch()
+            entry = bridge.hook_entry(bridge.BOX_HELPER)
+            (directory / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [entry, dict(entry, custom=True)]}}))
+        (parent / "linked").symlink_to(outside, target_is_directory=True)
+        untouched = (outside / "hooks.json").read_bytes()
+        with (mock.patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(host)}),
+              mock.patch.object(runtime, "managed_container_names", return_value=[]),
+              mock.patch.object(runtime.k3s, "all_workspaces", return_value=[]),
+              mock.patch.object(runtime, "nested_podman_workspaces", return_value=[]),
+              bridge.registrations(host, {}, ["Stop"])):
+            self.assertEqual(self._uninstall(podman="/bin/true"), 0)
+            self.assertIn("Stop", (host / "hooks.json").read_text())
+        self.assertEqual(json.loads((box / "hooks.json").read_text())["hooks"]["Stop"], [dict(entry, custom=True)])
+        self.assertEqual((outside / "hooks.json").read_bytes(), untouched)
+
     def test_uninstall_rejects_remote_connections_before_resource_or_profile_cleanup(self):
         """A local post-removal check cannot undo deletion on a different Podman engine."""
         self._installed_state()

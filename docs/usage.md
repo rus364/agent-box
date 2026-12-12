@@ -30,6 +30,9 @@ path. Native `--host` launches always retain their own permission settings.
 
 ### MiniMax Code
 
+See the [integration matrix and verification notes](integrations/minimax.md)
+for browser access, status, notifications, recovery and troubleshooting.
+
 Run `agent-box mcode login --region global --no-browser` and follow the device
 verification instructions in your terminal. Keep the link and code private.
 Use the same `--profile NAME` for login, prompts and resume. Each workspace

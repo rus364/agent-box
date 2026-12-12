@@ -83,10 +83,16 @@ def login(directory, environment):
                     or item["expiresAtMs"] != expires):
                 raise ValueError
         token, epoch = record["accessToken"], record["loginEpoch"]
+        # The CLI rejects incomplete credentials even when the access token
+        # has not expired. Never attempt a refresh from a read-only observer.
         if (not isinstance(token, str) or not token or not token.isascii() or not token.isprintable()
+                or not isinstance(record["refreshToken"], str) or not record["refreshToken"]
                 or not isinstance(epoch, str) or not epoch):
             raise ValueError
-        identity = hashlib.sha256(f"{key}\0{epoch}".encode()).hexdigest()
+        principal = [record.get(k) for k in ("subject", "accountId")]
+        if any(k in record and not isinstance(record[k], str) for k in ("subject", "accountId")):
+            raise ValueError
+        identity = hashlib.sha256(json.dumps([key, epoch, *principal]).encode()).hexdigest()
         return Login(identity, region, token)
     except (OSError, KeyError, TypeError, ValueError, AgentBoxError):
         raise AgentBoxError("MiniMax file login missing, expired or inconsistent. Sign in with mcode login.") from None

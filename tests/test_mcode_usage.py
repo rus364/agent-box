@@ -43,7 +43,8 @@ class MiniMaxUsageTests(unittest.TestCase):
                       generation=1, expiresAtMs=self.now + 3600000)
         state = dict(fields, schemaVersion=2, status="authenticated", storeKind="file", region=region, buildEnv="prod")
         state.update(overrides)
-        record = dict(fields, schemaVersion=1, accessToken="private", loginEpoch=epoch, tokenType="Bearer")
+        record = dict(fields, schemaVersion=1, accessToken="private", refreshToken="fixture-refresh",
+                      loginEpoch=epoch, tokenType="Bearer")
         (auth / "auth-state.json").write_text(json.dumps(state))
         path = auth / "auth.json"
         path.write_text(json.dumps({"schemaVersion": 1, "records": {key: record}}))
@@ -90,6 +91,11 @@ class MiniMaxUsageTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.login(self.root / ".minimax-work", **changes)
                 self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
+        path = self.login(self.root / ".minimax-work")
+        credentials = json.loads(path.read_text())
+        del next(iter(credentials["records"].values()))["refreshToken"]
+        path.write_text(json.dumps(credentials))
+        self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
         self.login(self.root / ".minimax-work")
         (self.root / ".minimax-work").rename(self.root / ".minimax-other")
         os.environ["MINIMAX_PROFILE"] = "other"

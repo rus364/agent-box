@@ -4719,6 +4719,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
         report.extend(apply_desktop_settings(config))
+        report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
     return report
 
 
@@ -4932,6 +4933,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     done.extend(hooks)
     done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
     cleanup_errors.extend(profile_errors)
+    cleanup_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()

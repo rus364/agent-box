@@ -1,5 +1,6 @@
 """MiniMax reads a profile-wide registry even for simultaneous launches."""
 import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -9,7 +10,7 @@ import unittest
 
 from unittest import mock
 
-from agent_box import mcode_bridge as bridge, notify, personal_browser, runtime
+from agent_box import cli, mcode_bridge as bridge, notify, personal_browser, runtime
 
 ISOLATED = runtime.BROWSER_MCP_SERVER_NAME
 PERSONAL = personal_browser.SERVER
@@ -68,6 +69,34 @@ class MiniMaxBridgeTests(unittest.TestCase):
             self.registry.write_text(json.dumps(doc))
         del doc["mcpServers"][ISOLATED]
         self.assertEqual(json.loads(self.registry.read_text()), doc)
+
+    def test_host_launch_reclaims_only_abandoned_box_entries(self):
+        """A killed workspace observer cannot leave a broken hook or block a host browser."""
+        hooks = self.root / "hooks.json"
+        original = {"hooks": {"Stop": [{"hooks": [{"command": "another tool", "type": "command"}]}]}}
+        hooks.write_text(json.dumps(original))
+        with mock.patch.object(bridge, "helper", return_value=bridge.BOX_HELPER):
+            runtime.apply_config(None, mcode_session=(self.root, {ISOLATED}, bridge.NOTICE_EVENTS))
+        with bridge.registrations(self.root, {ISOLATED}, bridge.NOTICE_EVENTS):
+            self.assertEqual(json.loads(self.registry.read_text())["mcpServers"][ISOLATED], bridge.server_entry(ISOLATED))
+            self.assertEqual(json.loads(hooks.read_text())["hooks"]["PermissionRequest"], [bridge.hook_entry()])
+            self.assertEqual(bridge.cleanup_profile(self.root), [])
+            self.assertIn(ISOLATED, self.registry.read_text())
+        self.assertEqual(json.loads(hooks.read_text()), original)
+        self.assertEqual(json.loads(self.registry.read_text()), self.original)
+
+    def test_check_reports_conflicts_without_credentials_or_edits(self):
+        """A diagnostic run cannot enable disabled hooks, create a lock or evaluate a user's command."""
+        path = self.root / "hooks.json"
+        path.write_text('{"enabled":false,"hooks":{}}')
+        before = {p: p.read_bytes() for p in self.root.iterdir()}
+        with (mock.patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(self.root)}),
+              contextlib.redirect_stderr(io.StringIO()) as err,
+              mock.patch.object(bridge.mcode_account, "login", side_effect=AssertionError),
+              self.assertRaises(SystemExit)):
+            cli.config_command(["check", "mcode"])
+        self.assertIn("disabled", err.getvalue())
+        self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
 
     def test_hook_lifetime_respects_disablement_and_edits(self):
         """Never enable another hook, restore a deleted one or remove customized actions."""

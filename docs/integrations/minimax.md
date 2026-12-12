@@ -1,0 +1,55 @@
+# MiniMax Code integration matrix
+
+Start with [login, profiles and workspace storage](../usage.md#minimax-code).
+Use `agent-box mcode` in a workspace box or `agent-box --host mcode` on the host.
+The box pins `@minimax-ai/code` 0.8.8. The installer manages the host CLI.
+Use the same mode, worktree and profile when returning to a session.
+
+## Settings and cleanup
+
+Run `agent-box config check mcode` in the target environment to check for
+conflicting browser names and disabled or malformed hook settings. It does
+not read login credentials or launch a browser. For a named profile set
+`MINIMAX_PROFILE`. An explicit `MINIMAX_DATA_DIR` takes precedence.
+For a workspace profile, run the check inside the corresponding box shell.
+
+Close editors on `hooks.json` and `mcp.json` before starting or closing
+integrated sessions. MiniMax reads both files across a profile. Only the
+launching process can use its grants. The last participating observer
+removes unchanged registrations. Empty files and a lock can remain.
+If a whole box stops abruptly, the next integrated launch can reclaim
+abandoned entries. Host `config apply`, package refresh and uninstall
+check the shell-selected host profile and this state directory's private
+workspace profiles. To clean a custom directory, select it in the shell
+when running `agent-box config apply`. Concurrent sessions, edited entries
+and user settings are preserved. Use separate profiles for concurrent
+host and box servers whose commands require different paths.
+
+## What has been checked
+
+Both modes apply unless a row specifies one. The Claude and Codex columns
+describe their existing interfaces. The last column records MiniMax checks
+on Linux amd64 using disposable profiles, local model responses and test
+credentials. A fixture exercises the indicated boundary only. Open checks
+still need separate evidence before claiming parity.
+
+| User action | Claude Code | Codex CLI | MiniMax Code | Evidence and open checks |
+| --- | --- | --- | --- | --- |
+| Select an agent or set a default | `claude` | `codex` | `mcode` | Host CLI and built rootless image. Checked defaults, nested host mode, worktree subdirectories and missing tools. |
+| Install and update the box | Rebuild and relaunch | Rebuild and relaunch | Image-owned pinned npm package | Verified amd64 build and digest. Arm64 CLI and SQLite ran under emulation. Native arm64 image remains open. |
+| Sign in and return later | Native Claude home | Native Codex home | Device login, `--region global`, `--profile NAME` | Local TLS device authorization and revocation. Checked profile separation and persistence. Live subscription, region and model eligibility remain open. |
+| Run a batch task | `-p` | `exec` | `exec --output-format json` | Checked piped output, exit codes, ACP and stdio app-server. Managed result classification remains open. |
+| Share a workspace | Join compatible box | Join compatible box | Start with `mcode` or `--mcode-state` | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
+| Select credentials and proxy | Explicit grants | Explicit grants | Explicit grants by name | Synthetic keys and changed, cleared and inherited proxies checked in direct and tmux launches. Live cloud, k3s and registry operations remain open. |
+| Load [skills](skills.md) and instructions | Skill links, CLAUDE.md | Shared tree, AGENTS.md | Native shared tree, AGENTS.md | A real request contained the fixture skill and project guidance. A relocated agent-box skills directory is outside native MiniMax discovery. |
+| Ask for setup help in a box | `config ai claude` | `config ai codex` | `config ai mcode` | Core and Podman loaded the shipped skill. No menu registration or saved configuration change on first launch. |
+| Use an [isolated browser](browser.md) | MCP configuration | MCP overrides | Temporary profile server | Host and box navigated a loopback page with Playwright. Checked disabled access and user server preservation. |
+| Use a [personal browser](browser.md#personal-desktop-browser) | Separate MCP server | Separate MCP server | Separate launch grant | Host and box requests included both Playwright tool sets with test profile metadata. Disabling personal access kept the isolated and user servers. Live extension consent and navigation remain open. |
+| Open [links](links.md) and use [audio](audio.md) | Host facilities or box bridges | Same | Same | Box link broker and test Pulse socket exercised on and off. Physical devices and desktop callbacks remain open. |
+| Paste images | Native host or box Ctrl+V | Same | Same | Two distinct PNGs reached a box TUI across detach and attach with a test clipboard. Physical host clipboard remains open. |
+| Receive [Telegram](telegram.md) notices | Permissions, input and results | Completion | Permission request and turn finish | Actual events reached a local sink. Version 2 permission rules blocked a write. Live bot delivery remains open. |
+| Control a session from a phone | Native Remote Control and optional Telegram channel | Native Remote Control | Local launch, attach and outbound notices | Accepted Linux limitation. [Reproduction and upstream requirements](remote-control.md#minimax-code). |
+| See budget and status | Claude status line and usage | Native UI and usage | Native UI and `usage mcode --json` | Tested region, cache, expired login and unlimited windows with fixtures. Real plan limits remain open. [Optional aggregate display](../usage.md#usage-limits-and-the-status-line). |
+| Open [Herdr Desktop](herdr.md) and switch terminals | Desktop profiles and hooks | Desktop profiles and hooks | Native program status and observer hooks | Core 0.1.23 showed completion and two simultaneous permission requests. Reattach transferred one pane and its status. Denial left its sibling blocked. Graphical App interaction remains open. |
+| Recover a lost provider | Exact `--resume` | Exact `resume` | Exact `--session` | With synthetic file login, killed a host process and a whole box. Both restored the original prompt. SQLite recorded the second prompt under the same ID. Changed account, policy or worktree refused in tests. |
+| Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Provider routing and orchestration checks pending | Open for mixed roles, independent verdicts, permissions, local and GitHub landing, advisor and variant selection. |

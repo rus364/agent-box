@@ -40,7 +40,7 @@ def usage_text() -> None:
   agent-box [OPTIONS] [{agents}|shell|doctor] [AGENT ARGS...]
   agent-box [OPTIONS] ext API [{external}] [AGENT ARGS...]
   agent-box [--host] [--workspace PATH] attach [SESSION] | stop
-  agent-box config [--project | show | describe [PATH] | check | apply]
+  agent-box config [--project | show | describe [PATH] | check [mcode] | apply]
   agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
   agent-box config ai [{agents}]
@@ -89,6 +89,7 @@ Configuration:
   config proposal         Show the proposal; apply saves and applies it on the host after a y/N confirmation
   config ai [AGENT]       Configure agent-box with an agent session in the box; offers global proposals after it
   config check            Check the Claude Telegram channel setup
+  config check mcode      Check MiniMax hook and browser settings without starting tools
   config apply            Apply the saved file after editing it by hand
   usage                   Remaining subscription limits
   notify test             Send a test Telegram notification
@@ -910,6 +911,12 @@ def config_command(args: list[str]) -> None:
         config_ai(args[1:])
     elif args == ["check"]:
         config_check()
+    elif args == ["check", "mcode"]:
+        from . import mcode_bridge
+        directory, problems = mcode_bridge.check_profile()
+        if problems:
+            die("\n".join(problems))
+        print(f"MiniMax: no hook or browser registration conflicts in {directory}")
     elif args == ["apply"]:
         config_apply()
     else:

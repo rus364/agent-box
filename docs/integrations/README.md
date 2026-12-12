@@ -7,6 +7,9 @@ runtime with none of them enabled. Each page describes what you can turn on,
 what it exposes and what it costs. Clipboard image paste is built in and reads
 only after an explicit Ctrl+V.
 
+Switching agents? The [MiniMax Code matrix](minimax.md) compares the three
+CLIs and identifies which checks still need a live account or desktop.
+
 | Integration | Default | What it is |
 | --- | --- | --- |
 | [Shared skills](skills.md) | links on, workflow off | One skill tree for Claude Code, Codex and MiniMax Code, including the owned workflow skills |

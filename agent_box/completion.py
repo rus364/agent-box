@@ -93,6 +93,8 @@ def external_command(args):
 
 def config_words(args):
     """``config`` subcommands, then the arguments of the one already given."""
+    if len(args) > 1 and args[0] == "check":
+        return fixed("mcode")(args[1:])
     if len(args) > 1 and args[0] == "set":
         once = ("--project", "--global", "--dry-run")
         return "words", [(word, "") for word in (*once, "--reset") if word == "--reset" or word not in args[1:-1]]

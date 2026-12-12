@@ -54,6 +54,7 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(entry["run"], ["agent-box", *flags, agent])
         self.assertEqual(data["programs"]["agent-box-mcode-box"]["icon"], "icons/agent.svg")
         data["programs"]["agent-box-codex-box"]["icon"] = "custom.svg"
+        data["programs"]["agent-box-mcode-host"]["icon"] = "my-mcode.svg"
         data["programs"]["agent-box-codex-host"]["agent-box-owned"] = 1
         self.path.write_text(json.dumps(data))
         before = self.path.stat().st_ino
@@ -61,6 +62,7 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(self.path.stat().st_ino, before)
         herdr.reconcile(False)
         original["programs"]["agent-box-codex-box"] = data["programs"]["agent-box-codex-box"]
+        original["programs"]["agent-box-mcode-host"] = data["programs"]["agent-box-mcode-host"]
         original["programs"]["agent-box-codex-host"] = data["programs"]["agent-box-codex-host"]
         self.assertEqual(json.loads(self.path.read_text()), original)
 

@@ -14,13 +14,17 @@ import subprocess
 import sys
 
 from . import atomicio, herdr, mcode_account, notify, paths, personal_browser
-from .errors import AgentBoxError
+from .errors import AgentBoxError, SharedFileConflict
+
+
+BOX_HELPER = ["/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER)]
+LOCK = ".agent-box-mcode.lock"
 
 
 def helper():
     from . import runtime
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
-        return ["/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER)]
+        return BOX_HELPER
     return [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER)]
 
 
@@ -36,58 +40,66 @@ def bot_environment(config):
 def command(argv, browsers, *, container=False, notifications=False, desktop=False):
     if not browsers and not notifications and not desktop:
         return argv
-    launcher = ["/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER)] if container else helper()
+    launcher = BOX_HELPER if container else helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
-def reconcile(directory, names, events=()):
+def reconcile(directory, names, events=(), retiring=(), *, check=False):
     report = []
     for filename, edit, wanted in (("mcp.json", reconcile_servers, names), ("hooks.json", reconcile_hooks, events)):
-        if wanted is not None and not wanted:
+        if not wanted and not retiring:
             continue
         try:
-            report.extend(edit(directory, wanted))
+            report.extend(edit(directory, wanted, retiring, check))
+        except SharedFileConflict:
+            raise
         except (ValueError, OSError, AgentBoxError) as exc:
             report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
     return report
 
 
-def hook_entry():
-    command = "exec " + shlex.join([*helper(), "_mcode-event"])
+def hook_entry(launcher=None):
+    launcher = launcher or helper()
+    # A whole-box kill can take the observer with it. A dangling hook must
+    # not abort a turn outside that installation, including standalone mcode.
+    command = f"if [ -x {shlex.quote(launcher[0])} ] && [ -f {shlex.quote(launcher[-1])} ]; then exec " + shlex.join(
+        [*launcher, "_mcode-event"]) + "; fi"
     return {"hooks": [{"type": "command", "command": command}]}
 
 
-def server_entry(name):
-    executable, *args = helper()
+def server_entry(name, launcher=None):
+    executable, *args = launcher or helper()
     return {"type": "stdio", "command": executable, "args": [*args, "_mcode-client", name], "enabled": True}
 
 
-def reconcile_hooks(directory, events):
+def reconcile_hooks(directory, events, retiring, check):
     from .claude_settings import uses_command
     path = directory / "hooks.json"
     data, info = atomicio.read_shared_file(path)
     doc = atomicio.parse_shared_json(data) if data is not None else {"enabled": True, "hooks": {}}
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
         raise ValueError("expected a hooks object")
-    if events and doc.get("enabled", True) is not True:
-        return [f"MiniMax: hooks disabled in {path}. Session events unavailable."]
     hooks = doc["hooks"]
     entry = hook_entry()
     command = entry["hooks"][0]["command"]
     changed = False
     report = []
+    if events and doc.get("enabled", True) is not True:
+        report.append(f"MiniMax: hooks disabled in {path}. Session events unavailable.")
+        events = ()
     for event in HOOK_EVENTS:
         items = hooks.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f"expected a list for {event}")
-        if events is None:
-            if entry in items:
-                items.remove(entry)
+        for launcher in retiring:
+            old = hook_entry(launcher)
+            if old in items:
+                items.remove(old)
                 if not items:
                     del hooks[event]
                 changed = True
-        elif event in events and entry not in items:
+        if event in events and entry not in items:
             if any(uses_command(item, command) for item in items):
                 report.append(f"MiniMax: preserved customized {event} hook in {path}")
             else:
@@ -96,11 +108,12 @@ def reconcile_hooks(directory, events):
     if changed:
         if len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:
             raise ValueError("hook settings would exceed 256 KiB")
-        atomicio.write_shared_json(path, doc, data, info)
+        if not check:
+            atomicio.write_shared_json(path, doc, data, info)
     return report
 
 
-def reconcile_servers(directory, names):
+def reconcile_servers(directory, names, retiring, check):
     """Only the last launch removes exact registrations. Preserve edited entries."""
     from .runtime import BROWSER_MCP_SERVER_NAME
     path = directory / "mcp.json"
@@ -113,18 +126,98 @@ def reconcile_servers(directory, names):
     changed = False
     for name in (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER):
         entry = server_entry(name)
-        if names is None:
-            if servers.get(name) == entry:
-                del servers[name]
-                changed = True
-        elif name in names:
+        if any(servers.get(name) == server_entry(name, launcher) for launcher in retiring):
+            del servers[name]
+            changed = True
+        if name in names:
             if name not in servers:
                 servers[name] = entry
                 changed = True
             elif servers[name] != entry:
                 report.append(f"MiniMax: preserved existing {name} in {path}. Cannot register this browser.")
-    if changed:
+    if changed and not check:
         atomicio.write_shared_json(path, doc, data, info)
+    return report
+
+
+@contextlib.contextmanager
+def profile_lock(directory, *, create):
+    with contextlib.ExitStack() as stack:
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, folder)
+        lock = os.open(LOCK, (os.O_CREAT if create else 0) | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                       0o600, dir_fd=folder)
+        stack.callback(os.close, lock)
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError("invalid MiniMax session lock")
+        if not os.path.samestat(os.fstat(folder), directory.stat()):
+            raise ValueError("MiniMax directory changed")
+        fcntl.flock(folder, fcntl.LOCK_EX | (0 if create else fcntl.LOCK_NB))
+        yield folder, lock
+
+
+def known_launchers():
+    # Only the host knows both launcher paths. Never derive an ownership
+    # claim from arbitrary commands in a mounted settings file.
+    current = helper()
+    return [current] if current == BOX_HELPER else [current, BOX_HELPER]
+
+
+def idle(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def check_profile():
+    """Exercise both planners without creating files, starting tools or reading credentials."""
+    from .runtime import BROWSER_MCP_SERVER_NAME
+    directory = mcode_account.profile_directory(os.environ)
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise AgentBoxError(f"MiniMax: expected a regular profile directory at {directory}")
+    return directory, reconcile(directory, (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER), HOOK_EVENTS, check=True)
+
+
+def cleanup_profile(directory):
+    """A stopped box can leave a registration. Never create state during maintenance."""
+    try:
+        if not (directory / LOCK).exists():
+            return []
+        with profile_lock(directory, create=False) as (_, lock):
+            return reconcile(directory, (), (), known_launchers()) if idle(lock) else []
+    except (FileNotFoundError, BlockingIOError):
+        return []
+    except SharedFileConflict:
+        raise
+    except (OSError, ValueError) as exc:
+        return [f"MiniMax: preserved {directory}: {exc}"]
+
+
+def cleanup_profiles(state_root):
+    """Only visit the selected host profile and this installation's private box state."""
+    report = []
+    try:
+        selected = mcode_account.profile_directory(os.environ)
+    except AgentBoxError:
+        selected = None
+    if selected is not None:
+        report.extend(cleanup_profile(selected))
+    try:
+        root = paths.mcode_state_root(state_root, "")
+        if root.is_dir():
+            for workspace in root.iterdir():
+                if (re.fullmatch("[0-9a-f]{16}", workspace.name) and not workspace.is_symlink()
+                        and workspace.is_dir()):
+                    for profile in workspace.iterdir():
+                        if not profile.is_symlink() and profile.is_dir():
+                            report.extend(cleanup_profile(profile))
+    except SharedFileConflict:
+        raise
+    except (OSError, AgentBoxError) as exc:
+        report.append(f"MiniMax: preserved workspace profiles: {exc}")
     return report
 
 
@@ -133,29 +226,19 @@ def registrations(directory, names, events=()):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with contextlib.ExitStack() as stack:
-        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
-        stack.callback(os.close, folder)
-        lock = os.open(".agent-box-mcode.lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                       0o600, dir_fd=folder)
-        stack.callback(os.close, lock)
-        info = os.fstat(lock)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-            raise ValueError("invalid MiniMax session lock")
-        if not os.path.samestat(os.fstat(folder), directory.stat()):
-            raise ValueError("MiniMax directory changed")
-        fcntl.flock(folder, fcntl.LOCK_EX)
+    with profile_lock(directory, create=True) as (folder, lock):
+        retiring = known_launchers() if idle(lock) else ()
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        installed = False
         try:
-            report = runtime.apply_config(None, mcode_session=(directory, names, events))
+            report = runtime.apply_config(None, mcode_session=(directory, names, events, retiring))
+            installed = True
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield report
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
-            with contextlib.suppress(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if os.path.samestat(os.fstat(folder), directory.stat()):
-                    runtime.apply_config(None, mcode_session=(directory, None, None))
+            if installed and idle(lock) and os.path.samestat(os.fstat(folder), directory.stat()):
+                runtime.apply_config(None, mcode_session=(directory, (), (), known_launchers()))
 
 
 def address(pid):
