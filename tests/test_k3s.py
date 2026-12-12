@@ -532,6 +532,7 @@ class StopAndRemoveTests(SidecarTestCase):
         other_profile = self.state.parent / "other" / "k3s"
         other_profile.mkdir(parents=True)
         k3s.ensure(WID, K3sConfig(enabled=True), other_profile, self.root)
+        k3s.admit(WID, K3sConfig(enabled=True))
         k3s.stop(WID, disposable, self.state)
         with self.assertRaisesRegex(AgentBoxError, "retained"):
             k3s.ensure(WID, disposable, self.state, self.root)

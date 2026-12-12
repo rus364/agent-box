@@ -157,6 +157,54 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertEqual(len(podman.did("volume", "rm")), 1)
             self.assertFalse(podman.volumes)
 
+    def check_existing_disposable_after_refusal(self, *, original_box=False, next_box=False):
+        """A long-running cluster has no pending marker, but its storage policy is still in force."""
+        podman = FakePodman()
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman.owner = state.root.name
+        disposable = k3s_config(lifetime="persistent", persistent_data=False)
+        kept = k3s_config(lifetime="persistent", persistent_data=True)
+        with (mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw)),
+              mock.patch.object(host_k3s.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "")) as probe):
+            if original_box:
+                runtime.prepare_k3s(disposable, self.workspace, state)
+                self.record_box(disposable)
+                host_k3s.record_box(disposable, state.root)
+            else:
+                host_k3s.release(*host_k3s.reserve(disposable, LaunchOptions(), self.workspace))
+            if next_box:
+                runtime.prepare_k3s(kept, self.workspace, state)
+                spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), kept)
+                with (mock.patch.object(runtime, "ensure_workspace_container", side_effect=AgentBoxError("refused")),
+                      self.assertRaisesRegex(AgentBoxError, "refused")):
+                    runtime.launch_in_workspace_container(spec, self.workspace)
+            else:
+                probe.return_value = subprocess.CompletedProcess([], 1, "", "unavailable")
+                with self.assertRaisesRegex(AgentBoxError, "host cannot reach"):
+                    host_k3s.reserve(kept, LaunchOptions(), self.workspace)
+            self.assertTrue(podman.container["running"])
+            recorded = host_k3s.load(state.root)
+            if recorded:
+                self.assertFalse(recorded["box"]["k3s"]["persistent_data"])
+            runtime.prepare_k3s(disposable, self.workspace, state)
+            k3s.stop(state.root.name, disposable.box.k3s, self.state)
+            self.assertFalse(podman.volumes)
+
+    def test_failed_host_probe_preserves_existing_host_storage_policy(self):
+        """A native session can retry with the same disposable cluster after a failed probe."""
+        self.check_existing_disposable_after_refusal()
+
+    def test_failed_host_probe_preserves_existing_workspace_storage_policy(self):
+        """A first host connection must respect the last box's existing volume."""
+        self.check_existing_disposable_after_refusal(original_box=True)
+
+    def test_failed_box_creation_preserves_existing_host_storage_policy(self):
+        """Workspace preparation alone cannot change the policy of an idle native cluster."""
+        self.check_existing_disposable_after_refusal(next_box=True)
+
     def check_stop_after_failed_persistent_launch(self, *, host, retry=False):
         podman = FakePodman()
         root = self.state.parent

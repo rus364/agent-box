@@ -52,6 +52,7 @@ from .launch_options import LaunchOptions
 from .mounts import MountError, MountSpec, check_mount_boundaries, inspected_bind_mounts, plan_mounts
 from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
+    pending_cluster_start_path,
     AGENT_SKILLS_DIR,
     AGENTS_DIR,
     BUILD_STATE,
@@ -2058,7 +2059,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if k3s.stop(workspace_identity(workspace), settings, state_dir):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_identity(workspace))}", file=sys.stderr)
     if failed_start is not None and failed_start.pending:
-        k3s.retire_pending_start(workspace_identity(workspace))
+        pending_cluster_start_path(workspace_id).unlink(missing_ok=True)
 
 
 def last_box_config(runtime_state: WorkspaceRuntimeState, current: Config | None = None,
@@ -2121,8 +2122,8 @@ def confirm_k3s(spec: WorkspaceContainerSpec) -> None:
         return
     if spec.cluster_start and not spec.cluster_start.still_pending(spec.workspace_id):
         raise AgentBoxError("another launch took over the k3s cluster; run the command again")
-    sidecar = k3s.inspect(spec.workspace_id)
-    running = (sidecar or {}).get("State", {}).get("Status") == "running"
+    running = k3s.matches_running(spec.workspace_id, config.box.k3s, k3s_state_dir(spec.runtime_state),
+                                  Path(spec.workspace_path), spec.cluster_start)
     expected = network_arguments(config, int(k3s.api_port(spec.workspace_id))) if running else []
     if not running or any(arg not in spec.create_argv for arg in expected):
         raise AgentBoxError("the k3s cluster was stopped or recreated while this launch was starting; "
@@ -2992,6 +2993,9 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             # image. Recreate rather than guessing whether it is safe to resume.
             remove_workspace_container_then_confirm_absent(spec.name)
             current = None
+    policy = workspace_box_policy(spec)
+    published = spec.runtime_state.root / f"box-{spec.policy_id}.json"
+    previous_policies = [p for p in spec.runtime_state.root.glob("box-*.json") if p != published]
     if current is None:
         # ``inspect_workspace_container`` returns None only after Podman's
         # explicit exists query confirmed absence (including after removal).
@@ -3008,10 +3012,6 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         )
         spec.runtime_state.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         spec.runtime_state.root.chmod(0o700)
-        for old in spec.runtime_state.root.glob("box-*.json"):
-            old.unlink()
-        migrations.write(spec.runtime_state.root / f"box-{spec.policy_id}.json",
-                         workspace_box_policy(spec), migrations.BOX_POLICY)
         record_workspace_path(spec.workspace_id, spec.workspace_path)
         if spec.creation_config.box.tools.groups["podman"]:
             ensure_nested_podman_volume(spec.workspace_id, spec.workspace_path)
@@ -3034,10 +3034,20 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             if winner.get("State", {}).get("Status") == "running":
                 protect_container_mounts(winner)
                 return
-    started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
-    if started.returncode:
-        detail = started.stderr.strip() or "podman could not start workspace container"
-        raise AgentBoxError(detail)
+    # The keeper needs a readable policy before start, but a refused start
+    # must leave the previous cluster's storage choice in force.
+    migrations.write(published, policy, migrations.BOX_POLICY)
+    try:
+        started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
+        if started.returncode:
+            detail = started.stderr.strip() or "podman could not start workspace container"
+            raise AgentBoxError(detail)
+    except BaseException:
+        if previous_policies and workspace_box_recreatable(inspect_workspace_container(spec.name)):
+            published.unlink()
+        raise
+    for old in previous_policies:
+        old.unlink()
 
 
 def exec_argv(name: str, workspace: Workspace, command: list[str], extra_env: list[str], *, tty=True) -> list[str]:

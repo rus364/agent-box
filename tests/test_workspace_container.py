@@ -706,6 +706,26 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             runtime.ensure_workspace_container(self.spec)
         run.assert_not_called()
 
+    def test_failed_replacement_cannot_override_the_previous_clusters_storage_policy(self):
+        """A refused create or start has no authority over a running disposable cluster."""
+        original = runtime.Config()
+        original.box.k3s.enabled = True
+        original.box.k3s.persistent_data = False
+        kept = runtime.Config()
+        kept.box.k3s.enabled = True
+        with mock.patch.object(runtime.k3s, "api_port", return_value=41234):
+            self._live_box(original)
+            spec = runtime.workspace_container_spec(self.workspace, [], self.script_dir, kept)
+        for stage in ("create", "start"):
+            def run(argv, **kwargs):
+                return mock.Mock(returncode=int(argv[:2] == ["podman", stage]), stderr="refused")
+
+            with (self.subTest(stage=stage), mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+                  mock.patch.object(runtime.subprocess, "run", side_effect=run)):
+                with self.assertRaisesRegex(AgentBoxError, "refused"):
+                    runtime.ensure_workspace_container(spec)
+                self.assertFalse(runtime.last_box_config(spec.runtime_state, kept).box.k3s.persistent_data)
+
     def test_stopped_or_unstarted_workspace_is_removed_and_recreated(self):
         """A crash between create and start must be as retryable as a clean exit."""
         for state in ("exited", "created", "initialized"):

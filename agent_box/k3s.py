@@ -281,13 +281,8 @@ def _disposable(workspace_id: str) -> bool:
 
 
 def confirm_retention(workspace_id: str, k3s: K3sConfig) -> None:
-    """Recheck under the creation lock in case another profile retained the volume."""
-    if k3s.persistent_data:
-        # An earlier planner can still roll back its own fresh storage until
-        # the host owner or workspace box is actually published.
-        if not pending_cluster_start_path(workspace_id).exists():
-            k3s_disposal_path(workspace_id).unlink(missing_ok=True)
-    elif not _disposable(workspace_id):
+    """Admission checks are read-only. Only a published owner may promote storage."""
+    if not k3s.persistent_data and not _disposable(workspace_id):
         raise AgentBoxError("k3s: cannot make retained cluster data disposable. Keep persistent_data enabled. "
                             "To permanently delete the cluster and its data, run agent-box stop --cluster-data.")
 
@@ -333,11 +328,23 @@ class ClusterStart:
             return False
 
 
-def retire_pending_start(workspace_id: str, *, retain=False) -> None:
-    """An admitted owner can exit before a failed planner reacquires the shared lock."""
-    if retain:
+def admit(workspace_id: str, settings: K3sConfig) -> None:
+    """Commit retention and revoke any pending rollback before the owner can use the API."""
+    if settings.persistent_data:
         k3s_disposal_path(workspace_id).unlink(missing_ok=True)
     pending_cluster_start_path(workspace_id).unlink(missing_ok=True)
+
+
+def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, project_root: Path,
+                    start: ClusterStart | None = None) -> bool:
+    """Host networking and reused ports can hide sidecar replacement between locks."""
+    sidecar = inspect(workspace_id)
+    if not _running(sidecar):
+        return False
+    if start and (sidecar.get("Id"), sidecar["State"].get("StartedAt")) != start.instance:
+        return False
+    labels = sidecar.get("Config", {}).get("Labels") or {}
+    return labels.get(SPEC_LABEL) == spec_hash(workspace_id, settings, state_dir, project_root)
 
 
 def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path, *,

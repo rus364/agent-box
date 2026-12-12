@@ -201,13 +201,8 @@ def verify(config, root):
     if (data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT)
             or config.box.k3s.to_dict() != expected.box.k3s.to_dict()):
         raise AgentBoxError("project cluster policy changed during startup; retry the launch")
-    if config.box.k3s.enabled:
-        sidecar = k3s.inspect(root.name)
-        wanted = k3s.spec_hash(root.name, config.box.k3s, root / "k3s",
-                               Path(data["project"]))
-        if (sidecar or {}).get("State", {}).get("Status") != "running" or (
-                sidecar.get("Config", {}).get("Labels", {}).get(k3s.SPEC_LABEL) != wanted):
-            raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
+    if config.box.k3s.enabled and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", Path(data["project"])):
+        raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
 
 
 def local_podman():
@@ -274,23 +269,19 @@ def _reserve(config, options, workspace):
                 host_root = runtime.HOST_SESSIONS_ROOT / root.name
                 if host_root.is_dir() and runtime.shutil.which("tmux") and runtime.tmux_sessions(None, host_root=host_root):
                     raise AgentBoxError("existing host sessions have no shared cluster policy; end them and relaunch")
-            prior_enabled = data and data["box"]["k3s"]["enabled"]
+            prior = data
             data = {"box": {"k3s": config.box.k3s.to_dict()},
                     "runtime": runtime_bundle.identity(PACKAGE_ROOT), "owners": {},
                     "project": str(workspace.host_root)}
             # A first persistent start must remain discoverable by --host stop
             # even if probing fails. Stop verifies the volume before disposal.
-            if (policy is None and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent"
-                    and (not prior_enabled or not k3s.has_volume(root.name))):
-                save(root, data)
-        if config.box.k3s.enabled:
-            sidecar = k3s.inspect(root.name)
-            if policy is not None or data and data["owners"]:
-                wanted = k3s.spec_hash(root.name, config.box.k3s, root / "k3s",
-                                       workspace.host_root)
-                if (sidecar or {}).get("State", {}).get("Status") != "running" or (
-                        sidecar.get("Config", {}).get("Labels", {}).get(k3s.SPEC_LABEL) != wanted):
-                    raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
+            if policy is None and config.box.k3s.enabled and config.box.k3s.lifetime == "persistent":
+                previous = Config.from_dict({"box": prior["box"]}) if prior else runtime.last_box_config(state, Config())
+                if (previous and not previous.box.k3s.enabled) or not k3s.has_volume(root.name):
+                    save(root, data)
+        if (config.box.k3s.enabled and (policy is not None or data["owners"])
+                and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", workspace.host_root)):
+            raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
         started_cluster = None
         try:
             if config.box.k3s.enabled:
@@ -313,7 +304,7 @@ def _reserve(config, options, workspace):
             save(root, data)
             if config.box.k3s.enabled:
                 try:
-                    k3s.retire_pending_start(root.name, retain=config.box.k3s.persistent_data)
+                    k3s.admit(root.name, config.box.k3s)
                 except BaseException:
                     # No runner has received this token yet. Do not leave a
                     # live reservation if the ownership transfer failed.
@@ -379,7 +370,7 @@ def cleanup(root, data, *, explicit=False):
 def record_box(config, root):
     """Keep a former host environment's cleanup policy current after box creation."""
     if config.box.k3s.enabled:
-        k3s.retire_pending_start(root.name, retain=config.box.k3s.persistent_data)
+        k3s.admit(root.name, config.box.k3s)
     data = load(root)
     if data and not data["owners"]:
         data["box"] = {"k3s": config.box.k3s.to_dict()}

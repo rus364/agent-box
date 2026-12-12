@@ -141,13 +141,29 @@ class CreationCheckTests(K3sRuntimeTest):
     """An ``agent-box stop`` between preparing the sidecar and creating the box
     must not leave a box forwarding to a cluster that is gone."""
 
-    def confirm(self, *, status="running", port=41234, config=None):
+    def confirm(self, *, status="running", port=41234, config=None, start=None, changed=False):
+        config = config or k3s_config()
         with mock.patch.object(runtime.k3s, "api_port", return_value=41234):
-            spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config or k3s_config())
-        sidecar = {"State": {"Status": status}} if status else None
+            spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config, cluster_start=start)
+        recipe = runtime.k3s.spec_hash(spec.workspace_id, config.box.k3s, self.state, self.workspace.host_root)
+        sidecar = {"Id": "cluster", "State": {"Status": status, "StartedAt": "now"},
+                   "Config": {"Labels": {runtime.k3s.SPEC_LABEL: "different" if changed else recipe}}} if status else None
         with mock.patch.multiple(runtime.k3s, inspect=mock.Mock(return_value=sidecar),
                                  api_port=mock.Mock(return_value=port)):
             runtime.confirm_k3s(spec)
+
+    def test_replacement_cannot_hide_behind_host_network_or_a_reused_api_port(self):
+        """The host mode omits the forward and pasta can reuse it after a restart."""
+        config = k3s_config()
+        for network in ("host", config.box.network.mode):
+            config.box.network.mode = network
+            with self.subTest(network=network), self.assertRaisesRegex(AgentBoxError, "run the command again"):
+                self.confirm(config=config, changed=True)
+            for instance in (("cluster", "earlier"), ("other", "now")):
+                with (self.subTest(network=network, instance=instance),
+                      self.assertRaisesRegex(AgentBoxError, "run the command again")):
+                    self.confirm(config=config, start=runtime.k3s.ClusterStart(instance, False))
+            self.confirm(config=config, start=runtime.k3s.ClusterStart(("cluster", "now"), False))
 
     def test_a_concurrent_promotion_blocks_a_prepared_disposable_box(self):
         """The same sidecar port does not prove that storage is still disposable."""
