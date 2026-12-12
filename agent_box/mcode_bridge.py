@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 
-from . import atomicio, mcode_account, notify, paths, personal_browser
+from . import atomicio, herdr, mcode_account, notify, paths, personal_browser
 from .errors import AgentBoxError
 
 
@@ -25,6 +25,7 @@ def helper():
 
 
 NOTICE_EVENTS = ("Stop", "PermissionRequest")
+HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
 BOT_KEYS = (notify.NOTIFY_TOKEN_ENV, notify.NOTIFY_CHAT_ID_ENV)
 
 
@@ -32,11 +33,11 @@ def bot_environment(config):
     return {notify.NOTIFY_TOKEN_ENV: config.telegram_token, notify.NOTIFY_CHAT_ID_ENV: config.telegram_chat_id}
 
 
-def command(argv, browsers, *, container=False, notifications=False):
-    if not browsers and not notifications:
+def command(argv, browsers, *, container=False, notifications=False, desktop=False):
+    if not browsers and not notifications and not desktop:
         return argv
     launcher = ["/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER)] if container else helper()
-    options = {"browsers": browsers, "notifications": notifications}
+    options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
@@ -52,6 +53,16 @@ def reconcile(directory, names, events=()):
     return report
 
 
+def hook_entry():
+    command = "exec " + shlex.join([*helper(), "_mcode-event"])
+    return {"hooks": [{"type": "command", "command": command}]}
+
+
+def server_entry(name):
+    executable, *args = helper()
+    return {"type": "stdio", "command": executable, "args": [*args, "_mcode-client", name], "enabled": True}
+
+
 def reconcile_hooks(directory, events):
     from .claude_settings import uses_command
     path = directory / "hooks.json"
@@ -62,11 +73,11 @@ def reconcile_hooks(directory, events):
     if events and doc.get("enabled", True) is not True:
         return [f"MiniMax: hooks disabled in {path}. Session events unavailable."]
     hooks = doc["hooks"]
-    command = "exec " + shlex.join([*helper(), "_mcode-event"])
-    entry = {"hooks": [{"type": "command", "command": command}]}
+    entry = hook_entry()
+    command = entry["hooks"][0]["command"]
     changed = False
     report = []
-    for event in NOTICE_EVENTS:
+    for event in HOOK_EVENTS:
         items = hooks.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f"expected a list for {event}")
@@ -101,8 +112,7 @@ def reconcile_servers(directory, names):
     report = []
     changed = False
     for name in (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER):
-        executable, *args = helper()
-        entry = {"type": "stdio", "command": executable, "args": [*args, "_mcode-client", name], "enabled": True}
+        entry = server_entry(name)
         if names is None:
             if servers.get(name) == entry:
                 del servers[name]
@@ -211,8 +221,7 @@ def event():
         payload = json.loads(raw)
         kind = payload.get("hook_event_name")
         session = payload.get("session_id")
-        if (payload.get("agent_id") or kind not in NOTICE_EVENTS or not isinstance(session, str)
-                or not re.fullmatch("mvs_[a-f0-9]{32}", session)):
+        if (payload.get("agent_id") or kind not in HOOK_EVENTS or not herdr.conversation(session, "mcode")):
             return
         provider = os.getppid()
         with socket.socket(socket.AF_UNIX) as sock:
@@ -238,8 +247,11 @@ def serve(pid, life, server, browsers, events):
                 with peer.makefile("rb") as stream:
                     name = stream.readline(64).rstrip(b"\n").decode("ascii")
                 kind, _, session = name.partition(" ")
-                if kind in events and re.fullmatch("mvs_[a-f0-9]{32}", session):
-                    sender.submit(notify.notify_mcode, kind, os.getcwd())
+                if kind in events and herdr.conversation(session, "mcode"):
+                    if kind in herdr.EVENTS:
+                        herdr.save_conversation(os.environ[herdr.RUN_ENV].split("/"), session)
+                    else:
+                        sender.submit(notify.notify_mcode, kind, os.getcwd())
                     peer.sendall(b"1")
                 elif name in browsers:
                     peer.sendall(b"1")
@@ -268,6 +280,9 @@ def watch():
         server.listen()
         browsers = request["browsers"]
         events = NOTICE_EVENTS if request["notifications"] and all(os.environ.get(k) for k in BOT_KEYS) else ()
+        if (request.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
+                and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
+            events += herdr.EVENTS
         report = stack.enter_context(registrations(Path(request["directory"]), browsers, events))
         print(json.dumps(report), flush=True)
         serve(pid, life, server, browsers, events)

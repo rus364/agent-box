@@ -998,6 +998,11 @@ def main() -> None:
                 route_names = herdr.read_environment(sys.stdin.buffer)
                 collect(*sys.argv[2:5], environment, route_names)
                 return
+            if sys.argv[1:3] == ["_herdr-policy", "mcode"] and len(sys.argv) in (3, 4):
+                from .mcode_account import recovery_policy
+                session = sys.argv[3] if len(sys.argv) == 4 else None
+                print(recovery_policy(Path.cwd(), os.environ | herdr.read_environment(sys.stdin.buffer), session) or "")
+                return
             if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
                 print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ | herdr.read_environment(sys.stdin.buffer), confirmed=len(sys.argv) == 4) or "")
                 return

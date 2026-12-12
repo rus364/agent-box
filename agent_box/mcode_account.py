@@ -36,6 +36,8 @@ def profile_directory(environment, args=()):
         if not mcode.profiles_mounted():
             raise AgentBoxError(mcode.STATE_UNAVAILABLE)
         return paths.CONTAINER_MCODE_ROOT / profile
+    if environment.get("HOME", str(paths.HOST_HOME)) != str(paths.HOST_HOME):
+        raise AgentBoxError("MiniMax HOME differs from the account home. Set MINIMAX_DATA_DIR explicitly.")
     return paths.mcode_profile_home(profile)
 
 
@@ -120,3 +122,90 @@ def windows(row):
         elif percent is not None and 0 <= percent <= 100 and reset > 0:
             result.append({"seconds": seconds, "remaining": percent, "reset_at": reset, "models": []})
     return result
+
+
+def session_model(directory, cwd, session):
+    """Only the exact root conversation in the admitted workspace may be resumed."""
+    import contextlib
+    import sqlite3
+    database = directory / "v2/sqlite/runtime-state.sqlite"
+    try:
+        with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            row = db.execute(
+                "SELECT workspace_dir, extra_data_json FROM local_runtime_sessions "
+                "WHERE session_id=? AND parent_session_id IS NULL AND archived=0 AND session_kind='conversation'",
+                (session,)).fetchone()
+            if row and row[0] == str(cwd):
+                return json.loads(row[1]).get("effectiveModel")
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def user_settings(directory, filename):
+    """Concurrent browser and hook registrations are independent of the user's policy."""
+    from . import atomicio, mcode_bridge, runtime
+    data, _ = read_shared_file(directory / filename)
+    if data is None:
+        return {}
+    doc = atomicio.parse_shared_json(data)
+    if not isinstance(doc, dict):
+        raise ValueError
+    if filename == "mcp.json":
+        servers = doc.get("mcpServers", {})
+        for name in (runtime.BROWSER_MCP_SERVER_NAME, mcode_bridge.personal_browser.SERVER):
+            if servers.get(name) == mcode_bridge.server_entry(name):
+                del servers[name]
+        if not servers:
+            doc.pop("mcpServers", None)
+    else:
+        if doc.get("enabled", True) is not True:
+            raise ValueError
+        hooks = doc.get("hooks", {})
+        for event in mcode_bridge.HOOK_EVENTS:
+            items = hooks.get(event, [])
+            if mcode_bridge.hook_entry() in items:
+                items.remove(mcode_bridge.hook_entry())
+                if not items:
+                    del hooks[event]
+        if not hooks:
+            doc.pop("hooks", None)
+        doc.pop("enabled", None)
+    return doc
+
+
+def recovery_policy(cwd, environment, session=None):
+    """Bind a native subscription login before launch and confirm its model at the root hook."""
+    from . import herdr
+    try:
+        directory = profile_directory(environment)
+        if any(environment.get(k) for k in ("MCODE_PROVIDER_API_KEY", "MINIMAX_API_KEY", "MAVIS_ACCESS_TOKEN",
+                                             "MCODE_AUTH_PROVIDER", "MCODE_AUTH_BASE_URL")):
+            return None
+        account = login(directory, environment)
+        selected = {k: v for k, v in environment.items() if k.startswith(("MCODE_", "MINIMAX_", "MAVIS_"))}
+        selection = [account.identity, selected]
+        if session is not None:
+            if not herdr.conversation(session, "mcode"):
+                return None
+            model = session_model(directory, cwd, session)
+            if not isinstance(model, str) or not model.startswith("minimax/"):
+                return None
+            selection.extend([session, model, user_settings(directory, "hooks.json"),
+                              user_settings(directory, "mcp.json")])
+            files = [directory / "config.yaml", directory / "permission.json",
+                     directory / "sessions" / session / "permission.json"]
+            for parent in [cwd, *cwd.parents]:
+                files.extend([parent / ".mcp.json", parent / ".minimax/hooks.json",
+                              parent / ".minimax/permission.json"])
+            for path in files:
+                raw, _ = read_shared_file(path)
+                if raw is None:
+                    continue
+                if path.name == "config.yaml" and b"minimax_api_key" in raw:
+                    return None
+                selection.append([str(path), hashlib.sha256(raw).hexdigest()])
+        return hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
+    except (OSError, ValueError, AttributeError, TypeError, AgentBoxError):
+        return None

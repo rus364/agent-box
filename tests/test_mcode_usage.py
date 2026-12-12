@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, paths, usage
+from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage
 
 
 class MiniMaxUsageTests(unittest.TestCase):
@@ -22,7 +22,7 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.cache = self.root / "cache"
         stack.enter_context(mock.patch.object(usage, "XDG_CACHE_HOME", self.cache))
         stack.enter_context(mock.patch.object(paths, "HOST_HOME", self.root))
-        stack.enter_context(mock.patch.dict(os.environ, {"HOME": "/wrong", "MINIMAX_PROFILE": "work"}, clear=True))
+        stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.root), "MINIMAX_PROFILE": "work"}, clear=True))
         self.http = stack.enter_context(mock.patch.object(usage, "http_json"))
         self.now = int(time.time() * 1000)
         self.row = {"current_interval_total_count": 20, "current_interval_usage_count": 4,
@@ -96,6 +96,12 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
         self.http.assert_not_called()
 
+    def test_unverified_native_home_cannot_select_a_login(self):
+        """A redirected home must not cause a request using the passwd account's credentials."""
+        os.environ["HOME"] = "/wrong"
+        self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
+        self.http.assert_not_called()
+
     def test_box_uses_only_the_mounted_profile(self):
         """A missing mount cannot select a native host login in a home workspace."""
         with mock.patch("agent_box.runtime.inside_box", return_value=True), \
@@ -108,6 +114,45 @@ class MiniMaxUsageTests(unittest.TestCase):
             self.login(self.root / "box/work", region="cn")
             self.assertTrue(usage.usage_snapshot("mcode")["fresh"])
             self.assertTrue(self.http.call_args.args[0].startswith("https://www.minimaxi.com/"))
+
+    def test_cold_policy_requires_the_same_root_conversation_and_native_account(self):
+        """Even an exact session ID cannot authorize a different user, worktree, model or policy."""
+        import sqlite3
+        directory = self.root / ".minimax-work"
+        store = directory / "v2/sqlite/runtime-state.sqlite"
+        store.parent.mkdir(parents=True)
+        session = "mvs_" + "a" * 32
+        db = self.enterContext(contextlib.closing(sqlite3.connect(store)))
+        db.execute("CREATE TABLE local_runtime_sessions "
+                   "(session_id, workspace_dir, parent_session_id, archived, session_kind, extra_data_json)")
+        db.execute("INSERT INTO local_runtime_sessions VALUES (?, ?, NULL, 0, 'conversation', ?)",
+                   (session, str(self.root), json.dumps({"effectiveModel": "minimax/model"})))
+        db.commit()
+
+        def binding():
+            return mcode_account.recovery_policy(self.root, os.environ, session)
+
+        original = binding()
+        self.assertIsNotNone(original)
+        with mcode_bridge.registrations(directory, {"agent_box_browser"}, herdr.EVENTS):
+            self.assertEqual(binding(), original)
+            self.assertEqual(herdr.confirmed_identity("mcode", session, self.root),
+                             herdr.identity_bytes(session, original))
+        self.assertEqual(binding(), original)
+        self.assertIsNone(mcode_account.recovery_policy(self.root / "different", os.environ, session))
+        self.assertIsNone(mcode_account.recovery_policy(self.root, os.environ, "mvs_" + "b" * 32))
+        with mock.patch.dict(os.environ, MCODE_PROVIDER_API_KEY="external"):
+            self.assertIsNone(binding())
+        self.login(directory, epoch="different")
+        self.assertNotEqual(binding(), original)
+        self.login(directory)
+        (directory / "permission.json").write_text('{"version":2,"ask":[]}')
+        self.assertNotEqual(binding(), original)
+        for query in ("parent_session_id='nested'", "parent_session_id=NULL, archived=1",
+                      "archived=0, extra_data_json='{\"effectiveModel\":\"custom_provider:mock/test\"}'"):
+            db.execute("UPDATE local_runtime_sessions SET " + query)
+            db.commit()
+            self.assertIsNone(binding())
 
     def test_errors_and_unlimited_are_distinct_from_exhaustion(self):
         """Ignore invalid or rejected windows, and never apply a zero count to an unlimited plan."""

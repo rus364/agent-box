@@ -274,9 +274,11 @@ def launcher_hint(host, workspace, *args):
     return launcher_command(host, workspace, *args)
 
 
+RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
+
+
 def resume_hint(host, workspace, agent):
-    selector = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
-    return launcher_hint(host, workspace, agent, selector[agent])
+    return launcher_hint(host, workspace, agent, RESUME_SELECTOR[agent])
 
 
 def manual_recovery_action(host, workspace, agent, api_provider=""):
@@ -421,7 +423,9 @@ def identity_path(agent, key):
     return private_root() / (key + ".identity")
 
 
-def conversation(value):
+def conversation(value, agent):
+    if agent == "mcode":
+        return isinstance(value, str) and re.fullmatch(r"mvs_[a-f0-9]{32}", value) is not None
     return isinstance(value, str) and re.fullmatch(
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value) is not None
 
@@ -463,7 +467,12 @@ def original_exited(stamp, container=None):
 def confirmed_identity(agent, session, cwd, environment=None):
     if agent == "claude":
         return identity_bytes(session, None)
-    policy = provider_settings(agent, cwd, os.environ if environment is None else environment, confirmed=True)
+    environment = os.environ if environment is None else environment
+    if agent == "mcode":
+        from .mcode_account import recovery_policy
+        policy = recovery_policy(cwd, environment, session)
+    else:
+        policy = provider_settings(agent, cwd, environment, confirmed=True)
     return identity_bytes(session, policy) if policy else b"!"
 
 
@@ -491,9 +500,7 @@ def identity_hook():
     if len(marker) != 2:
         return
     try:
-        from . import runtime
-        path = identity_path(*marker)
-        if not root_hook(marker[0], int(os.environ.get(ROOT_PID_ENV, "0")), os.getppid()):
+        if marker[0] not in {"claude", "codex"} or not root_hook(marker[0], int(os.environ.get(ROOT_PID_ENV, "0")), os.getppid()):
             return
         # An identity hook is silent, including in unrelated or untrusted sessions.
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
@@ -501,8 +508,17 @@ def identity_hook():
             return
         event = json.loads(raw)
         session = event.get("session_id")
-        if event.get("hook_event_name") not in EVENTS or event.get("agent_id") or not conversation(session):
+        if event.get("hook_event_name") not in EVENTS or event.get("agent_id") or not conversation(session, marker[0]):
             return
+        save_conversation(marker, session)
+    except (OSError, ValueError, AttributeError, AgentBoxError):
+        return
+
+
+def save_conversation(marker, session):
+    from . import runtime
+    try:
+        path = identity_path(*marker)
         if runtime.inside_box():
             from .herdr_identity import report
             report(marker[1], session)
@@ -1341,6 +1357,9 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
     """The root hook confirms first-use trust after Codex has admitted the worktree."""
     import tomllib
     from . import runtime
+    if agent == "mcode":
+        from .mcode_account import recovery_policy
+        return recovery_policy(cwd, environment)
     if agent not in {"codex", "claude"}:
         return None
     codex = agent == "codex"
@@ -1429,15 +1448,18 @@ def read_environment(stream):
     return environment
 
 
-def native_policy(agent, workspace, environment, container, *, confirmed=False):
-    if agent not in {"codex", "claude"}:
+def native_policy(agent, workspace, environment, container, *, confirmed=False, session=None):
+    if agent not in DESKTOP_RECOVERY_AGENTS:
         return None
     try:
         if not container:
+            if agent == "mcode" and session:
+                from .mcode_account import recovery_policy
+                return recovery_policy(workspace.cwd, environment, session)
             return provider_settings(agent, workspace.cwd, environment, confirmed=confirmed)
         cmd = ["podman", "exec", "--interactive", f"--workdir={workspace.container_cwd}",
                container, "/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER), "_herdr-policy",
-               agent, *(["confirmed"] if confirmed else [])]
+               agent, *(["confirmed"] if confirmed else []), *([session] if session else [])]
         result = subprocess.run(cmd, input=environment_frame(environment),
                                 capture_output=True, timeout=10)
         value = result.stdout.strip().decode("ascii")
@@ -1472,6 +1494,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                  spec=None, workflow_dirs=(), route_env=None, telegram=False):
     from . import runtime
     previous = _replacing.get()
+    profile = None
+    if agent == "mcode":
+        from .mcode import recovery_arguments
+        args, profile = recovery_arguments(args)
 
     def manual(reason):
         return manual_recovery_error(options.host, str(workspace.host_root), agent, reason)
@@ -1519,6 +1545,10 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             native = None if api_provider else native_policy(agent, workspace, route_env or {}, container)
             if previous and (not native or native != previous["native_policy"]):
                 raise manual("native provider settings changed or the original account could not be verified")
+            if previous and agent == "mcode":
+                confirmed = native_policy(agent, workspace, route_env or {}, container, session=previous["session"])
+                if not confirmed or confirmed != previous["binding_policy"]:
+                    raise manual("MiniMax conversation, account or settings changed")
             if previous and agent == "codex":
                 actual = native_policy(agent, workspace, route_env or {}, container, confirmed=True)
                 if not actual or actual != previous["binding_policy"]:
@@ -1543,8 +1573,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                  and args[0] not in {"resume", "fork", "continue"})
             if len(args) == 2 and args[0] == "--":
                 plain = True
-            exact = (len(args) == 2 and args[0] == ("resume" if agent == "codex" else "--resume")
-                     and conversation(args[1]))
+            exact = (len(args) == 2 and args[0] == RESUME_SELECTOR[agent]
+                     and conversation(args[1], agent))
             same_home = not home_var or paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
             if not same_home and not api_provider:
                 if previous:
@@ -1582,6 +1612,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
                       "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+            if profile is not None:
+                record["mcode_profile"] = profile
             scope = recovery_scope(record, key)
             paths.HOST_PRIVATE_STATE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
             launcher, observer_launcher, dependencies = protected_launchers(
@@ -2021,7 +2053,7 @@ def read_binding(agent, key):
             if len(stamps) > 2 or any(not re.fullmatch(r"[1-9][0-9]*/[0-9]+", stamp) for stamp in stamps):
                 return None, None, None
             value, _, policy = binding.partition("\n")
-            if conversation(value) and (agent == "claude" and not policy or re.fullmatch(r"[0-9a-f]{64}", policy)):
+            if conversation(value, agent) and (agent == "claude" and not policy or re.fullmatch(r"[0-9a-f]{64}", policy)):
                 return value, policy, stamps[-1] if stamps else None
     return None, None, None
 
@@ -2266,8 +2298,12 @@ def _restore_record(key, allow_cold, attachment):
             raise AgentBoxError("Herdr: this agent already exited")
         # Keep the old record locked until the new publisher takes ownership. A refused
         # box admission can be retried because no provider process has started yet.
-        resume_args = ["resume" if agent == "codex" else "--resume", identity]
-        previous = _replacing.set({**record, "key": key, "scope": scope, "binding_policy": binding_policy,
+        resume_args = [RESUME_SELECTOR[agent], identity]
+        if agent == "mcode" and "mcode_profile" in record:
+            from .mcode import check_profile
+            check_profile(record["mcode_profile"])
+            resume_args[:0] = ["--profile", record["mcode_profile"]]
+        previous = _replacing.set({**record, "key": key, "scope": scope, "binding_policy": binding_policy, "session": identity,
                                    "release_status": recorder.close})
         try:
             if options.host:

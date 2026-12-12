@@ -2372,6 +2372,53 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_bytes())["hooks"], {"SessionStart": [*custom, {"hooks": [other]}]})
             self.assertTrue(any("preserved customized SessionStart" in line and str(path) in line for line in report))
 
+    def test_minimax_restores_the_recorded_profile_and_id_in_both_modes(self):
+        """A verified replacement must not pick the most recent conversation or replay its prompt."""
+        from agent_box import sessions
+        from agent_box.workspace import Workspace
+        workspace = Workspace(self.root, self.root)
+        workspace_id = runtime.workspace_identity(workspace)
+        config = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=None))
+        self.enterContext(mock.patch.object(sessions, "tmux_sessions", return_value=[]))
+        self.enterContext(mock.patch.object(herdr, "original_exited", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=123))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "HC_TERMINAL_SOCKET": "/core/socket"}))
+        for stream in ("stdin", "stdout"):
+            self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
+        herdr.private_root().mkdir(parents=True)
+        location = self.root.stat()
+        session = "mvs_" + "c" * 32
+        for host, key in ((True, "a" * 32), (False, "b" * 32)):
+            record = dict(agent="mcode", host=host, workspace_arg=False, workspace=workspace_id,
+                          cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
+                          location=[location.st_dev, location.st_ino], box_shape=[None, None],
+                          mcode_profile="research", mcode_state=not host, terminal="t1", socket="/core/socket",
+                          created_ms=123, container=None if host else "box", policy=herdr.policy(config), cold=True)
+            receipt = herdr.private_root() / key
+            receipt.write_text(json.dumps(record))
+            receipt.chmod(0o600)
+            self.register_scope(record, key)
+            path = herdr.identity_path("mcode", key)
+            with mock.patch.object(runtime, "host_main" if host else "runtime_main", return_value=0) as launch:
+                for bad in (b"", b"!", herdr.identity_bytes("12345678-abcd-1234-abcd-123456789012", "1" * 64)):
+                    path.write_bytes(bad)
+                    with self.assertRaisesRegex(AgentBoxError, "cannot safely restore"):
+                        herdr.restore(key)
+                    launch.assert_not_called()
+                path.write_bytes(herdr.identity_bytes(session, "1" * 64))
+                herdr.restore(key)
+                args = launch.call_args.args
+                expected = ["--profile", "research", "--session", session]
+                self.assertEqual(args[1] if host else args[0], expected if host else ["mcode", *expected])
+
     def test_uncertain_tmux_connection_never_authorizes_cold_start(self):
         """Only confirmed absence permits a replacement provider after an interrupted terminal."""
         from agent_box.sessions import tmux_sessions

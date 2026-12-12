@@ -85,7 +85,8 @@ def owned_command(pid, args):
 def provider_report(pid, pane, agent):
     # The proxy creates a new terminal session for its immediate child. On
     # older tmux it execs the provider in place. Both facts are kernel-owned.
-    if not pane or not owned_command(pid, ["_herdr-identity", ""]):
+    command = ["_mcode-watch", ""] if agent == "mcode" else ["_herdr-identity", ""]
+    if not pane or not owned_command(pid, command):
         return False
     parent = parent_pid(pid)
     leader = os.getsid(parent)
@@ -96,7 +97,7 @@ def provider_report(pid, pane, agent):
 def collect(agent, key, initial, environment, route_names):
     """An unmounted stream and kernel peer identity bind each update to the named pane."""
     identity_path(agent, key)  # Validate before constructing a path or tmux target.
-    if initial and not conversation(initial):
+    if initial and not conversation(initial, agent):
         return
     bind_identity = environment.get(RUN_ENV) == f"{agent}/{key}"
     route = route_identity(environment, route_names).encode("ascii")
@@ -163,7 +164,7 @@ def collect(agent, key, initial, environment, route_names):
                         return
                     peer.sendall(b"1")
                     awaiting_start = False
-                elif bind_identity and not awaiting_start and conversation(value) and provider_report(pid, pane, agent):
+                elif bind_identity and not awaiting_start and conversation(value, agent) and provider_report(pid, pane, agent):
                     if initial and value != initial:
                         os.write(1, b"!")
                         return

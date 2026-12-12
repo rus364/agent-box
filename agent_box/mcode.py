@@ -163,10 +163,22 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
     return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
 
 
+def recovery_arguments(args):
+    """Only a leading profile may accompany an otherwise replayable launch."""
+    if len(args) >= 2 and args[0] == "--profile":
+        rest, profile = args[2:], args[1]
+    elif args and args[0].startswith("--profile="):
+        rest, profile = args[1:], args[0].partition("=")[2]
+    else:
+        return args, None
+    check_profile(profile)
+    return rest, profile
+
+
 def check_profile(profile):
     # The same profile becomes a directory name, so validate before crossing
     # into the workspace state or letting the CLI use an alternate path.
-    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", profile)
+    if (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", profile)
             or ".." in profile or profile.endswith(".")
             or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
         raise AgentBoxError("Invalid MiniMax Code profile name")

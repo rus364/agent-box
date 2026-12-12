@@ -19,9 +19,17 @@ including when agent-box uses default settings.
 
 MiniMax Code reports terminal status directly. Leave `tui.programStatus`
 enabled in MiniMax settings to see it in Desktop. A kept terminal can
-reattach to the live pane. After process loss, select the conversation
-with `agent-box mcode --session` in the original workspace and profile,
-adding `--host` before `mcode` for a host conversation.
+reattach to the live pane. For automatic recovery after a crash, use a
+native subscription with a valid file login and leave MiniMax hooks enabled.
+A leading `--profile NAME` is retained. Session hooks confirm the exact root
+conversation in the original working directory. The temporary hook entries
+are removed when the last participating session exits.
+
+A changed login, model or permission policy, an unconfirmed ID, a custom
+provider or an unavailable session store requires manual selection. Use
+`agent-box mcode --profile NAME --session` in the original workspace, adding
+`--host` before `mcode` for a host conversation. Select the original session.
+`--continue` can select a different conversation when two sessions share a profile.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
@@ -111,9 +119,9 @@ then retry the original stop or workspace removal to finish cleanup.
 
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
-launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID` or
-`claude --resume ID` in the original mode. The first prompt is never resent.
-Automatic recovery leaves the menu, hooks, and repository guidance alone.
+launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID`,
+`claude --resume ID` or `mcode --session ID` in the original mode. The first prompt is never resent.
+Automatic recovery leaves the menu and repository guidance alone. MiniMax renews its temporary session hooks.
 If the provider crashes while the launcher is attached, agent-box attempts
 one recovery. A second failure returns control. A normal provider exit,
 explicit stop, workspace removal or uninstall ends recovery. A restored Codex
@@ -153,7 +161,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   a different home from the one containing the registered hooks. Agent-box
   reports this at launch and offers live reattachment and manual resume.
 - On first launch Codex may ask you to review the `agent-box _herdr-identity`
-  hooks. Review them through Codex's normal trust prompt. Both providers use
+  hooks. Review them through Codex's normal trust prompt. All three providers use
   session hooks to record only the root conversation ID. In a box, a private
   Podman exec stream accepts IDs from the original pane and stores them on
   the host. The same private channel delivers that pane’s launch environment.
@@ -164,7 +172,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   regular file, the next verified Desktop launch checks it again.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use
-  the original mode with `codex resume` or `claude --resume` and select the
+  the original mode with `codex resume`, `claude --resume` or `mcode --session` and select the
   conversation. If agent-box settings are unreadable, manual attachment can
   still open the live pane with its previous Desktop owner. An unreadable
   recovery record also leaves ownership with the previous terminal. A moved worktree

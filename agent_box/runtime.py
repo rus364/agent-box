@@ -4227,7 +4227,8 @@ def _runtime_main(
             browsers = {name: browser_mcp_args(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
             mcode_notify = session_tools and config.host.notifications.usable
-            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify)
+            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
+                                            desktop=bool(herdr_key))
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -5177,7 +5178,6 @@ def _host_main(
             mcode_notify = session_tools and config.host.notifications.usable
             if mcode_notify:
                 env.update(mcode_bridge.bot_environment(config.host.notifications))
-            command = mcode_bridge.command(command, browsers, notifications=mcode_notify)
         remote = not api_provider and remote_control_invocation(agent, rest, options)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
@@ -5192,6 +5192,12 @@ def _host_main(
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         desktop_created = desktop_launch(config, agent, rest)
         herdr_terminal = bool(desktop_created)
+        if agent == "mcode":
+            command = mcode_bridge.command(command, browsers, notifications=mcode_notify, desktop=herdr_terminal)
+            if herdr_terminal:
+                _, profile = mcode.recovery_arguments(rest)
+                if profile:
+                    env["MINIMAX_PROFILE"] = profile
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex" and not api_provider and not (remote and config.agents.codex.remote_control):
