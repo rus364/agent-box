@@ -378,6 +378,48 @@ class RetainedVolumeTests(K3sRuntimeTest):
             self.assertEqual(len(podman.did("volume", "rm")), 1)
             self.assertFalse(podman.volumes)
 
+    def test_interrupted_disable_keeps_the_owner_until_stop_is_confirmed(self):
+        """A killed launcher cannot run exception handlers to reclaim a still-running sidecar."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        other = state.root.parent / "other" / state.root.name
+        for keep, after in ((False, False), (False, True), (True, False), (True, True)):
+            podman = FakePodman()
+            podman.owner = state.root.name
+            config = k3s_config(lifetime="persistent", persistent_data=keep)
+            with (self.subTest(keep=keep, after=after),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+                  mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+                runtime.prepare_k3s(config, self.workspace, state)
+                host_k3s.record_box(config, state.root)
+                original = k3s.last_admission(podman.owner)
+                checked = k3s._checked
+
+                def interrupted(*args, **kwargs):
+                    if args[0] == "stop":
+                        if after:
+                            checked(*args, **kwargs)
+                        os._exit(42)
+                    return checked(*args, **kwargs)
+
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        with runtime.workspace_transition_lock(self.workspace), mock.patch.object(k3s, "_checked", interrupted):
+                            host_k3s.record_box(Config(), state.root)
+                    finally:
+                        os._exit(1)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+                # The child shares on-disk admission state, but not FakePodman's memory.
+                podman.container["running"] = not after
+                with runtime.workspace_transition_lock(self.workspace):
+                    self.assertEqual(k3s.last_admission(podman.owner), original)
+                    with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                        host_k3s.require_cluster_profile(other)
+                    host_k3s.record_box(Config(), state.root)
+                    self.assertFalse(podman.container["running"])
+                    self.assertTrue(podman.volumes)
+                    host_k3s.require_cluster_profile(other)
+
     def test_disabled_launch_cannot_withdraw_access_before_admission(self):
         """A failed --no-k3s must not interrupt the original persistent cluster or free its profile."""
         state = runtime.workspace_runtime_state(self.workspace)

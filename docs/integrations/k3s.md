@@ -193,6 +193,8 @@ it stops through agent-box. The owner is recorded on disk, so a reboot or
 an unexpected sidecar exit cannot release the volume to another profile.
 Before switching profiles, end the sessions and run `agent-box stop` from
 the original profile. Its storage policy applies on stop.
+If stopping is interrupted before the ownership change is published, retry
+`agent-box stop` from that profile even if the sidecar has already exited.
 
 With `lifetime: box`, a box that ends on its own (its last detached session
 finished) is noticed at the next agent-box command for the project. An abruptly killed host runner is likewise recovered by the next project

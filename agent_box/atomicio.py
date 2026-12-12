@@ -94,7 +94,8 @@ def atomic_write_chunks(path: Path, chunks: Iterable[bytes], mode: int | None = 
     atomic_write_file(path, write, mode)
 
 
-def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int | None = None) -> None:
+def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int | None = None,
+                      *, before_replace: Callable[[], None] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -118,6 +119,8 @@ def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int |
             os.fsync(f.fileno())
             if mode is not None:
                 os.fchmod(f.fileno(), mode)
+            if before_replace is not None:
+                before_replace()
             os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -128,10 +131,14 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
     atomic_write_bytes(path, text.encode("utf-8"), mode)
 
 
-def atomic_write_json(path: Path, value: Any, mode: int | None = None) -> None:
+def atomic_write_json(path: Path, value: Any, mode: int | None = None,
+                      *, before_replace: Callable[[], None] | None = None) -> None:
     data = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     # Escape filesystem surrogates inside JSON strings while keeping ordinary Unicode readable.
-    atomic_write_bytes(path, data.encode("utf-8", "backslashreplace"), mode)
+    def write(stream):
+        stream.write(data.encode("utf-8", "backslashreplace"))
+
+    atomic_write_file(path, write, mode, before_replace=before_replace)
 
 
 def _invalid_json_constant(value):

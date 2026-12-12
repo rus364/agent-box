@@ -332,15 +332,16 @@ class _Admission:
     disposal: str | None = None
     lifetime: str | None = None
 
-    def save(self, workspace_id: str) -> None:
+    def save(self, workspace_id: str, *, before_replace=None) -> None:
         path = cluster_admission_path(workspace_id)
-        if self.id is None and self.disposal is None:
+        if self.id is None and self.disposal is None and before_replace is None:
             path.unlink(missing_ok=True)
             return
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_json(path, {"format_version": ADMISSION.version, "id": self.id,
                                  "profile": str(self.profile) if self.profile else None,
-                                 "disposal": self.disposal, "lifetime": self.lifetime}, 0o600)
+                                 "disposal": self.disposal, "lifetime": self.lifetime}, 0o600,
+                          before_replace=before_replace)
 
 
 def _admission(workspace_id: str) -> _Admission:
@@ -351,7 +352,7 @@ def _admission(workspace_id: str) -> _Admission:
             raise ValueError()
         if data["id"] is not None and not re.fullmatch(r"[0-9a-f]{32}", data["id"]):
             raise ValueError()
-        if data["profile"] is None and data["lifetime"] is None and token:
+        if data["profile"] is None and data["lifetime"] is None and (token or data["id"] is None):
             return _Admission(id=data["id"], disposal=token)
         profile = Path(data["profile"])
         if (data["id"] is None or not profile.is_absolute()
@@ -544,18 +545,16 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     record = _admission(workspace_id)
     container = inspect(workspace_id)
     was_running = _running(container)
-    # A disabled launch must be able to publish withdrawal before interrupting
-    # the old API. The workspace lock excludes another admission until stop returns.
-    withdraw = not rollback and record.id is not None and k3s.persistent_data
-    if withdraw:
-        _Admission(disposal=record.disposal).save(workspace_id)
-    try:
+    def stop_sidecar():
         if was_running:
             _checked("stop", "--time=10", name(workspace_id))
-    except BaseException:
-        if withdraw:
-            record.save(workspace_id)
-        raise
+
+    if not rollback and record.id and k3s.persistent_data:
+        # Stage and fsync the release before touching Podman. If the launcher
+        # dies before publication, only the original profile can finish the stop.
+        _Admission(disposal=record.disposal).save(workspace_id, before_replace=stop_sidecar)
+        return was_running
+    stop_sidecar()
     if rollback and record.profile:
         # A failed restart owns the process, not the previous profile's volume.
         return was_running
@@ -566,7 +565,7 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
         else:
             remove(workspace_id, state_dir, data=True)
             return was_running
-    if record.id and not rollback and not withdraw:
+    if record.id and not rollback:
         _Admission(disposal=record.disposal).save(workspace_id)
     return was_running
 
