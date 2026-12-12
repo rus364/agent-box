@@ -1902,9 +1902,9 @@ PROVIDER_API_KEY_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 #: Endpoint and plumbing settings -- where requests go and how. Without them
 #: a container behind a proxy or on a third-party endpoint cannot reach the
 #: network at all, so these default on.
+COMMON_TRANSPORT_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS")
 PROVIDER_TRANSPORT_ENV = (
-    "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-    "HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", *COMMON_TRANSPORT_ENV,
 )
 
 
@@ -1951,10 +1951,13 @@ def user_env(config: Config, *, environment=None) -> list[str]:
     ]
 
 
-def provider_env(config: Config) -> list[str]:
+def provider_env(config: Config, agent: str) -> list[str]:
+    # Adding a launch target must not extend an existing provider credential grant.
+    provider_access = agent in {"claude", "codex", "shell", "doctor"}
+    transport = PROVIDER_TRANSPORT_ENV if provider_access else COMMON_TRANSPORT_ENV
     names = (
-        *(PROVIDER_API_KEY_ENV if config.agents.host_env.api_keys else ()),
-        *(PROVIDER_TRANSPORT_ENV if config.agents.host_env.transport else ()),
+        *(PROVIDER_API_KEY_ENV if provider_access and config.agents.host_env.api_keys else ()),
+        *(transport if config.agents.host_env.transport else ()),
     )
     # --env=NAME (not NAME=value) so a secret never lands in the argv, which
     # is world-readable via /proc on most systems.
@@ -2318,6 +2321,7 @@ def container_lifetime_args(
 def base_podman_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None, mount_notifications: bool = True,
+    *, agent: str,
 ) -> list[str]:
     """Legacy disposable-run argv builder retained for compatibility tests.
 
@@ -2338,7 +2342,7 @@ def base_podman_args(
         workspace, extra_mounts, script_dir, config, mount_notifications, binds=binds,
     )
     args += github_env(config)
-    args += provider_env(config)
+    args += provider_env(config, agent)
     return args
 
 
@@ -2348,7 +2352,8 @@ def container_argv(
     mount_notifications: bool = True,
 ) -> list[str]:
     """Full ``["podman", ...]`` argv for one disposable container run."""
-    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications)
+    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications,
+                            agent=Path(command[0]).name if command else "")
     args += [f"--env={pair}" for pair in (extra_env or [])]
     if sys.stdin.isatty() and sys.stdout.isatty():
         args.append("--tty")
@@ -3689,7 +3694,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     boundary: same-UID peers can inspect each other's /proc environment on
     ordinary Linux/Podman setups.
     """
-    forwarded = [*github_env(config), *provider_env(config)]
+    forwarded = [*github_env(config), *provider_env(config, agent)]
     # github_env may obtain a token from `gh auth token` and add it to the
     # current process environment. Snapshot only after that deliberate
     # discovery so podman exec can inherit the name it forwards.

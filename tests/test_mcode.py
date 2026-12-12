@@ -775,6 +775,33 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.host_main("mcode", ["update"])
             call.assert_called_once()
 
+    def test_provider_key_opt_in_does_not_grant_minimax_anthropic_credentials(self):
+        """A new launch agent should inherit network access without inheriting provider secrets."""
+        self.config.agents.host_env.api_keys = True
+        keys = {"ANTHROPIC_AUTH_TOKEN": "fixture-token", "ANTHROPIC_API_KEY": "fixture-key"}
+        transport = {"HTTPS_PROXY": "http://proxy.invalid", "NODE_EXTRA_CA_CERTS": "/ca.pem"}
+        with (mock.patch.dict(os.environ, keys | transport),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            for agent in ("claude", "codex"):
+                flags, _ = runtime.invocation_env(self.config, agent)
+                self.assertTrue(keys.keys() <= set(flags))
+            for pane in (False, True):
+                for explicit in (False, True):
+                    self.config.box.env.forward = ["ANTHROPIC_API_KEY"] if explicit else []
+                    with (self.subTest(pane=pane, explicit=explicit),
+                          mock.patch.object(runtime, "tmux_enabled", return_value=pane)):
+                        with self.assertRaises(SystemExit):
+                            runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
+                        _, _, command, flags, environment = self.launch.call_args.args
+                        self.assertFalse(any(secret in str((command, flags)) for secret in keys.values()))
+                        received = {name: environment[name] for name in flags if "=" not in name}
+                        if pane:
+                            self.assertFalse(received.keys() & keys.keys())
+                            received = self.launch.call_args.kwargs["pane_env"][2]
+                        self.assertEqual(received.keys() & keys.keys(), set(self.config.box.env.forward))
+                        self.assertTrue(transport.items() <= received.items())
+
     def test_pane_drops_credentials_from_the_first_tmux_client(self):
         """A shell may seed tmux with arbitrary API keys, including ones unknown to agent-box."""
         with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),

@@ -246,6 +246,12 @@ has in your shell without putting it in the process list; use this form for
 anything secret. Both are repeatable and win over the environment lists stored
 in `agent-box config`.
 
+Direct and detachable MiniMax container launches inherit proxy and CA
+settings when transport forwarding is enabled. The Claude and Codex API key
+setting does not forward Anthropic credentials to MiniMax. Use `--env NAME`
+or the saved forwarding list to explicitly share a variable. Processes
+running in the same workspace box still share one trust boundary.
+
 The same request works as a shell prefix:
 
 ```bash
