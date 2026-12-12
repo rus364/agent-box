@@ -466,7 +466,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         for case in ("started", "unreadable", "restarted", "replaced", "reused", "host", "box"):
             instance = ("cluster", "now")
             current = {"restarted": ("cluster", "later"), "replaced": ("new", "now")}.get(case, instance)
-            owners = {"owners": {"host": {}}} if case == "host" else None
+            owners = {"owners": {"host": {}}, "box": {"k3s": prior.box.k3s.to_dict()}} if case == "host" else None
             box = {"State": {"Status": "running"}} if case == "box" else None
             with (self.subTest(case=case), mock.patch.object(runtime, "prepare_k3s",
                   return_value=None if case == "reused" else runtime.k3s.PreparedCluster(instance, False, True)),
