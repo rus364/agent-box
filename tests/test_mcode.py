@@ -107,6 +107,27 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 with self.assertRaisesRegex(AgentBoxError, "MiniMax profile mount"):
                     runtime.protect_mounts({destination: (future, False)})
 
+    def test_launch_secrets_are_outside_a_siblings_project_bind(self):
+        """A project can contain another launcher's state before the second box exists."""
+        project = runtime.STATE_ROOT / "first-project"
+        self.config.box.env.set = {"MCODE_PROVIDER_API_KEY": "fixture"}
+        with (mock.patch.object(runtime, "STATE_ROOT", project / "second-state"),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            runtime.protect_mounts({project: (project, False)})
+            for interactive in (False, True):
+                with (self.subTest(interactive=interactive), mock.patch.object(runtime, "tmux_enabled", return_value=interactive),
+                      self.assertRaises(SystemExit)):
+                    runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
+                spec, _, command, *_ = self.launch.call_args.args
+                path, _, values = self.launch.call_args.kwargs["pane_env"]
+                self.assertEqual(values["MCODE_PROVIDER_API_KEY"], "fixture")
+                self.assertFalse(path.is_relative_to(project))
+                with self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    runtime.protect_mounts({path.parent: (path.parent, True)})
+                self.assertIn(str(paths.CONTAINER_LAUNCH_ENV / path.name), command)
+                self.assertEqual(spec.binds[paths.CONTAINER_LAUNCH_ENV], (path.parent, False))
+
     def test_nested_box_without_profiles_refuses_implicit_login(self):
         """A shell-first box may use a custom directory but cannot silently lose a login."""
         with (mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
@@ -212,6 +233,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(bool(session), interactive)
             runtime.write_session_environment(path, values)
             runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
+            command[command.index(str(paths.CONTAINER_LAUNCH_ENV / path.name))] = str(path)
             output = subprocess.check_output([
                 sys.executable, str(runtime.HOST_SESSION_RUNNER), *command[runner + 1:command.index(mcode.BINARY)],
                 sys.executable, "-c", "import os; print(os.environ['PATH'], os.environ['KEY'], os.environ['TERM'])",
@@ -274,6 +296,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         keeper = Path(runtime.__file__).with_name("keeper.sh").read_text()
         # Give the real idle loop only PID 1 and skip its sleeps.
         (path.parent / "proc/1").mkdir(parents=True)
+        keeper = keeper.replace(str(paths.CONTAINER_LAUNCH_ENV), ".")
         subprocess.run(["bash", "-c", "sleep() { :; }\n" + keeper.replace("/proc/", "./proc/"),
                         "keeper", str(path.parent.parent / "test.lock")],
                        cwd=path.parent, check=True, timeout=5)
@@ -631,6 +654,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 path, _, values = self.launch.call_args.kwargs["pane_env"]
                 runtime.write_session_environment(path, {"HOME": "/box"} | values)
                 runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
+                command[command.index(str(paths.CONTAINER_LAUNCH_ENV / path.name))] = str(path)
                 args = command[runner + 1:command.index(mcode.BINARY)]
                 output = subprocess.check_output([
                     sys.executable, str(runtime.HOST_SESSION_RUNNER), *args, sys.executable,

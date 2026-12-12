@@ -210,7 +210,7 @@ class UninstallTests(UninstallTestCase):
         workspace = "a" * 16
         pending = paths.private_host_launch_root() / workspace
         pending.mkdir(parents=True)
-        dead, attached, launching = ["codex-" + letter * 32 for letter in "abc"]
+        dead, attached, launching = "codex-" + "a" * 32, "mcode-" + "b" * 12, "claude-" + "c" * 32
         paths_by_name = {name: pending / f"{name}.{pid}.1.env.json"
                          for name, pid in ((dead, 101), (attached, 102), (launching, 103))}
         for path in paths_by_name.values():
@@ -220,7 +220,7 @@ class UninstallTests(UninstallTestCase):
               mock.patch.object(runtime, "tmux_sessions", return_value=[attached]) as sessions,
               mock.patch.object(runtime.browser, "process_identity", side_effect=lambda pid: "1" if pid == 103 else None)):
             self.assertEqual(self._uninstall(), 0)
-        sessions.assert_called_once_with(None, host_root=server / workspace, strict=True, desktop=True)
+        sessions.assert_called_once_with(None, host_root=server / workspace, strict=True)
         self.assertFalse(paths_by_name[dead].exists())
         self.assertTrue(paths_by_name[attached].is_file())
         self.assertTrue(paths_by_name[launching].is_file())

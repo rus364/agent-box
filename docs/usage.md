@@ -39,6 +39,11 @@ sees only this workspace's directory at `/var/lib/agent-box/mcode`.
 Sessions and sign-in survive `agent-box stop`. Removing
 workspace state also removes these profiles.
 
+The launcher passes per-session settings through a separate private directory.
+Each box mounts only its own handoffs at `/var/lib/agent-box/launch-env`.
+Keep that path free of project mounts. Host tmux sessions use a separate
+directory that boxes cannot mount.
+
 Starting a new box with MiniMax as the selected agent mounts the workspace's
 profiles unless you supply a custom data directory or request help or the
 version. All processes in a box with this mount can read the profiles.

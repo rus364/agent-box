@@ -42,10 +42,8 @@ while :; do
     # observed above, or waits until this old box has disappeared.
     if (( idle_checks >= 3 )); then
       # The launcher may have detached before the last shell exited.
-      for path in "${lock_path%/*}/agent-proxy/"*.env.json; do
+      for path in /var/lib/agent-box/launch-env/*.env.json; do
         [[ ${path##*/} =~ ^[0-9a-f]{32}\.env\.json$ ]] && rm -f -- "$path"
-      done
-      for path in "${lock_path%/*}/launch-env/"*.env.json; do
         [[ ${path##*/} =~ ^(claude|codex|mcode|shell)-([0-9]+|[0-9a-f]{12})\.[0-9]+\.[0-9]+\.env\.json$ ]] && rm -f -- "$path"
       done
       exit 0

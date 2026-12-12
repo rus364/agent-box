@@ -152,7 +152,9 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
              mock.patch.object(runtime, 'tmux_sessions', return_value=[]), \
              mock.patch.object(runtime, 'tmux_session_exists', return_value=False):
             def launch(argv, **kwargs):
-                payload = next(Path(tmp).rglob('*.env.json'))
+                self.assertFalse(list(Path(tmp).rglob('*.env.json')))
+                payload, = paths.private_host_launch_root().joinpath(runtime.workspace_identity(
+                    Workspace(Path(tmp), Path(tmp)))).glob('*.env.json')
                 self.assertEqual(payload.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(json.loads(payload.read_text())['TOKEN'], 'private test value')
                 self.assertEqual(os.fsencode(json.loads(payload.read_text())['BYTE_VALUE']), b'\xff')

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from unittest import mock
 
-from agent_box import cli, config_menu, project_config, runtime
+from agent_box import cli, config_menu, paths, project_config, runtime
 from agent_box.config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE
 from agent_box.config import AgentProxyConfig, Config, load_config, migrate_config, save_config
 from agent_box.errors import AgentBoxError, HerdrStateUnavailable
@@ -291,7 +291,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
                     self.assertNotIn(proxy['https_proxy'], env.values())
                     shell = {AGENT_PROXY_FILE: env[AGENT_PROXY_FILE]}
                     secret_file, values = launch.call_args.kwargs['shell_proxy']
-                    self.assertEqual(secret_file, Path(env[AGENT_PROXY_FILE]))
+                    self.assertEqual(paths.CONTAINER_LAUNCH_ENV / secret_file.name, Path(env[AGENT_PROXY_FILE]))
+                    shell[AGENT_PROXY_FILE] = str(secret_file)
                     runtime.write_session_environment(secret_file, values)
                     self.assertEqual(stat.S_IMODE(secret_file.stat().st_mode), 0o600)
                     self.assertEqual(AgentProxyConfig().environment(shell), proxy)
@@ -339,9 +340,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 self.assertNotIn('pane_env', kwargs)
                 return 0
             idx = command.index('--overlay')
-            path = Path(command[idx + 1])
+            path = kwargs['pane_env'][0]
+            self.assertEqual(Path(command[idx + 1]), paths.CONTAINER_LAUNCH_ENV / path.name)
             self.assertFalse(path.exists())
-            self.assertEqual(kwargs['pane_env'][0], path)
             runtime.write_session_environment(path, kwargs['pane_env'][2])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertNotIn(self.proxy.password, str(command))
@@ -396,6 +397,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
             self.assertNotIn(AGENT_PROXY_ACTIVE, received)
             self.assertEqual(received['KEEP_ME'], 'unchanged')
             self.assertNotIn(self.proxy.environment().get('HTTPS_PROXY'), received.values())
+            if settings:
+                self.assertEqual(Path(received[AGENT_PROXY_FILE]), paths.CONTAINER_LAUNCH_ENV / settings[0].name)
+                received[AGENT_PROXY_FILE] = str(settings[0])
             self.assertEqual(AgentProxyConfig().environment(received), self.proxy.environment())
             return 0
 
@@ -509,10 +513,10 @@ class AgentProxyTests(IsolatedRuntimeTest):
         """The idle cleanup can confirm removal after an ambiguous Podman client exit."""
         spec = mock.Mock(admitted_id='running', creation_config=self.config)
         spec.name = 'box'
-        spec.runtime_state.root = self.root
+        spec.runtime_state = runtime.workspace_runtime_state(self.workspace)
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
-        path = runtime.session_environment_path(session, self.root / 'launch-env')
-        shell_path = self.root / 'agent-proxy' / ('a' * 32 + '.env.json')
+        path = runtime.session_environment_path(session, spec.runtime_state.launch_env)
+        shell_path = spec.runtime_state.launch_env / ('a' * 32 + '.env.json')
         process = mock.Mock()
         process.poll.return_value = process.wait.return_value = 125
         with (mock.patch.object(runtime, 'workspace_transition_lock', side_effect=lambda _ws: nullcontext()),
@@ -539,7 +543,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_attaching_and_exiting_the_last_shell_retires_workspace_credentials(self):
         """An attached shell may be the last workload after the original launcher detached."""
         state = runtime.workspace_runtime_state(self.workspace)
-        path = state.root / 'agent-proxy' / ('a' * 32 + '.env.json')
+        path = state.launch_env / ('a' * 32 + '.env.json')
         runtime.write_session_environment(path, self.proxy.environment())
         process = mock.Mock()
         process.wait.return_value = 0
@@ -561,8 +565,10 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_confirmed_stop_retires_credentials_before_browser_cleanup(self):
         """The removal of secrets must survive a failure in an unrelated integration."""
         state = runtime.workspace_runtime_state(self.workspace)
-        path = state.root / 'agent-proxy' / ('a' * 32 + '.env.json')
+        path = state.launch_env / ('a' * 32 + '.env.json')
         runtime.write_session_environment(path, self.proxy.environment())
+        pending = runtime.session_environment_path("mcode", state.launch_env)
+        runtime.write_session_environment(pending, {"KEY": "test"})
         with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
               mock.patch.object(runtime.host_podman, 'require'),
               mock.patch.object(runtime, 'workspace_transition_lock', return_value=nullcontext()),
@@ -574,6 +580,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
             runtime.stop_main([])
         remove.assert_called_once()
         self.assertFalse(path.exists())
+        self.assertFalse(pending.exists())
 
     def test_setup_subprocesses_cannot_inherit_the_selected_proxy(self):
         """Podman may copy ambient proxy variables into container metadata."""
@@ -631,7 +638,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
               self.assertRaises(FileNotFoundError)):
             runtime.host_tmux_launch(self.workspace, 'codex', ['/bin/false'],
                                      self.proxy.environment(), '/usr/bin/tmux')
-        self.assertFalse(list(self.root.rglob('*.env.json')))
+        directory = paths.private_host_launch_root() / runtime.workspace_identity(self.workspace)
+        self.assertFalse(list(directory.glob('*.env.json')))
 
     def test_host_interruption_retires_only_a_confirmed_unused_handoff(self):
         """Ctrl+C can arrive before or after tmux creates the pane."""
@@ -645,7 +653,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
                   self.assertRaises(KeyboardInterrupt)):
                 runtime.host_tmux_launch(self.workspace, 'codex', ['/bin/false'],
                                          self.proxy.environment(), '/usr/bin/tmux')
-            handoffs = list(self.root.rglob('*.env.json'))
+            directory = paths.private_host_launch_root() / runtime.workspace_identity(self.workspace)
+            handoffs = list(directory.glob('*.env.json'))
             self.assertEqual(len(handoffs), int(keep))
             for path in handoffs:
                 path.unlink()

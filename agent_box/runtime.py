@@ -64,6 +64,7 @@ from .paths import (
     CONTAINER_LAUNCHER_ROOT,
     CONTAINER_LAUNCHER,
     CONTAINER_MCODE_ROOT,
+    CONTAINER_LAUNCH_ENV,
     PACKAGE_ROOT,
     HOST_LAUNCHER,
     CONTAINER_NOTIFY_CREDENTIALS,
@@ -74,6 +75,7 @@ from .paths import (
     glab_config_dir,
     host_browser_output_root,
     mcode_state_root,
+    workspace_launch_root,
     HOST_RUNTIME_DIR,
     HOST_SESSIONS_ROOT,
     HOST_SESSION_RUNNER,
@@ -932,6 +934,10 @@ class WorkspaceRuntimeState:
     gh: Path
     glab: Path
 
+    @property
+    def launch_env(self) -> Path:
+        return workspace_launch_root(STATE_ROOT, self.root.name)
+
 
 def workspace_state_root(workspace_id: str) -> Path:
     return STATE_ROOT / "runtime/workspaces" / workspace_id
@@ -943,7 +949,8 @@ def workspace_state_dirs(workspace_id: str) -> list[Path]:
             POLICY_RUNTIME_DIR / "workspaces" / workspace_id, registries.runtime_dir(workspace_id),
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
             HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
-            links.directory(workspace_id), mcode_state_root(STATE_ROOT, workspace_id)]
+            links.directory(workspace_id), mcode_state_root(STATE_ROOT, workspace_id),
+            workspace_launch_root(STATE_ROOT, workspace_id)]
 
 
 def record_workspace_path(workspace_id: str, path: str) -> None:
@@ -1699,6 +1706,10 @@ def workspace_binds(
         # A read-only bind prevents replacing the socket while allowing connections.
         binds[PULSE_DIR] = (PULSE_DIR, True)
     mcode.check_image_mounts(binds)
+    if mount_workspace_runtime_state:
+        if any(dst.is_relative_to(CONTAINER_LAUNCH_ENV) or CONTAINER_LAUNCH_ENV.is_relative_to(dst) for dst in binds):
+            raise AgentBoxError("A mount overlaps the private launch environment directory")
+        binds[CONTAINER_LAUNCH_ENV] = (runtime_state.launch_env, False)
     if mount_workspace_runtime_state and getattr(config, "_mcode_state", False):
         if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
@@ -3031,6 +3042,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
         retire_workspace_launch_files(spec.runtime_state)
+        spec.runtime_state.launch_env.mkdir(mode=0o700, parents=True, exist_ok=True)
         prepare_container_lifetime_state(
             spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state, workflow_seed=spec.workflow_seed,
         )
@@ -3286,7 +3298,7 @@ def write_session_environment(path: Path, environment: dict[str, str]) -> None:
         raise
 
 
-def retire_session_environments(directory: Path, *, stopped_sessions=(), active_sessions=()) -> None:
+def retire_session_environments(directory: Path, *, stopped_sessions=(), active_sessions=(), box_gone=False) -> None:
     """Retire handoffs after a confirmed stop or when neither launcher nor pane is live."""
     for path in directory.glob("*.env.json"):
         match = re.fullmatch(r"([a-z]+-[0-9a-f]+)\.(\d+)\.(\d+)\.env\.json", path.name)
@@ -3294,7 +3306,7 @@ def retire_session_environments(directory: Path, *, stopped_sessions=(), active_
             continue
         name, pid, identity = match.groups()
         if name.partition("-")[0] in TMUX_AGENTS and (
-                name in stopped_sessions or (
+                box_gone or name in stopped_sessions or (
                     name not in active_sessions and browser.process_identity(int(pid)) != identity)):
             path.unlink(missing_ok=True)
 
@@ -3316,7 +3328,7 @@ def retire_abandoned_host_environments():
         try:
             if not any(path.name.endswith(".env.json") for path in directory.iterdir()):
                 continue
-            active = tmux_sessions(None, host_root=HOST_SESSIONS_ROOT / directory.name, strict=True, desktop=True)
+            active = tmux_sessions(None, host_root=HOST_SESSIONS_ROOT / directory.name, strict=True)
             retire_session_environments(directory, active_sessions=active)
         except (AgentBoxError, OSError) as exc:
             failures.append(f"could not retire abandoned host launch environments at {directory} ({exc})")
@@ -3325,8 +3337,10 @@ def retire_abandoned_host_environments():
 
 def retire_workspace_launch_files(runtime_state: WorkspaceRuntimeState) -> None:
     """The box is gone, so no shell or its descendants can read their file."""
-    retire_session_environments(runtime_state.root / "launch-env")
-    for path in (runtime_state.root / "agent-proxy").glob("*.env.json"):
+    # The transition lock excludes new writers. An old attaching client can
+    # still be alive when the next box is created.
+    retire_session_environments(runtime_state.launch_env, box_gone=True)
+    for path in runtime_state.launch_env.glob("*.env.json"):
         if re.fullmatch(r"[0-9a-f]{32}\.env\.json", path.name):
             path.unlink(missing_ok=True)
 
@@ -4119,9 +4133,9 @@ def _runtime_main(
     started_cluster = None
     shell_proxy = None
     if agent == "shell" and proxy:
-        path = runtime_state.root / "agent-proxy" / f"{snapshot.parent.name}.env.json"
+        path = runtime_state.launch_env / f"{snapshot.parent.name}.env.json"
         shell_proxy = (path, proxy)
-        proxy = {AGENT_PROXY_FILE: str(path)}
+        proxy = {AGENT_PROXY_FILE: str(CONTAINER_LAUNCH_ENV / path.name)}
     try:
         if agent == "shell":
             command = ["bash", "--login", *rest]
@@ -4206,10 +4220,11 @@ def _runtime_main(
                     owned.update(proxy)
                     overlay = {k: v for k, v in literals.items() if k not in owned}
                     if overlay:
-                        path = session_environment_path(agent, runtime_state.root / "launch-env")
+                        path = session_environment_path(agent, runtime_state.launch_env)
                         pane_env = (path, None, overlay)
                         runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay-direct", str(path), *command]
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay-direct",
+                                   str(CONTAINER_LAUNCH_ENV / path.name), *command]
             # Channel/workflow values are invocation policy, not box identity.
             policy = [*extra_env, *pane_workflow]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
@@ -4264,14 +4279,15 @@ def _runtime_main(
                         overlay.update(item.split("=", 1) for item in policy if "=" in item)
                     if pane_git:
                         overlay.update(selected_git)
-                    path = session_environment_path(session, runtime_state.root / "launch-env")
+                    path = session_environment_path(session, runtime_state.launch_env)
+                    source = str(CONTAINER_LAUNCH_ENV / path.name)
                     pane_env = (path, session, overlay)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                     if pane_settings:
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), str(path), *command]
+                        command = ["/usr/bin/python3", "-I", "-S", str(runner), source, *command]
                     else:
                         mode = "--overlay-git" if pane_git else "--overlay"
-                        command = ["python3", str(runner), mode, str(path), *command]
+                        command = ["python3", str(runner), mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
             return command, invocation, process_env, pane_env
 
@@ -5204,7 +5220,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     session = TmuxSession(name, root / f"{name}.status", root.name)
     if host_k3s.ENV in environment:
         host_k3s.register_tmux(environment[host_k3s.ENV], session.name, root)
-    env_path = session_environment_path(session, private_host_launch_root() / root.name if on_started else root)
+    env_path = session_environment_path(session, private_host_launch_root() / root.name)
     wrapped = session.wrap([sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), str(env_path), *command],
                            host_root=root, cwd=workspace.cwd, shell=shell)
     wrapped[0] = executable

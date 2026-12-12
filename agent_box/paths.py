@@ -243,6 +243,11 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 
 CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
+CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
+
+
+def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:
+    return host_private_state(state_root) / "launch-env" / workspace_id
 
 
 def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
@@ -250,12 +255,12 @@ def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
     return host_private_state(state_root) / "mcode" / workspace_id
 
 
-def is_mcode_state_root(source: Path, resolved: Path) -> bool:
+def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -> bool:
     """Recognize exactly one workspace across profiles, excluding redirected directories."""
     if not source.is_relative_to(HOST_PRIVATE_STATE_ROOT):
         return False
     relative = source.relative_to(HOST_PRIVATE_STATE_ROOT)
-    return (bool(re.fullmatch(r"[0-9a-f]{64}/mcode/[0-9a-f]{16}", str(relative)))
+    return (bool(re.fullmatch(r"[0-9a-f]{64}/" + re.escape(destination.name) + r"/[0-9a-f]{16}", str(relative)))
             and resolved == HOST_PRIVATE_STATE_ROOT.resolve() / relative)
 
 
