@@ -18,6 +18,7 @@ COMMANDS = frozenset({
     "mcp", "plugin", "ppt", "provider", "update",
 })
 VALUE_OPTIONS = frozenset({
+    "--auth-mode", "--data-dir", "--listen", "--sock", "--state-file", "--workspace",
     "-m", "-o", "--connection", "--env", "--lane", "--marketplace", "--plugin", "--ref", "--request",
     "--advisor", "--api-format", "--api-key-env", "--append-system-prompt",
     "--append-system-prompt-file", "--base-url", "--config", "--context-limit", "--cwd",
@@ -33,6 +34,7 @@ PROFILE_DIR_ENV = "AGENT_BOX_MCODE_PROFILE_DIR"
 
 class Invocation(NamedTuple):
     command: str | None
+    subcommand: str | None
     profile: str | None
     info: bool
     json: bool
@@ -40,7 +42,7 @@ class Invocation(NamedTuple):
 
 def invocation(args):
     """Read launch metadata without taking ownership of the CLI's arguments."""
-    command = profile = None
+    command = subcommand = profile = None
     info = json_output = False
     index = 0
     while index < len(args):
@@ -60,9 +62,12 @@ def invocation(args):
             json_output = True
         elif arg in INFO_OPTIONS:
             info = True
-        elif command is None and not arg.startswith("-"):
-            command = arg
-    return Invocation(command if command in COMMANDS else None, profile, info, json_output)
+        elif not arg.startswith("-"):
+            if command is None:
+                command = arg
+            elif subcommand is None:
+                subcommand = arg
+    return Invocation(command if command in COMMANDS else None, subcommand, profile, info, json_output)
 
 
 def check_bundled_command(args):
@@ -73,7 +78,17 @@ def check_bundled_command(args):
 
 def interactive(args, *, batch=False):
     call = invocation(args)
-    return not call.info and (call.command is None or batch and call.command in {"exec", "init"})
+    if call.info:
+        return False
+    if call.command is None:
+        return True
+    if not batch:
+        return False
+    if call.command == "acp":
+        return call.subcommand != "login"
+    if call.command == "app-server":
+        return call.subcommand not in {"daemon", "proxy"}
+    return call.command in {"exec", "init"}
 
 
 def use_tty(args, *, stderr_terminal):

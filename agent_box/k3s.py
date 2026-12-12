@@ -283,7 +283,10 @@ def _disposable(workspace_id: str) -> bool:
 def confirm_retention(workspace_id: str, k3s: K3sConfig) -> None:
     """Recheck under the creation lock in case another profile retained the volume."""
     if k3s.persistent_data:
-        k3s_disposal_path(workspace_id).unlink(missing_ok=True)
+        # An earlier planner can still roll back its own fresh storage until
+        # the host owner or workspace box is actually published.
+        if not pending_cluster_start_path(workspace_id).exists():
+            k3s_disposal_path(workspace_id).unlink(missing_ok=True)
     elif not _disposable(workspace_id):
         raise AgentBoxError("k3s: cannot make retained cluster data disposable. Keep persistent_data enabled. "
                             "To permanently delete the cluster and its data, run agent-box stop --cluster-data.")
@@ -330,8 +333,10 @@ class ClusterStart:
             return False
 
 
-def retire_pending_start(workspace_id: str) -> None:
+def retire_pending_start(workspace_id: str, *, retain=False) -> None:
     """An admitted owner can exit before a failed planner reacquires the shared lock."""
+    if retain:
+        k3s_disposal_path(workspace_id).unlink(missing_ok=True)
     pending_cluster_start_path(workspace_id).unlink(missing_ok=True)
 
 

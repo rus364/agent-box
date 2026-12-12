@@ -2356,6 +2356,7 @@ def explicit_mounts_hash(mounts):
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
     kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
+    cluster_start: k3s.ClusterStart | None = None,
 ) -> WorkspaceContainerSpec:
     """The immutable box definition; deliberately excludes per-exec secrets/policy."""
     image = image or IMAGE
@@ -2408,6 +2409,7 @@ def workspace_container_spec(
     ]
     return WorkspaceContainerSpec(
         name=name,
+        cluster_start=cluster_start,
         workspace_id=workspace_identity(workspace),
         base_config_hash=base_config_hash,
         extra_mounts_hash=extra_mounts_hash,
@@ -4092,9 +4094,8 @@ def _runtime_main(
             # The sidecar port enters the box identity, but its bind plan is already final.
             started_cluster = prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
-                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds)
-            if started_cluster is not None:
-                spec = replace(spec, cluster_start=started_cluster)
+                                            scoped_handoffs=scoped_git and not codex_remote, binds=binds,
+                                            cluster_start=started_cluster)
         else:
             spec = existing
         if herdr_terminal:

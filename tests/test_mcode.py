@@ -404,11 +404,42 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(call.call_args.args[0], ["/bin/mcode", "provider", "list"])
         self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], "/native")
 
+    def test_host_protocol_servers_reserve_managed_k3s_without_taking_over_stdio(self):
+        """An ACP or app-server tool must not silently use the operator's ambient cluster."""
+        self.config.box.k3s.enabled = True
+        owner = (Path("/managed"), "session")
+        for args in (["--profile", "dev", "acp"], ["acp", "--system-prompt", "login"],
+                     ["app-server", "--stdio"], ["app-server", "--workspace", "daemon", "--foreground"]):
+            with (self.subTest(args=args), mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch.dict(os.environ, KUBECONFIG="/ambient"),
+                  mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+                  mock.patch.object(runtime.host_k3s, "reserve", return_value=owner) as reserve,
+                  mock.patch.object(runtime.host_k3s, "release") as release,
+                  mock.patch.object(runtime, "tmux_enabled", return_value=True),
+                  mock.patch.object(runtime.subprocess, "call", return_value=7) as call):
+                self.assertEqual(runtime.host_main("mcode", args), 7)
+                reserve.assert_called_once()
+                release.assert_called_once_with(*owner, pending=True)
+                self.assertEqual(call.call_args.args[0][-len(args)-2:], ["--direct", "/bin/mcode", *args])
+                self.assertEqual(call.call_args.kwargs["env"]["KUBECONFIG"],
+                                 str(runtime.k3s.kubeconfig_path(owner[0] / "k3s")))
+                reserve.side_effect = AgentBoxError("managed API unavailable")
+                with self.assertRaisesRegex(AgentBoxError, "API unavailable"):
+                    runtime.host_main("mcode", args)
+                call.assert_called_once()
+
+    def test_server_management_and_help_do_not_start_clusters(self):
+        """Login, help and daemon controls do not run local agent tools in the invoking process."""
+        for args in (["acp", "--help"], ["acp", "--profile", "dev", "login"],
+                     ["app-server", "proxy"], ["app-server", "daemon", "status"]):
+            with self.subTest(args=args):
+                self.assertFalse(runtime.host_interactive_invocation("mcode", args, batch=True))
+
     def test_nested_resume_and_batch_use_the_box_cluster_without_host_ownership(self):
         """Inside a workspace the existing box owns its sidecar and already has a kubeconfig."""
         self.config.box.k3s.enabled = True
         source = {mcode.WORKSPACE_ENV: "/profiles", "KUBECONFIG": "/box/k3s.yaml"}
-        for args in (["--profile", "work", "--continue"], ["exec", "prompt"]):
+        for args in (["--profile", "work", "--continue"], ["exec", "prompt"], ["acp"], ["app-server", "--stdio"]):
             with (self.subTest(args=args), mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
                   mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
                   mock.patch.dict(os.environ, source, clear=True),

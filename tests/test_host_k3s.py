@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import replace
 from unittest import mock
 
 from agent_box import host_k3s, k3s, runtime
@@ -20,14 +19,14 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
-    def check_adoption_before_rollback(self, *, other_profile=False, probe_ok=True, box=False):
+    def check_adoption_before_rollback(self, *, other_profile=False, failure=None, box=False, keep=False):
         state = runtime.workspace_runtime_state(self.workspace)
         config = k3s_config(lifetime="box", persistent_data=False)
-        persistent = k3s_config(lifetime="persistent", persistent_data=False)
+        persistent = k3s_config(lifetime="persistent", persistent_data=keep)
         podman = FakePodman()
         podman.owner = state.root.name
         profile = self.workspace.host_root.parent / "other-state" if other_profile else runtime.STATE_ROOT
-        probe = subprocess.CompletedProcess([], 0 if probe_ok else 1, "ok", "")
+        probe = subprocess.CompletedProcess([], int(failure == "probe"), "ok", "")
         with (mock.patch.object(host_k3s, "local_podman"),
               mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
               mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
@@ -35,17 +34,33 @@ class RetainedVolumeTests(K3sRuntimeTest):
               mock.patch.object(host_k3s.subprocess, "run", return_value=probe)):
             started = runtime.prepare_k3s(config, self.workspace, state)
             self.assertTrue(started.created_disposable)
-            spec = replace(runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config),
-                           cluster_start=started)
+            spec = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), config, cluster_start=started)
             runtime.confirm_k3s(spec)
             with mock.patch.object(runtime, "STATE_ROOT", profile):
-                if box:
+                if failure == "create":
+                    self.assertIsNone(runtime.prepare_k3s(persistent, self.workspace, state))
+                    other = runtime.workspace_container_spec(self.workspace, [], Path.cwd(), persistent)
+                    with (mock.patch.object(runtime, "ensure_workspace_container", side_effect=AgentBoxError("refused")),
+                          self.assertRaisesRegex(AgentBoxError, "refused")):
+                        runtime.launch_in_workspace_container(other, self.workspace)
+                elif box:
                     self.assertIsNone(runtime.prepare_k3s(persistent, self.workspace, state))
                     with runtime.workspace_transition_lock(self.workspace):
                         self.record_box(persistent)
                         host_k3s.record_box(persistent, state.root)
                         runtime.release_k3s(self.workspace, persistent, state)
-                elif probe_ok:
+                elif failure == "write":
+                    save = host_k3s.save
+
+                    def fail_owner(root, data):
+                        if data["owners"]:
+                            raise OSError("no space")
+                        save(root, data)
+
+                    with (mock.patch.object(host_k3s, "save", side_effect=fail_owner),
+                          self.assertRaisesRegex(OSError, "no space")):
+                        host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
+                elif not failure:
                     owner = host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
                     self.assertEqual(owner[0] != state.root, other_profile)
                     host_k3s.release(*owner)
@@ -54,20 +69,20 @@ class RetainedVolumeTests(K3sRuntimeTest):
                         host_k3s.reserve(persistent, LaunchOptions(), self.workspace)
             with runtime.workspace_transition_lock(self.workspace):
                 self.assertEqual(k3s.running_instance(podman.owner), started.instance)
-                if probe_ok:
+                if not failure:
                     with self.assertRaisesRegex(AgentBoxError, "another launch"):
                         runtime.confirm_k3s(spec)
                 else:
                     runtime.confirm_k3s(spec)
                 runtime.release_k3s(self.workspace, config, state, failed_start=started)
-            if probe_ok:
+            if not failure:
                 self.assertFalse(podman.did("stop") or podman.did("volume", "rm"))
                 self.assertTrue(podman.container["running"])
                 self.assertTrue(podman.volumes)
                 if box:
                     return
                 host_k3s.stop(owner[0])
-            self.assertFalse(podman.volumes)
+            self.assertEqual(bool(podman.volumes), keep and not failure)
 
     def test_exited_host_keeps_its_persistent_cluster_after_box_rollback(self):
         """No live owners remain to witness the transfer of the very same sidecar."""
@@ -83,7 +98,27 @@ class RetainedVolumeTests(K3sRuntimeTest):
 
     def test_failed_host_probe_does_not_adopt_the_prepared_cluster(self):
         """Probing readiness alone must not strand a disposable sidecar on cancellation."""
-        self.check_adoption_before_rollback(probe_ok=False)
+        self.check_adoption_before_rollback(failure="probe")
+
+    def test_failed_retaining_probe_does_not_promote_temporary_storage(self):
+        """The first planner must still be able to use and roll back its disposable volume."""
+        self.check_adoption_before_rollback(failure="probe", keep=True)
+
+    def test_failed_workspace_creation_does_not_promote_temporary_storage(self):
+        """The box must be created before it can adopt another planner's disposable data."""
+        self.check_adoption_before_rollback(failure="create", keep=True)
+
+    def test_failed_owner_write_cannot_retire_a_pending_start(self):
+        """A successful probe without a published owner cannot transfer cleanup authority."""
+        self.check_adoption_before_rollback(failure="write")
+
+    def test_failed_retaining_owner_write_cannot_promote_the_volume(self):
+        """A request for retention alone does not constitute adoption."""
+        self.check_adoption_before_rollback(failure="write", keep=True)
+
+    def test_successful_host_adoption_keeps_promoted_storage_on_stop(self):
+        """Once admission succeeds even stale disposable policies must spare this volume."""
+        self.check_adoption_before_rollback(keep=True)
 
     def test_concurrent_host_in_another_profile_protects_prepared_box_cluster(self):
         """The other profile can join between the two holds of the box admission lock."""

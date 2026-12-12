@@ -38,6 +38,10 @@ active project choice, including when it is disabled; an explicit conflicting
 flag requires stopping the project sessions and relaunching. Nested boxes still withhold k3s and
 report why, including when `--k3s` was explicit.
 
+On the host, MiniMax Code's `acp` and foreground `app-server` sessions
+use the managed kubeconfig while keeping their protocol streams direct.
+Login, proxy and daemon management commands do not reserve a cluster.
+
 ```bash
 agent-box build     # optional: fetches the k3s image (about 250 MB) ahead of time
 agent-box claude
