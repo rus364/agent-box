@@ -288,7 +288,7 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(launch.call_count, 2)
         self.assertEqual(launch.call_args.args, (["codex"], runtime.PACKAGE_ROOT, options))
         self.assertFalse(launch.call_args.kwargs["desktop_recovery"])
-        self.assertFalse(launch.call_args.kwargs["apply_integrations"])
+        self.assertTrue(launch.call_args.kwargs["apply_integrations"])
         warn.assert_called_once()
         with (mock.patch.object(runtime, "_runtime_main", side_effect=denied) as launch,
               mock.patch.object(herdr, "recovering", return_value=True), self.assertRaises(HerdrStateUnavailable)):
@@ -2158,6 +2158,12 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(record["cold"], args in eligible, args)
                 self.assertEqual(record["mcode_profile"], "work")
                 self.assertEqual(herdr.identity_path("mcode", key).read_bytes(), b"")
+            key = "b" * 32
+            herdr.start_record(key, "mcode", Workspace(self.root, self.root), config, LaunchOptions(host=True),
+                               ["--model", "custom", "--profile=work"], "", created_ms=123)
+            record = herdr.read_receipt(herdr.private_root() / key)
+            self.assertFalse(record["cold"])
+            self.assertEqual(record["mcode_profile"], "work")
 
     def test_minimax_policy_refusal_and_unconfirmed_exit_preserve_the_selected_profile(self):
         """Picking a conversation from the default profile can send the user to another account."""

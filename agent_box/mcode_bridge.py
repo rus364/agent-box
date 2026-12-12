@@ -46,11 +46,13 @@ def shared_skills():
         return str(source.absolute())
 
 
-def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None):
+def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None, setup=False):
     if mcode.invocation(argv[1:]).info:
         return argv
     launcher = BOX_HELPER if container else helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
+    if setup:
+        options["setup"] = True
     if desktop and (replacement := herdr.mcode_replacement()):
         options["replacement"] = replacement
     if skills:
@@ -558,6 +560,12 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             return
         warning = stack.enter_context(skill_view(skills, launch is not None))
         claim_skills(lock, None if warning else skills)
+        if launch and launch.get("setup"):
+            # Guided setup shares the database and skill view, but never
+            # publishes registrations or participates in their retirement.
+            fcntl.flock(folder, fcntl.LOCK_UN)
+            yield [warning] if warning else []
+            return
         retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
@@ -597,13 +605,16 @@ def serve(pid, life, server, browsers, events):
                 if parent_pid(peer_pid(peer)) != pid or os.getppid() != pid:
                     continue
                 with peer.makefile("rb") as stream:
-                    name = stream.readline(64).rstrip(b"\n").decode("ascii")
-                kind, _, session = name.partition(" ")
+                    name = stream.readline(4096).rstrip(b"\n").decode("ascii")
+                kind, _, detail = name.partition(" ")
+                session, _, project = detail.partition(" ")
                 if kind in events and herdr.conversation(session, "mcode"):
                     if kind in herdr.EVENTS:
                         herdr.save_conversation(os.environ[herdr.RUN_ENV].split("/"), session)
                     else:
-                        sender.submit(notify.notify_mcode, kind, os.getcwd())
+                        label = json.loads(project)
+                        if isinstance(label, str):
+                            sender.submit(notify.notify_mcode, kind, label)
                     peer.sendall(b"1")
                 elif name in browsers:
                     peer.sendall(b"1")
@@ -696,7 +707,7 @@ def start(options, argv):
         with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings) as report:
             for notice in report:
                 warn(notice)
-            if session:
+            if session and not settings.get("setup"):
                 start_observer(directory, settings)
             for key in BOT_KEYS:
                 os.environ.pop(key, None)

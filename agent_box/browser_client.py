@@ -115,7 +115,9 @@ def event():
             sock.settimeout(2)
             sock.connect(address(provider))
             if parent_pid(peer_pid(sock)) == provider:
-                sock.sendall(f"{kind} {session}\n".encode("ascii"))
+                cwd = payload.get("cwd")
+                project = Path(cwd).name if isinstance(cwd, str) and os.path.isabs(cwd) else Path.cwd().name
+                sock.sendall(f"{kind} {session} {json.dumps(project)}\n".encode("ascii"))
                 sock.recv(1)
 
 

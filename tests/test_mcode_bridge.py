@@ -745,6 +745,47 @@ input()
             for key in bridge.BOT_KEYS:
                 self.assertNotIn(key, result.stdout)
 
+    def test_setup_preserves_even_abandoned_registrations_and_checks_both_claims(self):
+        """Setup must not apply or clean anything, even when it is the only session."""
+        marker = bridge.pending_registration(self.root / "hooks.json")
+        marker.symlink_to("hooks.json")
+        command = bridge.command(["mcode", "guided prompt"], {}, setup=True)
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+              mock.patch.object(bridge, "claim_byte", wraps=bridge.claim_byte) as claims,
+              mock.patch.object(bridge, "start_observer") as observer,
+              mock.patch.object(bridge, "apply_profile") as apply,
+              mock.patch.object(os, "execvp", side_effect=SystemExit) as launch,
+              self.assertRaises(SystemExit)):
+            bridge.start(command[-3], command[-2:])
+        launch.assert_called_once()
+        self.assertEqual(claims.call_count, 2)
+        apply.assert_not_called()
+        observer.assert_not_called()
+        self.assertTrue(marker.is_symlink())
+
+    def test_event_forwards_only_the_effective_project_name(self):
+        """A provider can select a different working directory for each exec or ACP request."""
+        from agent_box import browser_client
+        session = "mvs_" + "1" * 32
+        payload = {"hook_event_name": "Stop", "cwd": "/private/другой проект",
+                   "session_id": session, "prompt": "private"}
+        with (mock.patch.object(sys, "stdin", buffer=io.BytesIO(json.dumps(payload).encode())),
+              mock.patch.object(browser_client, "parent_pid", return_value=os.getppid()),
+              mock.patch.object(browser_client, "peer_pid", return_value=1),
+              mock.patch.object(browser_client.socket, "socket") as connect):
+            browser_client.event()
+        message = connect.return_value.__enter__.return_value.sendall.call_args.args[0]
+        self.assertNotIn(b"private", message)
+        server, peer = mock.Mock(), mock.MagicMock()
+        server.accept.return_value = peer, None
+        peer.makefile.return_value = io.BytesIO(message)
+        with (mock.patch.object(bridge, "peer_pid", return_value=1),
+              mock.patch.object(herdr_identity, "parent_pid", return_value=os.getppid()),
+              mock.patch.object(bridge.select, "select", side_effect=[([server], [], []), ([9], [], [])]),
+              mock.patch("concurrent.futures.ThreadPoolExecutor") as pool):
+            bridge.serve(os.getppid(), 9, server, {}, bridge.NOTICE_EVENTS)
+        pool.return_value.submit.assert_called_once_with(notify.notify_mcode, "Stop", "другой проект")
+
     def test_notifications_report_status_only(self):
         """An approval remains local and unknown event names never send anything."""
         with mock.patch.object(notify, "telegram_send") as send:

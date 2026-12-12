@@ -4053,7 +4053,7 @@ def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | Non
                 raise
             warn(f"{exc}; starting an ordinary tmux session")
             _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                          apply_integrations=False, desktop_recovery=False)
+                          apply_integrations=apply_integrations, desktop_recovery=False)
 
 
 def _runtime_main(
@@ -4119,7 +4119,7 @@ def _runtime_main(
     if errors:
         raise AgentBoxError(errors[0])
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
-    if apply_integrations:
+    if apply_integrations and desktop_recovery:  # A retry already prepared repository guidance.
         prepare_repository_guidance(config, workspace, agent, rest)
     # Reserve private host paths even before Desktop or a sibling container starts.
     if existing is None:
@@ -4150,14 +4150,14 @@ def _runtime_main(
     # must use the ordinary provider path without loading any Desktop helper.
     herdr_terminal = bool(desktop_created)
     if herdr_terminal and not options.tmux:
-        warn(herdr.direct_notice(agent, False, api_provider, str(workspace.host_root)))
+        warn(herdr.direct_notice(agent, False, api_provider, str(workspace.host_root), rest))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
     detachable = options.tmux and (agent != "mcode" or mcode.interactive(rest))
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, detachable) else None
     if session is None:
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    session_tools = agent != "mcode" or mcode.interactive(rest, batch=True)
+    session_tools = agent != "mcode" or (apply_integrations and mcode.interactive(rest, batch=True))
     browser_dir = browser_session(config, workspace, runtime_state, agent) if session_tools else None
     if browser_dir is not None:
         try:
@@ -4237,8 +4237,9 @@ def _runtime_main(
                             and not settings.get(notify_module.NOTIFY_OFF_ENV)
                             and not os.environ.get(notify_module.NOTIFY_OFF_ENV))
             command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
-                                            desktop=bool(herdr_key),
-                                            skills=mcode_bridge.shared_skills() if session_tools else None)
+                                            desktop=bool(herdr_key) and apply_integrations,
+                                            skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
+                                            setup=not apply_integrations)
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -5264,7 +5265,7 @@ def _host_main(
             warn("tmux not found; starting directly without detach/attach support")
         herdr.require_recovery_terminal()
         if herdr_terminal:
-            warn(herdr.direct_notice(agent, True, api_provider, str(workspace.host_root)))
+            warn(herdr.direct_notice(agent, True, api_provider, str(workspace.host_root), rest))
         if reservation:
             command = [sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), "--direct", *command]
         try:

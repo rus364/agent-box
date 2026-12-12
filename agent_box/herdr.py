@@ -301,12 +301,13 @@ def manual_recovery_error(host, workspace, agent, reason, *, profile=None):
                          f"{action}.")
 
 
-def direct_notice(agent, host, api_provider="", workspace=""):
+def direct_notice(agent, host, api_provider="", workspace="", args=()):
     if api_provider:
         action = manual_recovery_action(host, workspace, agent, api_provider)
         return ("Herdr direct terminal: this external provider does not support cold recovery. "
                 f"After process loss, {action}.")
-    route = resume_hint(host, workspace, agent)
+    profile = mcode.invocation(args).profile if agent == "mcode" else None
+    route = resume_hint(host, workspace, agent, profile)
     return f"Herdr direct terminal: after process loss, select the original conversation with {route}"
 
 

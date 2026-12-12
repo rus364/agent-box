@@ -193,15 +193,17 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
 
 
 def recovery_arguments(args):
-    """Only a leading profile may accompany an otherwise replayable launch."""
-    if len(args) >= 2 and args[0] == "--profile":
-        rest, profile = args[2:], args[1]
-    elif args and args[0].startswith("--profile="):
-        rest, profile = args[1:], args[0].partition("=")[2]
-    else:
+    """Remember the picker profile even when other arguments prevent replay."""
+    profile = invocation(args).profile
+    if profile is None:
         return args, None
     check_profile(profile)
-    return rest, profile
+    # Only a leading selection may accompany an otherwise replayable launch.
+    if args[0] == "--profile":
+        return args[2:], profile
+    if args[0].startswith("--profile="):
+        return args[1:], profile
+    return args, profile
 
 
 def check_profile(profile):
