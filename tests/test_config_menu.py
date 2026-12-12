@@ -492,16 +492,18 @@ class ConfigMenuTests(unittest.TestCase):
         config.agents.claude.statusline.command = "echo balance"
         config.agents.claude.statusline.claude_usage = True
         config.agents.claude.statusline.codex_usage = True
+        config.agents.claude.statusline.mcode_usage = True
         config.agents.claude.statusline.custom_usage = True
         keys = [*select("agents"), "\n", *select("claude", ("agents",)), "\n",
                 *select("statusline", ("agents", "claude")), "\n"]
-        for key in ("claude_usage", "codex_usage", "custom_usage"):
+        for key in ("claude_usage", "codex_usage", "mcode_usage", "custom_usage"):
             keys.extend([*select(key, ("agents", "claude", "statusline")), " "])
         keys.extend(["\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
         result, _ = self.edit(config, keys)
         blocks = result.config.agents.claude.statusline
         self.assertFalse(blocks.claude_usage)
         self.assertFalse(blocks.codex_usage)
+        self.assertFalse(blocks.mcode_usage)
         self.assertFalse(blocks.custom_usage)
         self.assertEqual(blocks.command, "echo balance")
 
