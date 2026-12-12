@@ -337,9 +337,9 @@ def last_admission(workspace_id: str) -> tuple[str | None, Path | None]:
 
 
 def foreign_persistent_cluster(root: Path) -> bool:
-    """An idle persistent cluster still belongs to its last admitted profile."""
+    """A crash is not an explicit stop and cannot release the volume to a stale policy."""
     _, profile = last_admission(root.name)
-    return profile is not None and profile != root.resolve() and _running(inspect(root.name))
+    return profile is not None and profile != root.resolve()
 
 
 def admit(root: Path, settings: K3sConfig) -> None:
@@ -416,7 +416,6 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
                      f"--label={SPEC_LABEL}={wanted}", *container_args(workspace_id, k3s, state_dir, project_root))
             created_container = True
         if started:
-            cluster_admission_path(workspace_id).unlink(missing_ok=True)
             _say(f"starting the k3s cluster {resource}")
             _checked("start", resource)
         instance = running_instance(workspace_id)

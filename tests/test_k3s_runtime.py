@@ -14,7 +14,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, runtime
+from agent_box import cli, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -36,6 +36,8 @@ class K3sRuntimeTest(IsolatedRuntimeTest):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "project"
         root.mkdir()
+        self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", root.parent / "locks"))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", root.parent / "private"))
         self.workspace = Workspace(root, root)
         self.state = runtime.k3s_state_dir(runtime.workspace_runtime_state(self.workspace))
 

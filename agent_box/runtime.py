@@ -1169,7 +1169,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     """Render only explicitly enabled capabilities; directory mounts see atomic updates."""
     guidance = getattr(config, "_workflow_guidance", None)
     launch = getattr(config, "_launch", {})
-    cluster_policy = getattr(config, "_cluster_policy", None)
+    # A nested --host uses the outer box even when a project or flag
+    # selected a different cluster policy from the saved global default.
+    cluster_policy = config.box.k3s.to_dict() if container and policy else getattr(config, "_cluster_policy", None)
     if cluster_policy is not None:
         launch = {key: value for key, value in launch.items() if key != "k3s"}
     browser_enabled = config.box.browser.active()
@@ -4369,6 +4371,15 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(name, session)
         rc = TmuxSession(session, status, runtime_state.root.name).finish(name, rc, workspace_root=str(workspace.host_root))
+    elif not desktop_session(session):
+        # A tmux server can also contain user-created names. Only launcher
+        # sessions have a status file in the host-visible state directory.
+        agent, _, pid = session.partition("-")
+        if agent in TMUX_AGENTS and re.fullmatch(r"[0-9]+", pid):
+            status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
+            recorded = TmuxSession(session, status).recorded_status()
+            if recorded is not None:
+                rc = recorded
     try:
         with workspace_transition_lock(workspace):
             current = inspect_workspace_container(workspace_name)
@@ -4870,6 +4881,11 @@ def _host_main(
         selected_model(config, api_provider, agent, rest)
     mcode_root = os.environ.get(mcode.WORKSPACE_ENV) if agent == "mcode" and inside_box() else None
     if mcode_root:
+        policy = getattr(config, "_cluster_policy", None)
+        if policy is not None:
+            host_k3s.apply(config, options, {"k3s": policy})
+        elif "k3s" in options.overrides:
+            raise AgentBoxError("cannot verify the explicit k3s choice without the workspace policy; relaunch the box")
         mcode.check_bundled_command(rest)
         mcode.check_image()
     executable = mcode.BINARY if mcode_root else shutil.which(agent)
@@ -4899,6 +4915,8 @@ def _host_main(
                         host_k3s.ENV, host_k3s.CHILD_ENV):
                 env.pop(key, None)
             env.update(data)
+            if policy is not None and config.box.k3s.enabled:
+                env["KUBECONFIG"] = str(kubeconfigs.CONTAINER_K3S_KUBECONFIG)
         elif agent == "mcode":
             for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
                 if env.get(name):

@@ -75,6 +75,12 @@ class RetainedVolumeTests(K3sRuntimeTest):
                 host_k3s.refuse_foreign_clusters()
             self.assertTrue(podman.container["running"])
             self.assertTrue(podman.volumes)
+            podman.container["running"] = False
+            with runtime.workspace_transition_lock(self.workspace):
+                runtime.release_k3s(self.workspace, config, state)
+            with self.assertRaisesRegex(AgentBoxError, "another state profile"):
+                runtime.prepare_k3s(config, self.workspace, state)
+            self.assertTrue(podman.volumes)
             if host:
                 host_k3s.stop(owner[0])
             else:
@@ -89,6 +95,18 @@ class RetainedVolumeTests(K3sRuntimeTest):
     def test_exited_box_blocks_stale_disposal_until_its_persistent_cluster_stops(self):
         """An adopter in another workspace profile needs the same protection without a host session."""
         self.check_foreign_persistent_cluster(host=False)
+
+    def test_new_host_profile_cannot_bypass_live_box_k3s_by_defaulting_to_disabled(self):
+        """A fresh profile lacks local box policy but shares the same Podman engine."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        with runtime.workspace_transition_lock(self.workspace):
+            host_k3s.record_box(k3s_config(lifetime="box"), state.root)
+        with (mock.patch.object(runtime, "STATE_ROOT", self.workspace.host_root.parent / "other-state"),
+              mock.patch.object(host_k3s, "local_podman"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}})):
+            for overrides in ({}, {"k3s": False}, {"k3s": True}):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(AgentBoxError, "state profile"):
+                    host_k3s.reserve(Config(), LaunchOptions(overrides=overrides), self.workspace)
 
     def check_adoption_before_rollback(self, *, other_profile=False, failure=None, box=False, keep=False):
         state = runtime.workspace_runtime_state(self.workspace)

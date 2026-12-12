@@ -188,7 +188,8 @@ sessions. An exit of one session never stops a cluster used by another.
 
 The same project has one Podman cluster across `AGENT_BOX_STATE_DIR`
 profiles. While a host session uses that cluster or a persistent cluster
-keeps running, use its original state profile for launches and stop commands.
+belongs to a profile, use that profile for launches and stop commands.
+An unexpected sidecar exit does not release ownership.
 Before switching profiles, end those sessions and stop the persistent
 cluster from its original profile. Its storage policy applies on stop.
 

@@ -404,6 +404,22 @@ class AttachAndStopTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def test_ordinary_attach_reports_the_recorded_agent_exit(self):
+        """A clean tmux client exit cannot hide a failed detached provider."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        for agent in ("mcode", "codex", "claude", "shell"):
+            session = runtime.tmux_session(agent, state)
+            session.status_path.write_text("42\n")
+            with (self.subTest(agent=agent), mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}),
+                  mock.patch.object(runtime, "tmux_sessions", return_value=[session.name]),
+                  mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+                  mock.patch.object(runtime.links, "reattach"),
+                  mock.patch.object(runtime.clipboard, "launcher") as launcher):
+                launcher.return_value.__enter__.return_value.return_value.wait.return_value = 0
+                self.assertEqual(runtime.attach_main([]), 42)
+                self.assertFalse(session.status_path.exists())
+
     def test_attach_evicts_the_ghost_client_of_a_dead_terminal(self):
         """Refresh host link policy before a resumed CLI can request a browser over SSH."""
         events = []

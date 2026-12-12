@@ -127,7 +127,7 @@ def foreign_cluster_in_use(root):
 
 def require_cluster_profile(root):
     if foreign_cluster_in_use(root):
-        raise AgentBoxError("another state profile owns this project's running k3s cluster. "
+        raise AgentBoxError("another state profile owns this project's k3s cluster. "
                             "Use its original AGENT_BOX_STATE_DIR or stop the cluster there first.")
 
 
@@ -153,11 +153,15 @@ def refuse_owners(root):
 def box_policy(root, workspace):
     """Avoid requiring Podman for a host project that never created a box."""
     from . import runtime
-    if not any(root.glob("box-*.json")):
+    local_policy = any(root.glob("box-*.json"))
+    if not local_policy and not k3s.last_admission(root.name)[0]:
         return None
     box = runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))
     if runtime.workspace_box_recreatable(box):
         return None
+    if not local_policy:
+        raise AgentBoxError("running box has no creation policy in this state profile. "
+                            "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
     if box.get("State", {}).get("Status") != "paused":
         runtime.require_workspace_launchable(box)
     labels = box.get("Config", {}).get("Labels") or {}

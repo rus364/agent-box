@@ -14,7 +14,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest import mock
 
-from agent_box import k3s, runtime
+from agent_box import k3s, paths, runtime
 from agent_box.config import BoxConfig, Config, K3sConfig, load_config, save_config
 from agent_box.errors import AgentBoxError
 
@@ -142,6 +142,8 @@ class SidecarTestCase(unittest.TestCase):
         self.state = Path(tmp.name) / "k3s"
         self.root = Path(tmp.name) / "project"
         self.root.mkdir()
+        self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", self.root.parent / "locks"))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root.parent / "private"))
         self.podman = FakePodman()
         patcher = mock.patch.object(k3s.subprocess, "run", side_effect=lambda *a, **k: self.podman(*a, **k))
         patcher.start()

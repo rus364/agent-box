@@ -40,6 +40,7 @@ class UninstallTestCase(unittest.TestCase):
         self.state = self.root / "state"
         self.enterContext(mock.patch.object(runtime.herdr.paths, "STATE_ROOT", self.state))
         self.enterContext(mock.patch.object(runtime.herdr.paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private-host-state"))
+        self.enterContext(mock.patch.object(runtime.herdr.paths, "HOST_LOCK_ROOT", self.root / "host-locks"))
         self.config_root = self.root / "config"
         self.credentials = self.state / "runtime/tracker"
         self.notify_credentials = self.state / "runtime/notify.json"

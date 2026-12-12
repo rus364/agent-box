@@ -435,6 +435,25 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with self.subTest(args=args):
                 self.assertFalse(runtime.host_interactive_invocation("mcode", args, batch=True))
 
+    def test_nested_host_rejects_explicit_k3s_conflicts_in_both_directions(self):
+        """A nested --host runs in the admitted box and cannot change its cluster policy."""
+        for enabled in (True, False):
+            self.config.box.k3s.enabled = enabled
+            state = runtime.workspace_runtime_state(self.workspace)
+            snapshot = runtime.session_runtime(self.config, runtime_state=state)
+            source = {mcode.WORKSPACE_ENV: "/profiles", "AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}
+            with (self.subTest(enabled=enabled), mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.dict(os.environ, source, clear=True), mock.patch.object(mcode, "check_image"),
+                  mock.patch.object(runtime, "launch_config", return_value=runtime.runtime_config_base()),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0) as call,
+                  mock.patch.object(runtime.host_k3s, "reserve") as reserve):
+                with self.assertRaisesRegex(AgentBoxError, "explicit k3s choice"):
+                    runtime.host_main("mcode", ["exec", "prompt"], runtime.LaunchOptions(overrides={"k3s": not enabled}))
+                call.assert_not_called()
+                runtime.host_main("mcode", ["exec", "prompt"], runtime.LaunchOptions(overrides={"k3s": enabled}))
+                call.assert_called_once()
+                reserve.assert_not_called()
+
     def test_nested_resume_and_batch_use_the_box_cluster_without_host_ownership(self):
         """Inside a workspace the existing box owns its sidecar and already has a kubeconfig."""
         self.config.box.k3s.enabled = True
