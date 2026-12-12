@@ -419,16 +419,38 @@ class AttachAndStopTests(unittest.TestCase):
         state = runtime.workspace_runtime_state(self.workspace)
         for agent in ("mcode", "codex", "claude", "shell"):
             session = runtime.tmux_session(agent, state)
-            session.status_path.write_text("42\n")
+            def takeover():
+                session.status_path.write_text("42\n")
+                self.assertEqual(session.finish(self.name, 0), 42)
+                return 0
             with (self.subTest(agent=agent), mock.patch.object(runtime, "inside_box", return_value=False),
                   mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}),
                   mock.patch.object(runtime, "tmux_sessions", return_value=[session.name]),
                   mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
                   mock.patch.object(runtime.links, "reattach"),
                   mock.patch.object(runtime.clipboard, "launcher") as launcher):
-                launcher.return_value.__enter__.return_value.return_value.wait.return_value = 0
+                launcher.return_value.__enter__.return_value.return_value.wait.side_effect = takeover
                 self.assertEqual(runtime.attach_main([]), 42)
                 self.assertFalse(session.status_path.exists())
+
+    def test_host_takeover_keeps_the_result_for_the_attached_client(self):
+        """The evicted launch wrapper may finalize while the new client is still waiting."""
+        root = runtime.STATE_ROOT / "host" / runtime.workspace_identity(self.workspace)
+        root.mkdir(parents=True)
+        session = runtime.ordinary_session("mcode-abcdef012345", root)
+
+        def takeover(*args, **kwargs):
+            session.status_path.write_text("42")
+            self.assertEqual(session.finish(None, 0, host_root=root), 42)
+            return 0
+
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", root.parent),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/tmux"),
+              mock.patch.object(runtime, "tmux_sessions", return_value=[session.name]),
+              mock.patch.object(runtime.subprocess, "call", side_effect=takeover),
+              mock.patch.object(runtime, "tmux_session_exists", return_value=False)):
+            self.assertEqual(runtime.host_session_main([]), 42)
+        self.assertFalse(session.status_path.exists())
 
     def test_attach_evicts_the_ghost_client_of_a_dead_terminal(self):
         """Refresh host link policy before a resumed CLI can request a browser over SSH."""

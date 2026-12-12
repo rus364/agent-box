@@ -13,6 +13,8 @@ from .paths import expand_user
 VERSION = "0.8.8"
 BINARY = "/usr/local/bin/mcode"
 WORKSPACE_ENV = "AGENT_BOX_MCODE_ROOT"
+STATE_UNAVAILABLE = ("This box has no MiniMax profiles. Save active sessions, run agent-box stop on the host, "
+                     "then create the box with agent-box mcode or agent-box --mcode-state shell.")
 
 COMMANDS = frozenset({
     "acp", "app", "app-server", "exec", "help", "init", "login", "logout",

@@ -246,6 +246,11 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
     return state_root / "runtime/host-browser-output" / workspace_id
 
 
+def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
+    # The ordinary workspace runtime tree is writable in every box.
+    return state_root / "runtime/mcode" / workspace_id
+
+
 def host_admission_lock() -> Path:
     """Keep admission serialized even while uninstall purges the state tree."""
     return HOST_LOCK_ROOT / "host-admission.lock"

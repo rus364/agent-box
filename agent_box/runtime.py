@@ -72,6 +72,7 @@ from .paths import (
     HOST_HOME,
     glab_config_dir,
     host_browser_output_root,
+    mcode_state_root,
     HOST_RUNTIME_DIR,
     HOST_SESSIONS_ROOT,
     HOST_SESSION_RUNNER,
@@ -941,7 +942,7 @@ def workspace_state_dirs(workspace_id: str) -> list[Path]:
             POLICY_RUNTIME_DIR / "workspaces" / workspace_id, registries.runtime_dir(workspace_id),
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
             HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
-            links.directory(workspace_id)]
+            links.directory(workspace_id), mcode_state_root(STATE_ROOT, workspace_id)]
 
 
 def record_workspace_path(workspace_id: str, path: str) -> None:
@@ -982,6 +983,8 @@ def prepare_container_lifetime_state(
     """
     runtime_state = runtime_state or legacy_runtime_state()
     ensure_state_dirs()
+    if getattr(config, "_mcode_state", False):
+        mcode_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
@@ -1694,6 +1697,16 @@ def workspace_binds(
         # The directory keeps the endpoint reachable after an audio server restart.
         # A read-only bind prevents replacing the socket while allowing connections.
         binds[PULSE_DIR] = (PULSE_DIR, True)
+    if mount_workspace_runtime_state:
+        profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+        try:
+            check_mount_boundaries(binds, protected_sources={profiles.parent}, reserved_destinations=())
+        except MountError as exc:
+            raise AgentBoxError(str(exc)) from exc
+        if getattr(config, "_mcode_state", False):
+            if profiles.is_symlink() or profiles.parent.is_symlink():
+                raise AgentBoxError("Refusing a symlink in managed MiniMax state")
+            binds[profiles] = (profiles, False)
     return binds
 
 
@@ -2239,6 +2252,7 @@ def container_lifetime_args(
     pulse = PULSE_DIR / "native"
     audio_env = [f"--env=PULSE_SERVER=unix:{pulse}"] if config.box.audio and PULSE_DIR in binds and pulse.is_socket() else []
     home = HOST_HOME
+    profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
     args = [
         "--userns=keep-id", *kvm_args(config, kvm), *audio_env,
         "--cap-drop=all", "--security-opt=no-new-privileges", "--hostname=agent-box", "--tz=local",
@@ -2246,7 +2260,7 @@ def container_lifetime_args(
         f"--env=HOME={home}",
         f"--env=PATH={CONTAINER_RUNTIME_PATH}",
         f"--env=CODEX_HOME={CODEX_HOME}",
-        f"--env={mcode.WORKSPACE_ENV}={runtime_state.root / 'mcode'}",
+        f"--env={mcode.WORKSPACE_ENV}={profiles if profiles in binds else ''}",
         # A whole-home mount may expose host ~/.gitconfig. Pin the private
         # standard XDG snapshot for both Git reads and atomic global writes.
         f"--env=GIT_CONFIG_GLOBAL={box_global_git_config()}",
@@ -3129,7 +3143,16 @@ class TmuxSession:
             *run, host_root=host_root, desktop=desktop_session(self.name),
         )
 
-    def recorded_status(self, *, host=False, strict=False, workspace_root="") -> int | None:
+    def reserve_attachment(self, stack: ExitStack) -> ExitStack:
+        """Keep the original client from consuming our status during takeover."""
+        reservation = stack.enter_context(ExitStack())
+        try:
+            reservation.enter_context(exit_status(self.status_path, reserve=True))
+        except (OSError, ValueError) as exc:
+            raise AgentBoxError(f"Could not reserve exit status for {self.name}: {exc}") from exc
+        return reservation
+
+    def recorded_status(self, *, host=False, strict=False, workspace_root="", reservation=None) -> int | None:
         with ExitStack() as stack:
             try:
                 rc, opened = stack.enter_context(exit_status(self.status_path))
@@ -3139,6 +3162,8 @@ class TmuxSession:
                 return None
             if rc is None:
                 return None
+            if reservation is not None:
+                reservation.close()
             if desktop_session(self.name):
                 # Preserve the record across finalization while a cold plan can still inspect it.
                 scope = herdr.workspace_recovery_scope(self.workspace_id, host, self.name) if self.workspace_id else None
@@ -3150,10 +3175,11 @@ class TmuxSession:
                 warn(f"could not clean up session exit status: {exc}")
             return rc
 
-    def finish(self, container: str | None, rc: int, *, host_root: Path | None = None, workspace_root: str = "") -> int:
+    def finish(self, container: str | None, rc: int, *, host_root: Path | None = None,
+               workspace_root: str = "", reservation=None) -> int:
         """Translate the tmux client's exit into the launch's own exit."""
         host, desktop = host_root is not None, desktop_session(self.name)
-        recorded = self.recorded_status(host=host, workspace_root=workspace_root)
+        recorded = self.recorded_status(host=host, workspace_root=workspace_root, reservation=reservation)
         exists = False
         if recorded is None:
             if rc in {126, 127}:
@@ -3197,6 +3223,14 @@ class TmuxSession:
 def tmux_session_name(agent: str, key: str | None = None) -> str:
     # Detached status files outlive launcher PIDs. Desktop keys use all 32 hex digits.
     return f"{agent}-{key or uuid.uuid4().hex[:12]}"
+
+
+def ordinary_session(name: str, directory: Path) -> TmuxSession | None:
+    # Private tmux servers can also contain unrelated user-created sessions.
+    agent, _, key = name.partition("-")
+    if agent in TMUX_AGENTS and re.fullmatch(r"[0-9a-f]{12}", key):
+        return TmuxSession(name, directory / f"{name}.status")
+    return None
 
 
 def tmux_session(agent: str, runtime_state: WorkspaceRuntimeState, *, key=None) -> TmuxSession:
@@ -3976,12 +4010,18 @@ def _runtime_main(
         from .external_launch import selected_model
         selected_model(config, api_provider, agent, rest)
     runtime_state = workspace_runtime_state(workspace)
+    profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+    requested_profiles = options.mcode_state
     if agent == "mcode":
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
-        data = mcode.workspace_environment(runtime_state.root / "mcode", rest, settings, cwd=workspace.container_cwd)
+        data = mcode.workspace_environment(profiles, rest, settings, cwd=workspace.container_cwd)
+        requested_profiles |= mcode.PROFILE_DIR_ENV in data
+    if existing is not None and requested_profiles and existing.binds.get(profiles) != (profiles, False):
+        raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+    config._mcode_state = requested_profiles
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, runtime_state.root)
@@ -4355,6 +4395,9 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             protect_container_mounts(current)
             available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
             session = choose_session(available, args[0] if args else None)
+            ordinary = ordinary_session(session, workspace_runtime_state(workspace).root / "sessions")
+            if ordinary:
+                reservation = ordinary.reserve_attachment(attachment)
             # The old client can still hold the pane because conmon keeps its PTY open.
             command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
             bridge = not inside_box() and session.startswith(("claude-", "codex-"))
@@ -4371,6 +4414,10 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             else:
                 process = start(argv)
         rc = process.wait()
+        if ordinary:
+            recorded = ordinary.recorded_status(reservation=reservation)
+            if recorded is not None:
+                rc = recorded
     if herdr.terminal(True):
         herdr.clear_status()
     desktop_attach = observe_desktop and desktop_session(session) and not inside_box()
@@ -4381,15 +4428,6 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
         recorded = herdr.recorded_exit(status)
         crashed = bool(recorded) if recorded is not None else rc != 0 or not tmux_session_exists(name, session)
         rc = TmuxSession(session, status, runtime_state.root.name).finish(name, rc, workspace_root=str(workspace.host_root))
-    elif not desktop_session(session):
-        # A tmux server can also contain user-created names. Only launcher
-        # sessions have a status file in the host-visible state directory.
-        agent, _, key = session.partition("-")
-        if agent in TMUX_AGENTS and re.fullmatch(r"[0-9a-f]{12}", key):
-            status = workspace_runtime_state(workspace).root / "sessions" / f"{session}.status"
-            recorded = TmuxSession(session, status).recorded_status()
-            if recorded is not None:
-                rc = recorded
     try:
         with workspace_transition_lock(workspace):
             current = inspect_workspace_container(workspace_name)
@@ -4889,8 +4927,8 @@ def _host_main(
     from .external_launch import builtin_environment, selected_model
     if api_provider:
         selected_model(config, api_provider, agent, rest)
-    mcode_root = os.environ.get(mcode.WORKSPACE_ENV) if agent == "mcode" and inside_box() else None
-    if mcode_root:
+    bundled_mcode = agent == "mcode" and inside_box()
+    if bundled_mcode:
         policy = getattr(config, "_cluster_policy", None)
         if policy is not None:
             host_k3s.apply(config, options, {"k3s": policy})
@@ -4898,13 +4936,13 @@ def _host_main(
             raise AgentBoxError("cannot verify the explicit k3s choice without the workspace policy; relaunch the box")
         mcode.check_bundled_command(rest)
         mcode.check_image()
-    executable = mcode.BINARY if mcode_root else shutil.which(agent)
+    executable = mcode.BINARY if bundled_mcode else shutil.which(agent)
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)
     reservation = None
     # The bundled CLI is already a workload of the box that owns the cluster.
-    if not mcode_root and host_interactive_invocation(agent, rest, batch=True):
+    if not bundled_mcode and host_interactive_invocation(agent, rest, batch=True):
         reservation = host_k3s.reserve(config, options, workspace)
     try:
         # Global integrations were applied by the package hook; only launch state follows.
@@ -4916,9 +4954,12 @@ def _host_main(
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
-        if mcode_root:
+        if bundled_mcode:
+            mcode_root = os.environ.get(mcode.WORKSPACE_ENV, "")
             explicit = config.box.env.set.keys() | dict(options.env).keys()
             data = mcode.workspace_environment(Path(mcode_root), rest, env, cwd=workspace.cwd, explicit=explicit)
+            if not mcode_root and mcode.PROFILE_DIR_ENV in data:
+                raise AgentBoxError(mcode.STATE_UNAVAILABLE)
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
             for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV,
@@ -5291,6 +5332,7 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
     names = tmux_sessions(None, host_root=root, desktop=target_server, on_partial=warn)
     name = choose_session(names, args[0] if args else None, location="this project's host server")
     argv = tmux_argv("attach-session", "-d", "-t", "=" + name, host_root=root, desktop=desktop_session(name))
+    ordinary = ordinary_session(name, root)
     if not preserve_status and desktop_session(name):
         process = herdr.start_attachment(subprocess.Popen, argv, name, root.name, host=True, env=host_tmux_env())
         rc = process.wait()
@@ -5300,11 +5342,16 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
                 raise AgentBoxError("Herdr recovery was stopped before attachment")
             process = subprocess.Popen(argv, env=host_tmux_env())
         rc = process.wait()
+    elif ordinary and not preserve_status:
+        with ExitStack() as attachment:
+            reservation = ordinary.reserve_attachment(attachment)
+            rc = subprocess.call(argv, env=host_tmux_env())
+            rc = ordinary.finish(None, rc, host_root=root, reservation=reservation)
     else:
         rc = subprocess.call(argv, env=host_tmux_env())
     if herdr.terminal(True):
         herdr.clear_status()
-    if preserve_status:
+    if preserve_status or ordinary:
         return rc
     status = root / f"{name}.status"
     if desktop_session(name):

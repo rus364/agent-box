@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from agent_box import mcode, runtime
+from agent_box import launch_options, mcode, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -42,7 +42,51 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
         root = runtime.workspace_runtime_state(self.workspace).root
-        self.assertEqual(env["MINIMAX_DATA_DIR"], str(root / "mcode/work"))
+        self.assertEqual(env["MINIMAX_DATA_DIR"], str(runtime.mcode_state_root(runtime.STATE_ROOT, root.name) / "work"))
+
+    def test_profiles_are_admitted_per_box_and_never_under_the_shared_runtime(self):
+        """A later shell cannot inherit a login merely by reusing the same project."""
+        root = runtime.workspace_runtime_state(self.workspace).root
+        profiles = runtime.mcode_state_root(runtime.STATE_ROOT, root.name)
+        self.assertIn(profiles, runtime.workspace_state_dirs(root.name))
+        self.assertFalse(profiles.is_relative_to(root))
+
+        def create(*argv):
+            options, args = launch_options.parse(list(argv))
+            with self.assertRaises(SystemExit):
+                runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+            return self.launch.call_args.args[0]
+
+        for args in (("mcode", "login"), (), ("--mcode-state", "shell")):
+            admitted = create(*args)
+            self.assertEqual(admitted.binds[profiles], (profiles, False))
+        for agent in ("shell", "claude", "codex"):
+            other = create(agent)
+            self.assertFalse(any(profiles.is_relative_to(src) for src, _ in other.binds.values() if src))
+            self.assertNotEqual(admitted.base_config_hash, other.base_config_hash)
+        self.config.box.env.set = {mcode.DATA_ENV: "/chosen"}
+        self.assertNotIn(profiles, create("mcode").binds)
+        self.config.box.env.set.clear()
+        for spec in (other, admitted):
+            spec.creation_config._box_policy = runtime.workspace_box_policy(spec)
+            with mock.patch.object(runtime, "existing_workspace_spec", return_value=spec):
+                if spec is other:
+                    with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
+                        create("mcode")
+                else:
+                    self.assertIs(create("mcode"), spec)
+
+    def test_nested_box_without_profiles_refuses_implicit_login(self):
+        """A shell-first box may use a custom directory but cannot silently lose a login."""
+        with (mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
+              mock.patch.dict(os.environ, {mcode.WORKSPACE_ENV: ""}, clear=True),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
+                runtime.host_main("mcode", ["login"])
+            call.assert_not_called()
+            os.environ[mcode.DATA_ENV] = "/chosen"
+            runtime.host_main("mcode", ["login"])
+            self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], "/chosen")
 
     def test_protocol_commands_keep_stderr_separate_even_on_a_terminal(self):
         """A Podman PTY would merge diagnostics into JSON or RPC despite redirection."""

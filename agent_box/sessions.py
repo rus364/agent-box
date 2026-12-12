@@ -47,7 +47,7 @@ def request_pane_stop(directory, name) -> bool:
 
 
 @contextmanager
-def exit_status(path: Path):
+def exit_status(path: Path, *, reserve=False):
     """Yield the recorder's code and pinned file, or (None, None) for a missing/empty record."""
     with ExitStack() as stack:
         try:
@@ -56,6 +56,13 @@ def exit_status(path: Path):
             yield None, None
             return
         stack.callback(os.close, parent)
+        if reserve:
+            # Ordinary shell recorders write in place at exit. Pin that inode
+            # before tmux evicts the previous client, even if it is still empty.
+            try:
+                os.close(os.open(path.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent))
+            except FileExistsError:
+                pass
         # Pin even a device without opening its driver. Only reopen a verified
         # regular inode for I/O, regardless of subsequent changes to the name.
         try:
@@ -81,7 +88,7 @@ def exit_status(path: Path):
                 and current.st_nlink == 1 and current.st_size == len(data)):
             raise ValueError("exit status changed")
         # An unlocked empty file is left by a recorder lost before its final write.
-        yield (int(data), (parent, info)) if data else (None, None)
+        yield (int(data), (parent, info, fd)) if data else (None, None)
 
 
 def recorder_active(path):
@@ -97,7 +104,13 @@ def recorder_active(path):
 
 def discard_status(path, opened, *, host):
     """Remove only the validated inode, even if the box replaces the directory entry."""
-    parent, info = opened
+    parent, info, fd = opened
+    if not desktop_session(path.stem):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Another client has yet to read the result after attach-session -d.
+            return
     try:
         if not os.path.samestat(info, os.stat(path.name, dir_fd=parent, follow_symlinks=False)):
             return

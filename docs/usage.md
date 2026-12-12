@@ -33,10 +33,16 @@ path. Native `--host` launches always retain their own permission settings.
 Run `agent-box mcode login --region global --no-browser` and follow the device
 verification instructions in your terminal. Keep the link and code private.
 Use the same `--profile NAME` for login, prompts and resume. Each workspace
-stores its own MiniMax data under `runtime/workspaces/<id>/mcode/<profile>`
+stores its own MiniMax data under `runtime/mcode/<id>/<profile>`
 in agent-box state. Sessions and sign-in survive `agent-box stop`. Removing
-workspace state also removes these profiles. Processes sharing a box can read
-its files.
+workspace state also removes these profiles.
+
+Starting a new box with MiniMax as the selected agent mounts the workspace's
+profiles unless you supply a custom data directory. All processes sharing
+that box can read them. Other agents start boxes without this mount by
+default. To start with a shell and use MiniMax later, run
+`agent-box --mcode-state shell`. A running box cannot gain the mount.
+Save active sessions and run `agent-box stop` before changing this choice.
 
 For a shared account, explicitly mount a dedicated directory on a filesystem
 that supports hard links and select it on each launch. Include the mount
@@ -50,7 +56,7 @@ agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode
 ```
 
 On the host, `agent-box --host mcode` uses your installed CLI and its native
-account. From `agent-box shell`, the same command uses the current box's CLI
+account. From `agent-box --mcode-state shell`, the same command uses the current box's CLI
 and workspace profiles. A nested `agent-box --host mcode` keeps its parent
 profile unless you select another with `--profile`. An explicitly supplied
 data directory still takes precedence. Use `--env MCODE_PROVIDER_API_KEY` to forward an
