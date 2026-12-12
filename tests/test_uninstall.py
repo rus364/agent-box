@@ -131,7 +131,7 @@ class UninstallTests(UninstallTestCase):
         for directory in (box, outside):
             directory.mkdir(parents=True)
             (directory / bridge.LOCK).touch()
-            entry = bridge.hook_entry(bridge.BOX_HELPER)
+            entry = bridge.hook_entry()
             (directory / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [entry, dict(entry, custom=True)]}}))
         (parent / "linked").symlink_to(outside, target_is_directory=True)
         untouched = (outside / "hooks.json").read_bytes()
@@ -144,6 +144,24 @@ class UninstallTests(UninstallTestCase):
             self.assertIn("Stop", (host / "hooks.json").read_text())
         self.assertEqual(json.loads((box / "hooks.json").read_text())["hooks"]["Stop"], [dict(entry, custom=True)])
         self.assertEqual((outside / "hooks.json").read_bytes(), untouched)
+
+    def test_purge_is_retryable_after_minimax_profile_cleanup_failed(self):
+        """Preserve state and the profile on an editor conflict or temporarily unreadable settings."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        host = self.root / "minimax"
+        host.mkdir()
+        (host / bridge.LOCK).touch()
+        path = host / "hooks.json"
+        path.write_text("{")
+        with mock.patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(host)}):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertTrue((self.config_root / "config.json").exists())
+            self.assertEqual(path.read_text(), "{")
+            path.write_text(json.dumps({"hooks": {"Stop": [bridge.hook_entry()]}}))
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+            self.assertEqual(json.loads(path.read_text())["hooks"], {})
+            self.assertFalse(self.config_root.exists())
 
     def test_uninstall_rejects_remote_connections_before_resource_or_profile_cleanup(self):
         """A local post-removal check cannot undo deletion on a different Podman engine."""

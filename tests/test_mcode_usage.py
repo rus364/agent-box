@@ -173,7 +173,7 @@ class MiniMaxUsageTests(unittest.TestCase):
             (herdr.private_root() / key).write_text(json.dumps({"resume_launcher": launch}))
             with mcode_bridge.registrations(directory, {"agent_box_browser"}, herdr.EVENTS):
                 hooks = directory / "hooks.json"
-                self.assertIn(str(package / "__main__.py"), hooks.read_text())
+                self.assertNotIn(str(package / "__main__.py"), hooks.read_text())
                 with mock.patch.dict(os.environ, {herdr.RUN_ENV: ""}), mcode_bridge.registrations(
                         directory, {"agent_box_browser"}, herdr.EVENTS) as notices:
                     self.assertFalse(notices)

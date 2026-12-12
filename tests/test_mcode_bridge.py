@@ -98,28 +98,38 @@ class MiniMaxBridgeTests(unittest.TestCase):
         self.assertIn("disabled", err.getvalue())
         self.assertEqual({p: p.read_bytes() for p in self.root.iterdir()}, before)
 
-    def test_package_update_does_not_strand_the_live_desktop_browser(self):
-        """Either protected launcher may outlive the other and must retire both registrations."""
-        from agent_box import paths, runtime_bundle
-        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"))
-        source = self.root / "source"
-        source.mkdir()
-        root = paths.host_private_state() / "launcher"
-        commands = []
-        for version in ("first", "second"):
-            (source / "__main__.py").write_text(version)
-            commands.append(bridge.protected_command(runtime_bundle.prepare(source, root) / "__main__.py"))
-        for reverse in (False, True):
-            with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
-                for stack, command in zip((first, second), commands):
-                    with mock.patch.object(bridge, "registration_helper", return_value=command):
-                        self.assertFalse(stack.enter_context(bridge.registrations(self.root, {ISOLATED}, ["Stop"])))
-                (second if reverse else first).close()
-                server = json.loads(self.registry.read_text())["mcpServers"][ISOLATED]
-                self.assertEqual(server, bridge.server_entry(ISOLATED, commands[0]))
-                self.assertEqual(bridge.mcode_account.user_settings(self.root, "hooks.json"), {})
-            self.assertEqual(json.loads(self.registry.read_text()), self.original)
-            self.assertEqual(json.loads((self.root / "hooks.json").read_text())["hooks"], {})
+    def test_mixed_host_and_box_profiles_have_one_portable_client(self):
+        """Neither the first launcher path nor its lifetime can constrain the shared profile."""
+        for launchers in ([bridge.helper(), bridge.BOX_HELPER], [bridge.BOX_HELPER, bridge.helper()]):
+            for reverse in (False, True):
+                with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
+                    for stack, command in zip((first, second), launchers):
+                        with mock.patch.object(bridge, "helper", return_value=command):
+                            notices = stack.enter_context(bridge.registrations(self.root, {ISOLATED}, ["Stop"]))
+                            self.assertFalse(notices)
+                    (second if reverse else first).close()
+                    server = json.loads(self.registry.read_text())["mcpServers"][ISOLATED]
+                    self.assertEqual(server, bridge.server_entry(ISOLATED))
+                    self.assertEqual(bridge.mcode_account.user_settings(self.root, "hooks.json"), {})
+                    self.assertEqual(len(json.loads((self.root / "hooks.json").read_text())["hooks"]["Stop"]), 1)
+                self.assertEqual(json.loads(self.registry.read_text()), self.original)
+                self.assertEqual(json.loads((self.root / "hooks.json").read_text())["hooks"], {})
+
+    def test_hook_capacity_is_shared_across_groups_and_events(self):
+        """The diagnostic and launch must agree before publishing even one excess handler."""
+        path = self.root / "hooks.json"
+        handler = {"type": "command", "command": "true"}
+        for count in (60, 61, 64):
+            original = {"enabled": True, "hooks": {"PreToolUse": [{"hooks": [handler] * (count - 1)}],
+                                                   "PostToolUse": [{"hooks": [handler]}]}}
+            path.write_text(json.dumps(original))
+            with mock.patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(self.root)}):
+                self.assertEqual("64 handlers" in str(bridge.check_profile()[1]), count > 60)
+            self.assertEqual(json.loads(path.read_text()), original)
+            with bridge.registrations(self.root, {}, bridge.HOOK_EVENTS) as report:
+                self.assertEqual("64 handlers" in str(report), count > 60)
+                self.assertEqual("Stop" in json.loads(path.read_text())["hooks"], count == 60)
+            self.assertEqual(json.loads(path.read_text()), original)
 
     def test_relocated_skills_are_profile_scoped_and_only_intact_links_retire(self):
         """Never shadow an existing skill or remove a link the owner has redirected."""

@@ -4936,8 +4936,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
     done.extend(hooks)
     done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
+    profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
     cleanup_errors.extend(profile_errors)
-    cleanup_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()

@@ -10,10 +10,10 @@ import select
 import shlex
 import socket
 import stat
-import struct
 import subprocess
 import sys
 
+from .browser_client import address, peer_pid
 from . import atomicio, herdr, mcode_account, notify, paths, personal_browser
 from .errors import AgentBoxError, SharedFileConflict
 
@@ -27,36 +27,6 @@ def helper():
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
         return BOX_HELPER
     return [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER)]
-
-
-def protected_command(entry):
-    python = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
-    return [str(python), "-B", "-I", "-S", str(entry)]
-
-
-def desktop_helper():
-    """Use the same protected entry before and after Core replaces the launcher."""
-    from . import runtime_bundle
-    root = paths.host_private_state() / "launcher"
-    if not root.is_dir():
-        return None
-    entry = root / runtime_bundle.identity(paths.PACKAGE_ROOT) / "agent_box/__main__.py"
-    if entry.is_file():
-        return protected_command(entry)
-    return None
-
-
-def registration_helper():
-    current = helper()
-    marker = os.environ.get(herdr.RUN_ENV, "")
-    if current != BOX_HELPER and re.fullmatch("mcode/[0-9a-f]{32}", marker):
-        with contextlib.suppress(OSError, ValueError):
-            record = herdr.read_receipt(herdr.private_root() / marker.split("/")[1])
-            protected = desktop_helper()
-            launch = record.get("resume_launcher")
-            if protected and isinstance(launch, list) and launch[-len(protected):] == protected:
-                return protected
-    return current
 
 
 NOTICE_EVENTS = ("Stop", "PermissionRequest")
@@ -115,23 +85,22 @@ def reconcile_skills(directory, source, retiring, check):
     return report
 
 
-def reconcile(directory, names, events=(), retiring=(), skills=None, *, check=False):
+def reconcile(directory, names, events=(), retiring=False, skills=None, *, check=False):
     report = []
     added = []
-    launcher = registration_helper()
     for filename, wanted in (("mcp.json", names), ("hooks.json", events)):
         if not wanted and not retiring:
             continue
         try:
             if filename == "mcp.json":
-                report.extend(reconcile_servers(directory, names, retiring, check, launcher, added=added))
+                report.extend(reconcile_servers(directory, names, retiring, check, added=added))
             else:
-                report.extend(reconcile_hooks(directory, events, retiring, check, launcher))
+                report.extend(reconcile_hooks(directory, events, retiring, check))
         except SharedFileConflict:
             if added:
                 # A sibling can still need other registrations, even when
                 # this launch failed before acquiring its observer.
-                reconcile_servers(directory, (), [launcher], False, launcher, scope=added)
+                reconcile_servers(directory, (), True, False, scope=added)
             raise
         except (ValueError, OSError, AgentBoxError) as exc:
             report.append(f"MiniMax: cannot update {directory / filename}: {exc}")
@@ -143,21 +112,32 @@ def reconcile(directory, names, events=(), retiring=(), skills=None, *, check=Fa
     return report
 
 
-def hook_entry(launcher=None):
-    launcher = launcher or helper()
-    # A whole-box kill can take the observer with it. A dangling hook must
-    # not abort a turn outside that installation, including standalone mcode.
-    command = f"if [ -x {shlex.quote(launcher[0])} ] && [ -f {shlex.quote(launcher[-1])} ]; then exec " + shlex.join(
-        [*launcher, "_mcode-event"]) + "; fi"
-    return {"hooks": [{"type": "command", "command": command}]}
+# A shared profile may be read from either mount namespace, including
+# after a Core restart. The isolated client uses no package or profile path.
+CLIENT = ["/usr/bin/python3", "-I", "-S", "-c", Path(__file__).with_name("browser_client.py").read_text()]
 
 
-def server_entry(name, launcher=None):
-    executable, *args = launcher or helper()
-    return {"type": "stdio", "command": executable, "args": [*args, "_mcode-client", name], "enabled": True}
+def hook_entry():
+    return {"hooks": [{"type": "command", "command": "exec " + shlex.join([*CLIENT, "--mcode-event"])}]}
 
 
-def reconcile_hooks(directory, events, retiring, check, launcher):
+def server_entry(name):
+    return {"type": "stdio", "command": CLIENT[0], "args": [*CLIENT[1:], "--mcode-client", name], "enabled": True}
+
+
+def handler_count(hooks):
+    count = 0
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            raise ValueError("expected a list of hook groups")
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise ValueError("expected a list of hook handlers")
+            count += len(group["hooks"])
+    return count
+
+
+def reconcile_hooks(directory, events, retiring, check):
     from .claude_settings import uses_command
     path = directory / "hooks.json"
     data, info = atomicio.read_shared_file(path)
@@ -165,8 +145,7 @@ def reconcile_hooks(directory, events, retiring, check, launcher):
     if not isinstance(doc, dict) or not isinstance(doc.get("hooks"), dict):
         raise ValueError("expected a hooks object")
     hooks = doc["hooks"]
-    entry = hook_entry(launcher)
-    local = [hook_entry(command) for command in local_launchers()] if events else []
+    entry = hook_entry()
     changed = False
     report = []
     if events and doc.get("enabled", True) is not True:
@@ -176,28 +155,28 @@ def reconcile_hooks(directory, events, retiring, check, launcher):
         items = hooks.get(event, [])
         if not isinstance(items, list):
             raise ValueError(f"expected a list for {event}")
-        for retired in retiring:
-            old = hook_entry(retired)
-            if old in items:
-                items.remove(old)
-                if not items:
-                    del hooks[event]
-                changed = True
-        if event in events and not any(candidate in items for candidate in local):
-            if any(uses_command(item, candidate["hooks"][0]["command"]) for item in items for candidate in local):
+        if retiring and entry in items:
+            items.remove(entry)
+            if not items:
+                del hooks[event]
+            changed = True
+        if event in events and entry not in items:
+            if any(uses_command(item, entry["hooks"][0]["command"]) for item in items):
                 report.append(f"MiniMax: preserved customized {event} hook in {path}")
             else:
                 hooks[event] = [*items, entry]
                 changed = True
+    if events and handler_count(hooks) > 64:
+        raise ValueError("hook settings would exceed 64 handlers per file")
     if changed:
-        if len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:
+        if events and len(json.dumps(doc, indent=2).encode()) + 1 > 256 * 1024:
             raise ValueError("hook settings would exceed 256 KiB")
         if not check:
             atomicio.write_shared_json(path, doc, data, info)
     return report
 
 
-def reconcile_servers(directory, names, retiring, check, launcher, *, added=None, scope=None):
+def reconcile_servers(directory, names, retiring, check, *, added=None, scope=None):
     """Only the last launch removes exact registrations. Preserve edited entries."""
     from .runtime import BROWSER_MCP_SERVER_NAME
     path = directory / "mcp.json"
@@ -211,10 +190,9 @@ def reconcile_servers(directory, names, retiring, check, launcher, *, added=None
     installing = []
     if scope is None:
         scope = (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER)
-    local = local_launchers() if names else ()
     for name in scope:
-        entry = server_entry(name, launcher)
-        if any(servers.get(name) == server_entry(name, retired) for retired in retiring):
+        entry = server_entry(name)
+        if retiring and servers.get(name) == entry:
             del servers[name]
             changed = True
         if name in names:
@@ -222,7 +200,7 @@ def reconcile_servers(directory, names, retiring, check, launcher, *, added=None
                 servers[name] = entry
                 installing.append(name)
                 changed = True
-            elif not any(servers[name] == server_entry(name, command) for command in local):
+            elif servers[name] != entry:
                 report.append(f"MiniMax: preserved existing {name} in {path}. Cannot register this browser.")
     if changed and not check:
         atomicio.write_shared_json(path, doc, data, info)
@@ -246,38 +224,6 @@ def profile_lock(directory, *, create):
             raise ValueError("MiniMax directory changed")
         fcntl.flock(folder, fcntl.LOCK_EX | (0 if create else fcntl.LOCK_NB))
         yield folder, lock
-
-
-def local_launchers():
-    # A Desktop pane may overlap an ordinary host session. Both helpers
-    # reach the observer identified by the provider PID, so register once.
-    current = helper()
-    if current == BOX_HELPER:
-        return [current]
-    from . import runtime_bundle
-    result = [current]
-    # The last observer may belong to a different installed package. Match
-    # only complete, retained copies under this account's private bundle root.
-    root = paths.host_private_state() / "launcher"
-    for bundle in root.glob("*"):
-        if not re.fullmatch(r"[0-9a-f]{64}", bundle.name) or bundle.is_symlink():
-            continue
-        marker = bundle / runtime_bundle.RETENTION_MARKER
-        package = bundle / "agent_box"
-        entry = package / "__main__.py"
-        with contextlib.suppress(OSError):
-            if (not marker.is_symlink() and marker.is_file() and marker.read_bytes() == b"1\n"
-                    and not package.is_symlink() and not entry.is_symlink() and entry.is_file()
-                    and runtime_bundle.identity(package) == bundle.name):
-                protected = protected_command(entry)
-                if protected != current:
-                    result.append(protected)
-    return result
-
-
-def known_launchers():
-    local = local_launchers()
-    return local if BOX_HELPER in local else [*local, BOX_HELPER]
 
 
 def idle(lock):
@@ -304,7 +250,7 @@ def cleanup_profile(directory):
         if not (directory / LOCK).exists():
             return []
         with profile_lock(directory, create=False) as (_, lock):
-            return reconcile(directory, (), (), known_launchers()) if idle(lock) else []
+            return reconcile(directory, (), (), True) if idle(lock) else []
     except (FileNotFoundError, BlockingIOError):
         return []
     except SharedFileConflict:
@@ -344,7 +290,7 @@ def registrations(directory, names, events=(), skills=None):
     from . import runtime
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock):
-        retiring = known_launchers() if idle(lock) else ()
+        retiring = idle(lock)
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
         try:
@@ -355,81 +301,7 @@ def registrations(directory, names, events=(), skills=None):
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
             if installed and idle(lock) and os.path.samestat(os.fstat(folder), directory.stat()):
-                runtime.apply_config(None, mcode_session=(directory, (), (), known_launchers()))
-
-
-def address(pid):
-    # Host networking shares abstract sockets across different PID namespaces.
-    namespace = os.stat("/proc/self/ns/pid").st_ino
-    return f"\0agent-box-mcode-{namespace}-{os.getuid()}-{pid}"
-
-
-def peer_pid(sock):
-    pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid != os.getuid():
-        raise ValueError("unexpected MiniMax peer")
-    return pid
-
-
-def empty_server():
-    """A sibling with no grant can still see the shared entry during discovery."""
-    for line in sys.stdin:
-        request = json.loads(line)
-        if "id" not in request:
-            continue
-        reply = {"jsonrpc": "2.0", "id": request["id"]}
-        if request.get("method") == "initialize":
-            reply["result"] = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}},
-                               "serverInfo": {"name": "agent-box-disabled", "version": "1"}}
-        elif request.get("method") == "tools/list":
-            reply["result"] = {"tools": []}
-        elif request.get("method") == "ping":
-            reply["result"] = {}
-        else:
-            reply["error"] = {"code": -32601, "message": "Browser disabled for this session"}
-        print(json.dumps(reply), flush=True)
-
-
-def client(name):
-    from .herdr_identity import parent_pid
-    from .browser_client import relay
-    provider = os.getppid()
-    with socket.socket(socket.AF_UNIX) as sock:
-        try:
-            sock.settimeout(3)
-            sock.connect(address(provider))
-            if parent_pid(peer_pid(sock)) != provider:
-                raise ValueError("unrelated session")
-            sock.sendall(name.encode("ascii") + b"\n")
-            active = sock.recv(1) == b"1"
-        except (ValueError, OSError):
-            active = False
-        if active:
-            sock.settimeout(None)
-            relay(sock)
-        else:
-            empty_server()
-
-
-def event():
-    """MiniMax strips launch variables from hooks. Only the root provider can reach its observer."""
-    from .herdr_identity import parent_pid
-    with contextlib.suppress(OSError, ValueError, AttributeError):
-        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            return
-        payload = json.loads(raw)
-        kind = payload.get("hook_event_name")
-        session = payload.get("session_id")
-        if (payload.get("agent_id") or kind not in HOOK_EVENTS or not herdr.conversation(session, "mcode")):
-            return
-        provider = os.getppid()
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(2)
-            sock.connect(address(provider))
-            if parent_pid(peer_pid(sock)) == provider:
-                sock.sendall(f"{kind} {session}\n".encode("ascii"))
-                sock.recv(1)
+                runtime.apply_config(None, mcode_session=(directory, (), (), True))
 
 
 def serve(pid, life, server, browsers, events):

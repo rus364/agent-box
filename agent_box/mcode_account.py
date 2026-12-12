@@ -158,11 +158,10 @@ def user_settings(directory, filename):
     doc = atomicio.parse_shared_json(data)
     if not isinstance(doc, dict):
         raise ValueError
-    launchers = mcode_bridge.known_launchers()
     if filename == "mcp.json":
         servers = doc.get("mcpServers", {})
         for name in (runtime.BROWSER_MCP_SERVER_NAME, mcode_bridge.personal_browser.SERVER):
-            if any(servers.get(name) == mcode_bridge.server_entry(name, launcher) for launcher in launchers):
+            if servers.get(name) == mcode_bridge.server_entry(name):
                 del servers[name]
         if not servers:
             doc.pop("mcpServers", None)
@@ -172,12 +171,11 @@ def user_settings(directory, filename):
         hooks = doc.get("hooks", {})
         for event in mcode_bridge.HOOK_EVENTS:
             items = hooks.get(event, [])
-            for launcher in launchers:
-                entry = mcode_bridge.hook_entry(launcher)
-                if entry in items:
-                    items.remove(entry)
-                    if not items:
-                        del hooks[event]
+            entry = mcode_bridge.hook_entry()
+            if entry in items:
+                items.remove(entry)
+                if not items:
+                    del hooks[event]
         if not hooks:
             doc.pop("hooks", None)
         doc.pop("enabled", None)
