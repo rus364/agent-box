@@ -2059,7 +2059,7 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
         # owns this start, never the prior volume or a replacement cluster.
         workspace_id = workspace_identity(workspace)
         if (not failed_start.rollback or not failed_start.still_pending(workspace_id)
-                or k3s.running_instance(workspace_id) != failed_start.instance):
+                or k3s.running_instance(workspace_id, include_stopped=True) != failed_start.instance):
             return
         settings = replace(settings, enabled=True, lifetime="box", persistent_data=not failed_start.created_disposable)
     if settings.enabled and settings.lifetime != "box":
@@ -4947,13 +4947,15 @@ def _host_main(
     from .external_launch import builtin_environment, selected_model
     if api_provider:
         selected_model(config, api_provider, agent, rest)
-    bundled_mcode = agent == "mcode" and inside_box()
-    if bundled_mcode:
+    nested = inside_box()
+    bundled_mcode = agent == "mcode" and nested
+    if nested:
         policy = getattr(config, "_cluster_policy", None)
         if policy is not None:
             host_k3s.apply(config, options, {"k3s": policy})
         elif "k3s" in options.overrides:
             raise AgentBoxError("cannot verify the explicit k3s choice without the workspace policy; relaunch the box")
+    if bundled_mcode:
         mcode.check_bundled_command(rest)
         mcode.check_image()
     executable = mcode.BINARY if bundled_mcode else shutil.which(agent)
@@ -4961,8 +4963,8 @@ def _host_main(
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)
     reservation = None
-    # The bundled CLI is already a workload of the box that owns the cluster.
-    if not bundled_mcode and host_interactive_invocation(agent, rest, batch=True):
+    # Nested agents are already workloads of the box that owns the cluster.
+    if not nested and host_interactive_invocation(agent, rest, batch=True):
         reservation = host_k3s.reserve(config, options, workspace)
     try:
         # Global integrations were applied by the package hook; only launch state follows.
@@ -4974,6 +4976,11 @@ def _host_main(
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
+        if nested:
+            env.pop(host_k3s.ENV, None)
+            env.pop(host_k3s.CHILD_ENV, None)
+            if policy is not None and config.box.k3s.enabled:
+                env["KUBECONFIG"] = str(kubeconfigs.CONTAINER_K3S_KUBECONFIG)
         if bundled_mcode:
             explicit = config.box.env.set.keys() | dict(options.env).keys()
             data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, env, cwd=workspace.cwd, explicit=explicit)
@@ -4981,12 +4988,9 @@ def _host_main(
                 raise AgentBoxError(mcode.STATE_UNAVAILABLE)
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
-            for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV,
-                        host_k3s.ENV, host_k3s.CHILD_ENV):
+            for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV):
                 env.pop(key, None)
             env.update(data)
-            if policy is not None and config.box.k3s.enabled:
-                env["KUBECONFIG"] = str(kubeconfigs.CONTAINER_K3S_KUBECONFIG)
         elif agent == "mcode":
             for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
                 if env.get(name):

@@ -1622,8 +1622,9 @@ class HerdrTests(unittest.TestCase):
         observe = self.enterContext(mock.patch.object(herdr, "observe"))
         package = self.root / "runtime/launcher/digest/agent_box"
         self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=package))
-        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
+        box = self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
             "Id": "original", "HostConfig": {"IpcMode": "private"},
+            "Config": {"Env": [f"CODEX_HOME={runtime.CODEX_HOME}"]},
         }))
         workspace = SimpleNamespace(cwd=self.root, host_root=self.root, container_cwd="/work")
         spec = SimpleNamespace(name="box", admitted_id=None, policy_id="policy", base_config_hash="shape",
@@ -1637,14 +1638,24 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "launch_config", return_value=requested))
         publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
         route = herdr.route_identity({}, ())
-        for key, message, ready in (("a" * 32, b"podman: refused exec\n", False),
-                                    ("b" * 32, f"podman: warning\nready 42/123 {route}\n".encode(), True)):
+        accepted = f"podman: warning\nready 42/123 {route}\n".encode()
+        for key, message, ready, explicit in (("a" * 32, b"podman: refused exec\n", False, False),
+                                              ("b" * 32, accepted, True, False),
+                                              ("c" * 32, accepted, True, True)):
+            observe.reset_mock()
+            publish.reset_mock()
+            options = LaunchOptions(mcode_state=explicit)
+            profiles = paths.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(workspace))
+            box.return_value["Mounts"] = [{"Type": "bind", "Source": str(profiles), "RW": True,
+                                           "Destination": str(paths.CONTAINER_MCODE_ROOT)}] if ready else []
             stream = mock.Mock()
             gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
             with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
-                self.assertIs(herdr.start_record(key, "codex", workspace, admitted, LaunchOptions(), [], "",
+                self.assertIs(herdr.start_record(key, "codex", workspace, admitted, options, [], "",
                                                  created_ms=123, spec=spec), gate)
             data = json.loads((herdr.private_root() / key).read_bytes())
+            self.assertIs(data["mcode_state"], ready)
+            self.assertTrue(data["cold"])
             self.assertEqual(data["policy"], herdr.policy(requested))
             joined = runtime.apply_box_policy(Config(), creation)
             self.assertEqual(data["effective_policy"], herdr.policy(joined))
@@ -2387,7 +2398,7 @@ class HerdrTests(unittest.TestCase):
         receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace_arg=False, workspace=workspace_id,
                                            cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
                                            location=[location.st_dev, location.st_ino], box_shape=[None, None],
-                                           recovery_config_hash="stable",
+                                           recovery_config_hash="stable", mcode_state=True,
                                            terminal="t1", socket="/core/socket", created_ms=123, container="original",
                                            policy=herdr.policy(cfg), cold=True)))
         receipt.chmod(0o600)
@@ -2403,6 +2414,7 @@ class HerdrTests(unittest.TestCase):
                         herdr.restore(key)
                     self.assertEqual(result.exception.code, 0)
                     self.assertEqual(launch.call_args.args[0], ["codex", "resume", conversation])
+                    self.assertTrue(launch.call_args.args[2].mcode_state)
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "could not verify the live pane"):
                         herdr.restore(key)

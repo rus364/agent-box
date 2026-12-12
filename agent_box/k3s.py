@@ -299,10 +299,11 @@ def is_outdated(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root
     return container is not None and labels.get(SPEC_LABEL) != spec_hash(workspace_id, k3s, state_dir, project_root)
 
 
-def running_instance(workspace_id: str) -> tuple[str, str] | None:
+def running_instance(workspace_id: str, *, include_stopped=False) -> tuple[str, str] | None:
     """A container ID alone cannot distinguish restarts between lock acquisitions."""
     container = inspect(workspace_id)
-    if not _running(container):
+    status = (container or {}).get("State", {}).get("Status")
+    if status != "running" and not (include_stopped and status in {"stopped", "exited"}):
         return None
     if not container.get("Id") or not container["State"].get("StartedAt"):
         raise AgentBoxError("k3s: could not identify the running cluster instance")
@@ -475,7 +476,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
         # may still own the volume, but it cannot describe this new start.
         if started and k3s.lifetime == "box" and (container is not None or created_disposable or created_container):
             try:
-                if instance is None or running_instance(workspace_id) in (None, instance):
+                if instance is None or running_instance(workspace_id, include_stopped=True) == instance:
                     stop(workspace_id, replace(k3s, persistent_data=not created_disposable), state_dir, rollback=True)
             except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
                 _say(f"could not stop the failed k3s startup: {exc}")

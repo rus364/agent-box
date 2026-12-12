@@ -594,18 +594,28 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.config.box.k3s.enabled = enabled
             state = runtime.workspace_runtime_state(self.workspace)
             snapshot = runtime.session_runtime(self.config, runtime_state=state)
-            source = {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}
+            source = {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot), runtime.host_k3s.ENV: "outer",
+                      runtime.host_k3s.CHILD_ENV: "outer", "KUBECONFIG": "/wrong"}
             with (self.subTest(enabled=enabled), mock.patch.object(runtime, "inside_box", return_value=True),
                   mock.patch.dict(os.environ, source, clear=True), mock.patch.object(mcode, "check_image"),
+                  mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
+                  mock.patch.object(runtime, "tmux_enabled", return_value=False),
                   mock.patch.object(runtime, "launch_config", return_value=runtime.runtime_config_base()),
                   mock.patch.object(runtime.subprocess, "call", return_value=0) as call,
-                  mock.patch.object(runtime.host_k3s, "reserve") as reserve):
-                with self.assertRaisesRegex(AgentBoxError, "explicit k3s choice"):
-                    runtime.host_main("mcode", ["exec", "prompt"], runtime.LaunchOptions(overrides={"k3s": not enabled}))
-                call.assert_not_called()
-                runtime.host_main("mcode", ["exec", "prompt"], runtime.LaunchOptions(overrides={"k3s": enabled}))
-                call.assert_called_once()
-                reserve.assert_not_called()
+                  mock.patch.object(runtime.host_k3s, "reserve", return_value=None) as reserve):
+                for agent, args in (("mcode", ["exec", "prompt"]), ("codex", ["exec", "prompt"]), ("claude", ["-p", "prompt"])):
+                    with self.subTest(agent=agent):
+                        call.reset_mock()
+                        with self.assertRaisesRegex(AgentBoxError, "explicit k3s choice"):
+                            runtime.host_main(agent, args, runtime.LaunchOptions(overrides={"k3s": not enabled}))
+                        call.assert_not_called()
+                        runtime.host_main(agent, args, runtime.LaunchOptions(overrides={"k3s": enabled}))
+                        call.assert_called_once()
+                        reserve.assert_not_called()
+                        env = call.call_args.kwargs["env"]
+                        self.assertNotIn(runtime.host_k3s.ENV, env)
+                        self.assertNotIn(runtime.host_k3s.CHILD_ENV, env)
+                        self.assertEqual(env["KUBECONFIG"], str(runtime.kubeconfigs.CONTAINER_K3S_KUBECONFIG) if enabled else "/wrong")
 
     def test_nested_resume_and_batch_use_the_box_cluster_without_host_ownership(self):
         """Inside a workspace the existing box owns its sidecar and already has a kubeconfig."""

@@ -19,6 +19,23 @@ from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
 
 class RetainedVolumeTests(K3sRuntimeTest):
+    def test_rollback_collects_only_the_same_crashed_disposable_start(self):
+        """An exit after readiness must not leak storage or authorize collecting a restart."""
+        state = runtime.workspace_runtime_state(self.workspace)
+        podman = FakePodman()
+        podman.owner = state.root.name
+        config = k3s_config(lifetime="box", persistent_data=False)
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
+            start = runtime.prepare_k3s(config, self.workspace, state)
+            podman.container.update(running=False, started="later")
+            runtime.release_k3s(self.workspace, config, state, failed_start=start)
+            self.assertTrue(podman.volumes)
+            podman.container["started"] = start.instance[1]
+            runtime.release_k3s(self.workspace, config, state, failed_start=start)
+            self.assertFalse(podman.volumes)
+            self.assertIsNone(podman.container)
+
     def test_failed_restart_cannot_release_a_crashed_clusters_profile(self):
         """A retry owns its sidecar start, never the previous admission for that volume."""
         state = runtime.workspace_runtime_state(self.workspace)

@@ -98,7 +98,9 @@ attachment, the new terminal handles recovery and explicit close. You can close
 the previous terminal and continue in the new one. `agent-box attach` can
 still find a live pane in its box after the host recovery files are lost.
 Automatic Core recovery retains the state and configuration directories used by
-the original launch.
+the original launch. When rebuilding a box for Claude or Codex, it shares the
+workspace's MiniMax profiles only if the original box mounted them, including
+when the session joined a box started with `--mcode-state`.
 Use the original `AGENT_BOX_STATE_DIR` for manual workspace attachment and stop.
 Agent-box checks the box's state profile before stopping it or transferring
 its terminal ownership.
