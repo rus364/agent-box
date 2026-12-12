@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
-from . import paths
+from . import mcode, paths
 from .sessions import DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
 
 
@@ -280,9 +280,8 @@ RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"
 def resume_hint(host, workspace, agent, profile=None):
     selection = []
     if agent == "mcode" and isinstance(profile, str) and profile:
-        from .mcode import check_profile
         with suppress(AgentBoxError):
-            check_profile(profile)
+            mcode.check_profile(profile)
             selection = ["--profile", profile]
     return launcher_hint(host, workspace, agent, *selection, RESUME_SELECTOR[agent])
 
@@ -1544,8 +1543,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     previous = _replacing.get()
     profile = None
     if agent == "mcode":
-        from .mcode import recovery_arguments
-        args, profile = recovery_arguments(args)
+        args, profile = mcode.recovery_arguments(args)
 
     def manual(reason):
         return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, profile=profile)
@@ -1617,8 +1615,9 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             # cold replacement must still belong to that same terminal at admission.
             if previous and (created_ms != previous["created_ms"] or terminal_created() != created_ms):
                 raise manual("terminal changed during recovery")
-            plain = not args or (len(args) == 1 and not args[0].startswith("-")
-                                 and args[0] not in {"resume", "fork", "continue"})
+            # MiniMax uses --continue. The bare word is an ordinary prompt.
+            commands = mcode.COMMANDS if agent == "mcode" else {"resume", "fork", "continue"}
+            plain = not args or (len(args) == 1 and not args[0].startswith("-") and args[0] not in commands)
             if len(args) == 2 and args[0] == "--":
                 plain = True
             exact = (len(args) == 2 and args[0] == RESUME_SELECTOR[agent]
@@ -2351,8 +2350,7 @@ def _restore_record(key, allow_cold, attachment):
         # box admission can be retried because no provider process has started yet.
         resume_args = [RESUME_SELECTOR[agent], identity]
         if agent == "mcode" and "mcode_profile" in record:
-            from .mcode import check_profile
-            check_profile(record["mcode_profile"])
+            mcode.check_profile(record["mcode_profile"])
             resume_args[:0] = ["--profile", record["mcode_profile"]]
         previous = _replacing.set({**record, "key": key, "scope": scope, "binding_policy": binding_policy, "session": identity,
                                    "release_status": recorder.close})

@@ -477,6 +477,24 @@ input()
         self.assertIsNotNone(wait.call_args.args[3])
         self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
 
+    def test_check_distinguishes_relocated_skills_from_native_discovery(self):
+        """A custom shared tree does not authorize rewriting MiniMax's native sources."""
+        default = self.root / ".agents"
+        selected = self.root / "custom/skills"
+        for folder in (default / "skills", selected):
+            folder.mkdir(parents=True)
+            (folder / "sample").mkdir()
+            (folder / "sample/SKILL.md").write_text(folder.parent.name)
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+              mock.patch.object(bridge.paths, "DEFAULT_AGENTS_DIR", default),
+              mock.patch.object(bridge.paths, "AGENT_SKILLS_DIR", selected),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            cli.config_command(["check", "mcode"])
+        self.assertIn(str(selected), out.getvalue())
+        self.assertIn("user-agents", out.getvalue())
+        self.assertFalse((self.root / "config.yaml").exists())
+        self.assertFalse((self.root / "skills").exists())
+
     def test_check_reports_conflicts_without_credentials_or_edits(self):
         """A diagnostic run cannot enable disabled hooks, create a lock or evaluate a user's command."""
         path = self.root / "hooks.json"

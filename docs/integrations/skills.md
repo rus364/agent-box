@@ -14,10 +14,19 @@ resolves those temporary links through its own open skills directory
 under `/proc/self/fd`. Concurrent sessions sharing a profile must use
 the same skills directory. Multiple paths to it work. For different
 skill trees, select separate MiniMax profiles with distinct data directories.
-The links can look broken in another process
-and are removed after the last session exits.
+The links can look broken in another process and are removed after the
+last session exits.
 An existing skill of the same directory name or a symlinked profile skills
 directory is preserved with a warning.
+
+`AGENT_BOX_AGENTS_DIR` selects what agent-box installs, mounts and links.
+MiniMax also searches its enabled native sources. On the host these include
+`~/.agents/skills`, `~/.claude/skills` and `~/.codex/skills`. With default
+priorities, a linked profile skill wins over a same-name home skill.
+Unique home skills remain visible. To exclude the native `~/.agents/skills`
+source for one profile, set `skills.external.sources.user-agents.enabled`
+to `false` in that profile's `config.yaml`. This keeps the custom profile
+links and the other native sources. Agent-box leaves that setting alone.
 
 | Skill | Installed when |
 | --- | --- |

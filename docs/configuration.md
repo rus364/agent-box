@@ -167,7 +167,7 @@ Within the opt-in workflow, auto-push defaults to on and the global
 | `AGENT_BOX_IMAGE` | Workspace image (default `localhost/agent-box:latest`) |
 | `AGENT_BOX_CONFIG_DIR` | Instead of `~/.config/agent-box` |
 | `AGENT_BOX_STATE_DIR` | Instead of `~/.local/share/agent-box` |
-| `AGENT_BOX_AGENTS_DIR` | Instead of `~/.agents`, the shared agent and skill tree |
+| `AGENT_BOX_AGENTS_DIR` | Shared tree for agent-box installation, links and mounts (default `~/.agents`). See [native skill discovery](integrations/skills.md). |
 | `AGENT_BOX_STATUSLINE=0` | Leave Claude's status line alone when applying |
 | `AGENT_BOX_ENV_<NAME>` | Set `<NAME>` inside the session; see [extra environment variables](usage.md#extra-environment-variables) |
 

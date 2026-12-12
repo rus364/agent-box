@@ -8,7 +8,8 @@ Use the same mode, worktree and profile when returning to a session.
 ## Settings and cleanup
 
 Run `agent-box config check mcode` in the target environment to check for
-conflicting browser names and disabled or malformed hook settings. MiniMax
+conflicting browser names and disabled or malformed hook settings. It also
+reports a custom [shared skills](skills.md) directory. MiniMax
 limits each hook file to 64 handlers across all groups and 256 KiB. The
 check reserves room for all four agent-box events without changing the
 file, reading login credentials or launching a browser. In an existing
@@ -60,6 +61,10 @@ Sessions in one profile must use the same [shared skills](skills.md)
 directory. A conflicting launch stops before inference, including through
 a profile alias. Use separate profiles for different trees or finish the
 first session before switching. Account management remains available.
+Two concurrent profiles with different custom trees each advertised their
+own same-name skill and unique skill to a local model. Both also loaded
+native Claude and Codex home skills. The unique native `~/.agents` skill
+appeared only in the profile where that source was enabled.
 
 For Herdr recovery, a concurrent settings replacement or a busy session
 database can delay verification. Only another event from the same root

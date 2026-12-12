@@ -89,7 +89,7 @@ Configuration:
   config proposal         Show the proposal; apply saves and applies it on the host after a y/N confirmation
   config ai [AGENT]       Configure agent-box with an agent session in the box; offers global proposals after it
   config check            Check the Claude Telegram channel setup
-  config check mcode      Check MiniMax hook and browser settings without starting tools
+  config check mcode      Check MiniMax hooks, browsers and shared skills without starting tools
   config apply            Apply the saved file after editing it by hand
   usage                   Remaining subscription limits
   notify test             Send a test Telegram notification
@@ -914,6 +914,9 @@ def config_command(args: list[str]) -> None:
     elif args == ["check", "mcode"]:
         from . import mcode_bridge
         directory, problems = mcode_bridge.check_profile()
+        if source := mcode_bridge.shared_skills():
+            print(f"MiniMax: agent-box shares {source}. MiniMax can also load ~/.agents/skills "
+                  "through skills.external.sources.user-agents.enabled in config.yaml.")
         if problems:
             die("\n".join(problems))
         print(f"MiniMax: no hook or browser registration conflicts in {directory}")

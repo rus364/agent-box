@@ -2145,16 +2145,17 @@ class HerdrTests(unittest.TestCase):
               mock.patch.object(herdr, "native_policy", return_value="f" * 64),
               mock.patch.object(herdr, "observe"), mock.patch.object(herdr, "publish", return_value=True)):
             session = "mvs_" + "a" * 32
-            selectors = [["--session"], ["--continue"], ["-c"], ["--session", session],
-                         ["--resume", session], ["--session=" + session], ["--resume=" + session]]
+            eligible = [["continue"], ["resume"], ["fork"], ["--session"], ["--continue"], ["-c"],
+                        ["--session", session], ["--resume", session], ["--session=" + session],
+                        ["--resume=" + session]]
             unsafe = [["--session", "--model", "some/model"], ["-c", "--permission", "off"],
-                      ["--resume", "unknown"], ["--session="]]
-            for index, args in enumerate(selectors + unsafe):
+                      ["--resume", "unknown"], ["--session="], ["login"], ["exec"]]
+            for index, args in enumerate(eligible + unsafe):
                 key = f"{index:032x}"
                 herdr.start_record(key, "mcode", Workspace(self.root, self.root), config, LaunchOptions(host=True),
                                    ["--profile", "work", *args], "", created_ms=123)
                 record = herdr.read_receipt(herdr.private_root() / key)
-                self.assertEqual(record["cold"], args in selectors, args)
+                self.assertEqual(record["cold"], args in eligible, args)
                 self.assertEqual(record["mcode_profile"], "work")
                 self.assertEqual(herdr.identity_path("mcode", key).read_bytes(), b"")
 
