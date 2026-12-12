@@ -104,7 +104,7 @@ def interactive(args, *, batch=False):
     if call.info:
         return False
     if call.command is None:
-        return True
+        return not call.json
     if not batch:
         return False
     if call.command == "acp":

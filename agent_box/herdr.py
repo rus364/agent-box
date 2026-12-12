@@ -570,7 +570,9 @@ def check_admitted_access(config):
 
 def box_creation_policy(spec):
     from . import runtime
-    return spec.creation_config._box_policy if spec.admitted_id else runtime.workspace_box_policy(spec)
+    policy = spec.creation_config._box_policy if spec.admitted_id else runtime.workspace_box_policy(spec)
+    # The publication ID binds a join to a keeper but changes on every cold replacement.
+    return {key: value for key, value in policy.items() if key != "policy_id"}
 
 
 def shared_policy(spec):

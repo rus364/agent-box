@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +43,33 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
         self.assertEqual(env["MINIMAX_DATA_DIR"], str(runtime.CONTAINER_MCODE_ROOT / "work"))
+
+    def test_herdr_accepts_a_new_publication_only_with_the_same_profile_mount(self):
+        """A fresh keeper changes its publication ID even when all access choices match."""
+        from agent_box import herdr
+
+        def create(shared):
+            config = Config()
+            config._mcode_state = shared
+            return runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, config)
+
+        original = create(True)
+        replacement = create(True)
+        self.assertNotEqual(original.policy_id, replacement.policy_id)
+        original.creation_config._box_policy = runtime.workspace_box_policy(original)
+        original = replace(original, admitted_id="first")
+        token = herdr._replacing.set({
+            "agent": "codex", "host": False, "root": str(self.workspace.host_root),
+            "container": original.admitted_id, "shared_policy": herdr.shared_policy(original),
+            "box_shape": [original.base_config_hash, original.extra_mounts_hash],
+            "recovery_config_hash": original.recovery_config_hash,
+        })
+        try:
+            herdr.validate_shape(replacement)
+            with self.assertRaisesRegex(AgentBoxError, "box settings differ"):
+                herdr.validate_shape(create(False))
+        finally:
+            herdr._replacing.reset(token)
 
     def test_profiles_are_admitted_per_box_and_never_under_the_shared_runtime(self):
         """A later shell cannot inherit a login merely by reusing the same project."""
@@ -530,6 +558,14 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(str(host.exception), str(box.exception))
         for cli in ("claude", "codex"):
             self.assertIn(cli, str(host.exception))
+
+    def test_json_diagnostics_reach_a_terminal_without_an_unattachable_tmux_client(self):
+        """Only mcode can diagnose misplaced JSON options, even at an interactive terminal."""
+        with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
+              mock.patch("sys.stderr.isatty", return_value=True), self.assertRaises(SystemExit)):
+            runtime.runtime_main(["mcode", "--json"], runtime.PACKAGE_ROOT)
+        self.assertFalse(self.launch.call_args.kwargs["tty"])
+        self.assertEqual(self.launch.call_args.args[2], [mcode.BINARY, "--json"])
 
     def test_json_values_and_positional_prompts_do_not_disable_interactive_terminals(self):
         """An option value or quoted prompt cannot request machine-readable output."""
