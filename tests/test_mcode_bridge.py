@@ -88,6 +88,8 @@ class MiniMaxBridgeTests(unittest.TestCase):
             self.assertEqual(directory(env, ["exec", "--", "--profile=work"]), self.root)
         for args in (["--data-dir", "server"], ["--data-dir=server"]):
             self.assertEqual(directory(env, ["app-server", *args]), Path.cwd() / "server")
+            self.assertEqual(directory(env, ["app-server", *args, "daemon", "version"]), self.root)
+            self.assertEqual(directory(env, ["app-server", "daemon", *args, "version"]), Path.cwd() / "server")
         self.assertEqual(directory(env, ["exec", "--", "app-server", "--data-dir=prompt"]), self.root)
 
     def test_busy_foreign_namespace_never_reaches_the_provider_even_without_integrations(self):
@@ -180,6 +182,19 @@ class MiniMaxBridgeTests(unittest.TestCase):
             self.assertEqual(json.loads(hooks.read_text())["hooks"]["PermissionRequest"], [bridge.hook_entry()])
         self.assertEqual(json.loads(self.registry.read_text())["mcpServers"][PERSONAL], changed)
         self.assertEqual(json.loads(hooks.read_text())["hooks"], {"Stop": [customized]})
+
+    def test_customized_old_hook_never_gets_a_second_notification_handler(self):
+        """A user timeout preserves the entire group across a package update and cleanup."""
+        path = self.root / "hooks.json"
+        with mock.patch.object(bridge, "CLIENT", bridge.CLIENT + "\n# different build"):
+            item = bridge.hook_entry()
+        item["hooks"][0]["timeout"] = 10
+        original = json.dumps({"hooks": {"Stop": [item]}})
+        path.write_text(original)
+        with bridge.registrations(self.root, {}, ["Stop"]) as notices:
+            self.assertIn("customized Stop", str(notices))
+            self.assertEqual(path.read_text(), original)
+        self.assertEqual(path.read_text(), original)
 
     def test_check_reports_conflicts_without_credentials_or_edits(self):
         """A diagnostic run cannot enable disabled hooks, create a lock or evaluate a user's command."""

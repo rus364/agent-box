@@ -41,16 +41,23 @@ class Invocation(NamedTuple):
     info: bool
     json: bool
     data_dir: str | None
+    daemon_action: str | None
 
 
 def invocation(args):
     """Read launch metadata without taking ownership of the CLI's arguments."""
-    command = subcommand = profile = data_dir = None
+    command = subcommand = profile = data_dir = daemon_action = None
     info = json_output = False
     index = 0
     while index < len(args):
         arg = args[index]
         if arg == "--":
+            # Commander still dispatches positional app-server subcommands
+            # across the separator, including "daemon -- start".
+            if command == "app-server" or (command is None and index + 1 < len(args)
+                                           and args[index + 1] == "app-server"):
+                index += 1
+                continue
             break
         option, equals, value = arg.partition("=")
         index += 1
@@ -74,7 +81,19 @@ def invocation(args):
                 command = arg
             elif subcommand is None:
                 subcommand = arg
-    return Invocation(command if command in COMMANDS else None, subcommand, profile, info, json_output, data_dir)
+                if command == "app-server" and arg in {"proxy", "daemon"}:
+                    data_dir = None  # Nested commands only honor their own --data-dir.
+            elif command == "app-server" and subcommand == "daemon" and daemon_action is None:
+                daemon_action = arg
+    return Invocation(command if command in COMMANDS else None, subcommand, profile, info, json_output,
+                      data_dir, daemon_action)
+
+
+def check_lifetime(args):
+    call = invocation(args)
+    if not call.info and call.daemon_action not in (None, "version", "status", "stop"):
+        raise AgentBoxError("A detached MiniMax daemon would outlive the data directory lock. "
+                            "Run mcode app-server --foreground with --stdio or --listen instead.")
 
 
 def check_bundled_command(args):
@@ -145,13 +164,15 @@ def account_environment(environment, cwd, explicit, *, inherited=None):
 
 def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
     """Use the workspace's state unless the user explicitly forwards a root."""
+    call = invocation(args)
+    if call.data_dir:
+        return {DATA_ENV: str((cwd or Path.cwd()) / call.data_dir)}
     inherited = environment.get(PROFILE_DIR_ENV)
     explicit = explicit or {}
     selected = account_environment(environment, cwd or Path.cwd(), explicit, inherited=inherited)
     if selected:
         return selected
 
-    call = invocation(args)
     if call.info:
         return {}
     profile = call.profile

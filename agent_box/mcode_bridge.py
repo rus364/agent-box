@@ -147,16 +147,27 @@ def hook_entry():
     return {"hooks": [{"type": "command", "command": "exec " + shlex.join(client_command("--mcode-event"))}]}
 
 
+def registered_hook(item):
+    """A customized group can still deliver the event, but must never be removed."""
+    handlers = item.get("hooks") if isinstance(item, dict) else None
+    if isinstance(handlers, list):
+        for handler in handlers:
+            if not isinstance(handler, dict) or handler.get("type") != "command":
+                continue
+            command = handler.get("command")
+            if not isinstance(command, str) or not command.startswith("exec "):
+                continue
+            try:
+                argv = shlex.split(command[5:])
+            except ValueError:
+                continue
+            if owned_client(argv, "--mcode-event") and command == "exec " + shlex.join(argv):
+                return command
+
+
 def owned_hook(item):
-    try:
-        command = item["hooks"][0]["command"]
-        if not isinstance(command, str) or not command.startswith("exec "):
-            return False
-        argv = shlex.split(command[5:])
-    except (KeyError, IndexError, TypeError, ValueError):
-        return False
-    return (owned_client(argv, "--mcode-event")
-            and item == {"hooks": [{"type": "command", "command": "exec " + shlex.join(argv)}]})
+    command = registered_hook(item)
+    return command is not None and item == {"hooks": [{"type": "command", "command": command}]}
 
 
 def server_entry(name):
@@ -183,7 +194,6 @@ def handler_count(hooks):
 
 
 def reconcile_hooks(directory, events, retiring, check):
-    from .claude_settings import uses_command
     path = directory / "hooks.json"
     data, info = atomicio.read_shared_file(path)
     doc = atomicio.parse_shared_json(data) if data is not None else {"enabled": True, "hooks": {}}
@@ -208,7 +218,7 @@ def reconcile_hooks(directory, events, retiring, check):
                 del hooks[event]
             changed = True
         if event in events and installed is None:
-            if any(uses_command(item, entry["hooks"][0]["command"]) for item in items):
+            if any(registered_hook(item) for item in items):
                 report.append(f"MiniMax: preserved customized {event} hook in {path}")
             else:
                 hooks[event] = [*items, entry]

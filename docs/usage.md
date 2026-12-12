@@ -67,8 +67,10 @@ several sessions on one host or in one box, or use separate data directories
 to work in both modes at once. Direct `mcode` launches outside agent-box
 do not participate in this check.
 The guard follows the directory selected by the CLI, including an
-`app-server --data-dir` override. It lasts for the launched process.
-Keep a detached daemon on a separate database.
+`app-server --data-dir` override. For an SSH server use
+`agent-box mcode app-server --foreground --stdio` or supply `--listen`.
+Agent-box refuses to start or restart a background daemon because it
+would outlive the lock. Status, stop and version commands remain available.
 
 For `MINIMAX_DATA_DIR` and its alias `MAVIS_DATA_DIR`, a launch flag takes
 priority over an `AGENT_BOX_ENV_*` override, then saved assignments, then

@@ -4092,6 +4092,7 @@ def _runtime_main(
     runtime_state = workspace_runtime_state(workspace)
     requested_profiles = options.mcode_state
     if agent == "mcode":
+        mcode.check_lifetime(rest)
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items() if k not in herdr.PRIVATE_ENV}
@@ -4166,7 +4167,7 @@ def _runtime_main(
             browser_dir = None
     personal_dir = None
     if (session_tools and config.host.personal_browser.enabled and agent in BROWSER_AGENTS
-            and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest)):
+            and (agent == "mcode" or not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))):
         try:
             desktop, notice = personal_browser.prepare(config.host.personal_browser)
             print(f"agent-box: personal browser: {notice}", file=sys.stderr)
@@ -5070,6 +5071,8 @@ def _host_main(
     # Every managed box runs the keeper from the mounted launcher package.
     managed = nested and KEEPER_PATH.is_file()
     bundled_mcode = agent == "mcode" and managed
+    if agent == "mcode":
+        mcode.check_lifetime(rest)
     policy = getattr(config, "_cluster_policy", None) if managed else None
     if managed:
         if policy is not None:

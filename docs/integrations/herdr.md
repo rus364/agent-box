@@ -80,7 +80,12 @@ keeps automatic recovery disabled while earlier mounts cannot be checked.
 Mount checks also include the profile directories of
 running Herdr App processes. Keep new App profiles and Core sockets outside
 host directories you already shared.
-Saved recovery uses a protected copy of the launcher. Recoverable host panes
+Saved recovery uses a protected copy of the launcher. The interpreter,
+its installation prefixes and `/usr/bin/env` must be system-owned and
+protected against group and other writes. If the installer uses a private
+Python, agent-box checks for an isolated system Python 3.11 or newer under
+`/usr/bin/python3` for recovery. The installed command stays unchanged.
+Recoverable host panes
 keep their tmux socket and pending launch environment in private host state.
 These paths are checked before starting a new recoverable pane. While the
 recovery plan is active, other boxes cannot mount either the saved launcher's

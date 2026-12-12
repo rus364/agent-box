@@ -660,11 +660,13 @@ def owns_terminal(pid):
         return False
 
 
-def isolated_box_launcher(container, package=None, *, search=None, dependencies=None, agent=None):
+def isolated_box_launcher(container, package=None, *, search=None, dependencies=None, agent=None, bootstrap=None):
     """Use an isolated host package entry only when the admitted box cannot write it."""
     python_flags = ["-I", "-S"] if package is None else ["-B", "-I", "-S"]
     try:
-        interpreter = Path(getattr(sys, "_base_executable", sys.executable)).resolve()
+        from . import runtime_bundle
+        interpreter, prefix, exec_prefix = bootstrap or runtime_bundle.current_python()
+        interpreter = interpreter.resolve()
         env_program = Path("/usr/bin/env").resolve()
         state_dir = paths.STATE_ROOT.resolve()
         config_dir = paths.CONFIG_ROOT.resolve()
@@ -691,7 +693,7 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
             return any(source.is_relative_to(path) or path.is_relative_to(source) for source in writable)
 
         command_dirs = {path.resolve() for path in directories}
-        code = {interpreter, env_program, Path(sys.base_prefix).resolve(), Path(sys.base_exec_prefix).resolve(),
+        code = {interpreter, env_program, prefix.resolve(), exec_prefix.resolve(),
                 Path("/lib").resolve(), Path("/lib64").resolve(), Path("/etc"), *directories, *command_dirs}
         if any(path.is_symlink() and exposed(path.resolve()) for path in package.rglob("*")):
             return None
@@ -759,19 +761,20 @@ def box_runtime_package(container):
     return None
 
 
-def box_observer_launcher(container, package, *, dependencies=None):
+def box_observer_launcher(container, package, *, dependencies=None, bootstrap=None):
     # Use the verified copy for watching when the host entry cannot be signed.
     podman = shutil.which("podman")
     if podman is None:
         return None
     search = str(Path(podman).parent) + os.pathsep + os.defpath
-    return isolated_box_launcher(container, package, search=search, dependencies=dependencies)
+    return isolated_box_launcher(container, package, search=search, dependencies=dependencies, bootstrap=bootstrap)
 
 
 def protected_launchers(mounts, box_package, *, previous_launcher=None, agent=None):
     """Copy verified code and reserve the external dependencies of any saved command."""
     from . import runtime_bundle
-    if not runtime_bundle.system_bootstrap(Path("/usr/bin/env"), Path(getattr(sys, "_base_executable", sys.executable))):
+    bootstrap = runtime_bundle.recovery_python()
+    if bootstrap is None:
         return None, None, []
     inventory = {"Mounts": mounts}
     dependencies = set()
@@ -784,9 +787,9 @@ def protected_launchers(mounts, box_package, *, previous_launcher=None, agent=No
     for source in dict.fromkeys((previous, paths.PACKAGE_ROOT, box_package)):
         if source is None:
             continue
-        launcher = isolated_box_launcher(inventory, source, dependencies=dependencies, agent=agent)
+        launcher = isolated_box_launcher(inventory, source, dependencies=dependencies, agent=agent, bootstrap=bootstrap)
         observer = None if launcher or box_package is None else box_observer_launcher(
-            inventory, source, dependencies=dependencies)
+            inventory, source, dependencies=dependencies, bootstrap=bootstrap)
         if launcher or observer:
             bundle = runtime_bundle.prepare(source, destination)
             entry = str(bundle / "__main__.py")

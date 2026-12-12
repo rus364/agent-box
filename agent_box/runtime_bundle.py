@@ -19,7 +19,7 @@ RETENTION_MARKER = ".retention-v1"
 def system_bootstrap(*programs: Path) -> bool:
     """Persisted commands can still enter Python after their authorization has expired."""
     try:
-        paths = [path.resolve() for path in (*programs, Path(sys.base_prefix), Path(sys.base_exec_prefix))]
+        paths = [path.resolve() for path in programs]
         checked = {entry for path in paths for entry in (path, *path.parents)}
         for entry in checked:
             info = entry.stat()
@@ -28,6 +28,33 @@ def system_bootstrap(*programs: Path) -> bool:
     except (OSError, RuntimeError):
         return False
     return True
+
+
+def current_python():
+    return (Path(getattr(sys, "_base_executable", sys.executable)), Path(sys.base_prefix), Path(sys.base_exec_prefix))
+
+
+def recovery_python():
+    """A uv-managed interpreter can run the launch but cannot bootstrap a saved command."""
+    env = Path("/usr/bin/env")
+    current = current_python()
+    if system_bootstrap(env, *current):
+        return current
+    try:
+        python = Path("/usr/bin/python3").resolve(strict=True)
+        prefix = Path("/usr")
+        if python.parent != prefix / "bin" or not system_bootstrap(env, python, prefix):
+            return None
+        # Check the isolated interpreter and the exact prefixes that will be
+        # reserved against writable mounts before publishing a Core command.
+        probe = ("import sys; sys.exit(not (sys.version_info >= (3, 11) and "
+                 "sys.base_prefix == sys.base_exec_prefix == '/usr'))")
+        result = subprocess.run([str(python), "-I", "-S", "-c", probe], env={}, cwd="/",
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=3)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    return None if result.returncode else (python, prefix, prefix)
 
 
 def _live_references(proc: Path = Path("/proc")):

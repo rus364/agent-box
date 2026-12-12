@@ -1434,6 +1434,33 @@ class HerdrTests(unittest.TestCase):
             write.assert_not_called()
         self.assertTrue(receipt.exists())
 
+    def test_private_python_uses_a_verified_system_interpreter_for_recovery_only(self):
+        """A user-owned uv prefix cannot bootstrap a stored command, even after revocation."""
+        bundle = runtime.runtime_bundle
+        private = self.root / "python"
+        python = Path("/usr/bin/python3")
+        if not python.exists() or python.resolve().parent != Path("/usr/bin"):
+            self.skipTest("system Python is unavailable")
+        with (mock.patch.object(bundle, "current_python", return_value=(private, self.root, self.root)),
+              mock.patch.object(bundle, "system_bootstrap", side_effect=lambda *paths: private not in paths),
+              mock.patch.dict(os.environ, {"PATH": os.defpath})):
+            with mock.patch.object(bundle.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as probe:
+                launch, _, reserved = herdr.protected_launchers([], None)
+                self.assertEqual(probe.call_args.args[0][:3], [str(python.resolve()), "-I", "-S"])
+                self.assertEqual(probe.call_args.kwargs["env"], {})
+            self.assertIn(str(python.resolve()), launch)
+            self.assertIn("/usr", reserved)
+            self.assertNotIn(str(private), launch)
+            exposed = {"Type": "bind", "RW": True, "Source": "/usr/lib"}
+            with mock.patch.object(bundle.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                self.assertEqual(herdr.protected_launchers([exposed], None), (None, None, []))
+            with mock.patch.object(bundle.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+                self.assertEqual(herdr.protected_launchers([], None), (None, None, []))
+            with (mock.patch.object(bundle, "system_bootstrap", return_value=False),
+                  mock.patch.object(bundle.subprocess, "run") as attempt):
+                self.assertEqual(herdr.protected_launchers([], None), (None, None, []))
+                attempt.assert_not_called()
+
     def test_recovery_bundle_and_executable_dependencies_are_protected_for_the_scope_lifetime(self):
         """An unrelated writable mount must not be able to change a saved Core command."""
         checkout = self.root / "checkout"

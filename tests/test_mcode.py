@@ -67,6 +67,31 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         with self.assertRaisesRegex(AgentBoxError, "cannot verify workspace mcode"):
             runtime.runtime_main(["mcode", "login"], runtime.PACKAGE_ROOT)
 
+    def test_detached_server_cannot_outlive_the_guard_in_either_mode(self):
+        """A flag value or positional separator must not hide a daemon action."""
+        for args in (["app-server", "daemon", "start"], ["app-server", "daemon", "--", "bootstrap"],
+                     ["--", "app-server", "daemon", "restart"],
+                     ["app-server", "--workspace", "daemon", "daemon", "--data-dir=work", "update-loop"]):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(AgentBoxError, "--foreground"):
+                    runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
+                with self.assertRaisesRegex(AgentBoxError, "--foreground"):
+                    runtime.host_main("mcode", args)
+        self.launch.assert_not_called()
+        for action in ("status", "stop", "version", "--help"):
+            mcode.check_lifetime(["app-server", "daemon", "--workspace", "start", action])
+        mcode.check_lifetime(["app-server", "--foreground", "--stdio"])
+        mcode.check_lifetime(["exec", "--", "app-server", "daemon", "start"])
+
+    def test_literal_help_prompt_keeps_an_enabled_personal_browser_in_the_box(self):
+        """Help after the separator is user content and must not change the tool set."""
+        self.config.host.personal_browser.enabled = True
+        with mock.patch.object(runtime.personal_browser, "prepare", side_effect=AgentBoxError("fixture")) as prepare:
+            for args in (["--help"], ["--", "--help"]):
+                with self.assertRaises(SystemExit):
+                    runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT, runtime.LaunchOptions(tmux=False))
+                self.assertEqual(prepare.call_count, int(args[0] == "--"))
+
     def test_host_in_a_plain_podman_container_uses_the_installed_minimax(self):
         """A generic container marker alone says nothing about the workspace image."""
         with (mock.patch.object(runtime, "inside_box", return_value=True),
@@ -138,10 +163,14 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.config.box.env.set = {mcode.DATA_ENV: "/chosen"}
         self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, create("mcode").binds)
         self.config.box.env.set.clear()
+        server = ("app-server", "--data-dir", "/project/account", "--stdio")
+        self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, create("mcode", *server).binds)
+        self.assertEqual(self.launch.call_args.args[4][mcode.DATA_ENV], "/project/account")
         for spec in (other, admitted):
             spec.creation_config._box_policy = runtime.workspace_box_policy(spec)
             with mock.patch.object(runtime, "existing_workspace_spec", return_value=spec):
                 if spec is other:
+                    self.assertIs(create("mcode", *server), spec)
                     for args in (("--version",), ("--help",), ("exec", "--help"), ("login", "--help")):
                         self.assertIs(create("mcode", *args), spec)
                     with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
