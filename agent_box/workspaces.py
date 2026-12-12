@@ -161,7 +161,8 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
     """
     root = runtime.workspace_state_root(item.id)
     sessions = runtime.HOST_SESSIONS_ROOT / item.id
-    host_paths = {sessions, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)}
+    private = runtime.private_host_launch_root() / item.id
+    host_paths = {sessions, private, runtime.host_browser_output_root(runtime.STATE_ROOT, item.id)}
     left = []
     boxes = []
     def lock():
@@ -189,7 +190,7 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
         for name in boxes:
             runtime.remove_workspace_container_then_confirm_absent(name)
         # A live session's directory is usually empty: ask its server, not the files.
-        if sessions.is_dir():
+        if sessions.is_dir() or private.is_dir():
             runtime.stop_host_sessions(sessions, previously_stopped=stopped)
             if not shutil.which("tmux"):
                 left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")

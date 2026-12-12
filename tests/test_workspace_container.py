@@ -220,7 +220,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=container), \
              mock.patch.object(runtime, "runtime_config_base", return_value=changed), \
              mock.patch.object(project_config, "load", return_value={}), \
-             mock.patch.object(runtime.k3s, "inspect", return_value={"State": {"Status": "running"}}), \
+             mock.patch.object(runtime.k3s, "running_instance", return_value=("sidecar", "start")), \
              mock.patch.object(runtime.k3s, "api_port", return_value=24443):
             with self.assertRaisesRegex(AgentBoxError, "k3s.*ports.*stop"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions())
@@ -262,7 +262,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                  mock.patch.object(runtime, "load_config", return_value=changed), \
                  mock.patch.object(project_config, "load", return_value={}), \
                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container), \
-                 mock.patch.object(runtime.k3s, "inspect", return_value={"State": {"Status": "running"}}), \
+                 mock.patch.object(runtime.k3s, "running_instance", return_value=("sidecar", "start")), \
                  mock.patch.object(runtime.k3s, "api_port", return_value=12345), \
                  mock.patch("agent_box.external_launch.selected_model"), \
                  mock.patch.object(runtime, "external_command", side_effect=lambda command, *args, **kwargs: command), \
@@ -306,6 +306,30 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             if args == ["doctor"]:
                 self.assertIn("AGENT_BOX_IMAGE=sha256:creation-image", env)
                 self.assertIn("AGENT_BOX_K3S=1", env)
+
+    def test_join_rechecks_cluster_under_the_admission_lock(self):
+        """A keeper can survive a sidecar exit or a restart on the same API port."""
+        self.config.box.k3s.enabled = True
+        sidecar = {"Id": "original", "State": {"Status": "running", "StartedAt": "first"}}
+        with (mock.patch.object(runtime.k3s, "api_port", return_value=12345) as port,
+              mock.patch.object(runtime.k3s, "inspect", return_value=sidecar) as inspect):
+            container, _ = self._live_box(self.config)
+            with mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
+                spec = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+                for current, api in ((None, 12345), (dict(sidecar, Id="other"), 12345),
+                                     (dict(sidecar, State=dict(sidecar["State"], StartedAt="second")), 12345),
+                                     (sidecar, 23456), (sidecar, 12345)):
+                    port.return_value = api
+                    inspect.return_value = current
+                    unchanged = current == sidecar and api == 12345
+                    with (self.subTest(sidecar=current, port=api),
+                          mock.patch.object(runtime.host_k3s, "record_box", side_effect=AgentBoxError("admitted")) as admit,
+                          mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+                          mock.patch.object(runtime.subprocess, "Popen") as spawn,
+                          self.assertRaisesRegex(AgentBoxError, "admitted" if unchanged else "k3s")):
+                        runtime.launch_in_workspace_container(spec, self.workspace)
+                    self.assertEqual(admit.called, unchanged)
+                    spawn.assert_not_called()
 
     def test_join_refreshes_only_creation_selections_and_retains_broker_and_k3s_policy(self):
         """Refreshing an old selection is allowed; switching a neighbour's access is not."""
@@ -355,7 +379,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                 container, _ = self._live_box(config)
             for name in ("registries", "kubeconfigs", "cloud-profiles", "links", "git-config", "gh-config", "glab-config", "k3s"):
                 with self.subTest(name=name, value=value), \
-                     mock.patch.object(runtime.k3s, "inspect", return_value={"State": {"Status": "running"}}), \
+                     mock.patch.object(runtime.k3s, "running_instance", return_value=("sidecar", "start")), \
                      mock.patch.object(runtime.k3s, "api_port", return_value=24443), \
                      mock.patch.object(runtime, "inspect_workspace_container", return_value=container):
                     self.assertIsNotNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions(overrides={name: value})))

@@ -120,6 +120,7 @@ class RemovalTests(WorkspacesTestCase):
     def setUp(self):
         super().setUp()
         self.removed = mock.Mock()
+        self.stop_host_sessions = runtime.stop_host_sessions
         for patch in (
             mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent", self.removed.box),
             mock.patch.object(links, "stop", self.removed.links),
@@ -227,14 +228,23 @@ class RemovalTests(WorkspacesTestCase):
         self.removed.host_sessions.assert_called_once_with(sessions, previously_stopped=[])
 
     def test_host_sessions_that_cannot_be_stopped_make_removal_incomplete(self):
+        """The pane may need its private handoff and status until tmux can stop it."""
         sessions = runtime.HOST_SESSIONS_ROOT / UNKNOWN
         sessions.mkdir(parents=True)
-        (sessions / "claude-0123456789ab.status").write_text("")
+        private = runtime.private_host_launch_root() / UNKNOWN
+        private.mkdir(parents=True)
+        status = private / "claude-0123456789ab.status"
+        handoff = private / "mcode-123456789abc.99999999.1.env.json"
+        status.touch()
+        handoff.touch()
+        self.removed.host_sessions.side_effect = self.stop_host_sessions
         with mock.patch.object(workspaces.shutil, "which", return_value=None), \
              mock.patch("sys.stderr", new_callable=io.StringIO) as err:
             self.assertEqual(workspaces.main(["rm", UNKNOWN, "--yes"]), 1)
         self.assertIn("tmux not found", err.getvalue())
         self.assertTrue(sessions.exists(), "the record of sessions still running must not be deleted")
+        self.assertTrue(status.exists())
+        self.assertTrue(handoff.exists())
 
     def test_without_podman_host_state_is_still_listed_and_removed(self):
         """--host needs no Podman, and what its sessions leave must stay manageable."""

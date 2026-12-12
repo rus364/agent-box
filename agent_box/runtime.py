@@ -2374,6 +2374,7 @@ class WorkspaceContainerSpec:
     workflow_seed: Path | None = None
     recovery_config_hash: str = ""
     cluster_start: k3s.PreparedCluster | None = field(default=None, repr=False, compare=False)
+    joined_cluster: tuple[str, str, int] | None = None
 
 
 def explicit_mounts_hash(mounts):
@@ -2713,6 +2714,14 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
     }
 
 
+def joined_cluster_endpoint(workspace_id: str) -> tuple[str, str, int]:
+    """Recheck both the sidecar start and its port without renewing a running box's policy."""
+    instance = k3s.running_instance(workspace_id)
+    if not instance:
+        raise AgentBoxError("running workspace box's k3s sidecar is unavailable; end it with agent-box stop and rerun")
+    return (*instance, int(k3s.api_port(workspace_id)))
+
+
 def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, package: Path = PACKAGE_ROOT) -> WorkspaceContainerSpec | None:
     """Read a live box under the keeper lock; recheck its ID when admitting exec."""
     name = workspace_container_name(workspace)
@@ -2759,10 +2768,6 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         if not any(item.get("Source") == source and item.get("Destination") == destination
                    for item in current.get("Mounts", [])):
             raise AgentBoxError("running workspace box lacks its session snapshot mount; end it with agent-box stop and rerun")
-        if shared.box.k3s.enabled:
-            sidecar = k3s.inspect(workspace_identity(workspace))
-            if (sidecar or {}).get("State", {}).get("Status") != "running":
-                raise AgentBoxError("running workspace box's k3s sidecar is unavailable; end it with agent-box stop and rerun")
         desired = effective_config(runtime_config_base())
         desired_network = requested_network(desired.box.network, options)
         try:
@@ -2777,7 +2782,8 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
                                 f"(running {shared.box.network.to_dict()}, requested {desired_network.to_dict()}); "
                                 "repeat its explicit network options or "
                                 "end it with agent-box stop and rerun")
-        api_port = int(k3s.api_port(workspace_identity(workspace))) if shared.box.k3s.enabled else None
+        cluster = joined_cluster_endpoint(workspace_identity(workspace)) if shared.box.k3s.enabled else None
+        api_port = cluster[2] if cluster else None
         problem = networking.inspection_problem(shared.box.network, current, api_port)
         if problem:
             raise AgentBoxError(f"running workspace network: {problem}; end it with agent-box stop and rerun")
@@ -2813,6 +2819,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             name, workspace_identity(workspace), labels.get(WORKSPACE_CONTAINER_BASE_CONFIG_LABEL, ""),
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
             policy_id, current["Id"], current["Image"],
+            joined_cluster=cluster,
             recovery_config_hash=labels.get(WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL, ""),
             browser_mounts=verified_browser_mounts(policy, current),
             binds={
@@ -3553,6 +3560,9 @@ def launch_in_workspace_container(
                     raise AgentBoxError("workspace box changed before clipboard access")
                 _confirm_creation_policy(admitted, spec)
                 target = admitted["Id"]
+            if spec.admitted_id and spec.creation_config.box.k3s.enabled:
+                if joined_cluster_endpoint(spec.workspace_id) != spec.joined_cluster:
+                    raise AgentBoxError("the k3s sidecar changed during workspace join; stop the box and relaunch")
             if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
                 host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
             if spec.admitted_id and spec.creation_config.box.links.enabled:
@@ -4037,6 +4047,7 @@ def _runtime_main(
         data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
         literals.pop("MAVIS_DATA_DIR", None)
+        literals.pop("__MAVIS_RUNTIME_MANAGED", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
     if existing is not None and requested_profiles and existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
         raise AgentBoxError(mcode.STATE_UNAVAILABLE)
@@ -4200,7 +4211,8 @@ def _runtime_main(
                                                      inherited_proxy=inherited_proxy)
             pane_settings = {}
             if agent == "mcode":
-                invocation = [item for item in invocation if item not in data and item != "MAVIS_DATA_DIR"]
+                invocation = [item for item in invocation if item not in data
+                              and item not in {"MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED"}]
                 if session:
                     # The first client seeds a shared tmux server. Deliver the
                     # account, API keys and proxy only to the intended pane.
@@ -5001,8 +5013,11 @@ def _host_main(
                 env.pop(key, None)
             env.update(data)
         elif agent == "mcode":
-            data = mcode.account_environment(env, workspace.cwd, mcode_explicit_env(config, options))
+            explicit = mcode_explicit_env(config, options)
+            data = mcode.account_environment(env, workspace.cwd, explicit)
             if data:
+                if any(key in explicit and env.get(key) for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR")):
+                    env.pop("__MAVIS_RUNTIME_MANAGED", None)
                 env.pop("MAVIS_DATA_DIR", None)
                 env.update(data)
         env.update(proxy)
@@ -5315,7 +5330,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
 
 def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
     """Stop the workspace tmux servers once their Desktop recorders have exited."""
-    names = tmux_sessions(None, host_root=root) if shutil.which("tmux") else []
+    tmux = shutil.which("tmux")
+    names = tmux_sessions(None, host_root=root) if tmux else []
     if (root / "browser").exists():
         browser.stop(root.name, "host")
     for desktop in dict.fromkeys(map(desktop_session, names)):
@@ -5331,8 +5347,9 @@ def stop_host_sessions(root: Path, *, previously_stopped=()) -> list[str]:
             directory = root if desktop_session(name) else private
             (directory / f"{name}.status").unlink(missing_ok=True)
             (root / f"{name}.env.json").unlink(missing_ok=True)
-    retire_session_environments(root, stopped_sessions=names)
-    retire_session_environments(private, stopped_sessions=names)
+    if tmux:
+        retire_session_environments(root, stopped_sessions=names)
+        retire_session_environments(private, stopped_sessions=names)
     return names
 
 

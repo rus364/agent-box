@@ -603,6 +603,18 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with self.subTest(args=args):
                 self.assertTrue(runtime.host_interactive_invocation("mcode", args))
 
+    def test_managed_host_child_honors_an_explicit_directory_with_profile(self):
+        """The managed-child marker makes MiniMax ignore directory overrides with --profile."""
+        with (mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+              mock.patch.dict(os.environ, {"__MAVIS_RUNTIME_MANAGED": "1", mcode.DATA_ENV: "/parent"}),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            self.config.box.env.set = {mcode.DATA_ENV: "/selected"}
+            runtime.host_main("mcode", ["--profile", "work", "provider", "list"])
+            env = call.call_args.kwargs["env"]
+            self.assertNotIn("__MAVIS_RUNTIME_MANAGED", env.keys())
+            self.assertEqual(env[mcode.DATA_ENV], "/selected")
+
     def test_host_uses_native_home_and_preserves_exit_status(self):
         """Host account selection belongs to the installed CLI even with a workspace default."""
         with (mock.patch.object(runtime, "inside_box", return_value=False),
