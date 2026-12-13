@@ -1,4 +1,5 @@
 """API identity must survive routing, preparation and accepted managed evidence."""
+import io
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,63 @@ def configure(policy, role, tier, models):
 
 
 class ExternalRoutingTests(unittest.TestCase):
+    def test_managed_endpoints_cannot_replace_the_coordinators_cli_or_helper_path(self):
+        """The coordinator and endpoint fixtures return different verdicts to expose PATH changes."""
+        from agent_box import config
+        settings = external_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, endpoint, model = (root / name for name in ("original", "endpoint", "model"))
+            for directory in (original, endpoint, model):
+                directory.mkdir()
+                for cli in ("codex", "claude"):
+                    script = directory / cli
+                    verdict = "Verdict: PASS" if directory == original else "Verdict: INCONCLUSIVE"
+                    if cli == "codex":
+                        reply = io.StringIO()
+                        workflow_fixtures.codex_reply(reply, verdict)
+                        output = reply.getvalue()
+                    else:
+                        output = json.dumps({"result": verdict})
+                    script.write_text("#!/bin/sh\n" + f'echo "$PATH" > "{root}/child-path"\n'
+                                      + "printf '%s' '" + output + "'\n")
+                    script.chmod(0o700)
+            with patch.dict(os.environ, PATH=str(original)), patch.object(config, "effective_config", return_value=settings):
+                for cli in ("codex", "claude"):
+                    api = getattr(settings.agents.external_apis["deepseek"], cli)
+                    api.env["PATH"] = str(endpoint)
+                    for override in ({}, {"PATH": str(model)}):
+                        api.models["external-small"]["env"] = override
+                        with self.subTest(cli=cli, override=override):
+                            provider_runner.preflight(candidate(cli))
+                            result = provider_runner.run(candidate(cli), "reviewer", root, "review")
+                            self.assertEqual(result["verdict"], "PASS")
+                            self.assertEqual((root / "child-path").read_text().strip(), str(original))
+                            if cli == "claude":
+                                _, env = external_launch.prepare([cli], "deepseek", cli, settings, root,
+                                                                 os.environ, model="external-small")
+                                saved = json.loads((root / "claude-settings.json").read_text())
+                                self.assertNotIn("PATH", saved["env"])
+                                self.assertEqual(env["PATH"], str(original))
+
+    def test_nested_role_selection_and_preflight_restore_the_original_path(self):
+        """An interactive endpoint may omit the CLI needed by the next managed role."""
+        from agent_box import config
+        settings = external_config()
+        configure(settings.workflow, "reviewer", None, [candidate()])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "codex"
+            cli.write_text("#!/bin/sh\nexit 1\n")
+            cli.chmod(0o700)
+            settings.agents.external_apis["deepseek"].claude.env["PATH"] = str(root / "other")
+            _, env = external_launch.prepare(["claude"], "deepseek", "claude", settings, root, {"PATH": tmp})
+            self.assertEqual(env["PATH"], str(root / "other"))
+            with patch.dict(os.environ, env, clear=True), patch.object(config, "effective_config", return_value=settings):
+                selected = workflow.candidates(settings, "reviewer", None)
+                self.assertEqual(selected["provider"], "codex")
+                provider_runner.preflight(selected)
+
     def test_reserved_external_vendor_names_keep_distinct_review_and_balance_identities(self):
         """A gateway named like the author CLI is still a different reviewer vendor."""
         config = external_config()

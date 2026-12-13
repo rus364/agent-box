@@ -826,7 +826,7 @@ class ReviewWorkflowTests(WorkflowCase):
                 review.models = [candidate(provider, provider + "-global", "default")] if models else []
                 review.tiers["2"] = [candidate(provider, provider + "-tier", "high")] if tier_list else []
                 with self.subTest(provider=provider, use_tiers=use_tiers, models=models, tier_list=tier_list), \
-                     patch.object(workflow.shutil, "which", side_effect=lambda name: name), \
+                     patch.object(workflow.shutil, "which", side_effect=lambda name, path=None: name), \
                      patch.object(workflow, "run", return_value=answer()) as run:
                     if expected is None:
                         with self.assertRaisesRegex(AgentBoxError, "No reviewer candidates.*--native"):

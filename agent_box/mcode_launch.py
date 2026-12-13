@@ -166,7 +166,7 @@ def host_binary(private, env, original):
 def role_environment(private, env):
     """Use the same isolated binary check at admission and again immediately before dispatch."""
     from .external_launch import auth_name
-    from .provider_runner import ProviderFailure, managed_environment
+    from .provider_runner import ProviderFailure, coordinator_path, managed_environment
 
     binary = mcode.managed_binary("mcode")
     if binary == mcode.BINARY:
@@ -183,7 +183,7 @@ def role_environment(private, env):
                                  "PYTHON", "GIT_"))}
     env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
                MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
-               MCODE_OFFLINE="1")
+               MCODE_OFFLINE="1", PATH=coordinator_path(env))
     if binary != mcode.BINARY:
         resolver = original.copy()
         if data := env.pop("MISE_DATA_DIR", None):

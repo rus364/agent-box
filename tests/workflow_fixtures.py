@@ -183,7 +183,7 @@ class WorkflowCase(unittest.TestCase):
             patch.object(workflow, "resolve", return_value=(self.task, info, {}, "main")),
             patch.object(workflow, "candidates", side_effect=reviewer_route),
             patch.object(workflow, "usage_snapshot", return_value={}),
-            patch.object(provider_runner.shutil, "which", side_effect=lambda name: name),
+            patch.object(provider_runner.shutil, "which", side_effect=lambda name, path=None: name),
             patch.object(workflow, "WORKFLOW_STATE", Path(self.directory.name) / "state"),
             patch.object(workflow_state, "WORKFLOW_STATE", Path(self.directory.name) / "state"),
             patch.object(provider_runner, "WORKFLOW_STATE", Path(self.directory.name) / "state"),

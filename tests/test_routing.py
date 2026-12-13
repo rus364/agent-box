@@ -23,7 +23,7 @@ class RoutingTests(unittest.TestCase):
         exhausted = {"windows": [{"seconds": 18000, "remaining": 0, "reset_at": 4102444800}]}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), \
              patch.object(workflow, "WORKFLOW_STATE", Path(directory)), \
-             patch.object(workflow.shutil, "which", side_effect=lambda name: name), \
+             patch.object(workflow.shutil, "which", side_effect=lambda name, path=None: name), \
              patch.object(workflow, "usage_snapshot", return_value=exhausted) as usage, \
              self.assertRaisesRegex(AgentBoxError, "workflow.scout.models.*5% usage reserve"):
             workflow.candidates(config, "scout", None)
@@ -327,7 +327,7 @@ class WeightedRoutingTests(unittest.TestCase):
     def test_managed_candidates_consume_the_same_persisted_rotation_for_all_roles(self):
         """Delegates, reviews, sync and scout summaries share the managed selection boundary."""
         with patch.object(workflow, "usage_snapshot", return_value={}), \
-             patch.object(workflow.shutil, "which", side_effect=lambda name: name):
+             patch.object(workflow.shutil, "which", side_effect=lambda name, path=None: name):
             for role in ("worker", "reviewer", "sync", "scout"):
                 with self.subTest(role=role):
                     self.assertEqual([workflow.candidates(Config(workflow=self.config), role, None)["provider"]

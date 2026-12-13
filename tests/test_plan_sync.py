@@ -828,7 +828,7 @@ class PlanSyncTests(WorkflowCase):
         """A replacement sync must not gain permission to edit another task tree."""
         from agent_box import config
         def launch(argv, **kwargs):
-            if argv[0] == "claude":
+            if Path(argv[0]).name == "claude":
                 raise FileNotFoundError
             self.assertEqual(kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
             Path(argv[argv.index("-o") + 1]).write_text("Sync: UNCHANGED")
@@ -849,6 +849,37 @@ class PlanSyncTests(WorkflowCase):
                     patch.object(cli, "context") as context, self.assertRaisesRegex(cli.TrackerError, "Plan sync"):
                 cli.dispatch(cli.parser().parse_args(argv))
             context.assert_not_called()
+
+    def test_unconfirmed_write_preserves_target_even_when_the_cli_cannot_report(self):
+        """A tracker mutation may land before the adapter's confirmation read fails."""
+        from agent_box import config, role_tools
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            with patch.object(role_tools.subprocess, "run", side_effect=[
+                    Mock(returncode=0, stdout='{"id":"1"}'), Mock(returncode=2, stderr="private detail")]) as run:
+                role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                with self.assertRaises(ValueError):
+                    role_tools.tracker(self.root, scope, dict(action="update", task="owner/project#42",
+                                                             revision="r", text="private description"))
+                with self.assertRaises((ValueError, OSError)):
+                    role_tools.tracker(self.root, scope, dict(action="update", task="3", revision="r", text="retry"))
+                self.assertEqual(run.call_count, 2)
+            kwargs["stdout"].write(json.dumps({"result": "Sync: UPDATED"}))
+            return Mock(returncode=0)
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default"), candidate("codex", "other", "high")]
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
+            runner.Popen.side_effect = launch
+            with self.assertRaisesRegex(AgentBoxError, "owner/project#42"):
+                self.run_workflow("sync", "1", "--managed")
+            runner.Popen.assert_called_once()
+            result = plan_sync.last_result(self.root, self.task)
+            self.assertEqual(result["status"], "ERROR")
+            self.assertIn("owner/project#42", result["reason"])
+            self.assertNotIn("private", result["reason"])
 
     def test_failed_verification_keeps_redacted_partial_writes_pending_without_replay(self):
         """An unresolved scope read must leave the coordinator enough evidence to reconcile."""

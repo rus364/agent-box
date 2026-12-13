@@ -68,7 +68,7 @@ class ReviewRoutingTests(unittest.TestCase):
             config.review.tiers["2"] = []
             with patch.object(workflow, "WORKFLOW_STATE", Path(directory)), \
                  patch.object(workflow_state, "WORKFLOW_STATE", Path(directory)), \
-                 patch.object(workflow.shutil, "which", side_effect=lambda p: p), \
+                 patch.object(workflow.shutil, "which", side_effect=lambda p, path=None: p), \
                  patch.object(workflow, "run") as run:
                 with self.assertRaisesRegex(AgentBoxError, "No reviewer candidate configured in workflow.review.models"):
                     workflow.candidates(Config(workflow=config), "reviewer", 2)
@@ -137,7 +137,7 @@ class ReviewRoutingTests(unittest.TestCase):
             self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["codex"])
             self.assertEqual(selected["fallbacks"], [])
             self.assertEqual([(f["provider"], f["category"]) for f in failures], [("claude", "unsupported")])
-            with patch.object(workflow.shutil, "which", side_effect=lambda p: None if p == "codex" else "cli"):
+            with patch.object(workflow.shutil, "which", side_effect=lambda p, path=None: None if p == "codex" else "cli"):
                 with self.assertRaises(AgentBoxError) as caught:
                     workflow.managed_review_route(route)
             for fact in ('"provider": "codex"', '"unavailable"', '"provider": "claude"', '"unsupported"'):

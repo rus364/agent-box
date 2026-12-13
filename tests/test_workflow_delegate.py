@@ -158,7 +158,7 @@ class DelegateCommandTests(WorkflowCase):
 
     def test_one_launch_model_missing_cli_does_not_select_an_installed_fallback(self):
         """An available configured provider cannot satisfy a request for another CLI."""
-        with patch.object(workflow.shutil, "which", side_effect=lambda name: name if name == "claude" else None), \
+        with patch.object(workflow.shutil, "which", side_effect=lambda name, path=None: name if name == "claude" else None), \
                 patch.object(workflow, "run") as run, self.assertRaisesRegex(AgentBoxError, "CLI installed"):
             self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
                               "--model", "codex:requested:high")

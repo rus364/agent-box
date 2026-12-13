@@ -183,7 +183,10 @@ def tracker(root, config, args):
             raise ValueError
         # A lost reply cannot prove a mutation did not reach the tracker.
         failed.with_name("tracker-attempted").touch()
-        failed.with_name("tracker-pending").touch()
+        # Preserve the original target across a lost reply or a second
+        # tool call. Never retain description, comment or error text.
+        with failed.with_name("tracker-pending").open("x") as marker:
+            json.dump({"action": action, "task": task}, marker)
     pending = None
     if action in ("get", "comments", "search"):
         key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()

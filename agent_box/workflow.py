@@ -41,8 +41,8 @@ from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import WORKFLOW_STATE
-from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, preflight, require_sync_coordinator,
-                              review_report, run, save_private)
+from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, coordinator_path, preflight,
+                              require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, repository_root, server_identity
 from .routing import eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
@@ -1312,12 +1312,13 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None):
     # external API candidates have no subscription usage to read.
     subscribed = {spec["provider"] for spec in models if not spec.get("api_provider")}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
+    from .external_launch import builtin_environment, check_model_effort
+    search = coordinator_path(builtin_environment(os.environ))
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
-                    available=[p for p in AGENT_PROVIDERS if shutil.which(mcode.managed_binary(p))],
+                    available=[p for p in AGENT_PROVIDERS if shutil.which(mcode.managed_binary(p), path=search)],
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
         bind_api_route(candidate, config)
-    from .external_launch import check_model_effort
     check_model_effort(config, result)
     return result
 

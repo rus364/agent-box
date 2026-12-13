@@ -400,6 +400,11 @@ def check_settings(route):
             raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported")
 
 
+def coordinator_path(env):
+    """Anchor CLI and helper lookup before a managed role changes directory."""
+    return os.pathsep.join(str(Path(p).absolute()) for p in os.get_exec_path(env))
+
+
 def preflight(route):
     """Check local launch facts without guessing live model or account availability."""
     check_settings(route)
@@ -413,14 +418,15 @@ def preflight(route):
         except AgentBoxError as exc:
             raise ProviderFailure(str(exc), 'unsupported') from None
     from .mcode import managed_binary
-    if not shutil.which(managed_binary(route["provider"])):
+    from .external_launch import builtin_environment
+    env = builtin_environment(os.environ)
+    if not shutil.which(managed_binary(route["provider"]), path=coordinator_path(env)):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
     if route["provider"] == "mcode":
-        from .external_launch import builtin_environment
         from .mcode_launch import role_environment
         try:
             with private_api_temp({}, Path.cwd()) as directory:
-                role_environment(Path(directory), builtin_environment(os.environ))
+                role_environment(Path(directory), env)
         except OSError:
             raise ProviderFailure("Cannot prepare MiniMax version probe", "configuration", stage="preflight") from None
 
@@ -667,6 +673,21 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         anonymous = confidential or (key and reviewer and streams is None)
         # Leave raw replies unlinked and keep stdin independent of the CLI's output.
         json_reply = anonymous and route["provider"] == "codex"
+        def clean_report(report):
+            secrets.update(env[name] for name in secret_names if env.get(name))
+            custom = {env[name] for name in private_names if env.get(name)}
+            # Gateways can return just one header or strip its authentication scheme.
+            for line in env.get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
+                _, separator, value = line.partition(":")
+                value = (value if separator else line).strip()
+                if value:
+                    secrets.add(value)
+            for value in secrets | custom:
+                parts = value.split(None, 1)
+                if len(parts) == 2:
+                    secrets.add(parts[1].strip())
+            return redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
+
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
@@ -690,6 +711,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 check_settings(route)
             else:
                 command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
+                # Scoped roles switch cwd. Anchor relative search entries here
+                # for helpers and keep a mise shim's invocation name intact.
+                env["PATH"] = coordinator_path(env)
+                if binary := shutil.which(command[0], path=env["PATH"]):
+                    command[0] = binary
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
@@ -850,19 +876,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             or (status == "UNCHANGED" and (private / "tracker-attempted").exists())):
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 if confidential:
-                    secrets.update(env[name] for name in secret_names if env.get(name))
-                    custom = {env[name] for name in private_names if env.get(name)}
-                    # Gateways can return just one header or strip its authentication scheme.
-                    for line in env.get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
-                        _, separator, value = line.partition(":")
-                        value = (value if separator else line).strip()
-                        if value:
-                            secrets.add(value)
-                    for value in secrets | custom:
-                        parts = value.split(None, 1)
-                        if len(parts) == 2:
-                            secrets.add(parts[1].strip())
-                    report = redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
+                    report = clean_report(report)
                 if reviewer:
                     report = {**review_report(report), "text": report}
                 if route["provider"] == "codex":
@@ -877,6 +891,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if scoped and role == "sync" and ((private / "tracker-attempted").exists()
                         or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
                     exc.stage = "execution"
+                    # The CLI may have no terminal message after a tool error.
+                    # Keep just the operation and task for reconciliation.
+                    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ProviderFailure):
+                        pending = json.loads((private / "tracker-pending").read_text())
+                        target = pending["task"]
+                        if (pending["action"] in ("update", "comment")
+                                and re.fullmatch(r"(?:[\w.-]+/[\w.-]+#|[A-Za-z][\w]*-)?[0-9]+", target)):
+                            metadata["unconfirmed_write"] = {"action": pending["action"], "task": clean_report(target)}
                 stdout.flush()
                 stderr.flush()
                 record(exc, stdout, stderr)

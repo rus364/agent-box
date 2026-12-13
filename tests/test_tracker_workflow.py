@@ -194,6 +194,10 @@ class TrackerWorkflowTests(unittest.TestCase):
         for body in ("1. [x] done\n2. [ ] sibling", "- [x] done\n  01. [ ] nested",
                      "- [x] done\n\n  2) [ ] nested", "- [x] done\n  1. [ ] nested"):
             self.assertEqual([i["checked"] for i in c.checkboxes(body)], [True, False])
+        # At column zero the bullet list has ended. A new ordered list
+        # can start at two without changing the preceding item.
+        outside = "- [x] Deploy\n2. Use staging only"
+        self.assertEqual(c.sync_progress(outside), c.sync_progress("- [x] Deploy"))
 
     def test_empty_list_marker_opens_a_container_only_for_immediate_content(self):
         """A nested requirement can block landing while a separated code example cannot."""

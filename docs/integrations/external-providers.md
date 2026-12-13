@@ -211,6 +211,10 @@ Authentication headers cannot override the connection's API key. Use non-secret
 query parameters and session settings: these appear in CLI arguments. Put
 secrets in the API-key field, endpoint `env`, or header settings.
 
+Managed roles resolve executables and helpers on the coordinator's search
+path, restored to its original value inside an external session. Endpoint
+and model `PATH` overrides apply only to interactive launches.
+
 Managed Codex roles use `provider_options`. From `config` they accept only
 `model_context_window`, `model_auto_compact_token_limit`, `model_reasoning_effort`,
 `model_reasoning_summary`, `model_verbosity` and `model_supports_reasoning_summaries`.

@@ -304,6 +304,9 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         # Claude reapplies --settings env to helpers after the process starts.
         from .provider_runner import managed_environment
         custom_env = managed_environment(custom_env)
+        # Keep the coordinator's CLI and helper lookup, including in
+        # Claude's settings file which can override the process environment.
+        custom_env.pop("PATH", None)
     if private_names is not None:
         # Only explicit endpoint/model settings can carry custom credentials.
         private_names.update(custom_env)
