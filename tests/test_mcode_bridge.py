@@ -51,6 +51,32 @@ class MiniMaxBridgeTests(unittest.TestCase):
         self.assertEqual(child.stdout.readline().strip(), "ready")
         return child
 
+    def test_plain_provider_keeps_database_admission_without_an_observer(self):
+        """A plain sibling must neither need a socket nor prolong another client's registrations."""
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+              mock.patch.object(bridge, "start_observer") as observer,
+              mock.patch.object(bridge, "claim_byte", wraps=bridge.claim_byte) as claims,
+              mock.patch.object(os, "execvp", side_effect=SystemExit),
+              self.assertRaises(SystemExit)):
+            bridge.start(json.dumps({"browsers": {}, "notifications": False}), ["mcode", "exec", "prompt"])
+        observer.assert_not_called()
+        self.assertEqual(claims.call_count, 2)
+        with bridge.registrations(self.root, {ISOLATED}):
+            plain = self.provider()
+            self.assertIn(ISOLATED, json.loads(self.registry.read_bytes())["mcpServers"])
+        self.assertIsNone(plain.poll())
+        self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
+
+    def test_missing_browser_executable_reports_an_error_to_the_registered_client(self):
+        """An enabled browser that failed to start should not look like an empty tool set."""
+        probe = PROVIDER.replace("check=True", "check=False").replace(
+            'print(json.loads(response.stdout)["result"]["tools"], flush=True)',
+            'print(response.returncode, response.stderr.strip(), flush=True)')
+        cmd = bridge.command([sys.executable, "-c", probe], {ISOLATED: [str(self.root / "missing")]})
+        result = subprocess.run(cmd, input=ISOLATED + "\n", text=True, capture_output=True,
+                                env={"MINIMAX_DATA_DIR": str(self.root)}, timeout=12, check=True)
+        self.assertIn("1 agent-box browser unavailable", result.stdout)
+
     def test_permission_is_per_process_even_in_one_profile(self):
         """A disabled sibling must see no tools. Each active sibling gets only its own browser."""
         with bridge.registrations(self.root, {ISOLATED, PERSONAL}):
@@ -132,8 +158,7 @@ class MiniMaxBridgeTests(unittest.TestCase):
         for args in (["exec"], ["provider", "list"]):
             alias.symlink_to(self.root)
             with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(alias)),
-                  mock.patch.object(bridge, "start_observer", side_effect=lambda *_: swap()),
-                  mock.patch.object(fcntl, "flock", release if args[0] == "provider" else unlock),
+                  mock.patch.object(fcntl, "flock", release),
                   mock.patch.object(os, "execvp") as launch,
                   self.assertRaisesRegex(SystemExit, "directory changed")):
                 bridge.start(settings, ["mcode", *args])

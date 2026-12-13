@@ -473,8 +473,9 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         cache = XDG_CACHE_HOME / "codex/usage.json" if provider == "codex" else CLAUDE_USAGE_CACHE
     now = time.time()
     try:
-        cached = read_json(cache)
-        observed = cache.stat().st_mtime
+        with cache.open(encoding="utf-8") as stream:
+            cached = json.load(stream)
+            observed = os.fstat(stream.fileno()).st_mtime
     except (OSError, ValueError, RecursionError):
         cached, observed = {}, 0
     ttl = int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))

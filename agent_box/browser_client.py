@@ -88,7 +88,11 @@ def client(name):
             if parent_pid(peer_pid(sock)) != provider:
                 raise ValueError("unrelated session")
             sock.sendall(name.encode("ascii") + b"\n")
-            active = sock.recv(1) == b"1"
+            reply = sock.recv(1)
+            if reply == b"0":
+                print("agent-box browser unavailable: cannot start the browser client", file=sys.stderr)
+                return 1
+            active = reply == b"1"
         except (ValueError, OSError):
             active = False
         if active:

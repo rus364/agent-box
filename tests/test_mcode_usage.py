@@ -78,6 +78,25 @@ class MiniMaxUsageTests(unittest.TestCase):
         for text in [output.getvalue(), *(p.read_text() for p in self.cache.rglob("*.json"))]:
             self.assertNotRegex(text, "private|sensitive|first")
 
+    def test_atomic_cache_replacement_cannot_rejuvenate_an_expired_observation(self):
+        """A concurrent refresh must not pair old windows with a replacement file's timestamp."""
+        usage.usage_snapshot("mcode")
+        cache, = self.cache.rglob("*.json")
+        os.utime(cache, (1, 1))
+        load = json.load
+
+        def replace_after_read(stream):
+            data = load(stream)
+            if Path(stream.name) == cache:
+                usage.atomic_write_json(cache, data, 0o600)
+            return data
+
+        self.http.side_effect = OSError("offline")
+        with mock.patch.object(json, "load", side_effect=replace_after_read):
+            report = usage.usage_snapshot("mcode")
+        self.assertFalse(report["fresh"])
+        self.assertEqual(report["observed_at"], 1)
+
     def test_either_reset_invalidates_a_recent_cache_and_failed_refresh_stays_stale(self):
         """The five-hour and weekly windows can reset independently before the cache TTL."""
         for field, stale_display in (("end_time", "—/72"), ("weekly_end_time", "20/—")):

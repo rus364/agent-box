@@ -4233,7 +4233,7 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         elif agent == "mcode":
-            browsers = {name: browser_mcp_args(directory) for name, directory in
+            browsers = {name: ["/usr/bin/python3", "-I", "-S", *browser_mcp_args(directory)[1:]] for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
             off = notify_module.NOTIFY_OFF_ENV
             mcode_notify = (session_tools and config.host.notifications.usable

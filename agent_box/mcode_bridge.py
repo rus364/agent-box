@@ -601,6 +601,13 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             yield [warning] if warning else []
             return
         retiring = idle(lock)
+        if launch is not None and not (names or events or skills):
+            # A plain client has no observer to retire a sibling's registrations.
+            report = apply_profile(directory, folder) if retiring else []
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(folder, fcntl.LOCK_UN)
+            yield report
+            return
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         installed = False
         try:
@@ -651,11 +658,15 @@ def serve(pid, life, server, browsers, events):
                             sender.submit(notify.notify_mcode, kind, label)
                     peer.sendall(b"1")
                 elif name in browsers:
-                    peer.sendall(b"1")
                     peer.settimeout(None)
                     children = [child for child in children if child.poll() is None]
                     env = {k: v for k, v in os.environ.items() if k not in BOT_KEYS}
-                    children.append(subprocess.Popen(browsers[name], stdin=peer, stdout=peer, env=env))
+                    try:
+                        children.append(subprocess.Popen(browsers[name], stdin=peer, stdout=peer, env=env))
+                    except (OSError, ValueError):
+                        peer.sendall(b"0")
+                    else:
+                        peer.sendall(b"1")
     finally:
         sender.shutdown(wait=False)
         for child in children:
@@ -746,7 +757,7 @@ def start(options, argv):
         with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings) as report:
             for notice in report:
                 warn(notice)
-            if session and not settings.get("setup"):
+            if session and not settings.get("setup") and (settings["browsers"] or events or skills):
                 start_observer(directory, settings)
             for key in BOT_KEYS:
                 os.environ.pop(key, None)
