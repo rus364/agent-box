@@ -126,7 +126,8 @@ class MiniMaxTests(unittest.TestCase):
 
     def test_sync_only_delivers_the_complete_text_on_stdin(self):
         """Long descriptions never become shell commands and cannot select tracker lifecycle operations."""
-        settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "42"})
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "42"}, failed=str(Path(tmp) / "failed"))
         args = dict(action="update", task="1", text="é" * 20827, revision="r")
         with patch.object(mcode_tools.subprocess, "run") as run:
             run.return_value.returncode = 0
@@ -150,6 +151,10 @@ class MiniMaxTests(unittest.TestCase):
             self.assertIn("Retry", mcode_tools.tracker(".", settings, args))
             mcode_tools.tracker(".", settings, dict(args, task="2"))
             self.assertTrue(list(Path(tmp).glob("pending-read-*")))
+            for action in ("comment", "update"):
+                with self.assertRaises(ValueError):
+                    mcode_tools.tracker(".", settings, dict(args, action=action, text="premature", revision="r"))
+            self.assertEqual(run.call_count, 2)
             self.assertEqual(mcode_tools.tracker(".", settings, args), "verified")
             self.assertFalse(list(Path(tmp).glob("pending-read-*")))
             with self.assertRaises(ValueError):
@@ -203,6 +208,20 @@ class MiniMaxTests(unittest.TestCase):
                         else:
                             with self.assertRaisesRegex(AgentBoxError, "open task"):
                                 cli.dispatch(args)
+
+    def test_sync_accepts_unmapped_status_only_with_live_native_open_evidence(self):
+        """An empty GitHub Status must not hide that a bound issue is open."""
+        from agent_box.tracker import cli
+        from github_fixtures import adapter, issue
+        tracker, _ = adapter([issue(1, on=[2])])
+        task = tracker.get("1")
+        self.assertEqual(task.state, "Unknown")
+        self.assertTrue(task.to_dict()["open_confirmed"])
+        with patch.object(cli, "context", return_value=(tracker, tracker.binding, ".")), \
+                patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="1"), patch.object(cli.sys, "stdin", io.StringIO("new")), \
+                patch.object(tracker, "update") as update:
+            cli.dispatch(cli.parser().parse_args(["update", "1", "--revision", task.revision, "--description-file", "-"]))
+            update.assert_called_once()
 
     def test_exec_prompts_can_be_management_words_but_not_review_dispatch(self):
         """Only the top-level command position selects account management."""
@@ -313,6 +332,24 @@ class MiniMaxTests(unittest.TestCase):
             invoke("remove_file", "docs/new/file")
             self.assertFalse((root / "docs/new/file").exists())
             self.assertEqual((root / "docs/taken").read_text(), "taken")
+
+    def test_move_refused_by_source_directory_does_not_publish_a_destination(self):
+        """A failed rename must leave only the source, so the worker can retry safely."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "locked" / "file"
+            source.parent.mkdir()
+            source.write_text("original")
+            source.parent.chmod(0o555)
+            try:
+                if os.access(source.parent, os.W_OK):
+                    self.skipTest("privileged user bypasses directory permissions")
+                with self.assertRaises(PermissionError):
+                    mcode_tools.file_tool(root, [], "move_file", dict(path="locked/file", destination="new"), ["."])
+                self.assertFalse((root / "new").exists())
+                self.assertEqual(source.read_text(), "original")
+            finally:
+                source.parent.chmod(0o755)
 
     def test_only_a_prelaunch_failure_allows_fallback(self):
         """A clean tree after timeout cannot establish that the first attempt did nothing."""

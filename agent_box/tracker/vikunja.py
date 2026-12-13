@@ -225,6 +225,7 @@ class VikunjaAdapter:
     def normalize(self, raw):
         task = self.evidence_task(raw)
         task.state, task.state_reason = self.board_state(raw)
+        task.open_confirmed = raw.get("done") is False
         related = raw.get("related_tasks") or {}
         parent = related.get("parenttask") or []
         if len(parent) > 1:

@@ -326,6 +326,7 @@ class GitHubAdapter:
         if item and raw["repository"].casefold() == self.repository().casefold():
             task.project = bound["id"]
         task.state, task.state_reason = self.issue_state(raw, item, bound)
+        task.open_confirmed = raw["state"] == "OPEN"
         return item
 
     def normalize(self, raw, board=None):

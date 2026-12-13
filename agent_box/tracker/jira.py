@@ -108,6 +108,8 @@ class JiraAdapter:
         fields = raw["fields"]
         task = self.evidence_task(raw)
         task.state, task.state_reason = self.issue_state(fields)
+        category = (fields["status"].get("statusCategory") or {}).get("key")
+        task.open_confirmed = category in ("new", "indeterminate")
         blockers, related = [], []
         for link in fields.get("issuelinks") or []:
             kind = link["type"]

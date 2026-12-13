@@ -85,6 +85,9 @@ def tracker(root, config, args):
     env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     if action in ("comment", "update"):
+        failed = Path(config["failed"])
+        if failed.exists() or any(failed.parent.glob("pending-read-*")):
+            raise ValueError
         env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
     pending = None
     if action in ("get", "comments", "search"):
@@ -143,12 +146,12 @@ def file_tool(root, paths, name, args, writes=()):
             return "Removed"
         if name == "move_file":
             file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, leaf)), writes)
-            os.unlink(leaf, dir_fd=fd)
             return "Moved"
         if name == "destination":
-            # Link before unlinking so an existing destination cannot be lost.
+            # Keep both parent descriptors pinned through one no-replace rename.
+            from agent_box.atomicio import _rename_shared_file
             source, old = args["source"]
-            os.link(old, leaf, src_dir_fd=source, dst_dir_fd=fd, follow_symlinks=False)
+            _rename_shared_file(f"/proc/self/fd/{source}/{old}", f"/proc/self/fd/{fd}/{leaf}", exchange=False)
             return
         if write:
             tmp, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{fd}")
@@ -241,4 +244,6 @@ def serve(config):
 
 
 if __name__ == "__main__":
+    # Under -I the installed package root must be explicit, never the caller's cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     serve(json.loads(Path(sys.argv[1]).read_text()))

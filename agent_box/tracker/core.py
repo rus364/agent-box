@@ -56,6 +56,8 @@ class Task:
     # Why state is Unknown, from the board itself, or how a provider that records
     # it closed a Done task other than as completed; None otherwise.
     state_reason: str | None = None
+    # An unmapped column can coexist with authoritative native open evidence.
+    open_confirmed: bool = False
 
     @property
     def tier(self):
@@ -68,6 +70,8 @@ class Task:
 
     def to_dict(self, full=True):
         data = asdict(self)
+        if self.state != "Unknown" or not self.open_confirmed:
+            data.pop("open_confirmed")
         data["tier"] = self.tier
         if not full:
             data.pop("description")

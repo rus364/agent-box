@@ -437,7 +437,8 @@ def dispatch(args):
     # resolve a different reference or miss a state or parent change.
     if "AGENT_BOX_SYNC_PARENT" in os.environ and args.command in {"comment", "update"}:
         parent = os.environ["AGENT_BOX_SYNC_PARENT"]
-        if (not binding or task.state not in STATES or task.state == "Done"
+        is_open = task.state in STATES and task.state != "Done" or task.state == "Unknown" and task.open_confirmed
+        if (not binding or not is_open
                 or parent and root_task(task, adapter.get).id != parent):
             raise TrackerError("Plan sync requires an open task in the assigned scope", "conflict")
     if args.command == "get":
