@@ -445,6 +445,38 @@ input()
             self.assertEqual(path.read_text(), original)
         self.assertEqual(path.read_text(), original)
 
+    def test_check_reports_the_same_pending_marker_conflicts_without_writing(self):
+        """A regular file or redirected marker must stop publication without hiding the cause."""
+        hooks = self.root / "hooks.json"
+        hook_marker = bridge.pending_registration(hooks)
+        server_marker = bridge.pending_registration(self.registry)
+        hook_marker.write_text("mine")
+        server_marker.symlink_to("another-registry")
+        original = self.registry.read_bytes()
+        with mock.patch.object(bridge, "selected_directory", return_value=self.root):
+            before = set(self.root.iterdir())
+            _, check = bridge.check_profile()
+            self.assertEqual(set(self.root.iterdir()), before)
+            with bridge.registrations(self.root, {ISOLATED}, ["Stop"]) as launch:
+                for marker in (hook_marker, server_marker):
+                    self.assertIn(str(marker), str(check))
+                    self.assertIn(str(marker), str(launch))
+                self.assertEqual(self.registry.read_bytes(), original)
+                self.assertFalse(hooks.exists())
+            self.assertEqual(hook_marker.read_text(), "mine")
+            self.assertEqual(os.readlink(server_marker), "another-registry")
+            hook_marker.unlink()
+            server_marker.unlink()
+            server_marker.symlink_to(self.registry.name)
+            self.assertEqual(bridge.check_profile()[1], [])
+            self.assertFalse(hook_marker.is_symlink())
+            bridge.reconcile(self.root, {ISOLATED, PERSONAL}, bridge.HOOK_EVENTS)
+            hook_marker.unlink()
+            hook_marker.write_text("after a crash")
+            published = hooks.read_bytes()
+            self.assertIn(str(hook_marker), str(bridge.check_profile()[1]))
+            self.assertEqual(hooks.read_bytes(), published)
+
     def test_check_uses_the_saved_account_before_inspecting_registration_conflicts(self):
         """A clean shell profile cannot prove browser availability in the launch profile."""
         from agent_box.config import Config

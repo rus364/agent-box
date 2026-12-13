@@ -2188,6 +2188,13 @@ class HerdrTests(unittest.TestCase):
             self.assertIn(command, message)
             self.assertNotIn("unrelated-secret", message)
             self.assertNotIn(str(self.root / "other"), message)
+        account.mkdir(parents=True)
+        alias = self.root / "workspace alias"
+        alias.symlink_to(account)
+        env[mcode.DATA_ENV] = str(alias)
+        hint = herdr.direct_notice("mcode", False, environment=env, mounts=mounts)
+        self.assertIn(shlex.join(["--mount", str(parent), "--env", f"MINIMAX_DATA_DIR={alias}"]), hint)
+        env[mcode.DATA_ENV] = str(account)
         host = herdr.direct_notice("mcode", True, environment=env)
         self.assertIn(shlex.join(["agent-box", "--host", "--env", f"MINIMAX_DATA_DIR={account}",
                                   "mcode", "--session"]), host)

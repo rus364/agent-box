@@ -283,11 +283,16 @@ def mcode_picker(environment, mounts=()):
     private = environment.get(mcode.PROFILE_DIR_ENV)
     if directory and directory != private:
         selected = {"mcode_directory": directory}
-        account = Path(os.path.abspath(directory))
-        covering = [mount for mount in mounts if account.is_relative_to(mount.path)]
-        if covering:
-            mount = max(covering, key=lambda item: len(item.path.parts))
-            selected["mcode_mount"] = str(mount.path) + (":ro" if mount.read_only else "")
+        # The CLI keys login by the alias. Both the alias and its target
+        # may live on explicit mounts outside the worktree.
+        if mounts:
+            accounts = {Path(os.path.abspath(directory))}
+            with suppress(OSError, RuntimeError):
+                accounts.add(Path(directory).resolve())
+            binds = [str(mount.path) + (":ro" if mount.read_only else "")
+                     for mount in mounts if any(path.is_relative_to(mount.path) for path in accounts)]
+            if binds:
+                selected["mcode_mounts"] = binds
         return selected
     profile = Path(private).name if private else environment.get("MINIMAX_PROFILE")
     return {"mcode_picker_profile": profile} if profile and profile != "default" else {}
@@ -300,13 +305,17 @@ def resume_hint(host, workspace, agent, record):
         if profile:
             mcode.check_profile(profile)
             selection = ["--profile", profile]
-        for key, flag, prefix in (("mcode_mount", "--mount", ""), ("mcode_directory", "--env", "MINIMAX_DATA_DIR=")):
-            if key in record:
-                value = record[key]
-                if (not isinstance(value, str) or not os.path.isabs(value)
-                        or any(unicodedata.category(c) in {"Cc", "Cs"} for c in value)):
-                    raise AgentBoxError("Invalid MiniMax account path")
-                flags.extend([flag, prefix + value])
+        if "mcode_directory" in record:
+            directory = record["mcode_directory"]
+            mounts = record.get("mcode_mounts", [])
+            if not isinstance(mounts, list) or any(
+                    not isinstance(value, str) or not os.path.isabs(value)
+                    or any(unicodedata.category(c) in {"Cc", "Cs"} for c in value)
+                    for value in [directory, *mounts]):
+                raise AgentBoxError("Invalid MiniMax account path")
+            for mount in mounts:
+                flags.extend(["--mount", mount])
+            flags.extend(["--env", f"{mcode.DATA_ENV}={directory}"])
     return launcher_hint(host, workspace, *flags, agent, *selection, RESUME_SELECTOR[agent])
 
 

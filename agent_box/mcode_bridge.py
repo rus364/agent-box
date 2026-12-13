@@ -147,15 +147,19 @@ def pending_registration(path):
     return path.with_name(f".agent-box-{path.name}.pending")
 
 
-def write_registry(path, doc, data, info, *, publishing, compact=False):
+def update_registry(path, doc, data, info, *, publishing, check, compact=False):
     # If an editor subsequently corrupts this registry we need to distinguish
     # unfinished cleanup from an unrelated user file in a login-only profile.
-    marker = pending_registration(path)
-    if publishing and not marker.is_symlink():
-        marker.symlink_to(path.name)
-    if publishing and os.readlink(marker) != path.name:
-        raise ValueError(f"conflicting registration marker {marker}")
-    atomicio.write_shared_json(path, doc, data, info, compact=compact)
+    if publishing:
+        marker = pending_registration(path)
+        if not os.path.lexists(marker):
+            if check:
+                return
+            marker.symlink_to(path.name)
+        if not marker.is_symlink() or os.readlink(marker) != path.name:
+            raise ValueError(f"conflicting registration marker {marker}")
+    if not check:
+        atomicio.write_shared_json(path, doc, data, info, compact=compact)
 
 
 def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, *, check=False):
@@ -343,8 +347,7 @@ def reconcile_hooks(directory, events, retiring, check):
         compact = len(atomicio.json_bytes(doc)) > HOOK_BYTES
         if compact and len(atomicio.json_bytes(doc, compact=True)) > HOOK_BYTES:
             raise ValueError("hook settings would exceed 256 KiB")
-        if not check:
-            write_registry(path, doc, data, info, publishing=bool(events), compact=compact)
+        update_registry(path, doc, data, info, publishing=bool(events), check=check, compact=compact)
     return report
 
 
@@ -374,9 +377,9 @@ def reconcile_servers(directory, names, retiring, check, *, added=None, scope=No
                 changed = True
             elif not owned_server(servers[name], name):
                 report.append(f"MiniMax: preserved existing {name} in {path}. Cannot register this browser.")
-    if changed and not check:
-        write_registry(path, doc, data, info, publishing=bool(installing))
-        if added is not None:
+    if changed:
+        update_registry(path, doc, data, info, publishing=bool(installing), check=check)
+        if added is not None and not check:
             added.extend(installing)
     return report
 
@@ -470,8 +473,10 @@ def check_profile():
     directory = selected_directory(environment=mcode_account.configured_environment())
     if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         raise AgentBoxError(f"MiniMax: expected a regular profile directory at {directory}")
+    # Simulate the next idle launch. Existing owned commands can otherwise
+    # mask a conflict that would prevent republishing after a crash.
     return directory, reconcile(directory, (BROWSER_MCP_SERVER_NAME, personal_browser.SERVER), HOOK_EVENTS,
-                                skills=shared_skills(), check=True)
+                                retiring=True, skills=shared_skills(), check=True)
 
 
 def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False):

@@ -4278,6 +4278,10 @@ def _runtime_main(
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
                                                      inherited_proxy=inherited_proxy)
+            if herdr_key:
+                # The outer tmux client needs the terminal type even when the
+                # collector takes the entire provider environment privately.
+                terminal_env = [item for item in invocation if item.startswith("TERM=")]
             pane_settings = {}
             if agent == "mcode":
                 if mcode_notify:
@@ -4354,7 +4358,7 @@ def _runtime_main(
                     command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
                     # Only the pane-bound collector receives provider credentials. The shared tmux
                     # server starts with the box defaults even if this is its first client.
-                    invocation = [item for item in invocation if item.startswith("TERM=")]
+                    invocation = terminal_env
                 elif agent == "shell":
                     command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
                                *(f"{name}={value}" for name, value in proxy.items()), *command]

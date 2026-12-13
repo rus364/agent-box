@@ -376,12 +376,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertIn("_herdr-pane", command)
             self.assertIn("_herdr-start", command)
             self.assertNotIn("private-key", str((command, flags)))
-            self.assertFalse(any(not value.startswith("TERM=") for value in flags))
+            self.assertEqual(flags, ["TERM=screen-256color"])
             self.assertIsNone(handoff)
             return 0
 
         self.launch.side_effect = launch
-        with (mock.patch.dict(os.environ, MCODE_PROVIDER_API_KEY="private-key"),
+        with (mock.patch.dict(os.environ, MCODE_PROVIDER_API_KEY="private-key", TERM="screen-256color"),
               mock.patch.object(runtime, "desktop_launch", return_value=123),
               mock.patch.object(runtime, "agent_proxy_environment", return_value=proxy),
               mock.patch.object(runtime, "tmux_enabled", return_value=True),
