@@ -455,7 +455,9 @@ remain. With configured candidates, the project Codex reviewer profile requires
 a built-in API pick.
 Existing role contracts, the reviewer's verdict format, review budgets
 and fallback rules still apply. Candidate order keeps its meaning; subscription
-usage and exhaustion are ignored for external candidates. Subscription fast mode
+usage and exhaustion are ignored for external candidates. In an external
+session, built-in quota checks run with the original account, proxy, TLS
+and cache settings, including when selecting a fallback. Subscription fast mode
 is unsupported for external workflow candidates. Managed review from an external
 session needs configured reviewer models. See
 [workflow models](workflow.md#models-and-routing).

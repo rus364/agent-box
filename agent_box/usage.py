@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -457,10 +458,30 @@ def current_window(window, now):
     return window.get("unlimited") or window["reset_at"] > now
 
 
+def _builtin_snapshot(environment, provider, no_cache, allow_refresh):
+    # urllib, TLS, OAuth renewal and import-time paths all read the process
+    # environment. Keep the coordinator's endpoint settings out of those reads.
+    script = """import json, sys
+sys.path.insert(0, sys.argv[1])
+from agent_box.usage import usage_snapshot
+print(json.dumps(usage_snapshot(**json.load(sys.stdin))))
+"""
+    request = dict(provider=provider, no_cache=no_cache, allow_refresh=allow_refresh)
+    try:
+        result = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", script, str(Path(__file__).resolve().parent.parent)],
+                                env=environment, input=json.dumps(request), text=True, capture_output=True, check=True)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise AgentBoxError(f"Cannot read {provider} subscription usage in the original environment") from None
+
+
 def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
     if provider not in PROVIDERS:
         raise AgentBoxError("Unknown usage provider")
+    from .external_launch import BASELINE_ENV, builtin_environment
+    if os.environ.get(BASELINE_ENV):
+        return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh)
     if provider == "mcode":
         try:
             environment = mcode_account.configured_environment()

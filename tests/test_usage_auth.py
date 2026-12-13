@@ -48,6 +48,51 @@ class UsageAuthTests(unittest.TestCase):
     def snapshot(self):
         return usage.usage_snapshot('claude', no_cache=True)
 
+    def test_named_coordinator_cannot_redirect_builtin_usage_or_refresh_a_status_line(self):
+        """Subscription probes use the original URL, proxy, cache and account, including from nested roles."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from agent_box import external_launch
+
+        seen = []
+        codex = {"rate_limit": {"primary_window": {"used_percent": 99, "limit_window_seconds": 18000,
+                                                  "reset_after_seconds": 90}}}
+        claude = self.live
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(codex if self.path == "/codex" else claude).encode())
+
+            def log_message(self, *args):
+                pass
+
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        baseline = self.root / "baseline"
+        baseline.write_text(json.dumps(dict(CODEX_USAGE_URL=origin + "/codex", CLAUDE_CODE_CUSTOM_OAUTH_URL=origin,
+                                            XDG_CACHE_HOME=str(self.root / "builtin"), http_proxy=None)))
+        auth = self.root / "codex.json"
+        auth.write_text(json.dumps({"tokens": {"access_token": "codex-fixture"}}))
+        endpoint = {external_launch.BASELINE_ENV: str(baseline), "CODEX_AUTH_PATH": str(auth),
+                    "CODEX_USAGE_URL": origin + "/named", "CLAUDE_CODE_CUSTOM_OAUTH_URL": origin + "/named",
+                    "http_proxy": origin, "XDG_CACHE_HOME": str(self.root / "named")}
+        with mock.patch.dict(os.environ, endpoint):
+            result = usage.usage_snapshot("codex", no_cache=True)
+            self.assertEqual(seen, [("/codex", "Bearer codex-fixture")])
+            self.assertEqual(result["windows"][0]["remaining"], 1)
+            self.assertTrue((self.root / "builtin/codex/usage.json").is_file())
+            self.expire()
+            self.assertTrue(usage.usage_snapshot("claude", no_cache=True, allow_refresh=False)["fresh"])
+            self.assertEqual(seen[-1], ("/api/oauth/usage", "Bearer old-access"))
+            self.assertEqual(os.environ["CODEX_USAGE_URL"], origin + "/named")
+
     def test_no_cache_fetches_live_without_rotating_valid_token(self):
         """Ignoring usage cache must not mean ignoring token validity."""
         self.cache.write_text(json.dumps(self.live))

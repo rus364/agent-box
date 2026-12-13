@@ -232,6 +232,15 @@ class JiraContractTests(unittest.TestCase):
             fixture.issues["TEST-1"]["fields"]["issuelinks"] = [
                 {"type": {"outward": "blocks"}, "outwardIssue": {"key": "OTHER-1"}}]
             self.assertEqual(cli.dispatch(args)["id"], "OTHER-1")
+            with patch.object(tracker, "lifecycle", side_effect=TrackerError("status service unavailable")):
+                for reference in ("OTHER-1", url):
+                    result = cli.dispatch(cli.parser().parse_args(["get", reference, "--no-comments"]))
+                    self.assertEqual((result["id"], result["state"], result["description"]),
+                                     ("OTHER-1", "Unknown", "- [ ] Evidence"))
+                fixture.issues["TEST-1"]["fields"]["issuelinks"] = []
+                with self.assertRaisesRegex(TrackerError, "read scope"):
+                    cli.dispatch(cli.parser().parse_args(["get", "OTHER-1", "--no-comments"]))
+        self.assertFalse(fixture.writes)
         with self.assertRaisesRegex(TrackerError, "outside"):
             tracker.resolve(url, "TEST")
 
