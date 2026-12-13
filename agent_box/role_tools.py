@@ -135,6 +135,8 @@ def history(root, args, git=None):
 
 
 def tracker(root, config, args):
+    from agent_box.atomicio import atomic_write_json
+
     failed = Path(config["failed"])
     source = config["assignment"].get("source")
 
@@ -177,7 +179,7 @@ def tracker(root, config, args):
         # Writes use canonical task IDs. Require both a matching reread and
         # a separate journal entry before another update of the same task.
         journal = obligation(task)
-        if source and action == "comment" and (not journal.exists() or journal.read_bytes()):
+        if source and action == "comment" and (not journal.exists() or json.loads(journal.read_text())["digest"]):
             raise ValueError
         if action == "update" and journal.exists():
             raise ValueError
@@ -222,15 +224,15 @@ def tracker(root, config, args):
                         if canonical in choices and (not comments or args.get("comments")):
                             retry.unlink()
                 journal = obligation(canonical)
-                if journal.exists() and (expected := journal.read_bytes()):
+                if journal.exists() and (expected := json.loads(journal.read_text())["digest"]):
                     # A conflicting readback is evidence for reconciliation.
                     # Do not let a later read clear it or fail the MCP turn.
                     conflict = failed.with_name("pending-read-conflict-" + journal.name)
-                    if hashlib.sha256(found["description"].encode()).digest() != expected:
+                    if hashlib.sha256(found["description"].encode()).hexdigest() != expected:
                         conflict.touch()
                     if conflict.exists():
                         return f"Verification conflict for task {canonical}. Stop and report Sync: ERROR."
-                    journal.write_bytes(b"")
+                    atomic_write_json(journal, {"task": canonical, "digest": None}, 0o600)
                     failed.with_name("tracker-verified").touch()
                 if canonical == source:
                     failed.with_name("tracker-read").touch()
@@ -241,11 +243,27 @@ def tracker(root, config, args):
     else:
         if source and action == "update":
             canonical = str(json.loads(result.stdout)["id"])
-            obligation(canonical).write_bytes(hashlib.sha256(data.encode()).digest())
+            # Retain the target until the journal is confirmed, even if
+            # the CLI stops before it can report the affected tasks.
+            digest = hashlib.sha256(data.encode()).hexdigest()
+            atomic_write_json(obligation(canonical), {"task": canonical, "digest": digest}, 0o600)
         elif action == "comment":
             journal.unlink(missing_ok=True)
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
+
+
+def outstanding_updates(private, clean):
+    """Expose only redacted task identities and progress, never the content hash."""
+    updates = []
+    for path in private.glob("journal-*"):
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+            record = json.loads(path.read_text())
+            stage = "verified" if record["digest"] is None else "updated"
+            if (private / ("pending-read-conflict-" + path.name)).exists():
+                stage = "conflict"
+            updates.append({"task": clean(record["task"]), "stage": stage})
+    return sorted(updates, key=lambda update: update["task"])
 
 
 def file_tool(root, paths, name, args, writes=(), protected=()):

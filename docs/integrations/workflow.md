@@ -457,7 +457,12 @@ server. Named Claude endpoints also use `--bare`. An unsuccessful tracker
 read needs a successful retry before further writes. Use the canonical task
 ID for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
-completion. After an uncertain write, inspect the task before reconciliation. Codex sync retains
+completion. After an interruption, inspect `outstanding_updates` in the saved
+result. Each entry identifies an update awaiting readback (`updated`), a
+matching readback awaiting a journal comment (`verified`), or a mismatched
+description (`conflict`). A write with no confirmed result appears as
+`unconfirmed_write` in the failure diagnostics. Reread affected tasks and
+comments before reconciliation. Codex sync retains
 its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned scope,
 open state and description revision. Description edits must preserve checklist

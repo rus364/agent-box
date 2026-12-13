@@ -850,6 +850,42 @@ class PlanSyncTests(WorkflowCase):
                 cli.dispatch(cli.parser().parse_args(argv))
             context.assert_not_called()
 
+    def test_timeout_identifies_every_unfinished_update_without_repeating_completed_work(self):
+        """Only the journal confirmation discharges a verified update during a partial sync."""
+        from agent_box import config, role_tools
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            with patch.object(role_tools.subprocess, "run") as run:
+                def call(action, task):
+                    run.return_value = Mock(returncode=0, stdout=json.dumps({"id": task, "description": "private"}))
+                    role_tools.tracker(self.root, scope, dict(action=action, task=task, revision="r", text="private"))
+                call("get", "1")
+                for target in ("2", "APP-3", "owner/repo#4"):
+                    call("update", target)
+                call("get", "APP-3")
+                call("get", "2")
+                call("comment", "2")
+            process = Mock(pid=1234, returncode=-9)
+            process.communicate.side_effect = subprocess.TimeoutExpired("claude", 1)
+            return process
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner, \
+                patch.object(provider_runner.os, "killpg"):
+            runner.TimeoutExpired = subprocess.TimeoutExpired
+            runner.Popen.side_effect = launch
+            with self.assertRaisesRegex(AgentBoxError, "timeout"):
+                self.run_workflow("sync", "1", "--managed")
+            runner.Popen.assert_called_once()
+            result = plan_sync.last_result(self.root, self.task)
+            self.assertEqual(result["status"], "ERROR")
+            self.assertEqual(result["outstanding_updates"],
+                             [{"task": "APP-3", "stage": "verified"}, {"task": "owner/repo#4", "stage": "updated"}])
+            self.assertNotIn("private", result["reason"])
+
     def test_unconfirmed_write_preserves_target_even_when_the_cli_cannot_report(self):
         """A tracker mutation may land before the adapter's confirmation read fails."""
         from agent_box import config, role_tools
@@ -909,6 +945,7 @@ class PlanSyncTests(WorkflowCase):
             result = self.run_workflow("sync", "1", "--managed")
             self.assertEqual(result["status"], "ERROR")
             self.assertEqual(result["report"], report.replace(secret, "<redacted credential>"))
+            self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
             self.assertEqual(plan_sync.last_result(self.root, self.task), result)
             with self.assertRaisesRegex(AgentBoxError, "reconcile"):
                 self.run_workflow("sync", "1", "--managed")
