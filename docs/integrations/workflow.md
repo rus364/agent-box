@@ -475,7 +475,10 @@ ID for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
 completion. The comment command checks the description again on its own
 task read. A conflicting edit stops the write and requires reconciliation.
-After an interruption, inspect `outstanding_updates` in the saved
+The runner stops remaining processes in the managed CLI's group before
+checking the result, including when the CLI exits during a tracker operation.
+An already dispatched request may still take effect. After an interruption,
+inspect `outstanding_updates` in the saved
 result. Each entry identifies an update awaiting readback (`updated`), a
 matching readback awaiting a journal comment (`verified`), or a mismatched
 description (`conflict`). A write with no confirmed result appears as
@@ -487,8 +490,9 @@ tracker binding and, for GitHub, the repository owning local issue numbers.
 The last task read before a journal entry must still match the authorized
 task. This cannot prevent concurrent edits after that read. Writes require
 an open task and description edits require a matching revision. Edits must preserve checklist
-length, checkbox states in order and the text of completed items. Pending
-requirements may be clarified. Search stays in the assigned project
+length, checkbox states in order, completed item text and its enclosing
+Markdown headings and ordinary list labels. Pending requirements may be
+clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
 read-only evidence access. Resolve evidence with `get REF`. For verification
 use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.

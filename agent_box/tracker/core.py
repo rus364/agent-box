@@ -363,12 +363,25 @@ def _checkbox(line, offset, index):
                 "offset": offset, "line": line}
 
 
+@dataclass
+class _ListBlock:
+    indent: int
+    claim: list[str] | None = None
+    label: list[str] | None = None
+    headings: tuple = ()
+
+    def heading(self, level, text):
+        # A sibling closes the previous section and all its subsections.
+        self.headings = tuple(h for h in self.headings if h[0] < level) + ((level, text),)
+
+
 def _checklist(body):
     """Track items and completed text together so sync and landing agree on list boundaries."""
     items, claims = [], []
     # Each list container inherits the enclosing completed claim until
     # a nested checkbox establishes its own (possibly pending) requirement.
-    containers = [(0, None)]
+    containers = [_ListBlock(0)]
+    paragraph_start = 0
     fence = html_end = None
     paragraph = quoted = empty_item = table = False
     previous = ""
@@ -384,8 +397,8 @@ def _checklist(body):
         empty_item = False
         # Only ordinary paragraph text can continue at a lesser indentation.
         # A block opener belongs to the enclosing item even without a blank.
-        if stripped and indent < containers[-1][0] and (not paragraph or _interrupts(stripped, paragraph=False)):
-            while indent < containers[-1][0]:
+        if stripped and indent < containers[-1].indent and (not paragraph or _interrupts(stripped, paragraph=False)):
+            while indent < containers[-1].indent:
                 containers.pop()
             fence = html_end = None
             table = False
@@ -394,17 +407,19 @@ def _checklist(body):
         # list or HTML block outside the quote from starting.
         continuing, paragraph = paragraph, False
         quoted = quoted and continuing
-        block_indent = containers[-1][0] <= indent < containers[-1][0] + 4
+        block_indent = containers[-1].indent <= indent < containers[-1].indent + 4
         if table and (not stripped or not block_indent or _interrupts(stripped, paragraph=False)):
             table = False
         if continuing and not quoted and block_indent and stripped:
             # Setext takes precedence over a single empty dash marker.
             if re.fullmatch(r"(?:=+|-+) *", stripped):
+                containers[-1].heading(1 if stripped.startswith("=") else 2,
+                                       body[paragraph_start:offset + len(line)].rstrip("\r\n"))
                 stripped = ""
             elif _table_delimiter(previous, stripped):
                 table = True
         if fence is not None:
-            if (indent < containers[-1][0] + 4 and stripped.startswith(fence)
+            if (indent < containers[-1].indent + 4 and stripped.startswith(fence)
                     and not stripped.rstrip(" ").strip(fence[0])):
                 fence = None
         elif html_end is not None:
@@ -412,7 +427,7 @@ def _checklist(body):
                 html_end = None
         elif stripped and not table:
             list_item = False
-            while indent < containers[-1][0] + 4:
+            while indent < containers[-1].indent + 4:
                 # A thematic break takes precedence over stacked markers.
                 bullet = _LIST_MARKER.match(stripped)
                 if not bullet or _thematic_break(stripped):
@@ -427,10 +442,10 @@ def _checklist(body):
                 list_item, continuing, quoted = True, False, False
                 padding = len(bullet["space"])
                 column = indent + bullet.start("space") + (padding if not empty_item and padding <= 4 else 1)
-                containers.append((column, containers[-1][1]))
+                containers.append(_ListBlock(column, containers[-1].claim, []))
                 indent += bullet.end()
                 stripped = stripped[bullet.end():]
-            if indent >= containers[-1][0] + 4:
+            if indent >= containers[-1].indent + 4:
                 # Indented code cannot interrupt a paragraph either.
                 paragraph = continuing
             elif not paragraph:
@@ -442,14 +457,21 @@ def _checklist(body):
                     quoted = paragraph = _quoted_paragraph(stripped)
                 else:
                     paragraph = bool(stripped and not _interrupts(stripped) and not html_end)
+                if heading := re.match(r"(#{1,6})(?: |$)", stripped):
+                    containers[-1].heading(len(heading[1]), stripped)
                 if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
                     items.append(item)
                     claim = [] if item["checked"] else None
                     if claim is not None:
-                        claims.append(claim)
-                    containers[-1] = (indent, claim)
+                        scope = tuple((tuple(block.label or ()), block.headings) for block in containers[:-1])
+                        claims.append((scope, claim))
+                    containers[-1] = _ListBlock(indent, claim)
+        if paragraph and not continuing:
+            paragraph_start = offset
+        if paragraph and (label := containers[-1].label) is not None:
+            label.append(line.rstrip("\r\n"))
         previous = stripped
-        if (owner := containers[-1][1]) is not None:
+        if (owner := containers[-1].claim) is not None:
             owner.append(line.rstrip("\r\n"))
         offset += len(line)
     return items, claims
@@ -462,7 +484,7 @@ def checkboxes(body: str):
 def sync_progress(body):
     """Pending requirements may be clarified. Completed work keeps its original claim."""
     items, claims = _checklist(body)
-    return [item["checked"] for item in items], ["\n".join(lines).rstrip("\n") for lines in claims]
+    return [item["checked"] for item in items], [(scope, "\n".join(lines).rstrip("\n")) for scope, lines in claims]
 
 
 def set_checkboxes(body: str, indices, checked: bool) -> str:

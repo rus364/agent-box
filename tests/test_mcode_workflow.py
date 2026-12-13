@@ -465,12 +465,37 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                         patch.object(cli.sys, "stdin", io.StringIO(task.description.replace(continuation, changed))), \
                         self.assertRaisesRegex(AgentBoxError, "checklist progress"):
                     cli.dispatch(args)
+            for section in ("## Staging", "Staging\n===", "Staging\nchecks\n---", "# Staging\n### Service",
+                            "# Release\n## Staging\n### Service", "### Staging\n\nNotes\n",
+                            "## Staging\n~~~\n# Example\n~~~", "## Staging\n<!--\n# Example\n-->"):
+                task.description = section + "\n- [x] Deploy the release"
+                with self.subTest(section=section), \
+                        patch.object(cli.sys, "stdin", io.StringIO(task.description.replace("Staging", "Production"))), \
+                        self.assertRaisesRegex(AgentBoxError, "checklist progress"):
+                    cli.dispatch(args)
             task.description = "- [x] shipped\n1. [ ] pending"
             adapter.update.assert_not_called()
             corrected = "References\n- [x] shipped\n 1. [ ] clarified\n~~~\n- [x] example\n~~~"
             with patch.object(cli.sys, "stdin", io.StringIO(corrected)):
                 cli.dispatch(args)
             adapter.update.assert_called_once_with(task, {"description": corrected})
+
+    def test_completed_scope_tracks_only_active_headings_and_list_labels(self):
+        """Earlier sibling sections, examples and later headings may still be clarified."""
+        from agent_box.tracker.core import sync_progress
+        for section in ("## Staging", "Staging\n---", "- Staging\n  - [x] Deploy", "- ## Staging\n  - [x] Deploy",
+                        "- Notes\n\n  Staging\n  ---\n  - [x] Deploy", "- Target\n  Staging\n  - [x] Deploy"):
+            body = "# Release\n## Prior\n- [ ] unfinished\n\n" + section
+            if "[x]" not in section:
+                body += "\n\n> # Example\n\n- [x] Deploy"
+            body += "\n\n## Later\n- [ ] pending"
+            with self.subTest(section=section):
+                for text in ("Staging", "Release"):
+                    self.assertNotEqual(sync_progress(body), sync_progress(body.replace(text, "Other")))
+                for text in ("Example", "Later", "unfinished", "pending"):
+                    self.assertEqual(sync_progress(body), sync_progress(body.replace(text, "Other")))
+        body = "## Prior\n\n## Current\n- [x] Deploy"
+        self.assertEqual(sync_progress(body), sync_progress(body.replace("Prior", "Changed")))
 
     def test_nested_pending_text_does_not_own_checked_ancestors_or_descendants(self):
         """A nested clarification cannot silently modify evidence above or below it."""

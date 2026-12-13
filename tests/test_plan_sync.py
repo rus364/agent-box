@@ -926,7 +926,7 @@ class PlanSyncTests(WorkflowCase):
                 call("get", "APP-3")
                 call("get", "2")
                 call("comment", "2")
-            process = Mock(pid=1234, returncode=-9)
+            process = Mock(pid=None, returncode=-9)
             process.communicate.side_effect = subprocess.TimeoutExpired("claude", 1)
             return process
 

@@ -1,4 +1,5 @@
 """CLI results must distinguish provider failures from actual review findings."""
+import fcntl
 import importlib
 import json
 import os
@@ -424,7 +425,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
             kwargs["stderr"].buffer.write(stderr)
             if result is not None:
                 Path(command[command.index("-o") + 1]).write_bytes(result)
-            process = unittest.mock.Mock(returncode=code, pid=12345)
+            process = unittest.mock.Mock(returncode=code, pid=None)
             if timeout:
                 process.communicate.side_effect = self.r.subprocess.TimeoutExpired(command, 1)
             return process
@@ -1147,6 +1148,56 @@ class FailureDiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(base64.b64decode(data["streams"][name]["base64"])), limit)
             self.assertTrue(data["streams"][name]["truncated"])
         self.assertEqual(unrelated.read_text(), "keep")
+
+    def test_provider_exit_cancels_a_pending_tracker_write_before_returning(self):
+        """A dead CLI cannot leave the scope server writing behind the next workflow lock holder."""
+        from agent_box import runtime
+
+        tracker = self.root / "tracker.py"
+        tracker.write_text("""
+import fcntl, pathlib, sys, time
+root = pathlib.Path(__file__).parent
+sys.stdin.read()
+lock = (root / "busy").open("w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+(root / "started").touch()
+for _ in range(500):
+    if (root / "released").exists():
+        (root / "written").touch()
+        break
+    time.sleep(.01)
+""")
+        cli = """
+import json, pathlib, subprocess, sys, time
+root = pathlib.Path(sys.argv[1])
+server = json.loads(sys.argv[2])["mcpServers"]["scope"]
+child = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE, text=True)
+request = dict(id=1, method="tools/call", params=dict(name="tracker",
+               arguments=dict(action="update", task="2", revision="r", text="new")))
+child.stdin.write(json.dumps(request) + "\\n")
+child.stdin.flush()
+for _ in range(500):
+    if (root / "started").exists():
+        sys.exit(1)
+    time.sleep(.01)
+sys.exit(2)
+"""
+        popen = self.r.subprocess.Popen
+
+        def launch(command, **kwargs):
+            server = command[command.index("--mcp-config") + 1]
+            return popen([sys.executable, "-c", cli, str(self.root), server], **kwargs)
+
+        with patch.object(runtime, "helper", return_value=[sys.executable, str(tracker)]), \
+             patch.object(self.r.subprocess, "Popen", side_effect=launch), \
+             self.assertRaises(self.r.ProviderFailure) as caught:
+            self.r.run(dict(self.route, assignment={"parent": ""}), "sync", self.root, "brief", timeout=10)
+        (self.root / "released").touch()
+        self.assertEqual(caught.exception.diagnostic["exit_code"], 1)
+        self.assertEqual(caught.exception.diagnostic["unconfirmed_write"], {"action": "update", "task": "2"})
+        with (self.root / "busy").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertFalse((self.root / "written").exists())
 
     def test_signal_to_the_runner_stops_its_cli_and_records_an_interruption(self):
         """The CLI runs in its own session: a SIGTERM that only reached the runner

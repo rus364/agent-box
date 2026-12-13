@@ -662,6 +662,38 @@ def private_api_temp(env, root):
                           "unavailable", stage="preflight")
 
 
+def _kill_group(process, handle):
+    with contextlib.suppress(ProcessLookupError):
+        if handle is not None:
+            # Linux 6.9 added PIDFD_SIGNAL_PROCESS_GROUP, including
+            # delivery after the group leader has been reaped.
+            try:
+                signal.pidfd_send_signal(handle, signal.SIGKILL, None, 1 << 2)
+                return
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise
+        # On older kernels skip a numeric ID already in use by a new leader.
+        if process.returncode is None or not Path(f"/proc/{process.pid}").exists():
+            os.killpg(process.pid, signal.SIGKILL)
+
+
+@contextlib.contextmanager
+def _managed_group(process):
+    # Unlike pipes, file captures let communicate reap the CLI while a
+    # tool is still writing. Pin its group before the PID can be reused.
+    handle = None
+    with contextlib.ExitStack() as cleanup:
+        if isinstance(process.pid, int) and process.pid > 1:
+            cleanup.callback(process.wait)
+            if hasattr(signal, "pidfd_send_signal"):
+                with contextlib.suppress(AttributeError, OSError):
+                    handle = os.pidfd_open(process.pid)
+                    cleanup.callback(os.close, handle)
+            cleanup.callback(_kill_group, process, handle)
+        yield
+
+
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
         streams=None):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
@@ -873,19 +905,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     except OSError:
                         raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
                     try:
-                        try:
+                        with _managed_group(process):
                             process.communicate(prompt, timeout=timeout)
-                        except subprocess.TimeoutExpired:
-                            os.killpg(process.pid, signal.SIGKILL)
-                            process.wait()
-                            raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
+                    except subprocess.TimeoutExpired:
+                        raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
                 except (Interrupted, KeyboardInterrupt):
-                    if process is not None:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                        process.wait()
                     raise ProviderFailure("Managed execution was interrupted by a signal before a provider response",
                                           "interrupted") from None
                 finally:
