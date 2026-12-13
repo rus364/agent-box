@@ -235,25 +235,28 @@ def tracker(root, config, args):
         return failed.with_name("journal-" + hashlib.sha256(task_id.encode()).hexdigest())
 
     action, task = args["action"], args["task"]
-    if not isinstance(task, str) or action != "search" and (not task or task.startswith("-")):
+    if not isinstance(task, str) or action != "search" and not task:
         raise ValueError
     cmd = [*config["launcher"], "tracker", action]
-    if action != "search":
-        cmd.append(task)
     if action == "get":
         if args.get("canonical_id"):
             cmd.append("--canonical-id")
-        cmd.append("--comments" if args.get("comments") else "--no-comments")
+        plain = [*cmd, "--no-comments", "--", task]
+        cmd = [*cmd, "--comments", "--", task] if args.get("comments") else plain
     elif action == "search":
         if args.get("include_done"):
             cmd.append("--include-done")
         cmd.extend(["--", task])
-    elif action == "comment":
-        cmd.extend(["--file", "-"])
-    elif action == "update" and args.get("revision"):
-        cmd.extend(["--revision", args["revision"], "--description-file", "-"])
-    elif action != "comments":
-        raise ValueError
+    else:
+        if task.startswith("-"):
+            raise ValueError
+        cmd.append(task)
+        if action == "comment":
+            cmd.extend(["--file", "-"])
+        elif action == "update" and args.get("revision"):
+            cmd.extend(["--revision", args["revision"], "--description-file", "-"])
+        elif action != "comments":
+            raise ValueError
     data = args["text"] if action in ("comment", "update") else ""
     env = dict(config["environment"])
     env["PATH"] = os.defpath
@@ -344,7 +347,6 @@ def tracker(root, config, args):
                 if canonical == source:
                     failed.with_name("tracker-read").touch()
             if args.get("comments"):
-                plain = [*cmd[:-1], "--no-comments"]
                 key = hashlib.sha256(json.dumps(plain).encode()).hexdigest()
                 pending.with_name("pending-read-" + key).unlink(missing_ok=True)
     else:

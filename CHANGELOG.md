@@ -29,6 +29,13 @@
   or model `env` to the launch environment. Agent-box rejects these settings
   in connections because sessions in one checkout must share workflow locks.
 
+- In `workflow.balance.weights` and `--author`, use `@mcode`, `@codex`,
+  `@claude` or `@unknown` for an external connection with that reserved
+  name. A bare `mcode` weight now selects built-in MiniMax. A bare
+  `unknown` weight fails validation. Keep `--author unknown` for code of
+  unknown provenance. Connection names and model pins stay unchanged.
+  [Vendor selection](docs/integrations/workflow.md#models-and-routing)
+
 - Coordinators verify affected entry points before review and reassess the
   affected flow when findings recur. Each role uses one maintained set of
   instructions. Remove any `workflow.behavior_version` override from

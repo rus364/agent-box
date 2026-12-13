@@ -238,6 +238,22 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                         role_tools.tracker(".", settings, dict(action=action, task=term, text="note", revision="r"))
             run.assert_not_called()
 
+    def test_sync_get_passes_option_like_titles_literally_and_recovers_with_comments(self):
+        """Titles may look like switches. A fuller read must still clear only the corresponding failure."""
+        from agent_box.tracker import cli
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "1", "source": "1"},
+                            failed=str(Path(tmp) / "failed"))
+            for title in ("- Rotate staging keys", "--canonical-id", "--comments", "--no-comments", "--", "--help"):
+                run.side_effect = [Mock(returncode=1), Mock(returncode=0, stdout='{"id":"1"}')]
+                for comments in (False, True):
+                    result = role_tools.tracker(".", settings, dict(action="get", task=title, comments=comments))
+                    args = cli.parser().parse_args(run.call_args.args[0][2:])
+                    self.assertEqual((args.task, args.canonical_id, args.comments), (title, False, comments))
+                    self.assertEqual("Retry" in result, not comments)
+                    self.assertEqual(bool(list(Path(tmp).glob("pending-read-*"))), not comments)
+            self.assertTrue((Path(tmp) / "tracker-read").exists())
+
     def test_retried_tracker_read_clears_only_its_own_failure(self):
         """A verified retry permits reconciliation, but another task cannot confirm this write."""
         with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
