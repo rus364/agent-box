@@ -642,7 +642,8 @@ class PlanSyncTests(WorkflowCase):
                 return [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", envelope,
                         "--mcp-config", "{}"]
             return [sys.executable, "-c", "from pathlib import Path; import sys; "
-                    "Path(sys.argv[1]).write_text('Sync: UNCHANGED')", str(result)]
+                    "Path('..', 'tracker-read').touch(); Path(sys.argv[1]).write_text('Sync: UNCHANGED')",
+                    str(result), "-C", str(root), "-"]
 
         self.config.workflow.sync.models = [first, second]
         with patch.object(provider_runner, "build_command", side_effect=command):
@@ -670,7 +671,7 @@ class PlanSyncTests(WorkflowCase):
     def test_invalid_child_environment_leaves_sync_required_without_dispatch(self):
         """A process creation error precedes tracker writes and needs no reconciliation."""
         with patch.object(provider_runner, "managed_environment", return_value={"KEY": "synthetic\0value"}), \
-                patch.object(provider_runner, "build_command", return_value=["/bin/true"]), \
+                patch.object(provider_runner, "build_command", return_value=["/bin/true", "-C", ".", "-"]), \
                 self.assertRaises(workflow.NoSyncProvider) as caught:
             self.run_workflow("sync", "1", "--managed")
         self.assertEqual(caught.exception.failures[0]["stage"], "launch")
@@ -866,7 +867,7 @@ class PlanSyncTests(WorkflowCase):
             self.assertFalse(failed.exists())
             self.assertEqual(stub.with_suffix(".out").read_bytes(), body.encode())
 
-    def test_named_codex_sync_shell_does_not_route_tracker_requests_through_the_endpoint(self):
+    def test_direct_sync_tracker_does_not_route_requests_through_the_endpoint(self):
         """Tracker commands from the shell must restore both missing and overridden transport variables."""
         from agent_box.tracker import cli
         baseline = self.root / "baseline"
@@ -888,8 +889,20 @@ class PlanSyncTests(WorkflowCase):
         def launch(argv, **kwargs):
             if Path(argv[0]).name == "claude":
                 raise FileNotFoundError
-            self.assertEqual(kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
-            self.assertEqual(kwargs["env"]["AGENT_BOX_SYNC_SCOPE"], "same-assignment")
+            from agent_box import role_tools
+            self.assertIn("shell_tool", argv)
+            self.assertIn("read-only", argv)
+            self.assertIn('mcp_servers.scope.tools.tracker.approval_mode="approve"', argv)
+            self.assertNotIn("network.enabled=true", " ".join(argv))
+            self.assertNotEqual(kwargs["cwd"], self.root)
+            option = next(arg for arg in argv if arg.startswith("mcp_servers.scope.args="))
+            path = tomllib.loads(option)["mcp_servers"]["scope"]["args"][-1]
+            scope = json.loads(Path(path).read_bytes())
+            self.assertEqual(scope["assignment"], {"parent": "42", "source": "1", "scope": "same-assignment"})
+            with patch.object(role_tools.subprocess, "run", return_value=Mock(returncode=0, stdout='{"id":"1"}')) as run:
+                role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                self.assertEqual(run.call_args.kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
+                self.assertEqual(run.call_args.kwargs["env"]["AGENT_BOX_SYNC_SCOPE"], "same-assignment")
             Path(argv[argv.index("-o") + 1]).write_text("Sync: UNCHANGED")
             return Mock(returncode=0)
         spec = dict(candidate("claude", "haiku", "default"), fallbacks=[candidate("codex", "fixture", "high")])
@@ -1064,7 +1077,8 @@ class PlanSyncTests(WorkflowCase):
         self.assertTrue(profile["permissions"]["agent_box_sync"]["network"]["enabled"])
         command = provider_runner.build_command(spec, "sync", self.root, self.report)
         self.assertNotIn("workspace-write", command)
-        self.assertIn("permissions.agent_box_sync.network.enabled=true", command)
+        self.assertIn("read-only", command)
+        self.assertNotIn("permissions.agent_box_sync.network.enabled=true", command)
         claude = provider_runner.build_command(candidate("claude", "haiku", "default"), "sync", self.root, self.report)
         tools = claude[claude.index("--tools") + 1]
         self.assertEqual(tools, "")
@@ -1073,14 +1087,14 @@ class PlanSyncTests(WorkflowCase):
         self.assertNotIn("Bash", allowed)
         self.assertIn("--strict-mcp-config", claude)
 
-    def test_codex_sync_may_spill_long_heredocs_only_into_temporary_directories(self):
+    def test_only_native_codex_sync_uses_heredocs_and_managed_temp_is_private(self):
         """Bash writes a heredoc of 8 KiB or more to a temporary file; a fully read-only
         sandbox made every long description update fail, while project files must stay closed."""
         spec = candidate("codex", "gpt-sync", "high")
         filesystem = tomllib.loads(agent_profiles.body("codex", "sync", None, spec))["permissions"]["agent_box_sync"]["filesystem"]
         self.assertEqual(filesystem, {":tmpdir": "write", ":slash_tmp": "write", ":workspace_roots": {".": "read"}})
         command = provider_runner.build_command(spec, "sync", self.root, self.report)
-        self.assertIn('permissions.agent_box_sync.filesystem={":tmpdir"="write"}', command)
+        self.assertNotIn("permissions.agent_box_sync", " ".join(command))
         self.assertNotIn("slash_tmp", " ".join(command))
         seen = {}
         def popen(command, **kwargs):

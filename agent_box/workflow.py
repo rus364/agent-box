@@ -1364,7 +1364,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
             scoped = uses_scope(candidate["provider"], role, assignment)
-            if scoped or role == "sync" and assignment:
+            if scoped:
                 candidate = dict(candidate, assignment=assignment or {})
             delivery = scoped_prompt if scoped else prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,

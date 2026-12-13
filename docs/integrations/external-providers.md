@@ -154,8 +154,8 @@ Named connections own the model source and disable the advisor. Use shared
 model settings for input modalities, token limits and effort. Leave the
 MiniMax endpoint environment empty. Explicit efforts are low, medium, high
 and xhigh (Google supports up to high). Select `#thinking` or `#none-thinking`
-on a launch ID where supported. The latter conflicts with explicit effort or
-required reasoning. The shared catalog uses base IDs without a variant.
+on a launch ID where supported. The latter suppresses inherited effort and conflicts
+with explicit effort or required reasoning. The shared catalog uses base IDs without a variant.
 
 ```bash
 agent-box ext deepseek                 # when the default is Claude or Codex

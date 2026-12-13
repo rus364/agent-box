@@ -614,6 +614,34 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             with self.assertRaises(AgentBoxError):
                 mcode_launch.arguments(args)
 
+    def test_optional_none_thinking_disables_inherited_effort_in_both_launchers(self):
+        """An explicit variant wins over configuration, but cannot erase a required or requested effort."""
+        conf = config.Config()
+        conf.agents.external_apis = connection()
+        endpoint = conf.agents.external_apis["fixture"].mcode
+        settings = endpoint.models["org/model"]
+        settings["effort"] = "high"
+        name = "org/model#none-thinking"
+        route = parse_spec("--sync", "mcode@fixture:" + name)[0]
+        args = ["exec", "--model", name]
+        external_launch.check_model_effort(conf, route)
+        with tempfile.TemporaryDirectory() as tmp:
+            direct, env = external_launch.prepare(["mcode", *args], "fixture", "mcode", conf, tmp, {})
+            self.assertNotIn("--effort", direct)
+            self.assertIn("custom_provider:agentbox/" + name, direct)
+            profile = json.loads((Path(env["MINIMAX_DATA_DIR"]) / "config.yaml").read_text())
+            self.assertNotIn("thinking", profile["custom_provider"]["agentbox"]["models"]["org/model"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"):
+            command, _, _, expected, *_ = mcode_launch.managed(route, "sync", conf, Path(tmp), {}, Path.cwd(), ())
+            self.assertNotIn("--effort", command)
+            self.assertEqual(expected["variant"], "none-thinking")
+        for required, effort in ((True, "default"), (False, "high")):
+            settings["reasoning_required"] = required
+            with self.assertRaises(AgentBoxError):
+                external_launch.check_model_effort(conf, dict(route, effort=effort))
+            with self.assertRaises(AgentBoxError):
+                external_launch.selected_model(conf, "fixture", "mcode", args + ([] if required else ["--effort", effort]))
+
     def test_management_commands_and_alternate_billing_are_refused(self):
         """A named endpoint must own the destination and model of every supported invocation."""
         conf = config.Config()

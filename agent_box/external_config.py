@@ -245,8 +245,10 @@ def model_settings(models, model, fallback):
     return models.get(model, models.get(model.partition('#')[0].removesuffix('[1m]'), fallback))
 
 
-def model_default_effort(endpoint, spec, cli):
+def model_default_effort(endpoint, spec, cli, model):
     """A published restriction can rule out a native endpoint default for this model alone."""
+    if cli == 'mcode' and model.endswith('#none-thinking'):
+        return None
     if spec['effort'] != 'default':
         return spec['effort']
     if cli == 'mcode':
@@ -266,7 +268,7 @@ def model_default_effort(endpoint, spec, cli):
 def model_effort_error(endpoint, model, cli, effort):
     spec = model_settings(endpoint.models, model, endpoint.fallback)
     if effort in (None, 'default'):
-        effort = model_default_effort(endpoint, spec, cli)
+        effort = model_default_effort(endpoint, spec, cli, model)
     if cli == 'mcode' and (effort is not None and effort not in API_EFFORTS[cli]
                            or endpoint.api_format == 'google-generative-ai' and effort == 'xhigh'
                            or model.endswith('#none-thinking') and (effort or spec.get('reasoning_required'))):

@@ -301,7 +301,7 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     error = model_effort_error(endpoint, model, cli, effort)
     if error:
         raise AgentBoxError(error)
-    default_effort = model_default_effort(endpoint, settings, cli)
+    default_effort = model_default_effort(endpoint, settings, cli, model)
     original = builtin_environment(environment)
     from .herdr import IDENTITY_ENV
     for key in IDENTITY_ENV:

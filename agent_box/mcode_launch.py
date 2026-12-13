@@ -205,7 +205,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
         spec, endpoint = connection(config, route["api_provider"], "mcode")
         settings = model_settings(endpoint.models, model, endpoint.fallback)
         if effort == "default":
-            effort = model_default_effort(endpoint, settings, "mcode")
+            effort = model_default_effort(endpoint, settings, "mcode", model)
         env[API_ENV] = spec.api_key
         target, expected = external(profile, endpoint, model, settings, effort, API_ENV)
     else:

@@ -109,7 +109,10 @@ def finding_markers(line):
 def severity_labels(line):
     finding = FINDING.match(line)
     if finding:
-        line = line[:finding.end(2)]
+        # Directory and filename components may contain literal brackets.
+        # A second standalone label before the path is still ambiguous.
+        path = re.sub(r"(?<=[\w./-])\[[^\[\]]*\]|\[[^\[\]]*\](?=[\w./-])", "", finding[2])
+        line = line[:finding.start(2)] + path
     if "&" in line:
         line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
     # A bare label occupies the finding prefix. Evidence can mention high
@@ -499,7 +502,6 @@ def build_command(route, role, root, result_path, read_paths=()):
     from . import role_tools
     scoped = role_tools.uses_scope(route["provider"], role, route.get("assignment"))
     readonly = role != "worker" or scoped
-    sync = role == "sync"
     speed = route.get("speed", "inherit")
     if route["provider"] == "codex":
         command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--json", "-C", str(root),
@@ -507,15 +509,7 @@ def build_command(route, role, root, result_path, read_paths=()):
                    "--model", route["model"]]
         if role == "reviewer":
             command += ["--disable", "memories"]
-        if sync:
-            # Bash spills a heredoc of 8 KiB or more into $TMPDIR; run() points it
-            # at a private per-run directory, the only path this grant opens.
-            command += ["-c", 'default_permissions="agent_box_sync"',
-                        "-c", 'permissions.agent_box_sync.extends=":read-only"',
-                        "-c", "permissions.agent_box_sync.network.enabled=true",
-                        "-c", 'permissions.agent_box_sync.filesystem={":tmpdir"="write"}']
-        else:
-            command += ["--sandbox", "read-only" if readonly else "workspace-write"]
+        command += ["--sandbox", "read-only" if readonly else "workspace-write"]
         if route["effort"] != "default":
             command += ["-c", 'model_reasoning_effort=' + toml_string(route["effort"])]
         if speed != "inherit":
@@ -779,12 +773,17 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             secrets.update(env[name] for name in secret_names if env.get(name))
             custom = {env[name] for name in private_names if env.get(name)}
             # Gateways can return just one header or strip its authentication scheme.
-            for line in env.get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
+            headers = env.get("ANTHROPIC_CUSTOM_HEADERS", "")
+            for line in headers.splitlines():
                 _, separator, value = line.partition(":")
                 value = (value if separator else line).strip()
                 if value:
-                    secrets.add(value)
+                    (custom if value.isdecimal() else secrets).add(value)
             for value in secrets | custom:
+                # Split authentication schemes in individual header values,
+                # never the header block itself (e.g. "X-Version: 1").
+                if value == headers:
+                    continue
                 parts = value.split(None, 1)
                 if len(parts) == 2:
                     secrets.add(parts[1].strip())
@@ -845,11 +844,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         "-c", 'web_search="disabled"', "-c", "mcp_servers.scope.required=true",
                         "-c", "mcp_servers.scope.command=" + toml_string(server["command"]),
                         "-c", "mcp_servers.scope.args=[" + ",".join(map(toml_string, server["args"])) + "]"]
-                    if role == "worker":
-                        # Exec cannot prompt. Only these project file operations
-                        # have an explicit grant, checked by the scope server.
-                        for tool in ("save_file", "move_file", "remove_file"):
-                            command[-1:-1] = ["-c", f'mcp_servers.scope.tools.{tool}.approval_mode="approve"']
+                    # Exec cannot prompt. The server checks each operation
+                    # against the assignment before it can have side effects.
+                    for tool in role_tools.tools(role):
+                        if not tool["annotations"]["readOnlyHint"]:
+                            command[-1:-1] = ["-c", f'mcp_servers.scope.tools.{tool["name"]}.approval_mode="approve"']
                 else:
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
             if mini:
@@ -869,7 +868,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 env[SYNC_EXECUTOR_ENV] = "1"
                 if "parent" in route.get("assignment", {}):
                     env.update(role_tools.sync_environment(route["assignment"]))
-                # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
+                # Keep temporary sync data private even for clients that use a shared /tmp.
                 sync_temp = private / "tmp"
                 sync_temp.mkdir(mode=0o700)
                 env["TMPDIR"] = str(sync_temp)

@@ -649,7 +649,7 @@ def dispatch(args):
 def main(argv):
     args = None
     try:
-        # Codex sync runs the tracker through its shell. Restore transport
+        # A direct tracker invocation can inherit a named API. Restore transport
         # without importing model credentials from the external API baseline.
         if "AGENT_BOX_SYNC_PARENT" in os.environ and "AGENT_BOX_API_BASELINE" in os.environ:
             from ..external_launch import builtin_environment, tracker_transport

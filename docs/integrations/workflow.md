@@ -461,16 +461,18 @@ disable child delegation and goals. Named connections retain transport and
 model settings but cannot register extra tools or MCP servers through
 endpoint `config`.
 
-Managed Claude Code and MiniMax sync use a private stdio MCP server for
+All managed Plan sync candidates use a private stdio MCP server for
 project reads, Git history and bound tracker operations. The tracker tool
 delivers the entire description or journal entry through stdin. No shell
-command contains that text. Claude Code uses a private working directory,
+command contains that text. Codex runs read-only with shell access disabled.
+Its tracker calls use the same assignment checks as Claude Code and MiniMax,
+including when a fallback changes the CLI. Claude Code uses a private working directory,
 an empty built-in tool list, disabled setting sources and only this MCP
 server. Named Claude endpoints also use `--bare`. The tracker runs with
 the coordinator's transport settings. Endpoint proxy overrides stay with
-the model process, including when Codex starts the tracker from its shell.
-An unsuccessful tracker
-read needs a successful retry before further writes. Use the canonical task
+the model process.
+
+An unsuccessful tracker read needs a successful retry before further writes. Use the canonical task
 ID for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
 completion. The comment command checks the description again on its own
@@ -485,8 +487,6 @@ description (`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
 such as submitting an unchanged description, fails the tool without adding
 an uncertain write. Reread affected tasks and comments before reconciliation.
-Codex sync retains
-its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned checkout,
 tracker binding and, for GitHub, the repository owning local issue numbers.
 The last task read before a journal entry must still match the authorized
@@ -500,7 +500,7 @@ read-only evidence access. Resolve evidence with `get REF`. For verification
 use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.
 If a visible number collides with another ID, retry with the intended
 explicit reference and include comments when the failed read requested them. This guards against accidental edits.
-Codex has a shell and can change its own environment.
+Native Codex sync uses its session shell and temporary directory for heredocs.
 Native Claude sync still uses its own session permissions. If its shell
 cannot pass a long description, reconcile any partial changes before
 switching to a managed run.

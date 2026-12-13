@@ -55,16 +55,16 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                     self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
                     self.assertIsNone(plan_sync.last_result(self.root, self.task))
 
-    def test_scoped_fallback_size_failure_never_reserves_review_or_sync(self):
-        """Even an unused fallback's tool header must fit before any provider can start work."""
+    def test_scoped_prompt_size_failure_never_reserves_review_or_sync(self):
+        """Check the first scoped candidate, even when only a fallback needs tools."""
         selected = dict(candidate("codex", "fixture", "high"),
                         fallbacks=[candidate("mcode", "minimax/MiniMax-M3", "default")])
         with (patch.object(workflow, "candidates", return_value=selected),
               patch.object(workflow, "preflight"), patch.object(workflow, "run") as run,
               patch("agent_box.role_tools.role_prompt", return_value="ü" * 33000)):
             before = workflow.read_review_state(self.root, BINDING, self.task)
-            for command in ("review", "sync"):
-                with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*mcode"):
+            for command, provider in (("review", "mcode"), ("sync", "codex")):
+                with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, f"TEXT_LIMIT_EXCEEDED.*{provider}"):
                     self.run_workflow(command, "1", "--managed")
                 run.assert_not_called()
                 self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), before)

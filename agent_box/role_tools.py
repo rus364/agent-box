@@ -117,7 +117,7 @@ def server(route, role, private, root, read_paths):
 
 
 def uses_scope(provider, role, assignment):
-    return (provider == "mcode" or provider == "claude" and role == "sync"
+    return (provider == "mcode" or role == "sync"
             or role == "worker" and bool((assignment or {}).get("writes"))
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 

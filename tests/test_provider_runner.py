@@ -298,6 +298,15 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(finding=finding), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(f"Verdict: {verdict}\n- {finding}")
 
+    def test_a_directory_named_for_a_severity_is_part_of_the_location(self):
+        """A bracketed filename is a location, while a second standalone severity remains ambiguous."""
+        from agent_box import provider_runner as runner
+        for location in ("fixtures/[High]/input.py:12", "[HIGH]/input.py:1", "a/[LOW].md:2", "a[LOW]b:3"):
+            report = f"Verdict: NEEDS_WORK\n- [LOW] {location} — fix"
+            self.assertEqual(runner.review_report(report)["findings"], [{"severity": "LOW", "location": location}])
+        with self.assertRaises(runner.ProviderFailure):
+            runner.review_report("Verdict: NEEDS_WORK\n- [LOW] [HIGH] a:1 — fix")
+
     def test_a_finding_can_quote_severity_labels_in_its_explanation(self):
         """Evidence in the problem text must not become another severity during parsing or redaction."""
         from agent_box import provider_runner as runner
@@ -831,6 +840,18 @@ class FailureDiagnosticsTests(unittest.TestCase):
         """The same setting must be private in prose and preserved as a verified status."""
         text = self.r.redact_report("**Sync: UPDATED**\nEcho UPDATED", set(), set(), {"UPDATED"})
         self.assertEqual(text, "**Sync: UPDATED**\nEcho <redacted credential>")
+
+    def test_numeric_header_does_not_erase_review_coordinates(self):
+        """A gateway version can coincide with a line number. Its echo still needs redaction."""
+        from agent_box import config
+        headers = "X-Client-Version: 1\nAuthorization: Bearer private-token"
+        report = "Verdict: NEEDS_WORK\n- [LOW] README.md:1 — version 1, private-token\n- [HIGH] src:12 — bug"
+        with (patch.dict(os.environ, {"ANTHROPIC_CUSTOM_HEADERS": headers}, clear=True),
+              patch.object(config, "effective_config", return_value=config.Config())):
+            result = self.run_response(json.dumps({"result": report}).encode())
+        self.assertEqual([f["location"] for f in result["findings"]], ["README.md:1", "src:12"])
+        self.assertNotIn("version 1", result["text"])
+        self.assertNotIn("private-token", result["text"])
 
     def test_gateway_headers_are_private_even_without_a_standard_api_key(self):
         """Partial header echoes in receipts and raw failures can disclose a usable token."""
