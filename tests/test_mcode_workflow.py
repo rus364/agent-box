@@ -286,12 +286,16 @@ class MiniMaxTests(unittest.TestCase):
             for role in ("worker", "reviewer", "scout", "sync"):
                 private = root / role
                 private.mkdir()
-                account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key")
+                account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key", NODE_OPTIONS="--require=./project",
+                               NODE_PATH="/project", LD_PRELOAD="unsafe", BASH_ENV="/project/script",
+                               NODE_EXTRA_CA_CERTS="/trust/roots")
                 with patch.object(mcode_account, "configured_environment", return_value=account):
                     cmd, env, cwd, expected, allowed, _ = mcode_launch.managed(
                         candidate("mcode", "minimax/MiniMax-M3", "default"), role, config.Config(),
                         private, account, source, [])
                 self.assertFalse(cwd.is_relative_to(source))
+                self.assertFalse({"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "BASH_ENV"} & env.keys())
+                self.assertEqual(env["NODE_EXTRA_CA_CERTS"], "/trust/roots")
                 self.assertEqual(expected["providerKind"], "minimax-api-key")
                 self.assertEqual("mcp__scope__save_file" in allowed, role == "worker")
                 self.assertEqual("mcp__scope__history" in allowed, role in ("reviewer", "sync"))
@@ -363,7 +367,11 @@ class MixedWorkflowTests(WorkflowCase):
         head = workflow.gw.head_sha(self.root)
         workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Later change")
         self.assertIn(head, mcode_tools.history(self.root, {}))
-        self.assertIn("+original patch", mcode_tools.history(self.root, dict(commit=head)))
+        shadow = self.root / "git"
+        shadow.write_text("#!/bin/sh\nexit 99\n")
+        shadow.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.root), GIT_DIR="/missing", GIT_WORK_TREE="/missing"):
+            self.assertIn("+original patch", mcode_tools.history(self.root, dict(commit=head)))
         with self.assertRaises(ValueError):
             mcode_tools.history(self.root, dict(commit="--output=bad"))
 

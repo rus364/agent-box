@@ -50,9 +50,14 @@ def history(root, args):
         if "base" in args or "head" in args:
             options.append(oid("base") + ".." + oid("head"))
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out:
-        subprocess.run(["git", "--no-pager", "log", "--no-ext-diff", "--no-textconv", "--no-show-signature",
+        # Resolve only system tools. Ambient Git settings could redirect even a
+        # read-only query to a different checkout or trigger an external helper.
+        env = dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
+        subprocess.run(["git", "--git-dir=.git", "--work-tree=.", "--no-pager", "--no-replace-objects",
+                        "-c", "core.fsmonitor=false", "log", "--no-ext-diff", "--no-textconv", "--no-show-signature",
                         "--no-color", "--format=%H %s", *options, "--"], cwd=root,
-                       stdout=out, stderr=subprocess.DEVNULL, timeout=20, check=True)
+                       stdout=out, stderr=subprocess.DEVNULL, env=env, timeout=20, check=True)
         out.seek(0)
         return page(out, args)
 
@@ -76,6 +81,7 @@ def tracker(root, config, args):
     data = args["text"] if action in ("comment", "update") else ""
     env = dict(os.environ, **config["environment"])
     env.pop("AGENT_BOX_EXTERNAL_API_KEY", None)
+    env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     if action in ("comment", "update"):
         env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]

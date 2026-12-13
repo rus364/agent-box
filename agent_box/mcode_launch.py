@@ -123,8 +123,13 @@ def managed(route, role, config, private, env, root, read_paths):
     profile.mkdir(mode=0o700)
     original = {k: v for k, v in env.items() if k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                                                         "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
-    env = {k: v for k, v in env.items() if not auth_name(k) and not k.startswith(
-        ("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_"))}
+    # Startup hooks run before the role policy. Preserve transport trust settings
+    # for private endpoints but never inherit interpreter or loader overrides.
+    env = {k: v for k, v in env.items() if not auth_name(k)
+           and k not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES"}
+           and not k.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_",
+                                 "LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "GIT_"))
+           and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
     env.update(HOME=str(private), MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
                MCODE_OFFLINE="1")
     model = route["model"]
