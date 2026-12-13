@@ -76,7 +76,8 @@ VERDICT_LINE = re.compile(r"^[ \t>#*_]*Verdict[*_]*:")
 VERDICT = re.compile(r"^[ \t>#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
-FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY + r"[ \t]+(\S+)")
+FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
+                     + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
 # Markdown escapes, quotes and other punctuation must not hide a severity
 # marker when a second, well-formed finding would allow incremental acceptance.
 _FINDING_LINE = re.compile(r"^[\W\d_]*\[\s*(" + "|".join(SEVERITIES) + r")\b", re.I)

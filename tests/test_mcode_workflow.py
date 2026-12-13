@@ -914,6 +914,45 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
+    def test_worker_cannot_swap_the_coordinators_in_tree_work_lock(self):
+        """Another worker must still be excluded after the first tries to remove its lock."""
+        from agent_box import workflow_state
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            state = self.root / "local-workflow"
+            with patch.object(workflow_state, "WORKFLOW_STATE", state), workflow_state.lock(self.root, "work"):
+                role_tools.server({}, "worker", private, self.root, [])
+                protected = json.loads((private / "scope.json").read_bytes())["protected"]
+                lock, = (state / "locks").iterdir()
+                for name, arguments in (("remove_file", dict(path=lock)), ("save_file", dict(path=lock, text="lost")),
+                                        ("move_file", dict(path=lock, destination="moved"))):
+                    with self.subTest(name=name), self.assertRaises(ValueError):
+                        role_tools.file_tool(self.root, [], name, arguments, ["."], protected)
+                with self.assertRaisesRegex(AgentBoxError, "Another local work"):
+                    with workflow_state.lock(self.root, "work"):
+                        self.fail("second worker admitted")
+
+    def test_history_stops_git_when_the_requested_page_is_full(self):
+        """The first page must not spool an arbitrarily large tail, and a failed last page is not evidence."""
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = root / "git"
+            git.write_text(f"""#!{sys.executable}
+import sys
+sys.stdout.write('first\\n' + 'x' * 2_000_000)
+sys.stdout.flush()
+open('consumed', 'w').close()
+""")
+            git.chmod(0o700)
+            with patch.object(role_tools, "git_environment", return_value={"PATH": tmp}):
+                self.assertEqual(role_tools.history(root, {"limit": 1}), "1\tfirst\n[more at line 2]")
+                self.assertFalse((root / "consumed").exists())
+                git.write_text("#!/bin/sh\necho partial\nexit 2\n")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    role_tools.history(root, {})
+
     def test_worker_grants_exclude_the_active_in_tree_git_index_and_objects(self):
         """A custom index stores staged work even when it looks like a regular project file."""
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_INDEX_FILE="staged",

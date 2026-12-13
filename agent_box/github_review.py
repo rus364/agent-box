@@ -68,8 +68,9 @@ Reviewed-Commit: {head}
 Reviewed-Base: {base}
 Verdict: PASS|NEEDS_WORK|INCONCLUSIVE
 
-A PASS lists no findings. Write exactly one Verdict line and no example verdicts anywhere
-in the answer.{context}{brief}
+A PASS lists no findings. NEEDS_WORK requires at least one finding with a path,
+positive line number and explanation. Write exactly one Verdict line and no example
+verdicts anywhere in the answer.{context}{brief}
 
 ---
 
@@ -184,10 +185,9 @@ def claude_answer(root, repo, number, comments, head, base, since):
             return None, comment["html_url"], "its answer does not echo the base the request named"
         try:
             return {**review_report(comment["body"]), "text": comment["body"]}, comment["html_url"], None
-        except ProviderFailure:
-            # It answered about this head and its answer carries no single verdict.
-            # Waiting an hour for a finished comment to improve helps nobody.
-            return None, comment["html_url"], "its answer carries no single Verdict line"
+        except ProviderFailure as exc:
+            # A finished answer for this head cannot improve by waiting.
+            return None, comment["html_url"], exc.reason
     return None, None, None
 
 

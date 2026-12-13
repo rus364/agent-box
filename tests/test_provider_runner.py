@@ -165,9 +165,9 @@ class ProviderRunnerTests(unittest.TestCase):
         """Formatting around the line is tolerated; zero, several or an unknown value is ambiguous and fails."""
         r = importlib.import_module("agent_box.provider_runner")
         report = r.review_report("I read the diff.\n\n**Verdict:** NEEDS_WORK\n\n"
-                                 "- [HIGH] api.py:5 — missing guard\n* [LOW] README.md — typo\n- [P1] x.py:1 — not a severity\n")
+                                 "- [HIGH] api.py:5 — missing guard\n* [LOW] README.md:3 — typo\n- [P1] x.py:1 — not a severity\n")
         self.assertEqual(report, {"verdict": "NEEDS_WORK", "findings": [
-            {"severity": "HIGH", "location": "api.py:5"}, {"severity": "LOW", "location": "README.md"}]})
+            {"severity": "HIGH", "location": "api.py:5"}, {"severity": "LOW", "location": "README.md:3"}]})
         self.assertEqual(r.review_report("## Verdict: PASS\n")["verdict"], "PASS")
         for text, reason in (("The verdict is PASS.\n", "response has no Verdict line"),
                              ("Verdict: PASS\nVerdict: PASS\n", "response has more than one Verdict line"),
@@ -195,6 +195,15 @@ class ProviderRunnerTests(unittest.TestCase):
                      "- [LOW] a:1 — typo\n- \\[HIGH] b:2 — unsafe", "- [LOW] a:1 — typo\n1\\. \\[HIGH\\] b:2 — unsafe"):
             with self.subTest(text=text), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: NEEDS_WORK\n" + text)
+
+    def test_incomplete_findings_never_supply_incremental_review_evidence(self):
+        """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
+        from agent_box import provider_runner as runner
+        for item in ("TBD", "file — typo", "file:0 — typo", ":1 — typo", "file:1", "file:1 —  "):
+            with self.subTest(item=item), self.assertRaises(runner.ProviderFailure):
+                runner.review_report("Verdict: NEEDS_WORK\n- [LOW] " + item)
+        report = runner.review_report("Verdict: NEEDS_WORK\n- [LOW] docs/my file.md:3 — wrong link")
+        self.assertEqual(report["findings"][0]["location"], "docs/my file.md:3")
 
     def test_read_only_claude_reviewer_has_tool_restrictions_and_no_model_guess(self):
         r = importlib.import_module("agent_box.provider_runner")

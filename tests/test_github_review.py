@@ -468,7 +468,15 @@ class CloudReviewTests(LandingCase):
         self.review()
         self.comments.append(self.request_comment())
         self.answer(CLAUDE_PASS + "\n\nVerdict: NEEDS_WORK")
-        with self.assertRaisesRegex(AgentBoxError, "no single Verdict line"):
+        with self.assertRaisesRegex(AgentBoxError, "more than one Verdict line"):
+            self.review()
+
+    def test_a_malformed_finding_reports_the_missing_evidence_on_the_pull_request_route(self):
+        """A valid verdict line alone cannot make an incomplete LOW finding actionable."""
+        self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "- [LOW] TBD\nVerdict: NEEDS_WORK"))
+        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
             self.review()
 
     def test_an_answer_published_before_the_request_is_not_its_answer(self):
@@ -522,7 +530,7 @@ class CloudReviewTests(LandingCase):
         self.assertIn("Verdict: PASS|NEEDS_WORK|INCONCLUSIVE", self.published())
         self.comments.append({**self.request_comment(), "body": self.published()})
         self.answer(CLAUDE_PASS.replace("Verdict: PASS", "Verdict: PASS|NEEDS_WORK|INCONCLUSIVE"))
-        with self.assertRaisesRegex(AgentBoxError, "no single Verdict line"):
+        with self.assertRaisesRegex(AgentBoxError, "Verdict must be"):
             self.review()
 
     def test_an_answer_without_the_base_line_ends_the_round_instead_of_waiting(self):

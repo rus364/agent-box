@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def names(role):
@@ -57,6 +58,10 @@ def server(route, role, private, root, read_paths):
                     if value := os.environ.get(key):
                         probe[key] = value
                 protected.extend(map(str, alternate_object_dirs(root, probe)))
+        from .workflow_state import WORKFLOW_STATE
+        store = WORKFLOW_STATE.resolve()
+        if store.is_relative_to(Path(root).resolve()):
+            protected.append(str(store))
         # Git allows both to live outside either metadata directory.
         for key in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
             if value := os.environ.get(key):
@@ -139,17 +144,28 @@ def history(root, args, git=None):
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
             options.append(oid("base") + ".." + oid("head"))
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out:
-        # Resolve only system tools. Ambient Git settings could redirect even a
-        # read-only query to a different checkout or trigger an external helper.
-        env = git_environment()
-        env.update(git or {"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
-        subprocess.run(["git", "--no-pager", "--no-replace-objects",
-                        "-c", "core.fsmonitor=false", "log", "--no-ext-diff", "--no-textconv", "--no-show-signature",
-                        "--no-color", "--format=%H %s", *options, "--"], cwd=root,
-                       stdout=out, stderr=subprocess.DEVNULL, env=env, timeout=20, check=True)
-        out.seek(0)
-        return page(out, args)
+    # Resolve only system tools. Ambient Git settings could redirect even a
+    # read-only query to a different checkout or trigger an external helper.
+    env = git_environment()
+    env.update(git or {"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
+    command = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "log",
+               "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s", *options, "--"]
+    with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          encoding="utf-8", errors="replace", env=env) as process:
+        # The deadline covers both a blocked pipe read and waiting for Git to exit.
+        timer = threading.Timer(20, process.kill)
+        timer.start()
+        try:
+            text, more = _read_page(process.stdout, args)
+            if more and process.poll() is None:
+                return text
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, command)
+            return text
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
 
 
 def sync_environment(assignment):
@@ -387,6 +403,10 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
 
 
 def page(lines, args):
+    return _read_page(lines, args)[0]
+
+
+def _read_page(lines, args):
     start, count = args.get("start", 1), args.get("limit", 200)
     offset = args.get("offset", 0)
     if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
@@ -417,7 +437,7 @@ def page(lines, args):
             continue
         if i >= start + count or size == 65536 and i != previous:
             result.append(f"[more at line {i}]")
-            break
+            return "".join(result), True
         if i != previous:
             result.append(f"{i}\t")
             previous, cursor = i, 0
@@ -427,11 +447,11 @@ def page(lines, args):
         if size + len(line) > 65536:
             take = 65536 - size
             result.append(f"{line[:take]}\n[more at line {i}, offset {cursor - len(line) + take}]")
-            break
+            return "".join(result), True
         if line:
             result.append(line)
         size += len(line)
-    return "".join(result)
+    return "".join(result), False
 
 
 def serve(config):
