@@ -87,8 +87,10 @@ _LINK_TARGET = re.compile(r"""\]\([ \t]*(?:<[^<>]*>|(?:\\.|[^\\()\s]|\([^()\s]*\
                               (?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*\)""", re.X)
 _LEADING_LABEL = re.compile(
     r"(?:[-+>*\#_~`\\ \t]|[0-9]{1,9}[.)][ \t])*\[[^\[\]]*(?:\]|" + _LINK_TARGET.pattern + r")[*_~`:]*[ \t]+", re.X)
-_LINKED_FINDING = re.compile(
-    r"(?:[*_~:)\x60]|</\w+>)*\s++(?:[—–-]\s+|\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+))")
+_AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
+_PROBLEM = re.compile(r"[—–-]\s+")
+_LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
+_SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + _LINK_TARGET.pattern, re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?:severity[\W_]+)?(" + "|".join(SEVERITIES)
                          + r")[*_~:)\x60]*\s+", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
@@ -109,6 +111,12 @@ def finding_markers(line):
     yield from severity_labels(line[start:])
 
 
+def location_follows(line, start):
+    # Both the caption and the destination can carry a source coordinate.
+    link = _SOURCE_LINK.match(line, start)
+    return bool(_LOCATION.match(line, start) or link and re.search(r"(?::|#L)[0-9]", link[0]))
+
+
 def severity_labels(line):
     finding = FINDING.match(line)
     if finding:
@@ -127,11 +135,10 @@ def severity_labels(line):
     # A bare label occupies the finding prefix. Evidence can mention high
     # effort and a source location without reporting a problem.
     if not finding and (":" in line or "#L" in line):
-        plain = re.sub(r"<[^<>]*>", "", line)
+        plain = re.sub(r"(?<!\]\()<[^<>]*>", "", line)
         if ((label := _BARE_LABEL.match(plain))
                 and plain.rfind("[", 0, label.start(1)) <= plain.rfind("]", 0, label.start(1))):
-            rest = plain[label.end():]
-            if re.match(r"\S+(?::|#L)[0-9]", rest) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest):
+            if location_follows(plain, label.end()) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", plain[label.end():]):
                 yield label[1].upper()
                 return
     for match in _LABEL.finditer(line):
@@ -140,10 +147,10 @@ def severity_labels(line):
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
-            if (not finding and not escaped(line, match.start())
-                    and (target := _LINK_TARGET.match(line, match.end()))
-                    and not _LINKED_FINDING.match(line, target.end())):
-                continue
+            if not finding and not escaped(line, match.start()) and (target := _LINK_TARGET.match(line, match.end())):
+                gap = _AFTER_LINK.match(line, target.end())
+                if not gap or not (location_follows(line, gap.end()) or _PROBLEM.match(line, gap.end())):
+                    continue
             yield words[0]
         elif (joined := "".join(words)) in SEVERITIES:
             yield joined

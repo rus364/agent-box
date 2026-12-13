@@ -1,5 +1,6 @@
 """Private stdio MCP server for a single managed workflow role. Runs under python -I -S."""
 import contextlib
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -11,6 +12,29 @@ import subprocess
 import sys
 import tempfile
 import threading
+
+
+_worker_script = ContextVar("worker_script", default=None)
+
+
+@contextlib.contextmanager
+def worker_runtime(root):
+    """Keep the editable package stable through any follow-up summary scout."""
+    script = Path(__file__).resolve()
+    if not script.parent.is_relative_to(Path(root).resolve()):
+        yield
+        return
+    # A different CLI can be the first to need MiniMax's launch and result
+    # modules after the worker returns. Resolve them before allowing changes.
+    from . import mcode_launch, mcode_result, runtime_bundle  # noqa: F401
+    from .provider_runner import private_api_temp
+    with private_api_temp({}, root) as directory:
+        package = runtime_bundle.prepare(script.parent, Path(directory) / "runtime")
+        token = _worker_script.set(package / script.name)
+        try:
+            yield
+        finally:
+            _worker_script.reset(token)
 
 
 def names(role):
@@ -105,7 +129,7 @@ def server(route, role, private, root, read_paths):
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
                                   protected=protected, assignment=route.get("assignment", {})), 0o600)
-    script = Path(__file__).resolve()
+    script = _worker_script.get() or Path(__file__).resolve()
     if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
         # Editable installs can run from the very tree the worker will edit.
         # Freeze both the server and lazy imports before granting any writes.

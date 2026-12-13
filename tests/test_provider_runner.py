@@ -274,6 +274,16 @@ class ProviderRunnerTests(unittest.TestCase):
                     clean = runner.redact_report(text, set(), {"high"}, set())
                     self.assertEqual(runner.review_report(text), runner.review_report(clean))
 
+    def test_linked_source_locations_do_not_hide_an_invalid_severity_prefix(self):
+        """A Markdown link can put the only source coordinate behind a multiword caption."""
+        from agent_box import provider_runner as runner
+        for label in ("**HIGH**", "Critical:", "[High](levels)", "~~[HIGH](levels)~~"):
+            for link in ("[scope server](agent_box/role_tools.py#L109)", "[first file:13](code)",
+                         "[scope server](file:7)", "[scope server](<a b#L1-L3>)", "[read me](file#L3 \"source\")"):
+                for verdict in ("PASS", "NEEDS_WORK\n- [LOW] report.py:2 — typo"):
+                    with self.subTest(label=label, link=link, verdict=verdict), self.assertRaises(runner.ProviderFailure):
+                        runner.review_report(f"Verdict: {verdict}\n- {label} {link} — wrong access")
+
     def test_evidence_links_do_not_turn_effort_into_an_extra_finding(self):
         """A link caption can start with a severity word, but linking the severity cannot hide a finding."""
         from agent_box import provider_runner as runner

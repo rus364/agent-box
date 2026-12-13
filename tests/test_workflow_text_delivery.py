@@ -562,6 +562,40 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                     text_summary.compact(source, self.config, self.root, label="fixture", protected=["Sync: UPDATED"])
                 run.assert_called_once()
 
+    def test_summary_scout_uses_the_helper_from_before_the_worker_edit(self):
+        """A draft helper must not run under a follow-up scout's account in an editable installation."""
+        import subprocess
+        from agent_box import role_tools, runtime_bundle
+
+        package = runtime_bundle.prepare(Path(role_tools.__file__).parent, self.root / "editable")
+        script = package / "role_tools.py"
+        original = "source evidence " * 5000
+        helpers = []
+
+        def managed(route, role, root, prompt, **kwargs):
+            private = Path(self.directory.name) / role
+            private.mkdir()
+            pages = kwargs["read_paths"]
+            server, _ = role_tools.server(route, role, private, pages[0] if pages else root, [])
+            helpers.append(Path(server["args"][-2]))
+            if role == "worker":
+                script.write_text("raise SystemExit('unaccepted draft')")
+                return original
+            entry = text_delivery.page_name(1)
+            request = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=entry)))
+            reply = subprocess.check_output([server["command"], *server["args"]],
+                                            input=json.dumps(request) + "\n", text=True)
+            self.assertEqual(json.loads(reply)["result"]["content"][0]["text"], (pages[0] / entry).read_text())
+            return "Evidence summarized."
+
+        with patch.object(role_tools, "__file__", str(script)), patch.object(workflow, "run", side_effect=managed):
+            output = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                                       "--write-path", str(script.relative_to(self.root)))
+        self.assertIn("Evidence summarized.", output["response"])
+        self.assertEqual(Path(output["response_path"]).read_text(), original)
+        self.assertEqual(helpers[0], helpers[1])
+        self.assertFalse(helpers[0].exists())
+
     def test_worker_and_scout_summaries_preserve_exact_findings_before_delivery(self):
         """A short summary may neither hide a real finding nor invent or change its identity."""
         finding = "- [MEDIUM] change.py:7 — Preserve this finding and its evidence."

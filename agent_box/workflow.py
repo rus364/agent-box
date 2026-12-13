@@ -2524,14 +2524,18 @@ def delegate(args, root, binding, adapter, config):
                 **({"summary": brief_summary} if brief_summary else {})}
     # A worker shares the working tree with validation; scouts only read, up to their limit.
     slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
-    try:
-        with slot:
-            output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment)
-    except ProviderFailures as exc:
-        exc.failures = [diagnostic_path(item) for item in exc.failures]
-        raise
-    response_path = archive_delegate_reply(root, output["report"].encode("utf-8"))
-    report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
+    from .role_tools import worker_runtime
+    with contextlib.ExitStack() as delivery:
+        try:
+            with slot:
+                if args.role == "worker":
+                    delivery.enter_context(worker_runtime(root))
+                output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment)
+        except ProviderFailures as exc:
+            exc.failures = [diagnostic_path(item) for item in exc.failures]
+            raise
+        response_path = archive_delegate_reply(root, output["report"].encode("utf-8"))
+        report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
     size = len(report.encode("utf-8"))
     text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
     artifact = text_delivery.publish(report, config) if args.output == "reference" and size > text_delivery.PAGE_BYTES else None
