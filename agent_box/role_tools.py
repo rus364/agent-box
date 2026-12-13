@@ -445,6 +445,8 @@ def serve(config):
             result = {}
         elif method == "tools/call":
             try:
+                # A later API rejection cannot erase evidence of an earlier tool call.
+                Path(config["failed"]).with_name("tool-called").touch()
                 name, args = params["name"], params["arguments"]
                 if name not in [tool["name"] for tool in catalog]:
                     raise ValueError

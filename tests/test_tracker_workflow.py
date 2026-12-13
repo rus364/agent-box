@@ -108,6 +108,23 @@ class TrackerWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(c.TrackerError, "no item 3"):
             c.set_checkboxes(body, [1, 3], True)
 
+    def test_unicode_spacing_cannot_hide_a_required_check_or_expose_a_literal_example(self):
+        """Landing and sync must use Markdown indentation and line endings at the original offsets."""
+        c = self.core()
+        for prefix in ("\xa0~~~", "\u2003<div>", "<custom\xa0attr>", "<custom>\xa0",
+                       "text\u2028~~~", "text\x85~~~", "text\v~~~", "text\f~~~"):
+            for newline in ("\n", "\r\n", "\r"):
+                with self.subTest(prefix=prefix, newline=newline):
+                    body = prefix + newline + "- [ ] rollback" + newline
+                    task = c.Task("1", "p", "Work", description=body, state="In progress", assignees=["7"])
+                    self.assertEqual(c.completion_reasons(task, [task], "7"),
+                                     ["Acceptance or validation checklist remains incomplete"])
+                    done = c.set_checkboxes(body, [1], True)
+                    self.assertEqual(done, body.replace("[ ]", "[x]"))
+                    self.assertNotEqual(c.sync_progress(done), c.sync_progress(done.replace("rollback", "other")))
+        for prefix in ("~~~\n~~~\xa0\n", "<div>\n\xa0\n", "\xa0", "<custom>\f\n", "\ufeff~~~\n"):
+            self.assertEqual(c.checkboxes(prefix + "- [ ] example"), [])
+
     def test_thematic_breaks_do_not_turn_indented_code_into_requirements(self):
         """A separator creates no list columns, even inside a numbered item."""
         c = self.core()
@@ -201,6 +218,7 @@ class TrackerWorkflowTests(unittest.TestCase):
             self.assertEqual([item["text"] for item in c.checkboxes(body)], ["rollout"])
             self.assertNotEqual(c.sync_progress(body), c.sync_progress(body.replace("staging", "production")))
         for body in ("1. [x] done\n2. [ ] sibling", "- [x] done\n  01. [ ] nested",
+                     "- [x] done\n  > quote\n  2. [ ] nested", "- [x] done\n  > quote\nlazy\n  2. [ ] nested",
                      "- [x] done\n\n  2) [ ] nested", "- [x] done\n  1. [ ] nested"):
             self.assertEqual([i["checked"] for i in c.checkboxes(body)], [True, False])
         # At column zero the bullet list has ended. A new ordered list

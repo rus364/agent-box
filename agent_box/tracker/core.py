@@ -1,6 +1,7 @@
 """Workflow semantics live here, never in product adapters or skill copies."""
 from __future__ import annotations
 
+import io
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -293,7 +294,7 @@ _BLOCK_TAG = re.compile(
     r"search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:\s|/?>|$)", re.I | re.ASCII)
 _TAG_LINE = re.compile(
     r"""(?:</[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*"""
-    r"""(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>)\s*$""")
+    r"""(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>)[ \f]*$""", re.ASCII)
 _HTML_BLOCKS = (
     (re.compile(r"<(?:script|pre|style|textarea)(?:\s|>|$)", re.I | re.ASCII),
      re.compile(r"</(?:script|pre|style|textarea)>", re.I | re.ASCII)),
@@ -302,7 +303,7 @@ _HTML_BLOCKS = (
     (re.compile(r"<![a-zA-Z]"), re.compile(">")),
     (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
 )
-_BLANK = re.compile(r"^\s*$")
+_BLANK = re.compile(r"^ *$")
 
 
 def _html_end(text, paragraph):
@@ -324,7 +325,7 @@ def _fence(text):
 
 def _interrupts(text):
     return (_LIST_MARKER.match(text) or _fence(text) or _thematic_break(text)
-            or re.match(r"#{1,6}(?:\s|$)|>", text) or _html_end(text, True))
+            or re.match(r"#{1,6}(?: |$)|>", text) or _html_end(text, True))
 
 
 def _quoted_paragraph(text):
@@ -339,7 +340,7 @@ def _quoted_paragraph(text):
             if len(bullet["space"]) > 4:
                 return False
             text = text[bullet.end():]
-    return bool(text.strip() and not _interrupts(text) and not _html_end(text, False))
+    return bool(text and not _interrupts(text) and not _html_end(text, False))
 
 
 def _checkbox(line, offset, index):
@@ -358,11 +359,13 @@ def _checklist(body):
     # a nested checkbox establishes its own (possibly pending) requirement.
     containers = [(0, None)]
     fence = html_end = None
-    paragraph = empty_item = False
+    paragraph = quoted = empty_item = False
     offset = 0
-    for line in body.splitlines(keepends=True):
-        expanded = line.expandtabs(4)
-        stripped = expanded.lstrip()
+    # Markdown uses LF, CR or CRLF. Preserve the terminators for exact edits.
+    for line in io.StringIO(body, newline=""):
+        content = line.removeprefix("\ufeff") if offset == 0 else line
+        expanded = content.rstrip("\r\n").expandtabs(4)
+        stripped = expanded.lstrip(" ")
         indent = len(expanded) - len(stripped)
         if empty_item and not stripped:
             containers.pop()
@@ -374,10 +377,13 @@ def _checklist(body):
                 containers.pop()
             fence = html_end = None
             paragraph = False
+        # A quoted paragraph accepts lazy text, but cannot prevent a new
+        # list or HTML block outside the quote from starting.
         continuing, paragraph = paragraph, False
+        quoted = quoted and continuing
         if fence is not None:
             if (indent < containers[-1][0] + 4 and stripped.startswith(fence)
-                    and not stripped.rstrip().strip(fence[0])):
+                    and not stripped.rstrip(" ").strip(fence[0])):
                 fence = None
         elif html_end is not None:
             if html_end.search(stripped):
@@ -391,12 +397,12 @@ def _checklist(body):
                     break
                 # A noninitial number can start a sibling after dedent,
                 # but cannot interrupt the current item's paragraph.
-                empty = not stripped[bullet.end():].strip()
-                if continuing and (empty or bullet["number"] and int(bullet["number"]) != 1):
+                empty = bullet.end() == len(stripped)
+                if continuing and not quoted and (empty or bullet["number"] and int(bullet["number"]) != 1):
                     paragraph = True
                     break
                 empty_item = empty
-                list_item, continuing = True, False
+                list_item, continuing, quoted = True, False, False
                 padding = len(bullet["space"])
                 column = indent + bullet.start("space") + (padding if not empty_item and padding <= 4 else 1)
                 containers.append((column, containers[-1][1]))
@@ -407,11 +413,13 @@ def _checklist(body):
                 paragraph = continuing
             elif not paragraph:
                 fence = _fence(stripped)
-                html_end = _html_end(stripped, continuing)
+                html_end = _html_end(stripped, continuing and not quoted)
                 if html_end and html_end.search(stripped):
                     html_end = None
-                paragraph = (_quoted_paragraph(stripped) if stripped.startswith(">") else
-                             bool(stripped.strip() and not _interrupts(stripped) and not html_end))
+                if stripped.startswith(">"):
+                    quoted = paragraph = _quoted_paragraph(stripped)
+                else:
+                    paragraph = bool(stripped and not _interrupts(stripped) and not html_end)
                 if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
                     items.append(item)
                     claim = [] if item["checked"] else None

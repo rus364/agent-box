@@ -155,9 +155,12 @@ A MiniMax coordinator needs configured managed candidates for delegated work.
   tree is clean before switching. Pre-existing edits allow a retry when the
   provider rejected the attempt before work.
   Reviewers may also fall back after authentication, quota or timeout failures.
-  MiniMax only permits fallback before launch. Once started, even a reviewer
-  timeout stops the round because the stream cannot establish that the agent
-  performed no work. Inspect the attempt before starting a new round.
+  Stricter rules apply to any candidate list containing MiniMax, to Plan sync
+  and to scouts summarizing supplied pages. Every candidate in these lists
+  needs evidence of unavailability or an initial rejection before work.
+  MiniMax can establish this only before launch. A tool call or timeout stops
+  the chain even if the next candidate uses a different CLI. Inspect the
+  attempt before starting a new round.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
   applicable shared or model-specific window has that percentage or less

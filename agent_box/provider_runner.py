@@ -888,7 +888,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     on_completed(report)
                 return report
             except ProviderFailure as exc:
-                # Actual tracker activity contradicts a claimed initial rejection.
+                if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
+                    exc.stage = "execution"
                 if scoped and role == "sync" and ((private / "tracker-attempted").exists()
                         or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
                     exc.stage = "execution"

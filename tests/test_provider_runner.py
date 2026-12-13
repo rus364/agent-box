@@ -64,6 +64,34 @@ class ProviderRunnerTests(unittest.TestCase):
                                               read_paths=[pages], assignment={"pages_only": True})
                     self.assertEqual(result["report"], "summary")
 
+    def test_scoped_tool_activity_overrules_a_reported_initial_quota_rejection(self):
+        """Even a failed page read proves the summary scout acted before its final error."""
+        import io
+        from agent_box import config, provider_runner, role_tools
+
+        refusal = (Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text()
+
+        def popen(command, **kwargs):
+            server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            request = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=entry)))
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), patch.object(sys, "stdout", io.StringIO()):
+                role_tools.serve(scope)
+            kwargs["stdout"].write(refusal)
+            return unittest.mock.Mock(returncode=1)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(provider_runner.subprocess, "Popen", side_effect=popen)):
+            route = dict(provider="claude", model="fixture", effort="high", assignment={"pages_only": True})
+            (Path(tmp) / "page").write_text("assignment")
+            for entry in ("page", "../outside"):
+                with self.subTest(entry=entry):
+                    with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                        provider_runner.run(route, "scout", Path(tmp), "brief", read_paths=[Path(tmp)])
+                    self.assertFalse(failure.exception.before_work)
+
     def test_builtin_managed_launch_reads_the_saved_proxy(self):
         """Workflow from a host shell must use the same opt-in proxy as an interactive CLI."""
         from agent_box import config, provider_runner

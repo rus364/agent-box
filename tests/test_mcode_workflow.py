@@ -788,6 +788,32 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                             workflow.execute(config.Config().workflow, selected, role, ".", "go")
                         self.assertEqual(run.call_count, 1)
 
+    def test_mixed_routes_require_a_confirmed_rejection_even_before_the_minimax_candidate(self):
+        """A denied page read or an ambiguous failure cannot be replayed through another provider."""
+        mini = candidate("mcode", "minimax/MiniMax-M3", "default")
+        other = candidate("claude", "backup", "high")
+        for role, category, assignment, backup in (
+                ("scout", "denied", {"pages_only": True}, mini),
+                ("scout", "denied", {"pages_only": True}, other),
+                ("scout", "invalid-report", {}, mini),
+                ("worker", "quota", {}, mini),
+                ("reviewer", "timeout", {}, mini)):
+            route = dict(candidate("codex", "opener", "high"), fallbacks=[backup])
+            for stage in ("execution", "initial-rejection"):
+                failure = provider_runner.ProviderFailure("failed", category if stage == "execution" else "quota",
+                                                           stage=stage)
+                with self.subTest(role=role, backup=backup, stage=stage), \
+                        patch.object(workflow.gw, "_worktree_clean", return_value=True), \
+                        patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
+                    args = (config.Config().workflow, route, role, ".", "go", ["."])
+                    if stage == "execution":
+                        with self.assertRaises(workflow.ProviderFailures):
+                            workflow.execute(*args, assignment=assignment)
+                        run.assert_called_once()
+                    else:
+                        result = workflow.execute(*args, assignment=assignment)
+                        self.assertEqual(result["route"]["provider"], backup["provider"])
+
     def test_disposable_profile_write_failure_cannot_select_an_authentication_fallback(self):
         """A full scratch volume cannot be repaired by changing accounts."""
         selected = candidate("mcode", "minimax/MiniMax-M3", "default")

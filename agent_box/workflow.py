@@ -1381,15 +1381,19 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     + {"worker": "; reconcile files and task progress before retrying",
                        "reviewer": "; the round counts as a failure without spending an attempt"}.get(role, ""),
                     failures) from None
+            # Scope applies to the assignment, even when only a backup needs the tool server.
+            retryable = exc.category in ("unavailable", "model-unavailable", "authentication", "quota")
             if role == "sync":
                 if not exc.before_work:
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
-                if exc.category not in ("unavailable", "model-unavailable", "authentication", "quota"):
+                if not retryable:
                     raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
-            if candidate["provider"] == "mcode" and role != "sync" and not (
-                    exc.before_work and exc.category in ("unavailable", "model-unavailable", "authentication", "quota")):
-                raise ProviderFailures("MiniMax did not establish an initial rejection; no provider fallback",
-                                       failures) from None
+                continue
+            if scoped_prompt is not None or exc.category == "denied":
+                if exc.before_work and retryable:
+                    continue
+                raise ProviderFailures(f"Managed {role} failed ({exc.category}) without a confirmed pre-work "
+                                       "rejection; no provider fallback", failures) from None
             if role == "reviewer" and exc.category not in (
                     "unavailable", "model-unavailable", "authentication", "quota", "timeout"):
                 raise ProviderFailures("Reviewer failure does not establish provider unavailability; "
