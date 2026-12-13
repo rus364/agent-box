@@ -42,6 +42,9 @@ class ProviderRunnerTests(unittest.TestCase):
                     report = "No corrections.\nSync: UNCHANGED\n"
                     def popen(command, **kwargs):
                         self.assertNotIn("AGENT_BOX_HERDR_RUN", kwargs["env"])
+                        self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+                        self.assertNotIn("BASH_ENV", kwargs["env"])
+                        self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], "/fixture/ca")
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
                         self.assertNotIn(marker, os.environ)
                         if provider == "codex":
@@ -52,10 +55,11 @@ class ProviderRunnerTests(unittest.TestCase):
                         return unittest.mock.Mock(returncode=0)
                     def prepare(command, name, cli, cfg, directory, env, **kwargs):
                         return command, {**{key: value for key, value in env.items() if key != marker},
-                                         "AGENT_BOX_HERDR_RUN": "coordinator"}
+                                         "AGENT_BOX_HERDR_RUN": "coordinator", "BASH_ENV": "injected"}
                     with self.subTest(provider=provider, api=api, role=role), tempfile.TemporaryDirectory() as directory, \
                             patch.dict(os.environ, {**{key: value for key, value in os.environ.items() if key != marker},
-                                                    "AGENT_BOX_HERDR_RUN": "coordinator"}, clear=True), \
+                                                    "AGENT_BOX_HERDR_RUN": "coordinator", "NODE_OPTIONS": "--require=project",
+                                                    "NODE_EXTRA_CA_CERTS": "/fixture/ca"}, clear=True), \
                             patch.object(r.subprocess, "Popen", side_effect=popen), \
                             patch.object(config, "effective_config", return_value=config.Config()), \
                             patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"), \

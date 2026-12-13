@@ -246,6 +246,10 @@ A MiniMax coordinator needs configured managed candidates for delegated work.
 - **Session pins** override the lists for one session:
   `--worker`, `--scout`, `--sync`, `--reviewer` with
   `PROVIDER[@API]:MODEL[:EFFORT]`. Pins bypass balancing.
+  A final segment matching a known effort must be supported by the selected
+  CLI and connection. For literal model IDs ending in an effort name, append
+  `:default`, for example `mcode@lab:org/model:max:default`. Other suffixes
+  such as `:free` remain part of the ID.
 - **One delegate launch** can select its own model with
   `workflow delegate TASK --role worker|scout --brief FILE --model PROVIDER[@API]:MODEL[:EFFORT]`.
   For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.

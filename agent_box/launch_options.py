@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .config import AGENT_EFFORTS, AGENT_PROVIDERS, API_EFFORTS, TrackerConnection, model_entry, parse_env_spec, valid_name
 from .errors import AgentBoxError
+from .external_config import EFFORTS
 
 SPEC = "PROVIDER[@API]:MODEL[:EFFORT]"
 
@@ -119,7 +120,11 @@ def parse_spec(flag, text):
     head, _, rest = text.partition(":")
     provider, at, api = head.partition("@")
     model, colon, effort = rest.rpartition(":")
-    if not colon or effort not in (API_EFFORTS if api else AGENT_EFFORTS).get(provider, ()):
+    allowed = (API_EFFORTS if api else AGENT_EFFORTS).get(provider, ())
+    if colon and allowed and effort in EFFORTS and effort not in allowed:
+        raise AgentBoxError(f"{flag}: {head} does not support effort {effort}. "
+                            f"If the suffix is part of the model ID, append :default")
+    if not colon or effort not in allowed:
         model, effort = rest, "default"
     if provider not in AGENT_PROVIDERS or not model or (at and not valid_name(api)):
         raise AgentBoxError(f"{flag} expects {SPEC}, for example claude:opus:high")

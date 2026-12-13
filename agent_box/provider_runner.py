@@ -480,6 +480,15 @@ def codex_usage(stream):
     return response_metadata({"usage": totals or None})
 
 
+def managed_environment(env):
+    """Startup hooks run before CLI role restrictions, including on named routes."""
+    return {k: v for k, v in env.items()
+            if k not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
+                         "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
+            and not k.startswith(("LD_", "DYLD_", "BASH_FUNC_"))
+            and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
+
+
 def private_api_temp(env, root):
     excluded = (Path(root).resolve(), WORKFLOW_STATE.resolve())
     for location in (env.get("TMPDIR"), env.get("TEMP"), env.get("TMP"), SESSION_TEMP_ROOT):
@@ -614,6 +623,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 with contextlib.suppress(OSError):
                     output_directory.rmdir()
             raise
+        if not mini:
+            env = managed_environment(env)
         for name in PRIVATE_ENV:
             env.pop(name, None)
         if role == "sync":

@@ -121,13 +121,57 @@ def role_prompt(role, root, prompt):
             + ", ".join(sorted(role_tools(role))) + ". Paths are relative to the project.\n" + prompt)
 
 
+def host_binary(private, env, original):
+    """Check the executable with the role's isolated home before granting credentials."""
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    from .provider_runner import ProviderFailure
+
+    search = env.get("PATH", os.defpath)
+    probe = {k: env[k] for k in ("HOME", "TMPDIR", "MINIMAX_DATA_DIR", "MCODE_OFFLINE")}
+    probe["PATH"] = search
+
+    def resolve(name):
+        path = shutil.which(name, path=search)
+        if not path:
+            return None
+        path = Path(path).absolute()
+        # A mise shim looks up installations through HOME. Resolve in a neutral
+        # directory with the original installer paths, then drop those paths.
+        if path.resolve().name == "mise":
+            selected = subprocess.run([str(path.resolve()), "which", name], env=probe | original,
+                                      cwd=private, capture_output=True, timeout=15, check=True)
+            path = Path(os.fsdecode(selected.stdout).strip())
+            if not path.is_absolute():
+                raise ValueError
+        return path.resolve(strict=True)
+
+    try:
+        binary = resolve("mcode")
+        if not binary:
+            raise OSError
+        node = resolve("node")
+        if node:
+            env["PATH"] = probe["PATH"] = str(node.parent) + os.pathsep + search
+        result = subprocess.run([str(binary), "--version"], env=probe, cwd=private, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15, check=True)
+        if result.stdout.strip() == mcode.VERSION.encode():
+            return str(binary)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    raise ProviderFailure(f"Managed roles require MiniMax Code {mcode.VERSION} on the host PATH",
+                          "unavailable", stage="preflight")
+
+
 def managed(route, role, config, private, env, root, read_paths):
     from pathlib import Path
     import sys
     from . import mcode_bridge, mcode_tools
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, auth_name, connection
-    from .provider_runner import ProviderFailure
+    from .provider_runner import ProviderFailure, managed_environment
 
     binary = mcode.managed_binary("mcode")
     if binary == mcode.BINARY:
@@ -139,16 +183,14 @@ def managed(route, role, config, private, env, root, read_paths):
     profile.mkdir(mode=0o700)
     original = {k: v for k, v in env.items() if k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                                                         "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
-    # Startup hooks run before the role policy. Preserve transport trust settings
-    # for private endpoints but never inherit interpreter or loader overrides.
-    env = {k: v for k, v in env.items() if not auth_name(k)
-           and k not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES"}
+    env = {k: v for k, v in managed_environment(env).items() if not auth_name(k)
            and not k.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_",
-                                 "LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "GIT_"))
-           and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
+                                 "PYTHON", "GIT_"))}
     env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
                MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
                MCODE_OFFLINE="1")
+    if binary != mcode.BINARY:
+        binary = host_binary(private, env, original)
     model = route["model"]
     effort = route["effort"]
     if route.get("api_provider"):

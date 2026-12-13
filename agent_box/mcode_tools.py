@@ -20,7 +20,7 @@ def tools(role):
                    ["path"], path="string", start="integer", limit="integer", offset="integer")]
     if role == "worker":
         result.append(tool("save_file", "Create or replace a project text file. Parent directories may be new.",
-                           ["path", "text"], path="string", text="string"))
+                           ["path", "text"], path="string", text="string", executable="boolean"))
         result.append(tool("remove_file", "Remove a regular project file.", ["path"], path="string"))
         result.append(tool("move_file", "Move a regular project file to a new path.",
                            ["path", "destination"], path="string", destination="string"))
@@ -158,8 +158,12 @@ def file_tool(root, paths, name, args, writes=()):
             try:
                 with os.fdopen(tmp, "w", encoding="utf-8") as out:
                     out.write(args["text"])
-                    if info:
-                        os.fchmod(out.fileno(), info.st_mode & 0o777)
+                    mode = info.st_mode & 0o777 if info else 0o600
+                    if "executable" in args:
+                        if type(args["executable"]) is not bool:
+                            raise ValueError
+                        mode = mode | stat.S_IXUSR if args["executable"] else mode & ~0o111
+                    os.fchmod(out.fileno(), mode)
                 os.replace(temp, leaf, dst_dir_fd=fd)
             finally:
                 with contextlib.suppress(FileNotFoundError):

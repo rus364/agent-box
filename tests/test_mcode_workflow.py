@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+from shutil import which
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -296,6 +297,37 @@ class MiniMaxTests(unittest.TestCase):
         self.assertTrue(last.endswith("3\ttail\n"))
         self.assertEqual((first + middle + last).count("é"), 140000)
 
+    def test_host_role_checks_the_resolved_version_before_account_access(self):
+        """An unsupported executable gets neither role instructions nor credentials."""
+        route = parse_spec("--scout", "mcode@fixture:org/model:high")[0]
+        conf = config.Config()
+        conf.agents.external_apis = connection()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / "mcode"
+            for version in ("0.8.5", "0.8.8"):
+                private = root / version
+                private.mkdir()
+                tool.write_text('#!/bin/sh\n[ "$1" = --version ] && [ -z "$AGENT_BOX_EXTERNAL_API_KEY$SECRET" ] || exit 1\n'
+                                f'echo {version}\n')
+                tool.chmod(0o700)
+                env = dict(PATH=tmp, SECRET="private", AGENT_BOX_EXTERNAL_API_KEY="previous")
+                if version == "0.8.5":
+                    with self.assertRaisesRegex(provider_runner.ProviderFailure, "0.8.8"):
+                        mcode_launch.managed(route, "scout", conf, private, env, root, [])
+                    self.assertFalse((private / "profile/config.yaml").exists())
+                else:
+                    cmd, *_ = mcode_launch.managed(route, "scout", conf, private, env, root, [])
+                    self.assertEqual(cmd[0], str(tool))
+
+    def test_scoped_script_must_explicitly_request_execution(self):
+        """Ordinary new files stay private, while an executable can be created, edited and demoted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for settings, mode in (({}, 0o600), ({"executable": True}, 0o700), ({}, 0o700), ({"executable": False}, 0o600)):
+                mcode_tools.file_tool(root, [], "save_file", dict(path="run", text="#!/bin/sh\n", **settings), ["run"])
+                self.assertEqual((root / "run").stat().st_mode & 0o777, mode)
+
     def test_box_role_uses_the_admitted_binary_even_with_a_path_shadow(self):
         """A different mcode on PATH cannot replace the CLI enforcing role permissions."""
         from agent_box import runtime, mcode
@@ -379,7 +411,8 @@ class MiniMaxTests(unittest.TestCase):
                 account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key", NODE_OPTIONS="--require=./project",
                                NODE_PATH="/project", LD_PRELOAD="unsafe", BASH_ENV="/project/script",
                                NODE_EXTRA_CA_CERTS="/trust/roots")
-                with patch.object(mcode_account, "configured_environment", return_value=account):
+                with patch.object(mcode_account, "configured_environment", return_value=account), \
+                        patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"):
                     cmd, env, cwd, expected, allowed, _ = mcode_launch.managed(
                         candidate("mcode", "minimax/MiniMax-M3", "default"), role, config.Config(),
                         private, account, source, [])
@@ -442,6 +475,7 @@ class MixedWorkflowTests(WorkflowCase):
 
         with routing_session("codex"), patch.object(config, "effective_config", return_value=self.config), \
                 patch.dict(os.environ, TMPDIR=str(other), TEMP=str(other), TMP=str(other)), \
+                patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
@@ -484,11 +518,12 @@ class MixedWorkflowTests(WorkflowCase):
         model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
                      protocol="openai-completions", providerSource="custom_provider", variant="thinking")
         for name, script in (("claude", "open('change', 'w').write('done')\nprint('{\u0022result\u0022:\u0022Edited\u0022}')"),
-                             ("mcode", "import sys\nsys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")")):
+                             ("mcode", "import sys\nif sys.argv[1:] == ['--version']: print('0.8.8'); sys.exit()\nsys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")")):
             exe = bin_dir / name
             exe.write_text("#!/usr/bin/env python3\n" + script)
             exe.chmod(0o700)
         with routing_session("codex"), patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner.shutil, "which", which), \
                 patch.dict(os.environ, {"PATH": str(bin_dir) + ":" + os.environ["PATH"]}):
             worker = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
             self.assertEqual(worker["route"]["provider"], "claude")

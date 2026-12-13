@@ -79,6 +79,18 @@ class LaunchOptionParsingTests(unittest.TestCase):
         for flag in ("--help", "-h"):
             self.assertEqual(parse([flag]), (LaunchOptions(), [flag]))
 
+    def test_unsupported_known_efforts_cannot_silently_change_the_requested_model(self):
+        """An explicit default disambiguates a model name ending in a reserved effort."""
+        for head, suffix in (("codex", "minimal"), ("claude", "ultra"), ("claude@lab", "none"),
+                             ("mcode@lab", "max"), ("mcode", "ultra")):
+            pin = f"{head}:org/model:{suffix}"
+            with self.subTest(pin=pin), self.assertRaisesRegex(AgentBoxError, "append :default"):
+                parse_spec("--reviewer", pin)
+            literal, = parse_spec("--reviewer", pin + ":default")
+            self.assertEqual(literal["model"], "org/model:" + suffix)
+        self.assertEqual(parse_spec("--worker", "mcode@lab:org/model:free")[0]["model"], "org/model:free")
+        self.assertEqual(parse_spec("--worker", "codex@lab:org/model:minimal")[0]["effort"], "minimal")
+
     def test_an_effort_suffix_is_optional_and_a_model_may_contain_colons(self):
         """Only a known effort is split off, so provider model IDs such as `name:free` survive."""
         self.assertEqual(parse_spec("--reviewer", "claude:opus:high"),
