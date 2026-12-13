@@ -509,6 +509,8 @@ def dispatch(args):
             # Empty input is a failed heredoc or pipe far more often than an intent to erase.
             if not fields["description"].strip():
                 raise TrackerError("Refusing to replace the description with empty text; nothing was written")
+            if fields["description"] == task.description:
+                del fields["description"]
         if not fields:
             raise TrackerError("No changes requested")
         return adapter.update(task, fields)

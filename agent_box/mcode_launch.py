@@ -154,7 +154,7 @@ def host_binary(private, env, original):
 
 
 def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
-    from . import role_tools
+    from . import mcode_account, role_tools
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, auth_name, connection
     from .provider_runner import ProviderFailure, managed_environment
@@ -189,6 +189,8 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
     else:
         try:
             target, expected = builtin(profile, config, env, model, redactions if redactions is not None else set())
+        except mcode_account.MissingProfiles:
+            raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
         except (AgentBoxError, ValueError, OSError, KeyError, TypeError, RecursionError):
             raise ProviderFailure("Check MiniMax login or API-key settings", "authentication", stage="preflight") from None
     # Project MCP servers load even with a fresh HOME. Keep cwd outside the checkout.

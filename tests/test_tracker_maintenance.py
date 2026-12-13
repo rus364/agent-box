@@ -217,6 +217,10 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(TrackerError, "revision"):
                 self.run_cli("update", "5", "--revision", "rev-old", "--description-file", "-")
         self.assertEqual(self.client.writes, [])
+        with patch("sys.stdin", io.StringIO("Another writer's text")):
+            with self.assertRaisesRegex(TrackerError, "No changes"):
+                self.run_cli("update", "5", "--revision", "rev-new", "--description-file", "-")
+        self.assertEqual(self.client.writes, [])
         with patch("sys.stdin", io.StringIO("Preserved text with corrected reference\n")):
             result = self.run_cli("update", "5", "--revision", "rev-new", "--description-file", "-")
         self.assertEqual(result.description, "Preserved text with corrected reference\n")

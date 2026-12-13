@@ -13,6 +13,10 @@ from .atomicio import read_shared_file
 from .errors import AgentBoxError, SharedFileConflict
 
 
+class MissingProfiles(AgentBoxError):
+    """The workspace needs a different mount, not a new login."""
+
+
 @dataclass(frozen=True)
 class Login:
     identity: str
@@ -37,7 +41,7 @@ def configured_environment(config=None):
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
         data = mcode.workspace_environment(paths.CONTAINER_MCODE_ROOT, [], env, explicit=explicit)
         if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
-            raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+            raise MissingProfiles(mcode.STATE_UNAVAILABLE)
     else:
         data = mcode.account_environment(env, Path.cwd(), explicit)
     env.update(data)
@@ -60,7 +64,7 @@ def profile_directory(environment, args=()):
     from . import runtime
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
         if not mcode.profiles_mounted():
-            raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+            raise MissingProfiles(mcode.STATE_UNAVAILABLE)
         return paths.CONTAINER_MCODE_ROOT / profile
     if environment.get("HOME", str(paths.HOST_HOME)) != str(paths.HOST_HOME):
         raise AgentBoxError("MiniMax HOME differs from the account home. Set MINIMAX_DATA_DIR explicitly.")

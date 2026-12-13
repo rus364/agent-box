@@ -393,6 +393,23 @@ class MiniMaxTests(unittest.TestCase):
                 role_tools.file_tool(root, [], "save_file", dict(path="run", text="#!/bin/sh\n", **settings), ["run"])
                 self.assertEqual((root / "run").stat().st_mode & 0o777, mode)
 
+    def test_box_without_profiles_explains_relaunch_before_account_access(self):
+        """Signing in cannot add a missing workspace mount, and private login errors stay private."""
+        from agent_box import runtime, mcode
+        route = candidate("mcode", "minimax/MiniMax-M4", "default")
+        with patch.object(runtime, "inside_box", return_value=True), patch.dict(os.environ, {}, clear=True), \
+                patch.object(runtime, "KEEPER_PATH", Path(__file__)), patch.object(mcode, "check_image"), \
+                patch.object(mcode, "profiles_mounted", return_value=False), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(provider_runner.ProviderFailure, "--mcode-state") as missing:
+                mcode_launch.managed(route, "scout", config.Config(), root, {}, root, [])
+            self.assertTrue(missing.exception.before_work)
+            self.assertEqual(missing.exception.category, "unavailable")
+            with patch.object(mcode_account, "configured_environment", side_effect=AgentBoxError("private")), \
+                    self.assertRaisesRegex(provider_runner.ProviderFailure, "Check MiniMax login") as login:
+                mcode_launch.managed(route, "scout", config.Config(), root / "profile", {}, root, [])
+            self.assertNotIn("private", str(login.exception))
+
     def test_box_role_uses_the_admitted_binary_even_with_a_path_shadow(self):
         """A different mcode on PATH cannot replace the CLI enforcing role permissions."""
         from agent_box import runtime, mcode
