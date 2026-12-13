@@ -332,6 +332,25 @@ class ExternalProcessTests(unittest.TestCase):
                     self.assertIn('model="external-small"', command)
                     self.assertNotIn('--model', command)
 
+    def test_managed_codex_keeps_model_limits_without_endpoint_tools(self):
+        """A reviewer fallback may reuse an interactive API but cannot start its extra MCP commands."""
+        config = external_config()
+        endpoint = config.agents.external_apis["deepseek"].codex
+        endpoint.config.update(mcp_servers={"extra": {"command": "unrelated-command"}},
+                               features={"multi_agent": True}, model_context_window=65536)
+        spec = dict(provider="codex", api_provider="deepseek", model="external-small", effort="default")
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ("deepseek", "codex", config, tmp, {})
+            interactive, _ = ext.prepare(["codex", "--model", spec["model"]], *args)
+            self.assertIn("unrelated-command", " ".join(interactive))
+            for role in ("worker", "scout", "reviewer", "sync"):
+                command = provider_runner.build_command(spec, role, Path(tmp), None)
+                managed, _ = ext.prepare(command, *args, model=spec["model"])
+                self.assertIn("model_context_window=65536", managed)
+                self.assertNotIn("unrelated-command", " ".join(managed))
+                disabled = {managed[i+1] for i, arg in enumerate(managed) if arg == "--disable"}
+                self.assertTrue({"multi_agent", "goals"} <= disabled)
+
     def test_managed_runner_uses_shared_api_preparation_and_keeps_the_answer(self):
         """Managed calls need the same auth boundary without an interactive RC wrapper."""
         config = external_config()

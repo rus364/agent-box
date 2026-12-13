@@ -211,6 +211,12 @@ Authentication headers cannot override the connection's API key. Use non-secret
 query parameters and session settings: these appear in CLI arguments. Put
 secrets in the API-key field, endpoint `env`, or header settings.
 
+Managed Codex roles use `provider_options`. From `config` they accept only
+`model_context_window`, `model_auto_compact_token_limit`, `model_reasoning_effort`,
+`model_reasoning_summary`, `model_verbosity` and `model_supports_reasoning_summaries`.
+This keeps user-defined tools, plugins and MCP startup commands out of role
+launches. Interactive launches use the full endpoint configuration.
+
 Defaults are applied first, then endpoint `config`, then an explicit model's
 configured effort, then explicit CLI `-c`/workflow effort. Search defaults to
 `disabled`; use `config: {"web_search": "live"}` or the CLI's `--search` when the

@@ -331,6 +331,12 @@ class MiniMaxTests(unittest.TestCase):
             self.assertEqual(saved["content"][0]["text"], "Saved")
             self.assertIn("available", found["content"][0]["text"])
             self.assertFalse(failed.exists())
+            from agent_box.text_delivery import PAGE_BYTES, page_files
+            pages = list(page_files(root, b"\n" * PAGE_BYTES + "last é".encode(), PAGE_BYTES))
+            for name, content in pages:
+                (root / name).write_bytes(content)
+                reply, = invoke(request("inspect_path", name))
+                self.assertEqual(reply["content"][0]["text"].encode(), content)
             self.assertTrue(invoke(request("inspect_path", "../absent"))[0]["isError"])
             self.assertTrue(failed.exists())
 

@@ -391,6 +391,7 @@ def build_command(route, role, root, result_path, read_paths=()):
     speed = route.get("speed", "inherit")
     if route["provider"] == "codex":
         command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--json", "-C", str(root),
+                   "--disable", "multi_agent", "--disable", "goals",
                    "--model", route["model"]]
         if role == "reviewer":
             command += ["--disable", "memories"]
@@ -669,8 +670,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     # A read-only shell or image viewer could still read unrelated files.
                     command[command.index("-C") + 1] = str(cwd)
                     command[-1:-1] = [
-                        "--skip-git-repo-check", "--disable", "shell_tool", "--disable", "multi_agent",
-                        "--disable", "memories", "--disable", "view_image", "--disable", "goals",
+                        "--skip-git-repo-check", "--disable", "shell_tool",
+                        "--disable", "memories", "--disable", "view_image",
                         "-c", 'web_search="disabled"', "-c", "mcp_servers.scope.required=true",
                         "-c", "mcp_servers.scope.command=" + toml_string(server["command"]),
                         "-c", "mcp_servers.scope.args=[" + ",".join(map(toml_string, server["args"])) + "]"]
@@ -682,8 +683,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     route, role, api_config, private, env, root, read_paths, redactions=secrets)
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
-                                       private, env, model=route["model"], private_names=private_names,
-                                       pages_only=scoped and role == "scout")
+                                       private, env, model=route["model"], private_names=private_names)
         except ProviderFailure as exc:
             # A refusal before launch has no output, but it still gets an artifact
             # naming the refused settings, like every other provider failure.

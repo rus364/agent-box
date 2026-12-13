@@ -66,7 +66,7 @@ def tools(role):
             properties={k: {"type": v} for k, v in fields.items()}))
     # MiniMax classifies a field named "path" as a native write even for
     # read-only MCP tools. The server resolves each entry under its own grants.
-    result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Start at line 1. Resume with start and character offset.",
+    result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. For agent-box pages supply only entry to read the complete page. Start at line 1. Resume with start and character offset.",
                    ["entry"], entry="string", start="integer", limit="integer", offset="integer")]
     if role == "worker":
         result.append(tool("save_file", "Create or replace a project text file. Parent directories may be new.",
@@ -275,6 +275,15 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         if stat.S_ISDIR(info.st_mode):
             lines = (entry + "\n" for entry in sorted(os.listdir(src)) if entry != ".git")
         else:
+            if re.fullmatch(r"page-[0-9]{6}\.txt", leaf) and not args.keys() & {"start", "limit", "offset"}:
+                # Required pages must fit one call even for a page of blank lines.
+                from agent_box.text_delivery import METADATA_BYTES, PAGE_BYTES
+                bound = PAGE_BYTES + METADATA_BYTES
+                if info.st_size <= bound:
+                    raw = os.read(src, bound + 1)
+                    if raw.startswith(b"agent-box text ") and len(raw) == info.st_size:
+                        return raw.decode("utf-8")
+                    os.lseek(src, 0, os.SEEK_SET)
             lines = stack.enter_context(os.fdopen(src, encoding="utf-8", closefd=False))
         return page(lines, args)
 
