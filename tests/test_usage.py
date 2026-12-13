@@ -7,6 +7,36 @@ from agent_box.errors import AgentBoxError
 
 
 class UsageFormattingTests(unittest.TestCase):
+    def test_invalid_cached_window_cannot_block_a_forced_live_lookup(self):
+        """Even syntactically valid JSON can exceed the range used for quota arithmetic."""
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        from agent_box import cli
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cache = root / "codex/usage.json"
+        cache.parent.mkdir()
+        auth = root / "auth.json"
+        auth.write_text(json.dumps({"tokens": {"access_token": "test"}}))
+        huge = 10 ** 500
+        good = {"used_percent": 25, "limit_window_seconds": 18000, "reset_after_seconds": 90}
+        for name in good.keys() | {"reset_at"}:
+            bad = {**good, name: huge}
+            cache.write_text(json.dumps({"rate_limit": {"primary_window": bad}}))
+            data = {"rate_limit": {"primary_window": bad, "secondary_window": good}}
+            with (self.subTest(name=name), mock.patch.object(usage, "XDG_CACHE_HOME", root),
+                  mock.patch.dict(os.environ, {"CODEX_AUTH_PATH": str(auth)}),
+                  mock.patch.object(usage, "http_json", return_value=data),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                cli.usage_command(["codex", "--json", "--no-cache"])
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["source"], "live")
+                self.assertEqual([w["remaining"] for w in result["windows"]], [75])
+        data = {"five_hour": {"utilization": 5, "resets_at": huge}}
+        self.assertEqual(usage.usage_windows("claude", data, 0), [])
+
     def test_structured_usage_preserves_model_limits(self):
         result = usage.usage_windows("claude", {
             "seven_day": {"utilization": 40, "resets_at": 2000},

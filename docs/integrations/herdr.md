@@ -53,6 +53,19 @@ provider or an unavailable session store requires manual selection. Use
 `--host` before `mcode` for a host conversation. Select the original session.
 `--continue` can select a different conversation when two sessions share a profile.
 
+For a custom MiniMax account, keep its directory and the bind that makes it
+available. The manual picker hint includes the selected path and its covering
+explicit mount. For example, after a box exits, run this from the original
+working directory with your account path substituted.
+
+```bash
+agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode --session
+```
+
+Reapply any other mounts or environment options your project needs. The
+hint omits unrelated paths and credentials. One-off mounts and environment
+options support live reattachment and require manual selection after exit.
+
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
 launching after a package update, or uninstalling. If a file changes during

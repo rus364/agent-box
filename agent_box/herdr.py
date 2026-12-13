@@ -277,38 +277,66 @@ def launcher_hint(host, workspace, *args):
 RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
 
 
-def resume_hint(host, workspace, agent, profile=None):
-    selection = []
-    if agent == "mcode" and isinstance(profile, str) and profile:
-        with suppress(AgentBoxError):
+def mcode_picker(environment, mounts=()):
+    """Keep only the selected account path and its explicit bind for manual instructions."""
+    directory = environment.get(mcode.DATA_ENV)
+    private = environment.get(mcode.PROFILE_DIR_ENV)
+    if directory and directory != private:
+        selected = {"mcode_directory": directory}
+        account = Path(os.path.abspath(directory))
+        covering = [mount for mount in mounts if account.is_relative_to(mount.path)]
+        if covering:
+            mount = max(covering, key=lambda item: len(item.path.parts))
+            selected["mcode_mount"] = str(mount.path) + (":ro" if mount.read_only else "")
+        return selected
+    profile = Path(private).name if private else environment.get("MINIMAX_PROFILE")
+    return {"mcode_picker_profile": profile} if profile and profile != "default" else {}
+
+
+def resume_hint(host, workspace, agent, record):
+    flags, selection = [], []
+    if agent == "mcode":
+        profile = record.get("mcode_profile") or record.get("mcode_picker_profile")
+        if profile:
             mcode.check_profile(profile)
             selection = ["--profile", profile]
-    return launcher_hint(host, workspace, agent, *selection, RESUME_SELECTOR[agent])
+        for key, flag, prefix in (("mcode_mount", "--mount", ""), ("mcode_directory", "--env", "MINIMAX_DATA_DIR=")):
+            if key in record:
+                value = record[key]
+                if (not isinstance(value, str) or not os.path.isabs(value)
+                        or any(unicodedata.category(c) in {"Cc", "Cs"} for c in value)):
+                    raise AgentBoxError("Invalid MiniMax account path")
+                flags.extend([flag, prefix + value])
+    return launcher_hint(host, workspace, *flags, agent, *selection, RESUME_SELECTOR[agent])
 
 
-def manual_recovery_action(host, workspace, agent, api_provider="", *, profile=None):
+def manual_recovery_action(host, workspace, agent, api_provider="", *, record=None):
     if api_provider:
         command = launcher_hint(host, workspace, "ext", api_provider, agent)
         return f"start a new session with {command}"
-    return f"use {resume_hint(host, workspace, agent, profile)} and select the original conversation"
+    try:
+        hint = resume_hint(host, workspace, agent, record or {})
+    except AgentBoxError:
+        return "repeat the original MiniMax account and mount options with mcode --session"
+    return f"use {hint} and select the original conversation"
 
 
-def manual_recovery_error(host, workspace, agent, reason, *, profile=None):
-    if profile is None and (previous := _replacing.get()):
-        profile = previous.get("mcode_profile")
-    action = manual_recovery_action(host, workspace, agent, profile=profile)
+def manual_recovery_error(host, workspace, agent, reason, *, record=None):
+    action = manual_recovery_action(host, workspace, agent, record=_replacing.get() or record)
     return AgentBoxError(f"Herdr recovery: {reason}. In the original worktree and provider environment, "
                          f"{action}.")
 
 
-def direct_notice(agent, host, api_provider="", workspace="", args=()):
+def direct_notice(agent, host, api_provider="", workspace="", args=(), *, environment=None, mounts=()):
+    record = {}
+    if agent == "mcode":
+        record = mcode_picker(environment or {}, mounts)
+        record["mcode_profile"] = mcode.invocation(args).profile
+    action = manual_recovery_action(host, workspace, agent, api_provider, record=record)
     if api_provider:
-        action = manual_recovery_action(host, workspace, agent, api_provider)
         return ("Herdr direct terminal: this external provider does not support cold recovery. "
                 f"After process loss, {action}.")
-    profile = mcode.invocation(args).profile if agent == "mcode" else None
-    route = resume_hint(host, workspace, agent, profile)
-    return f"Herdr direct terminal: after process loss, select the original conversation with {route}"
+    return f"Herdr direct terminal: after process loss, {action}"
 
 
 def codex_args(command, *, env=None, cwd=None, probe_prefix=()):
@@ -1519,7 +1547,7 @@ def state_unavailable(directory, exc):
     reason = f"Herdr recovery state is unavailable at {directory} ({exc.strerror or exc})"
     if previous := _replacing.get():
         action = manual_recovery_action(previous["host"], previous["root"], previous["agent"],
-                                        profile=previous.get("mcode_profile"))
+                                        record=previous)
         return HerdrStateUnavailable(f"{reason}. Restore access or {action}.")
     return HerdrStateUnavailable(f"{reason}. Restore access or use agent-box to resume from the original worktree.")
 
@@ -1547,7 +1575,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         args, profile = mcode.recovery_arguments(args)
 
     def manual(reason):
-        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, profile=profile)
+        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, record={"mcode_profile": profile})
 
     check_recovery_admission()
     check_admitted_access(config)
@@ -1661,6 +1689,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
                       "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+            if agent == "mcode":
+                record.update(mcode_picker(route_env or {}, spec.browser_mounts if spec else ()))
             if profile is not None:
                 record["mcode_profile"] = profile
             scope = recovery_scope(record, key)
@@ -1794,7 +1824,7 @@ def admit_box_provider(collector, key, cwd):
         route = admission[2].decode("ascii")
         if previous and route != previous["route"]:
             raise manual_recovery_error(False, record["root"], record["agent"], "provider routing changed",
-                                        profile=record.get("mcode_profile"))
+                                        record=record)
         record["route"] = route
         atomic_write_json(receipt, record, 0o600)
         observe(key, record)
@@ -1942,11 +1972,11 @@ def retire_after_exit(agent, key, status, *, host=None, scope=None, workspace=""
         if host is not None:
             workspace = workspace or record.get("root", "")
             if isinstance(api_provider := record.get("api_provider"), str):
-                action = manual_recovery_action(host, workspace, agent, api_provider, profile=record.get("mcode_profile"))
+                action = manual_recovery_action(host, workspace, agent, api_provider, record=record)
                 print(f"agent-box: Herdr could not confirm the conversation. In the original worktree, {action}.",
                       file=sys.stderr)
             else:
-                native = manual_recovery_action(host, workspace, agent, profile=record.get("mcode_profile"))
+                native = manual_recovery_action(host, workspace, agent, record=record)
                 external = manual_recovery_action(host, workspace, agent, "NAME")
                 print(f"agent-box: Herdr recovery route is unavailable. In the original worktree, {native} for a native launch. "
                       f"For an external launch, {external}, substituting the original API provider for NAME.", file=sys.stderr)
@@ -2183,7 +2213,7 @@ def _restore_record(key, allow_cold, attachment):
         attach = launcher_hint(options.host, original_root, "attach")
         manual_attach = launcher_hint(options.host, original_root, "attach", name)
         manual_action = manual_recovery_action(options.host, original_root, agent, record["api_provider"],
-                                               profile=record.get("mcode_profile"))
+                                               record=record)
         after_exit = f"After confirming that the original process exited, {manual_action}."
         # Recovery verifies the saved policies without applying shared files.
         try:

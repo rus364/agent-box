@@ -134,14 +134,14 @@ def format_codex_usage(data: Any) -> str:
 
 
 def parse_epoch(value: Any) -> float | None:
-    if isinstance(value, (int, float)):
+    if finite(value):
         return float(value)
     if not isinstance(value, str):
         return None
     text = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         return datetime.fromisoformat(text).timestamp()
-    except ValueError:
+    except (OSError, OverflowError, ValueError):
         return None
 
 
@@ -190,7 +190,10 @@ def compact_tokens(count: float) -> str:
 def finite(value: Any) -> bool:
     """A usable payload number. ``json.loads`` accepts ``Infinity`` and ``1e400``,
     which ``int()`` and ``time.localtime`` then refuse by raising."""
-    return isinstance(value, (int, float)) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def format_line_counts(added: int, removed: int) -> str:
@@ -412,7 +415,6 @@ def claude_usage(*, allow_refresh=True) -> str:
 
 def usage_windows(provider, data, observed_at):
     """Normalize budget windows without discarding model-specific restrictions."""
-    import math
     windows = []
     if not isinstance(data, dict):
         return windows
@@ -429,9 +431,9 @@ def usage_windows(provider, data, observed_at):
             used = raw.get("used_percent")
             duration = raw.get("limit_window_seconds")
             reset = raw.get("reset_at")
-            if reset is None and isinstance(raw.get("reset_after_seconds"), (int, float)):
+            if reset is None and finite(raw.get("reset_after_seconds")):
                 reset = observed_at + raw["reset_after_seconds"]
-            if all(isinstance(n, (int, float)) and math.isfinite(n) for n in (used, duration, reset)):
+            if all(map(finite, (used, duration, reset))):
                 windows.append({"seconds": duration, "remaining": max(0, min(100, 100 - used)),
                                 "reset_at": reset, "models": models})
     elif provider == "claude":
@@ -443,7 +445,7 @@ def usage_windows(provider, data, observed_at):
                 continue
             used = raw.get("used_percentage", raw.get("utilization"))
             reset = parse_epoch(raw.get("resets_at"))
-            if not all(isinstance(n, (int, float)) and math.isfinite(n) for n in (used, reset)):
+            if not all(map(finite, (used, reset))):
                 continue
             models = [name[len("seven_day_"):]] if name.startswith("seven_day_") else []
             windows.append({"seconds": 18000 if name == "five_hour" else 604800,
@@ -473,11 +475,11 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     try:
         cached = read_json(cache)
         observed = cache.stat().st_mtime
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         cached, observed = {}, 0
     ttl = int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
     cached_windows = usage_windows(provider, cached, observed)
-    if provider == "mcode" and not cached_windows:
+    if not cached_windows:
         cached, observed = {}, 0
     if (not no_cache and cached and now - observed < ttl
             and all(current_window(window, now) for window in cached_windows)):

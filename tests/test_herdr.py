@@ -2165,6 +2165,40 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(record["cold"])
             self.assertEqual(record["mcode_profile"], "work")
 
+    def test_minimax_picker_reuses_only_the_account_bind_and_selected_directory(self):
+        """A custom-only box has no native profile mount to fall back to after process loss."""
+        import contextlib
+        import io
+        import shlex
+        from agent_box.mounts import MountSpec
+        from agent_box import mcode
+        parent = self.root / "separate account"
+        account = parent / "user's profile"
+        mounts = [MountSpec(parent, False), MountSpec(self.root / "other", False)]
+        env = {mcode.DATA_ENV: str(account), "API_KEY": "unrelated-secret"}
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
+        record = {"api_provider": "", "root": str(self.root), **herdr.mcode_picker(env, mounts)}
+        with (mock.patch.object(herdr, "read_receipt", return_value=record),
+              mock.patch.object(herdr, "retire"), contextlib.redirect_stderr(io.StringIO()) as output):
+            herdr.retire_after_exit("mcode", "a" * 32, 1, host=False)
+        command = shlex.join(["agent-box", "--workspace", str(self.root), "--mount", str(parent),
+                              "--env", f"MINIMAX_DATA_DIR={account}", "mcode", "--session"])
+        direct = herdr.direct_notice("mcode", False, workspace=str(self.root), environment=env, mounts=mounts)
+        for message in (direct, output.getvalue()):
+            self.assertIn(command, message)
+            self.assertNotIn("unrelated-secret", message)
+            self.assertNotIn(str(self.root / "other"), message)
+        host = herdr.direct_notice("mcode", True, environment=env)
+        self.assertIn(shlex.join(["agent-box", "--host", "--env", f"MINIMAX_DATA_DIR={account}",
+                                  "mcode", "--session"]), host)
+        private = {mcode.DATA_ENV: "/private/work", mcode.PROFILE_DIR_ENV: "/private/work"}
+        notice = herdr.direct_notice("mcode", False, environment=private)
+        self.assertIn("mcode --profile work --session", notice)
+        self.assertNotIn("/private", notice)
+        unsafe = herdr.direct_notice("mcode", False, environment={mcode.DATA_ENV: "/x\nnext"})
+        self.assertNotIn("next", unsafe)
+        self.assertIn("original MiniMax account", unsafe)
+
     def test_minimax_policy_refusal_and_unconfirmed_exit_preserve_the_selected_profile(self):
         """Picking a conversation from the default profile can send the user to another account."""
         import contextlib
