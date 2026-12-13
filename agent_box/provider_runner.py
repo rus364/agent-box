@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .markdown import OPEN_TAG_END, code_spans, escaped
+from .markdown import BLOCK_TAG_NAME, OPEN_TAG_END, code_spans, escaped
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -80,7 +80,8 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
-_BREAK = re.compile(r"<br" + OPEN_TAG_END, re.I | re.ASCII)
+_BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
+                    + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
 _LINK_TARGET = re.compile(r"""\]\([ \t]*(?:<[^<>]*>|(?:\\.|[^\\()\s]|\([^()\s]*\))*)
                               (?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*\)""", re.X)
@@ -98,13 +99,13 @@ def finding_markers(line):
     start = 0
     spans = code_spans(line)
     span = next(spans, None)
-    for br in _BREAK.finditer(line):
-        while span and span[1] <= br.start():
+    for boundary in _BREAK.finditer(line):
+        while span and span[1] <= boundary.start():
             span = next(spans, None)
-        if (span and span[0] <= br.start()) or escaped(line, br.start()):
+        if (span and span[0] <= boundary.start()) or escaped(line, boundary.start()):
             continue
-        yield from severity_labels(line[start:br.start()])
-        start = br.end()
+        yield from severity_labels(line[start:boundary.start()])
+        start = boundary.end()
     yield from severity_labels(line[start:])
 
 
@@ -678,10 +679,12 @@ def _kill_group(process, handle):
             try:
                 signal.pidfd_send_signal(handle, signal.SIGKILL, None, 1 << 2)
                 return
-            except OSError as exc:
-                if exc.errno != errno.EINVAL:
-                    raise
-        # On older kernels skip a numeric ID already in use by a new leader.
+            except ProcessLookupError:
+                return
+            except OSError:
+                # A sandbox can allow pidfd_open but deny pidfd_send_signal.
+                pass
+        # Never signal a numeric ID already in use by a new leader.
         if process.returncode is None or not Path(f"/proc/{process.pid}").exists():
             os.killpg(process.pid, signal.SIGKILL)
 
@@ -693,7 +696,8 @@ def _managed_group(process):
     handle = None
     with contextlib.ExitStack() as cleanup:
         if isinstance(process.pid, int) and process.pid > 1:
-            cleanup.callback(process.wait)
+            # If both signal paths fail, cleanup must not wait forever.
+            cleanup.callback(process.wait, timeout=5)
             if hasattr(signal, "pidfd_send_signal"):
                 with contextlib.suppress(AttributeError, OSError):
                     handle = os.pidfd_open(process.pid)

@@ -4,6 +4,11 @@ import re
 
 # CommonMark opening tags allow quoted values containing greater-than signs.
 OPEN_TAG_END = r"""(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>"""
+BLOCK_TAG_NAME = (
+    r"(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
+    r"dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|"
+    r"html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|"
+    r"search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)")
 
 
 def escaped(line, index):

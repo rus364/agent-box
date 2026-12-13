@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
-from ..markdown import OPEN_TAG_END
+from ..markdown import BLOCK_TAG_NAME, OPEN_TAG_END
 
 NORMALIZED_LABEL = "ab:normalized"
 
@@ -300,11 +300,7 @@ def _thematic_break(text):
 
 
 _LIST_MARKER = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|(?=\r?\n?$))")
-_BLOCK_TAG = re.compile(
-    r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
-    r"dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|"
-    r"html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|"
-    r"search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:\s|/?>|$)", re.I | re.ASCII)
+_BLOCK_TAG = re.compile(r"</?" + BLOCK_TAG_NAME + r"(?:\s|/?>|$)", re.I | re.ASCII)
 _TAG_LINE = re.compile(
     r"(?:</[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*" + OPEN_TAG_END + r")[ \f]*$", re.ASCII)
 _HTML_BLOCKS = (

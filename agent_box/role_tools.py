@@ -564,6 +564,11 @@ def serve(config):
 
 
 if __name__ == "__main__":
+    # The runner starts the CLI as session leader. Codex puts stdio servers
+    # in their own groups, outside the runner's cancellation signal. Rejoin
+    # before accepting requests so a tracker child inherits the same group.
+    if os.getpgrp() == os.getpid():
+        os.setpgid(0, os.getsid(0))
     # Under -I the installed package root must be explicit, never the caller's cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     serve(json.loads(Path(sys.argv[1]).read_text()))

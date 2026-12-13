@@ -345,6 +345,18 @@ class ProviderRunnerTests(unittest.TestCase):
             self.assertEqual(runner.review_report(prefix + " `" + second + "`")["findings"],
                              [{"severity": "LOW", "location": "f:1"}])
 
+    def test_html_blocks_cannot_conceal_a_more_severe_finding(self):
+        """A rendered paragraph or list item must not qualify a mixed review as LOW only."""
+        from agent_box import provider_runner as runner
+        prefix = "Verdict: NEEDS_WORK\n- [LOW] f:1 — typo"
+        for start, end in (("<p>", "</p>"), ("<ul><li>", "</li></ul>"), ("</DIV>", ""),
+                           ("<blockquote title='x > y'>", "</blockquote>"), ("<hr>", ""), ("<td>", "</td>")):
+            second = start + "- [HIGH] other:2 — wrong account" + end
+            with self.subTest(tag=start), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report(prefix + second)
+            self.assertEqual(runner.review_report(prefix + " `" + second + "`")["findings"],
+                             [{"severity": "LOW", "location": "f:1"}])
+
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner
@@ -1197,8 +1209,25 @@ class FailureDiagnosticsTests(unittest.TestCase):
             self.assertTrue(data["streams"][name]["truncated"])
         self.assertEqual(unrelated.read_text(), "keep")
 
+    def test_pidfd_policy_denial_still_stops_a_live_cli(self):
+        """A process timeout must survive a policy that permits only traditional group signals."""
+        process = self.r.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+        try:
+            with patch.object(signal, "pidfd_send_signal", side_effect=PermissionError(errno.EPERM, "policy"),
+                              create=True), self.r._managed_group(process):
+                self.assertIsNone(process.poll())
+            self.assertEqual(process.returncode, -signal.SIGKILL)
+        finally:
+            process.kill()
+            process.wait()
+
     def test_provider_exit_cancels_a_pending_tracker_write_before_returning(self):
         """A dead CLI cannot leave the scope server writing behind the next workflow lock holder."""
+        self.check_tracker_cleanup(separate_group=False)
+        with patch.object(signal, "pidfd_send_signal", side_effect=PermissionError(errno.EPERM, "policy"), create=True):
+            self.check_tracker_cleanup(separate_group=True)
+
+    def check_tracker_cleanup(self, *, separate_group):
         from agent_box import runtime
 
         tracker = self.root / "tracker.py"
@@ -1219,7 +1248,8 @@ for _ in range(500):
 import json, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
 server = json.loads(sys.argv[2])["mcpServers"]["scope"]
-child = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE, text=True)
+child = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE, text=True,
+                         process_group=int(sys.argv[3]))
 request = dict(id=1, method="tools/call", params=dict(name="tracker",
                arguments=dict(action="update", task="2", revision="r", text="new")))
 child.stdin.write(json.dumps(request) + "\\n")
@@ -1234,7 +1264,7 @@ sys.exit(2)
 
         def launch(command, **kwargs):
             server = command[command.index("--mcp-config") + 1]
-            return popen([sys.executable, "-c", cli, str(self.root), server], **kwargs)
+            return popen([sys.executable, "-c", cli, str(self.root), server, "0" if separate_group else "-1"], **kwargs)
 
         with patch.object(runtime, "helper", return_value=[sys.executable, str(tracker)]), \
              patch.object(self.r.subprocess, "Popen", side_effect=launch), \
@@ -1246,6 +1276,8 @@ sys.exit(2)
         with (self.root / "busy").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             self.assertFalse((self.root / "written").exists())
+        (self.root / "started").unlink()
+        (self.root / "released").unlink()
 
     def test_signal_to_the_runner_stops_its_cli_and_records_an_interruption(self):
         """The CLI runs in its own session: a SIGTERM that only reached the runner
