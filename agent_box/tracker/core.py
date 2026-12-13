@@ -510,7 +510,10 @@ def _reference_key(label):
 def _claim_references(text):
     # The second label of a full reference supplies its key. Collapsed
     # and shortcut links use their caption, as do reference images.
-    spans = code_spans(text)
+    # A claim can span unrelated Markdown blocks. Only an unambiguous
+    # same-line code span can exempt a label from reference protection.
+    spans = ((line.start() + start, line.start() + end)
+             for line in re.finditer(r"[^\n]+", text) for start, end in code_spans(line[0]))
     span = next(spans, None)
     for match in _REFERENCE.finditer(text):
         while span and span[1] <= match.start():

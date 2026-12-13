@@ -575,6 +575,16 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         self.assertNotEqual(sync_progress(body), sync_progress(body.replace("staging", "other")))
         self.assertNotEqual(sync_progress(body), sync_progress(body.replace("~~~", "")))
 
+    def test_code_delimiters_in_separate_blocks_cannot_hide_a_completed_link(self):
+        """Pairing ticks across a paragraph or list boundary could let sync redirect evidence."""
+        from agent_box.tracker.core import sync_progress
+        for boundary in ("\n\n  ", "\n  - ", "\n  ## ", "\n  > ", "\n  ---\n  "):
+            body = "- [x] Example `" + boundary + "[staging]" + boundary + "`\n\n[staging]: https://staging.example"
+            with self.subTest(boundary=boundary):
+                self.assertNotEqual(sync_progress(body), sync_progress(body.replace("https://staging", "https://production")))
+                quoted = body.replace("[staging]", "`[staging]`", 1)
+                self.assertEqual(sync_progress(quoted), sync_progress(quoted.replace("https://staging", "https://production")))
+
     def test_completed_scope_tracks_only_active_headings_and_list_labels(self):
         """Earlier sibling sections, examples and later headings may still be clarified."""
         from agent_box.tracker.core import sync_progress

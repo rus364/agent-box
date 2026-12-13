@@ -89,6 +89,7 @@ _LEADING_LABEL = re.compile(
     r"(?:[-+>*\#_~`\\ \t]|[0-9]{1,9}[.)][ \t])*\[[^\[\]]*(?:\]|" + _LINK_TARGET.pattern + r")[*_~`:]*[ \t]+", re.X)
 _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _PROBLEM = re.compile(r"[—–-]\s+")
+_COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + _LINK_TARGET.pattern, re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?:severity[\W_]+)?(" + "|".join(SEVERITIES)
@@ -114,7 +115,7 @@ def finding_markers(line):
 def location_follows(line, start):
     # Both the caption and the destination can carry a source coordinate.
     link = _SOURCE_LINK.match(line, start)
-    return bool(_LOCATION.match(line, start) or link and re.search(r"(?::|#L)[0-9]", link[0]))
+    return bool(_LOCATION.match(line, start) or link and _COORDINATE.search(link[0]))
 
 
 def severity_labels(line):
@@ -152,7 +153,13 @@ def severity_labels(line):
         plain = re.sub(r"(?<!\]\()<[^<>]*>", "", line)
         if ((label := _BARE_LABEL.match(plain))
                 and plain.rfind("[", 0, label.start(1)) <= plain.rfind("]", 0, label.start(1))):
-            if location_follows(plain, label.end()) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", plain[label.end():]):
+            # Explicit labels introduce findings even when the author
+            # explains the problem first and cites the source at the end.
+            rest = plain[label.end():]
+            explicit = (plain[label.end(1):label.end()].strip() or _PROBLEM.match(rest)
+                        or label[1].isupper() or "severity" in plain[:label.start(1)].lower())
+            if (explicit and _COORDINATE.search(rest) or location_follows(plain, label.end())
+                    or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest)):
                 yield label[1].upper()
                 return
     for match in _LABEL.finditer(line):

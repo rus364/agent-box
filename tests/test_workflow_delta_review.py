@@ -72,10 +72,16 @@ class DeltaReviewTests(WorkflowCase):
 
     def test_a_hidden_high_finding_cannot_authorize_a_small_followup(self):
         """A malformed native answer must leave no receipt for the incremental gate."""
+        self.check_hidden_finding("- <strong>[HIGH]</strong> change.py:2 — wrong result")
+
+    def test_trailing_location_cannot_hide_a_high_finding_from_the_delta_gate(self):
+        """A small fix to the LOW issue says nothing about the remaining concurrent write."""
+        self.check_hidden_finding("- High: concurrent updates overwrite saved work (change.py:51)")
+
+    def check_hidden_finding(self, finding):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
-            self.native_result("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo\n"
-                               "- <strong>[HIGH]</strong> change.py:2 — wrong result")
+            self.native_result("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo\n" + finding)
         self.commit("change.py", 1, "fix typo")
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["delta"], self.budget_used()), (True, None, 0))

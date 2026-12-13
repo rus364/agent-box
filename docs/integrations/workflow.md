@@ -494,8 +494,9 @@ task. This cannot prevent concurrent edits after that read. Writes require
 an open task and description edits require a matching revision. Edits must preserve checklist
 length, checkbox states in order, completed item text, its enclosing
 Markdown headings and ordinary list labels, and the link definitions
-they reference. Pending requirements may be
-clarified. Search stays in the assigned project
+they reference. A same-line code example can quote a reference label.
+Ambiguous labels across lines remain protected. Pending requirements may
+be clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
 read-only evidence access. Resolve evidence with `get REF`. For verification
 use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.
