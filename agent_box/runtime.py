@@ -42,7 +42,7 @@ from . import k3s, browser, host_k3s, mcode, mcode_bridge
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROVIDERS, EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS
+from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
@@ -1411,8 +1411,8 @@ def rendered_workflow(config: Config, external: dict) -> dict:
     """
     workflow = config.workflow.to_dict()
     balance = workflow["balance"]
-    balance["weights"] = {name: weight for name, weight in balance["weights"].items()
-                          if name in AGENT_PROVIDERS or name in external}
+    reachable = set(vendor_names(external))
+    balance["weights"] = {name: weight for name, weight in balance["weights"].items() if name in reachable}
     if not any(balance["weights"].values()):
         balance["mode"] = "off"
     return workflow

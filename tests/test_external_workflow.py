@@ -46,6 +46,25 @@ class ExternalRoutingTests(unittest.TestCase):
             self.assertEqual(routing.eligible_weights(policy, [builtin, gateway]), policy.balance.weights)
         self.assertEqual(workflow.author_vendors(config, ["unknown"]), ())
 
+    def test_reserved_weight_selects_external_gateway_after_host_and_box_rendering(self):
+        """A snapshot must not switch a sole weighted gateway to list order."""
+        from agent_box import runtime
+        from agent_box.config import effective_config
+        config = external_config()
+        config.agents.external_apis["mcode"] = config.agents.external_apis.pop("deepseek")
+        config.workflow.enabled = True
+        config.workflow.worker.models = [dict(candidate("mcode"), model="minimax/MiniMax-M4", api_provider=""),
+                                         dict(candidate(), api_provider="mcode")]
+        config.workflow.balance = BalanceConfig(mode="weighted", weights={"@mcode": 1})
+        for container in (True, False):
+            with self.subTest(container=container), tempfile.TemporaryDirectory() as tmp:
+                runtime.sync_tracker_runtime(config, Path(tmp), container=container)
+                with patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(Path(tmp) / "config.json")):
+                    session = effective_config(include_project=False)
+                self.assertEqual(session.workflow.validate(session.agents.external_apis), [])
+                route = routing.select(session.workflow, "worker", None)
+                self.assertEqual((route["provider"], route.get("api_provider")), ("codex", "mcode"))
+
     def test_claude_account_hold_without_http_status_advances_managed_review(self):
         """An account hold makes Claude unavailable even when its error envelope omits the HTTP status."""
         config = external_config()
