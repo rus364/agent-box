@@ -284,7 +284,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     if cli == 'mcode' and '_mcode-start' in command and command[1:3] in (['-B', '-I'], ['-I', '-S']):
         pos = command.index('_mcode-start') + 2
         wrapper, command = command[:pos], command[pos:]
-    explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=model is not None)
+    managed = model is not None
+    explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
     model = choose_model(endpoint, cli, model or explicit_model)
     settings = model_settings(endpoint.models, model, endpoint.fallback)
     error = model_effort_error(endpoint, model, cli, effort)
@@ -299,6 +300,10 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     if original.get(AGENT_PROXY_ACTIVE) == "1":
         for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
             custom_env.pop(key, None)
+    if managed:
+        # Claude reapplies --settings env to helpers after the process starts.
+        from .provider_runner import managed_environment
+        custom_env = managed_environment(custom_env)
     if private_names is not None:
         # Only explicit endpoint/model settings can carry custom credentials.
         private_names.update(custom_env)

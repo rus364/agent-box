@@ -108,6 +108,35 @@ class ResolutionTests(unittest.TestCase):
             with self.assertRaises(TrackerError):
                 self.adapter.get('21')
 
+    def test_sync_can_read_linked_evidence_without_board_but_cannot_update_it(self):
+        """A linked description alone proves neither membership in the tree nor editability."""
+        self.client.tasks[319]["related_tasks"] = {"related": [{"id": 21}]}
+        with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="319", AGENT_BOX_SYNC_SOURCE="319"), \
+                patch.object(self.adapter, "lifecycle", side_effect=TrackerError("board unavailable")), \
+                patch.object(cli, "context", return_value=(self.adapter, self.binding, None)):
+            result = self.get("21", "--no-comments")
+            self.assertEqual((result["state"], result["description"]), ("Unknown", "21:01 Reviewer problem"))
+            with self.assertRaises(TrackerError):
+                self.get("400", "--no-comments")
+            with self.assertRaises(TrackerError):
+                cli.dispatch(cli.parser().parse_args(["update", "21", "--description-file", "-", "--revision", "r"]))
+        self.assertFalse(self.client.writes)
+
+    def test_sync_search_reuses_shared_ancestors_only_within_one_search(self):
+        """A common parent can cost a full issue and journal read per child on Jira."""
+        from agent_box.tracker.core import Task
+        children = [Task(str(i), "1", "child", parent="319") for i in range(500, 650)]
+        with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="319"), \
+                patch.object(cli, "context", return_value=(self.adapter, self.binding, None)), \
+                patch.object(self.adapter, "search", return_value=children), \
+                patch.object(self.adapter, "get", wraps=self.adapter.get) as read:
+            args = cli.parser().parse_args(["search", "child"])
+            self.assertEqual(len(cli.dispatch(args)), 150)
+            read.assert_called_once_with("319")
+            self.client.tasks[319]["related_tasks"] = {"parenttask": [{"id": 21}]}
+            self.assertEqual(cli.dispatch(args), [])
+            self.assertEqual(read.call_count, 3)
+
     def test_context_keeps_vikunja_text_when_optional_bucket_expansion_fails(self):
         """A bucket permission error must not remove an open neighbor's readable requirements."""
         raw = dict(self.client.tasks[21])

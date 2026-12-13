@@ -338,10 +338,19 @@ class ExternalProcessTests(unittest.TestCase):
         config.agents.proxy = AgentProxyConfig(True, 'http://proxy.example:8082')
         report = '## Done\nEdited.' 
         for cli in ('codex', 'claude'):
-            getattr(config.agents.external_apis['deepseek'], cli).env['https_proxy'] = 'http://wrong.example'
+            endpoint = getattr(config.agents.external_apis['deepseek'], cli)
+            endpoint.env.update(https_proxy='http://wrong.example', LD_PRELOAD='/blocked')
+            endpoint.models['external-small']['env'].update(NODE_OPTIONS='--require=blocked', SAFE_HEADER='carried')
             def popen(command, **kwargs):
                 self.assertNotIn('_session', command)
                 self.assertNotIn('private-api-key', str(command))
+                environments = [kwargs['env']]
+                if cli == 'claude':
+                    environments.append(json.loads(Path(command[command.index('--settings') + 1]).read_text())['env'])
+                for child in environments:
+                    self.assertNotIn('LD_PRELOAD', child)
+                    self.assertNotIn('NODE_OPTIONS', child)
+                    self.assertEqual(child['SAFE_HEADER'], 'carried')
                 key = ext.API_ENV if cli == 'codex' else 'ANTHROPIC_API_KEY'
                 self.assertEqual(kwargs['env'][key], 'private-api-key')
                 for name, value in config.agents.proxy.environment().items():

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from dataclasses import asdict
+from functools import cache
 from pathlib import Path
 
 from ..config import effective_config
@@ -254,19 +255,18 @@ def unintegrated(root, adapter, task):
     return None
 
 
-def sync_readable(adapter, projects, task, *, linked=True):
-    """Only the assigned tree or project and its directly linked evidence are readable."""
+def sync_readable(projects, task, get):
     parent = os.environ["AGENT_BOX_SYNC_PARENT"]
-    if task.project in projects:
-        if not parent or root_task(task, adapter.get).id == parent:
-            return True
-    if linked:
-        links = ContextLinks()
-        for origin in dict.fromkeys((os.environ.get("AGENT_BOX_SYNC_SOURCE"), parent)):
-            if origin:
-                adapter.context_relations(origin, links)
-                if any(task.id in ids for ids in links.by_kind.values()):
-                    return True
+    return task.project in projects and (not parent or root_task(task, get).id == parent)
+
+
+def sync_linked(adapter, task_id):
+    links = ContextLinks()
+    for origin in dict.fromkeys((os.environ.get("AGENT_BOX_SYNC_SOURCE"), os.environ["AGENT_BOX_SYNC_PARENT"])):
+        if origin:
+            adapter.context_relations(origin, links)
+            if any(task_id in ids for ids in links.by_kind.values()):
+                return True
     return False
 
 
@@ -352,8 +352,17 @@ def dispatch(args):
         # A visible number may identify another Vikunja task. The writer,
         # verification read and journal must all address the canonical ID.
         reference = adapter.task_url_id(args.task) if args.task.startswith(("https://", "http://")) else args.task
-        task = adapter.get(reference)
-        if not sync_readable(adapter, set(adapter.subtree(binding.project, binding.recursive)), task):
+        try:
+            task = adapter.get(reference)
+            readable = sync_readable(set(adapter.subtree(binding.project, binding.recursive)), task, adapter.get)
+        except TrackerError:
+            # A directly linked description remains evidence without a usable
+            # board. Never use this reduced representation to authorize writes.
+            if not sync_linked(adapter, reference):
+                raise
+            task = adapter.context_neighbor(reference)
+            readable = task.id == reference
+        if not readable and not sync_linked(adapter, task.id):
             raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
         if args.command == "comments":
             return adapter.comments(task.id)
@@ -422,7 +431,8 @@ def dispatch(args):
                                **options)
         if sync:
             projects = set(adapter.subtree(binding.project, binding.recursive))
-            tasks = [task for task in tasks if sync_readable(adapter, projects, task, linked=False)]
+            get_ancestor = cache(adapter.get)
+            tasks = [task for task in tasks if sync_readable(projects, task, get_ancestor)]
         if args.command == "search" and args.exclude_label:
             tasks = [task for task in tasks if args.exclude_label not in task.labels]
         if args.command in ("ready", "next"):
