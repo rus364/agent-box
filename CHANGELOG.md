@@ -14,6 +14,21 @@
   `agent-box stop` in each existing workspace and relaunch to use the new image.
   [Launch and account setup](docs/usage.md#starting-agents)
 
+- Use MiniMax Code 0.8.8 for [managed workflow roles](docs/integrations/minimax.md#managed-workflow-roles)
+  with a built-in account or a [named API connection](docs/integrations/external-providers.md#launch).
+  When another CLI coordinates built-in MiniMax roles in a workspace, start it
+  with `--mcode-state`. Grant each writable path with `--write-path PATH`
+  when MiniMax is a possible worker, including as a fallback. These grants
+  apply to every candidate. Managed Plan sync now uses scoped tracker tools
+  across all three CLIs.
+
+- Before upgrading, check [named connections](docs/integrations/external-providers.md#native-codex-options).
+  Move `shell_environment_policy` from named Codex connections to native
+  Codex settings. Move XDG directory overrides, `HERDR_APP_HOME`,
+  `MINIMAX_DATA_DIR`, `MAVIS_DATA_DIR` and `MINIMAX_PROFILE` from endpoint
+  or model `env` to the launch environment. Agent-box rejects these settings
+  in connections because sessions in one checkout must share workflow locks.
+
 - Coordinators verify affected entry points before review and reassess the
   affected flow when findings recur. Each role uses one maintained set of
   instructions. Remove any `workflow.behavior_version` override from

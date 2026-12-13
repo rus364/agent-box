@@ -298,14 +298,17 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(finding=finding), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(f"Verdict: {verdict}\n- {finding}")
 
-    def test_a_directory_named_for_a_severity_is_part_of_the_location(self):
+    def test_severity_words_inside_filenames_are_part_of_the_location(self):
         """A bracketed filename is a location, while a second standalone severity remains ambiguous."""
         from agent_box import provider_runner as runner
-        for location in ("fixtures/[High]/input.py:12", "[HIGH]/input.py:1", "a/[LOW].md:2", "a[LOW]b:3"):
+        for location in ("fixtures/[High]/input.py:12", "[HIGH]/input.py:1", "a/[LOW].md:2", "a[LOW]b:3",
+                         "docs/rollout [LOW] notes.md:12", "one [HIGH] [CRITICAL] two:5", "[LOW]:12"):
             report = f"Verdict: NEEDS_WORK\n- [LOW] {location} — fix"
             self.assertEqual(runner.review_report(report)["findings"], [{"severity": "LOW", "location": location}])
-        with self.assertRaises(runner.ProviderFailure):
-            runner.review_report("Verdict: NEEDS_WORK\n- [LOW] [HIGH] a:1 — fix")
+        for duplicate in ("[HIGH]", "[HIGH](guide)", "**[HIGH]**", "[x] [HIGH]", "<b>&lbrack;HIGH&rbrack;</b>",
+                          "- [HIGH]", "> 1. [HIGH]", "\\[HIGH\\]"):
+            with self.subTest(duplicate=duplicate), self.assertRaises(runner.ProviderFailure):
+                runner.review_report(f"Verdict: NEEDS_WORK\n- [LOW] {duplicate} a:1 — fix")
 
     def test_a_finding_can_quote_severity_labels_in_its_explanation(self):
         """Evidence in the problem text must not become another severity during parsing or redaction."""

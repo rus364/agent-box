@@ -84,6 +84,8 @@ _BREAK = re.compile(r"<br" + OPEN_TAG_END, re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
 _LINK_TARGET = re.compile(r"""\]\([ \t]*(?:<[^<>]*>|(?:\\.|[^\\()\s]|\([^()\s]*\))*)
                               (?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*\)""", re.X)
+_LEADING_LABEL = re.compile(
+    r"(?:[-+>*\#_~`\\ \t]|[0-9]{1,9}[.)][ \t])*\[[^\[\]]*(?:\]|" + _LINK_TARGET.pattern + r")[*_~`:]*[ \t]+", re.X)
 _LINKED_FINDING = re.compile(
     r"(?:[*_~:)\x60]|</\w+>)*\s++(?:[—–-]\s+|\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+))")
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?:severity[\W_]+)?(" + "|".join(SEVERITIES)
@@ -109,12 +111,18 @@ def finding_markers(line):
 def severity_labels(line):
     finding = FINDING.match(line)
     if finding:
-        # Directory and filename components may contain literal brackets.
-        # A second standalone label before the path is still ambiguous.
-        path = re.sub(r"(?<=[\w./-])\[[^\[\]]*\]|\[[^\[\]]*\](?=[\w./-])", "", finding[2])
-        line = line[:finding.start(2)] + path
+        yield finding[1]
+        line = finding[2]
     if "&" in line:
         line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
+    if finding:
+        # A second leading label is ambiguous. Once the filename starts,
+        # even a space-delimited [HIGH] is part of the location.
+        line = re.sub(r"<[^<>]*>", "", line)
+        end = 0
+        while label := _LEADING_LABEL.match(line, end):
+            end = label.end()
+        line = line[:end]
     # A bare label occupies the finding prefix. Evidence can mention high
     # effort and a source location without reporting a problem.
     if not finding and (":" in line or "#L" in line):
@@ -131,7 +139,7 @@ def severity_labels(line):
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
-            if (not escaped(line, match.start())
+            if (not finding and not escaped(line, match.start())
                     and (target := _LINK_TARGET.match(line, match.end()))
                     and not _LINKED_FINDING.match(line, target.end())):
                 continue
