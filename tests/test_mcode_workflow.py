@@ -929,6 +929,29 @@ class MixedWorkflowTests(WorkflowCase):
                 role_tools.file_tool(root, [], "remove_file", dict(path="staged"), ["."], protected)
             self.assertEqual((root / "staged").read_bytes(), b"keep")
 
+    def test_project_wide_worker_cannot_remove_objects_reached_through_git_alternates(self):
+        """Git resolves quoted search paths and recursive alternate databases outside .git."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            subprocess.run(["git", "init", "-q", root], check=True)
+            first, second = root / "shared:objects", root / "nested é\nobjects"
+            (first / "info").mkdir(parents=True)
+            second.mkdir()
+            (first / "info/alternates").write_text(json.dumps(str(second), ensure_ascii=False) + "\n")
+            with patch.dict(os.environ, GIT_OBJECT_DIRECTORY=str(second)):
+                oid = subprocess.check_output(["git", "hash-object", "-w", "--stdin"], cwd=root, input=b"history").decode().strip()
+            entry = (second / oid[:2] / oid[2:]).relative_to(root)
+            with patch.dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=json.dumps(first.name)):
+                role_tools.server({}, "worker", base, root, [])
+                protected = json.loads((base / "scope.json").read_bytes())["protected"]
+                with self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], "remove_file", dict(path=entry), ["."], protected)
+                with self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
+                self.assertEqual(subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root), b"history")
+
     def test_worker_cannot_replace_relocated_worktree_or_common_metadata(self):
         """A project-wide grant excludes both Git roots even without a .git component."""
         import subprocess

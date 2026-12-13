@@ -77,7 +77,9 @@ VERDICT = re.compile(r"^[ \t>#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLU
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY + r"[ \t]+(\S+)")
-_FINDING_LINE = re.compile(r"^[\s#>*_`+•.()0-9-]*\[\s*(" + "|".join(SEVERITIES) + r")\b", re.I)
+# Markdown escapes, quotes and other punctuation must not hide a severity
+# marker when a second, well-formed finding would allow incremental acceptance.
+_FINDING_LINE = re.compile(r"^[\W\d_]*\[\s*(" + "|".join(SEVERITIES) + r")\b", re.I)
 
 
 def redact_report(report, urls, secrets, custom):

@@ -173,6 +173,27 @@ def git_dir(cwd: Path | None = None, *, common=False, environ=None) -> Path:
     return Path(os.fsdecode(result.stdout).removesuffix("\n"))
 
 
+def alternate_object_dirs(root, environ):
+    """Ask Git to expand quoted search paths and recursive objects/info/alternates files."""
+    import codecs
+    try:
+        result = subprocess.run(["git", "-c", "core.quotePath=true", "count-objects", "-v"],
+                                cwd=root, capture_output=True, timeout=15, check=True,
+                                env=dict(environ, LC_ALL="C"))
+        if result.stderr:
+            raise ValueError
+        paths = []
+        for line in result.stdout.split(b"\n"):
+            if line.startswith(b"alternate: "):
+                raw = line.removeprefix(b"alternate: ")
+                if raw.startswith(b'"'):
+                    raw = codecs.escape_decode(raw[1:-1])[0]
+                paths.append((Path(root) / os.fsdecode(raw)).resolve())
+        return paths
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise AgentBoxError("Cannot verify Git alternate object directories before granting worker writes") from None
+
+
 def block_text(body, name):
     digest = hashlib.sha256(body.encode()).hexdigest()
     return f"<!-- BEGIN AGENT-BOX {name} sha256={digest} -->\n{body}<!-- END AGENT-BOX {name} -->\n"

@@ -36,8 +36,10 @@ It tries the next listing endpoint only if the current one answers 404, 405
 or 501 on its initial request. Any later page failure stops the sync.
 The menu reports the change counts.
 Use **Save and apply** to persist the result or **Cancel** to discard it.
-Sync includes every ID, including rolling aliases such as `~vendor/model-latest`,
-embedding models and models that only serve a different protocol. The default
+Google discovery keeps only models that advertise `generateContent`. A complete
+sync removes embedding-only entries even if Google still lists them. Other
+catalogs include rolling aliases such as `~vendor/model-latest`, embedding
+models and models that only serve a different protocol. The default
 and workflow pickers filter IDs by CLI syntax. **Use as default** leaves
 MiniMax unchanged for a leading-`~` alias. Check that
 your chosen model supports the client's API.

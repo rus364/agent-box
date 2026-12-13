@@ -191,7 +191,8 @@ class ProviderRunnerTests(unittest.TestCase):
                     runner.review_report("Verdict: PASS\n" + line)
         for text in ("No actionable details", "- [LOW] a:1 — typo\n1. **[HIGH]** b:2 — unsafe",
                      "- [LOW] a:1 — typo\n- [CRITICAL]", "- [HIGH]missing-location",
-                     "- [LOW] a:1 — typo\n- [HIGH ] b:2 — unsafe", "- [LOW] a:1 — typo\n- [ HIGH] b:2 — unsafe"):
+                     "- [LOW] a:1 — typo\n- [HIGH ] b:2 — unsafe", "- [LOW] a:1 — typo\n- [ HIGH] b:2 — unsafe",
+                     "- [LOW] a:1 — typo\n- \\[HIGH] b:2 — unsafe", "- [LOW] a:1 — typo\n1\\. \\[HIGH\\] b:2 — unsafe"):
             with self.subTest(text=text), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: NEEDS_WORK\n" + text)
 

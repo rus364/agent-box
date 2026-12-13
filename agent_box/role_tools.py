@@ -46,8 +46,17 @@ def server(route, role, private, root, read_paths):
     probe = git_environment() | selected
     if role == "worker":
         if os.path.lexists(Path(root) / ".git") or selected:
-            from .repo_binding import git_dir
-            protected = [str(git_dir(root, common=common, environ=probe).resolve()) for common in (False, True)]
+            from .repo_binding import alternate_object_dirs, git_dir
+            common = git_dir(root, common=True, environ=probe).resolve()
+            protected = [str(git_dir(root, environ=probe).resolve()), str(common)]
+            objects = Path(root) / (os.environ.get("GIT_OBJECT_DIRECTORY") or common / "objects")
+            if objects.is_symlink():
+                protected.append(str(objects.resolve()))
+            if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or os.path.lexists(objects / "info/alternates"):
+                for key in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+                    if value := os.environ.get(key):
+                        probe[key] = value
+                protected.extend(map(str, alternate_object_dirs(root, probe)))
         # Git allows both to live outside either metadata directory.
         for key in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
             if value := os.environ.get(key):
