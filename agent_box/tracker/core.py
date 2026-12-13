@@ -281,6 +281,7 @@ def checkboxes(body: str):
                 fence = None
             offset += len(line)
             continue
+        list_item = False
         if not comment and stripped:
             # List markers may be stacked on the same line as an opening
             # fence. Code indentation is relative to the innermost list.
@@ -288,6 +289,7 @@ def checkboxes(body: str):
                 bullet = re.match(r"(?:[-+*]|\d{1,9}[.)])( +)", stripped)
                 if not bullet:
                     break
+                list_item = True
                 columns.append(indent + bullet.start(1) + (len(bullet[1]) if len(bullet[1]) <= 4 else 1))
                 indent += bullet.end()
                 stripped = stripped[bullet.end():]
@@ -300,12 +302,13 @@ def checkboxes(body: str):
             comment = "-->" not in stripped
         elif match and (match[1][0] == "~" or "`" not in stripped[match.end():]):
             fence = match[1]
-        else:
-            match = re.match(r"^(\s*(?:[-+*]|\d+[.)])\s+\[)([ xX])(\]\s+)(.*?)(\r?\n)?$", line)
+        elif list_item and stripped.startswith("["):
+            # Preserve literal tabs and line offsets for edits. Only the list
+            # prefix was expanded to measure Markdown indentation.
+            match = re.match(r"\[([ xX])\](?:[ \t]+(.*))?$", line[line.index("["):].rstrip("\r\n"))
             if match:
-                result.append({"index": len(result) + 1, "checked": match[2].lower() == "x",
-                               "text": match[4], "offset": offset,
-                               "line": line})
+                result.append({"index": len(result) + 1, "checked": match[1].lower() == "x",
+                               "text": match[2] or "", "offset": offset, "line": line})
         offset += len(line)
     return result
 

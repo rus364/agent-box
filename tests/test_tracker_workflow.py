@@ -108,6 +108,21 @@ class TrackerWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(c.TrackerError, "no item 3"):
             c.set_checkboxes(body, [1, 3], True)
 
+    def test_stacked_markers_use_the_innermost_checkbox_without_rewriting_the_prefix(self):
+        """Landing, reviewer input and sync must all see the same item and preserve literal examples."""
+        from agent_box import workflow
+        from agent_box.tracker.cli import sync_progress
+        c = self.core()
+        for prefix in ("- - ", "1. + * ", "  +\t2) "):
+            with self.subTest(prefix=prefix):
+                body = "Other [x]\r\n" + prefix + "[X] Verify\tAPI [x]\r\n"
+                pending = body.replace("[X]", "[ ]")
+                self.assertEqual(c.checkboxes(body)[0]["text"], "Verify\tAPI [x]")
+                self.assertFalse(c.checkboxes(pending)[0]["checked"])
+                self.assertEqual(c.set_checkboxes(body, [1], False), pending)
+                self.assertEqual(workflow.unchecked(body), pending)
+                self.assertNotEqual(sync_progress(body), sync_progress(pending))
+
     def test_fenced_list_examples_never_substitute_for_real_checklist_progress(self):
         """A closing fence in a list must not hide the next actual checkbox from sync or check."""
         from agent_box.tracker.cli import sync_progress
