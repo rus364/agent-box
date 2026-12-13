@@ -105,6 +105,19 @@ def builtin(profile, config, env, model):
     return model, expected
 
 
+def role_tools(role):
+    from . import mcode_tools
+    return {"mcp__scope__" + item["name"] for item in mcode_tools.tools(role)}
+
+
+def role_prompt(role, root, prompt):
+    if role == "sync":
+        from .plan_sync import tool_prompt
+        prompt = tool_prompt(prompt)
+    return (f"Project root: {root}. Use only these scope tools: "
+            + ", ".join(sorted(role_tools(role))) + ". Paths are relative to the project.\n" + prompt)
+
+
 def managed(route, role, config, private, env, root, read_paths):
     from pathlib import Path
     import sys
@@ -130,7 +143,8 @@ def managed(route, role, config, private, env, root, read_paths):
            and not k.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_",
                                  "LD_", "DYLD_", "PYTHON", "BASH_FUNC_", "GIT_"))
            and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
-    env.update(HOME=str(private), MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
+    env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
+               MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
                MCODE_OFFLINE="1")
     model = route["model"]
     effort = route["effort"]
@@ -161,7 +175,7 @@ def managed(route, role, config, private, env, root, read_paths):
     server = dict(enabled=True, type="stdio", command=sys.executable,
                   args=["-I", "-S", str(Path(mcode_tools.__file__).resolve()), str(scope)])
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
-    allowed = {"mcp__scope__" + item["name"] for item in mcode_tools.tools(role)}
+    allowed = role_tools(role)
     command = [binary, "exec", "--model", target, "--advisor", "off", "--permission", "smart",
                "--no-ptc", "--input", "-", "--output-format", "stream-json"]
     if effort and effort != "default":

@@ -1,5 +1,6 @@
 """Private stdio MCP server for a single managed MiniMax role. Runs under python -I -S."""
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -85,9 +86,23 @@ def tracker(root, config, args):
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     if action in ("comment", "update"):
         env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
-    result = subprocess.run(cmd, cwd=root, env=env, input=data, text=True, capture_output=True, timeout=90)
-    if result.returncode:
-        raise ValueError
+    pending = None
+    if action in ("get", "comments", "search"):
+        key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
+        pending = Path(config["failed"]).with_name("pending-read-" + key)
+    try:
+        result = subprocess.run(cmd, cwd=root, env=env, input=data, text=True, capture_output=True, timeout=90)
+        if result.returncode:
+            raise ValueError
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if pending is None:
+            raise
+        # MiniMax permanently fails a turn on an MCP tool error. Return a
+        # diagnostic as data, and require this read to succeed before acceptance.
+        pending.touch()
+        return "Tracker read failed. Retry the same read before proceeding."
+    if pending is not None:
+        pending.unlink(missing_ok=True)
     return result.stdout
 
 

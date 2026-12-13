@@ -590,7 +590,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     raise ProviderFailure(str(exc), 'unsupported') from None
                 # API setup can hold credentials. Keep it in process-local temporary storage.
             if mini or key and route.get("api_provider"):
-                private = Path(temporary.enter_context(private_api_temp(env, root)))
+                # MiniMax discovers project settings from its startup directory.
+                # Never place the role or its secrets under a caller-selected project.
+                private = Path(temporary.enter_context(private_api_temp({} if mini else env, root)))
             if mini:
                 from .mcode_launch import managed
                 if role == "scout" and route.get("assignment", {}).get("pages_only"):
@@ -600,11 +602,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     read_paths = ()
                 command, env, cwd, expected, allowed, failed = managed(
                     route, role, api_config, private, env, root, read_paths)
-                if role == "sync":
-                    from .plan_sync import tool_prompt
-                    prompt = tool_prompt(prompt)
-                prompt = ("Project root: " + str(root) + ". Use only these scope tools: "
-                          + ", ".join(sorted(allowed)) + ". Paths are relative to the project.\n" + prompt)
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"])
@@ -673,7 +670,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if mini:
                     from .mcode_result import final_message
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata)
-                    if failed.exists():
+                    if failed.exists() or any(failed.parent.glob("pending-read-*")):
                         raise ProviderFailure("MiniMax role tool failed; inspect effects", "denied")
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"

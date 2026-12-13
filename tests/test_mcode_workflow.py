@@ -139,6 +139,49 @@ class MiniMaxTests(unittest.TestCase):
                 mcode_tools.tracker(".", settings, dict(args, action="state"))
             run.assert_called_once()
 
+    def test_retried_tracker_read_clears_only_its_own_failure(self):
+        """A verified retry permits reconciliation, but another task cannot confirm this write."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mcode_tools.subprocess, "run") as run:
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "1"},
+                            failed=str(Path(tmp) / "failed"))
+            args = dict(action="get", task="1")
+            run.side_effect = [Mock(returncode=1), Mock(returncode=0, stdout="other"),
+                               Mock(returncode=0, stdout="verified"), Mock(returncode=1)]
+            self.assertIn("Retry", mcode_tools.tracker(".", settings, args))
+            mcode_tools.tracker(".", settings, dict(args, task="2"))
+            self.assertTrue(list(Path(tmp).glob("pending-read-*")))
+            self.assertEqual(mcode_tools.tracker(".", settings, args), "verified")
+            self.assertFalse(list(Path(tmp).glob("pending-read-*")))
+            with self.assertRaises(ValueError):
+                mcode_tools.tracker(".", settings, dict(args, action="comment", text="note"))
+
+    def test_final_role_prompt_is_bounded_before_any_launch(self):
+        """A fitting brief does not entitle the provider to an over-budget assignment."""
+        policy = config.Config().workflow
+        policy.text_max_bytes = 500
+        selected = dict(candidate("mcode", "minimax/MiniMax-M3", "default"), fallbacks=[])
+        with patch.object(workflow, "run", return_value="ok") as run:
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
+                workflow.execute(policy, selected, "worker", ".", "x" * 500)
+            run.assert_not_called()
+            workflow.execute(policy, selected, "worker", ".", "short")
+            self.assertIn("mcp__scope__save_file", run.call_args.args[3])
+
+    def test_discovery_retains_other_cli_efforts_without_disabling_minimax(self):
+        """A mixed catalog can publish Codex-only defaults on unused models."""
+        from agent_box.external_config import model_effort_error
+        for protocol, effort in (("openai-completions", "minimal"), ("google-generative-ai", "xhigh")):
+            spec = connection(protocol)["fixture"].to_dict()
+            spec["models"]["other"] = {"discovered": {"effort": effort, "supported_efforts": [effort, "high"]}}
+            parsed = parse_connections({"fixture": spec})["fixture"]
+            self.assertEqual(parsed.codex.models["other"]["effort"], effort)
+            self.assertEqual(parsed.mcode.models["other"]["effort"], "default")
+            self.assertIsNotNone(model_effort_error(parsed.mcode, "other", "mcode", effort))
+            self.assertIsNone(model_effort_error(parsed.mcode, "other", "mcode", "high"))
+            spec["models"]["other"]["effort"] = effort
+            with self.assertRaisesRegex(AgentBoxError, "default effort"):
+                parse_connections({"fixture": spec})
+
     def test_sync_scope_checks_live_task_before_either_write(self):
         """A sibling tree or a closed task remains readable but must never receive a sync write."""
         from agent_box.tracker import cli
@@ -334,9 +377,14 @@ class MixedWorkflowTests(WorkflowCase):
         self.config.workflow.scout.models = parse_spec("--scout", "mcode@fixture:org/model:high")
         (self.root / "unrelated").write_text("other work")
         original = mcode_launch.managed
+        other = self.root.parent / "other-project"
+        other.mkdir()
 
         def inspect(route, role, conf, private, env, root, paths):
-            original(route, role, conf, private, env, root, paths)
+            _, child, cwd, *_ = original(route, role, conf, private, env, root, paths)
+            self.assertFalse(cwd.is_relative_to(other))
+            for key in ("TMPDIR", "TEMP", "TMP"):
+                self.assertEqual(child[key], str(private))
             scope = json.loads((private / "scope.json").read_text())
             base = Path(scope["root"])
             grants = list(map(Path, scope["paths"]))
@@ -346,6 +394,7 @@ class MixedWorkflowTests(WorkflowCase):
             raise RuntimeError("scope verified")
 
         with routing_session("codex"), patch.object(config, "effective_config", return_value=self.config), \
+                patch.dict(os.environ, TMPDIR=str(other), TEMP=str(other), TMP=str(other)), \
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 

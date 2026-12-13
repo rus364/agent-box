@@ -447,6 +447,12 @@ def parse_connections(data):
                 parsed_endpoint = Endpoint(url, models, default, env)
             parsed_endpoint.fallback = cli_settings(effective_model({}, spec.model_defaults), cli)
             for model in models:
+                if cli == 'mcode' and url and model_effort_error(parsed_endpoint, model, cli, 'default'):
+                    entry = spec.models[model]
+                    if entry.get('effort') is None and 'effort' in entry.get('discovered', {}):
+                        # Keep shared discovery intact for other CLIs and preserve
+                        # the supported list for explicit requests on this route.
+                        models[model]['effort'] = 'default'
                 if (url or cli != 'mcode') and model_effort_error(parsed_endpoint, model, cli, 'default'):
                     invalid(f'{path}.{cli}.models: default effort is not supported')
             setattr(spec, cli, parsed_endpoint)
