@@ -80,6 +80,11 @@ def unspelled_path(value, where):
 
 def codex_options(raw, path, *, provider=False):
     """Codex validates native option semantics; agent-box retains API/auth ownership."""
+    # A named connection must not strip or redirect the launcher's lock
+    # directory in a tool shell after Codex has already started.
+    if not provider and isinstance(raw, dict) and 'shell_environment_policy' in raw:
+        raise AgentBoxError(f'Invalid {path}.shell_environment_policy: configure the shell in Codex, '
+                            'outside the named connection')
     reserved = ({'base_url', 'env_key', 'experimental_bearer_token', 'requires_openai_auth', 'auth'}
                 if provider else CODEX_OWNED_CONFIG)
     def valid(value):
@@ -212,8 +217,11 @@ def cli_models(models, cli, defaults):
 
 
 def parse_env(value, path, cli):
-    # API identity and integration paths belong to the launcher, not model tuning.
+    # Nested commands import integration paths before restoring the parent
+    # environment. A second XDG data root would give a worker its own lock.
     reserved = {'HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE',
+                'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+                'HERDR_APP_HOME', 'MINIMAX_DATA_DIR', 'MAVIS_DATA_DIR', 'MINIMAX_PROFILE',
                 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',
                 'OPENAI_PROJECT_ID', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
                 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_MODEL',

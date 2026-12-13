@@ -66,6 +66,26 @@ class ExternalTomlRenderingTests(unittest.TestCase):
 
 
 class ExternalConfigTests(unittest.TestCase):
+    def test_endpoint_and_model_settings_cannot_split_worker_locks_or_profile_roots(self):
+        """Nested commands import integration paths before they restore the parent provider environment."""
+        for provider in ("claude", "codex"):
+            for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                         "XDG_RUNTIME_DIR", "HERDR_APP_HOME", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MINIMAX_PROFILE"):
+                settings = {provider: {"env": {name: "private-value"}}}
+                for layer in (settings, {"models": {"small": settings}}):
+                    with self.subTest(provider=provider, name=name, layer=next(iter(layer))):
+                        with self.assertRaisesRegex(AgentBoxError, "launcher-owned") as caught:
+                            Config.from_dict({"agents": {"external_apis": {"fixture": layer}}})
+                        self.assertNotIn("private-value", str(caught.exception))
+
+    def test_named_codex_settings_cannot_replace_the_shell_environment_after_launch(self):
+        """Either dropping or replacing the coordinator's state root can select a different lock."""
+        for policy in ({"set": {"XDG_DATA_HOME": "private-value"}}, {"inherit": "none"}, {"exclude": ["XDG_*"]}):
+            api = {"codex": {"config": {"shell_environment_policy": policy}}}
+            with self.assertRaisesRegex(AgentBoxError, "shell_environment_policy") as caught:
+                Config.from_dict({"agents": {"external_apis": {"fixture": api}}})
+            self.assertNotIn("private-value", str(caught.exception))
+
     def test_model_picker_help_explains_minimax_only_discovery(self):
         """The shared catalog is also available without a Codex or Claude URL."""
         prefix = ("agents", "external_apis", "fixture")

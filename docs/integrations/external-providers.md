@@ -222,6 +222,13 @@ and model `PATH` overrides apply only to interactive launches. A nested
 `--host` launch looks up its CLI, tmux and shell on the original path,
 including when switching to another named connection.
 
+All sessions in a checkout must use the same workflow locks. Endpoint and
+model `env` cannot set the XDG data, configuration, cache, state or runtime
+directories, `HERDR_APP_HOME`, `MINIMAX_DATA_DIR`, `MAVIS_DATA_DIR` or
+`MINIMAX_PROFILE`. Set these in the launch environment. Keep Codex
+`shell_environment_policy` outside the named connection and let tool
+shells inherit the launcher's workflow and configuration paths.
+
 Managed Codex roles use `provider_options`. From `config` they accept only
 `model_context_window`, `model_auto_compact_token_limit`, `model_reasoning_effort`,
 `model_reasoning_summary`, `model_verbosity` and `model_supports_reasoning_summaries`.
