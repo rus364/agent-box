@@ -144,7 +144,7 @@ class CatalogTests(unittest.TestCase):
         self._probe.return_value = "not json\n" + valid
         self.assertEqual(model_catalog.load_models("claude"), model_catalog.BUNDLED_MODELS["claude"])
 
-    def test_catalog_refresh_attempts_both_providers_once_concurrently(self):
+    def test_live_catalogs_refresh_once_concurrently_alongside_the_bundled_minimax_list(self):
         """One unavailable provider must not spend the other provider's timeout budget."""
         barrier = threading.Barrier(2)
 
@@ -155,7 +155,8 @@ class CatalogTests(unittest.TestCase):
             return claude_response([{"value": "claude-new"}])
 
         self._probe.side_effect = probe
-        self.assertEqual(model_catalog.load_model_catalogs(), {"codex": ("codex-new",), "claude": ("claude-new",)})
+        self.assertEqual(model_catalog.load_model_catalogs(), {"codex": ("codex-new",), "claude": ("claude-new",),
+                                                             "mcode": model_catalog.BUNDLED_MODELS["mcode"]})
         self.assertEqual(self._probe.call_count, 2)
         self.assertCountEqual([call.args[0] for call in self.which.call_args_list], ["codex", "claude"])
 

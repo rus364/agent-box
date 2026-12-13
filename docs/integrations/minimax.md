@@ -100,4 +100,35 @@ still need separate evidence before claiming parity.
 | See budget and status | Claude status line and usage | Native UI and usage | Native UI and `usage mcode --json` | Tested region, cache, expired login and unlimited windows with fixtures. Real plan limits remain open. [Optional aggregate display](../usage.md#usage-limits-and-the-status-line). |
 | Open [Herdr Desktop](herdr.md) and switch terminals | Desktop profiles and hooks | Desktop profiles and hooks | Native program status and observer hooks | Core 0.1.23 showed completion and two simultaneous permission requests. Reattach transferred one pane and its status. Denial left its sibling blocked. Graphical App interaction remains open. |
 | Recover a lost provider | Exact `--resume` | Exact `resume` | Exact `--session` | With synthetic subscription and native API-key profiles, killed a host process and a whole box. Both restored the original prompt. SQLite recorded the second prompt under the same ID. Changed account, policy or worktree refused in tests. |
-| Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Provider routing and orchestration checks pending | Open for mixed roles, independent verdicts, permissions, local and GitHub landing, advisor and variant selection. |
+| Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Managed roles and four API formats | Loopback and mixed-route fixtures checked. Native roles, live account checks and landing remain open. |
+
+## Managed workflow roles
+
+Use `mcode` in worker, scout, reviewer and sync lists, including tiers and
+session pins. The built-in catalog follows MiniMax Code 0.8.8. Its provider
+list returns no built-in model IDs. Use `minimax/MiniMax-M4` or
+`minimax/MiniMax-M3.1-Flash` with default, low, medium, high, xhigh or max.
+`minimax/MiniMax-M3` accepts default effort only. The managed built-ins use
+thinking, also selectable as `#thinking`. Speed must be inherit. The advisor
+is off to keep the assignment on the selected model.
+
+The selected profile supplies its active API key or a current file login.
+Sign in again if the Token Plan login expires. Managed runs never copy the
+refresh token. Only Token Plan contributes subscription reserve windows.
+[Named connections](external-providers.md#launch) use their own endpoint and key.
+In a box, start with `--mcode-state` for built-in roles when another CLI
+coordinates the workflow.
+
+A fresh profile and working directory isolate each role from live sessions,
+project MCP servers and project hooks. MiniMax uses the supplied scope tools
+to read project text and review evidence. Only a worker can save project files.
+Only sync can use the tracker tool for reads, revision-checked description
+updates and journal comments. Its text goes directly to tracker stdin. The
+coordinator runs validation and owns Git changes. Shell commands, native
+edits, child tasks and other tools are unavailable to these roles.
+
+The runner checks the process exit, stream identity, tool calls, selected
+model, terminal turn and answer before accepting Markdown. Reviewers must
+also supply a valid verdict. A timeout, tool denial or ambiguous error stops
+automatic retry. A missing CLI or missing account before launch can select
+a fallback. Usage counters describe the CLI report and do not establish cost.

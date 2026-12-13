@@ -11,6 +11,9 @@ from .tracker.core import root_task
 from .workflow_state import lock
 
 
+CLI_DELIVERY = "by direct heredoc, without pipes or temporary files"
+TOOL_DELIVERY = "using the tracker tool with action update, task, revision and full text"
+
 RULES = """Use the tracker CLI; never invoke workflow or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: agent-box tracker get REF --no-comments. Inspect decisions, commits and references. Use tracker search by path/anchor/term substring; follow relations, including unreferenced tasks. Use --include-done for history. Read in-scope candidates with get --no-comments. For missing evidence, use tracker comments ID. Never fetch task URLs directly.
 Edit only in-scope open task descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership; otherwise report uncertainty without editing. Done is read-only history; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
 Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git or plan sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
@@ -22,6 +25,12 @@ Report in English: IDs, saved/partial corrections, evidence, unresolved issues. 
 PENDING = ("RUNNING", "NATIVE", "ERROR", "BLOCKED")
 # Count malformed markers too: a valid line must not hide a second attempted outcome.
 SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
+
+
+def tool_prompt(prompt):
+    """The managed MiniMax tracker tool supplies stdin and never exposes a shell."""
+    rules = RULES.replace("Use the tracker CLI", "Use the tracker tool for tracker CLI operations")
+    return prompt.replace(RULES, rules.replace(CLI_DELIVERY, TOOL_DELIVERY), 1)
 
 
 def outcome_lines(report):

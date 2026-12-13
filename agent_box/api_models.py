@@ -12,6 +12,7 @@ TIMEOUT = 5
 # misbehaving cursor from holding the menu, and is reported, never hidden.
 PAGES = 20
 OPENAI = ('/models', lambda key: {'Authorization': 'Bearer ' + key})
+GOOGLE = ('/models', lambda key: {'x-goog-api-key': key})
 ANTHROPIC = ('/v1/models', lambda key: {'x-api-key': key, 'anthropic-version': '2023-06-01'})
 
 
@@ -55,6 +56,8 @@ def _items(base, protocol, key, require_complete):
     first = base.rstrip('/') + path
     origin = urlsplit(first)[:2]
     query = {'limit': 1000} if protocol is ANTHROPIC else {}
+    if protocol is GOOGLE:
+        query = {'pageSize': 1000}
     page, items = first + ('?' + urlencode(query) if query else ''), []
     total = None
     cursor_paging = False
@@ -65,6 +68,23 @@ def _items(base, protocol, key, require_complete):
             if index:
                 raise ListError(f'incomplete model list: {exc}') from None
             raise
+        if protocol is GOOGLE and isinstance(data, dict) and isinstance(data.get('models'), list):
+            rows = []
+            for item in data['models']:
+                if not isinstance(item, dict) or not isinstance(item.get('supportedGenerationMethods'), list):
+                    raise ListError('invalid Google model capabilities')
+                if 'generateContent' not in item['supportedGenerationMethods']:
+                    continue
+                name = item.get('name')
+                if not isinstance(name, str) or not name.startswith('models/'):
+                    raise ListError('invalid Google model ID')
+                rows.append(dict(id=name[7:], display_name=item.get('displayName'),
+                                 context_window=item.get('inputTokenLimit'), max_output_tokens=item.get('outputTokenLimit')))
+            token = data.get('nextPageToken', '')
+            if not isinstance(token, str):
+                raise ListError('invalid Google model cursor')
+            following = first + '?' + urlencode({**query, 'pageToken': token}) if token else None
+            data = {**data, 'data': rows, 'links': {'next': following}}
         if not isinstance(data, dict) or not isinstance(data.get('data'), list):
             raise ListError('not a model list')
         if (data.get('object') == 'error' or data.get('type') == 'error'
@@ -230,8 +250,20 @@ def load(provider, *, require_complete=False):
         return {}, 'set the API key to load the model list'
     attempts = [(protocol, provider[cli]['url']) for protocol, cli in ((OPENAI, 'codex'), (ANTHROPIC, 'claude'))
                 if provider.get(cli, {}).get('url')]
+    mini = provider.get('mcode', {})
+    if mini.get('url'):
+        base = mini['url'].rstrip('/')
+        protocol = {'anthropic-messages': ANTHROPIC, 'google-generative-ai': GOOGLE,
+                    'openai-completions': OPENAI, 'openai-responses': OPENAI}.get(mini.get('api_format'))
+        if protocol is None:
+            return {}, 'choose a MiniMax API format'
+        if protocol is ANTHROPIC:
+            base = base.removesuffix('/v1')
+        if protocol is GOOGLE and not urlsplit(base).path:
+            base += '/v1beta'
+        attempts.append((protocol, base))
     if not attempts:
-        return {}, 'set a Codex or Claude URL to load the model list'
+        return {}, 'set a CLI URL to load the model list'
     errors = []
     for protocol, url in attempts:
         try:

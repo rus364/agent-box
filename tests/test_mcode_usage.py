@@ -53,6 +53,15 @@ class MiniMaxUsageTests(unittest.TestCase):
         path.chmod(0o600)
         return path
 
+    def test_active_native_api_key_cannot_consume_a_stale_subscription_reserve(self):
+        """A valid OAuth login can remain on disk while key billing is active."""
+        (self.root / ".minimax-work/config.yaml").write_text(
+            'minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: fixture\n')
+        result = usage.usage_snapshot("mcode")
+        self.assertEqual(result["windows"], [])
+        self.assertIn("API-key", result["error"])
+        self.http.assert_not_called()
+
     def test_usage_selects_the_same_saved_account_as_host_launch(self):
         """Misreporting quota from a sibling login can redirect a workflow to the wrong account."""
         from agent_box.config import Config

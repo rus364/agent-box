@@ -464,10 +464,15 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     if provider == "mcode":
         try:
             environment = mcode_account.configured_environment()
-            login = mcode_account.login(mcode_account.profile_directory(environment), environment)
-        except (OSError, AgentBoxError) as exc:
+            directory = mcode_account.profile_directory(environment)
+            raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
+            if mcode_account.billing_key(raw or b"", environment):
+                raise AgentBoxError("API-key billing has no Token Plan quota")
+            login = mcode_account.login(directory, environment)
+        except (OSError, AgentBoxError, ValueError, RecursionError) as exc:
+            reason = str(exc) if isinstance(exc, AgentBoxError) else "cannot read billing source"
             return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,
-                    "windows": [], "error": f"mcode: {exc}"}
+                    "windows": [], "error": f"mcode: {reason}"}
         cache = XDG_CACHE_HOME / f"agent-box/mcode-usage/{login.identity}.json"
     else:
         cache = XDG_CACHE_HOME / "codex/usage.json" if provider == "codex" else CLAUDE_USAGE_CACHE

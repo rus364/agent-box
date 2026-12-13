@@ -131,10 +131,15 @@ in the same workspace with the same credentials.
 
 Each role has its own ordered **candidate list** under **Workflow** in
 `agent-box config`: `workflow.worker`, `workflow.scout`, `workflow.sync` and
-`workflow.review`, each with `models`. A candidate names the CLI (`codex` or
-`claude`), the model, an effort, a speed and optionally an
+`workflow.review`, each with `models`. A candidate names the CLI (`codex`,
+`claude` or `mcode`), the model, an effort, a speed and optionally an
 [external API provider](external-providers.md#workflow). The lists start
 empty.
+
+MiniMax candidates use [managed roles](minimax.md#managed-workflow-roles).
+For example, pin a built-in scout with `--scout mcode:minimax/MiniMax-M4:high`
+or use `--reviewer mcode@lab:org/model:high` with an enabled external API.
+A MiniMax coordinator needs configured managed candidates for delegated work.
 
 - **With balancing off, the first available candidate runs**; the rest are fallbacks, used only
   when a CLI or model is unavailable, subscription usage reaches the reserve,
@@ -187,7 +192,7 @@ empty.
 - **Vendor balancing.** Global `workflow.balance.mode` is `off` by default.
   Set it to `weighted` and set `workflow.balance.weights`, for example
   `{"claude": 3, "codex": 1}`, to spread launches in that proportion.
-  Keys are `codex`, `claude` or configured external API names; values must be
+  Keys are `codex`, `claude`, `mcode` or configured external API names; values must be
   nonnegative whole numbers, with at least one positive weight in weighted
   mode. Smooth weighted round-robin chooses among usable vendors, then runs
   the winner's first usable model. All other usable models remain fallbacks in
@@ -225,8 +230,8 @@ empty.
   tracker evidence. Other native roles inherit the session setting. Other
   managed Codex roles keep their existing `--ignore-user-config` startup
   without a role-level memory override.
-- **Any CLI may serve any role.** A model of the other CLI than the
-  coordinator's runs as a managed `codex exec` or `claude -p` process; a
+- **Any CLI may serve any role.** A different CLI runs as a managed
+  `codex exec`, `claude -p` or `mcode exec` process; a
   candidate of the coordinator's own CLI runs as a native subagent when
   its profile and built-in API match. Configured candidates run managed from
   an external-API session so built-in picks can restore their API environment.

@@ -36,6 +36,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from .atomicio import read_json
 from . import migrations, networking
 from .paths import CONFIG_FILE
+from . import mcode
 from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, parse_connections, valid_name
 
 VERSION = migrations.GLOBAL_CONFIG.version
@@ -752,9 +753,10 @@ class ToolsConfig:
 TRACKER_PROVIDERS = ("vikunja", "jira", "github")
 #: Providers with an adapter; the rest are reserved names that tracker commands refuse.
 IMPLEMENTED_TRACKERS = ("vikunja", "jira", "github")
-AGENT_PROVIDERS = ("codex", "claude")
+AGENT_PROVIDERS = tuple(CLI_MODEL_DEFAULTS)
 AGENT_EFFORTS = {
     "codex": ("default", "low", "medium", "high", "xhigh", "max", "ultra"),
+    "mcode": mcode.EFFORTS,
     "claude": API_EFFORTS['claude'],
 }
 WORKFLOW_SKILLS = ("ab-setup", "ab-adopt", "ab-normalize", "ab-interview", "ab-plan", "ab-work", "ab-sync", "ab-review", "ab-pr", "ab-land")
@@ -841,7 +843,8 @@ def model_entry(data):
     data = _mapping(data)
     # Kept as written, not coerced: a wrong type must reach validate() at its path.
     return {"provider": data.get("provider", ""), "model": data.get("model", ""),
-            "effort": data.get("effort", "medium"), "speed": data.get("speed", "inherit"),
+            "effort": data.get("effort", "default" if data.get("provider") == "mcode" else "medium"),
+            "speed": data.get("speed", "inherit"),
             "api_provider": data.get("api_provider", "")}
 
 
@@ -1024,8 +1027,8 @@ class BalanceConfig:
         if not isinstance(self.weights, dict):
             return [*errors, "workflow.balance.weights must be an object keyed by vendor"]
         for name, weight in self.weights.items():
-            if external_apis is not None and name not in ("codex", "claude", *external_apis):
-                errors.append(f"workflow.balance.weights.{name}: unknown vendor; use codex, claude or an agents.external_apis name")
+            if external_apis is not None and name not in (*AGENT_PROVIDERS, *external_apis):
+                errors.append(f"workflow.balance.weights.{name}: unknown vendor; use codex, claude, mcode or an agents.external_apis name")
             if type(weight) is not int or weight < 0:
                 errors.append(f"workflow.balance.weights.{name} must be a nonnegative whole number")
         if not errors and self.mode == "weighted" and not any(weight > 0 for weight in self.weights.values()):
@@ -1179,7 +1182,7 @@ class WorkflowConfig:
         for path, spec in self.candidates():
             provider = spec.get("provider")
             if provider not in AGENT_PROVIDERS:
-                errors.append(f"{path}: provider must be codex or claude")
+                errors.append(f"{path}: provider must be codex, claude or mcode")
                 continue
             if not isinstance(spec.get("model"), str) or not spec["model"].strip():
                 errors.append(f"{path}: model must be a nonempty string")
@@ -1188,6 +1191,13 @@ class WorkflowConfig:
             efforts = API_EFFORTS if spec.get('api_provider') else AGENT_EFFORTS
             if spec.get("effort") not in efforts.get(provider, ()):
                 errors.append(f"{path}: invalid effort")
+            if provider == "mcode" and isinstance(spec.get("model"), str):
+                if spec.get("api_provider"):
+                    from .external_config import valid_model
+                    if not valid_model(spec["model"], provider):
+                        errors.append(f"{path}: invalid MiniMax model or variant")
+                elif reason := mcode.model_error(spec["model"], spec.get("effort")):
+                    errors.append(f"{path}: {reason}")
             error = configuration_error(provider, spec)
             if error:
                 errors.append(f"{path}: {error}")

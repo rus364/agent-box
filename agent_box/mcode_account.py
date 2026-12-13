@@ -18,6 +18,7 @@ class Login:
     identity: str
     region: str
     token: str = field(repr=False)
+    expires: int = 0
 
     @property
     def quota_url(self):
@@ -30,7 +31,8 @@ def configured_environment(config=None):
     from . import runtime
     from .launch_options import LaunchOptions
     config = config or runtime.runtime_config_base()
-    env = {**os.environ, **config.box.env.overlay().set}
+    from .external_launch import builtin_environment
+    env = {**builtin_environment(os.environ), **config.box.env.overlay().set}
     explicit = runtime.mcode_explicit_env(config, LaunchOptions())
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
         data = mcode.workspace_environment(paths.CONTAINER_MCODE_ROOT, [], env, explicit=explicit)
@@ -75,6 +77,12 @@ def _document(path):
     return doc
 
 
+def credential_key(directory, region):
+    digest = hashlib.sha256(f"{directory / 'auth'}\0mcode-public".encode()).digest()
+    account = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    return f"com.minimax.mcode.oauth.prod.{region}\0{account}"
+
+
 def login(directory, environment):
     """The native credential key includes the absolute path as seen by the CLI."""
     try:
@@ -96,9 +104,7 @@ def login(directory, environment):
         # An OAuth refresh can replace the pair between two individually stable reads.
         if state != _document(store / "auth-state.json"):
             raise SharedFileConflict("MiniMax login changed while reading credentials")
-        digest = hashlib.sha256(f"{auth}\0mcode-public".encode()).digest()
-        account = base64.urlsafe_b64encode(digest).decode().rstrip("=")
-        key = f"com.minimax.mcode.oauth.prod.{region}\0{account}"
+        key = credential_key(directory, region)
         record = credentials["records"][key]
         if not isinstance(record, dict):
             raise ValueError
@@ -128,7 +134,7 @@ def login(directory, environment):
         if any(k in record and not isinstance(record[k], str) for k in ("subject", "accountId")):
             raise ValueError
         identity = hashlib.sha256(json.dumps([key, epoch, *principal]).encode()).hexdigest()
-        return Login(identity, region, token)
+        return Login(identity, region, token, expires)
     except SharedFileConflict:
         raise
     except (OSError, KeyError, TypeError, ValueError, RecursionError, AgentBoxError):

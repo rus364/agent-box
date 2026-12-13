@@ -1,0 +1,274 @@
+"""MiniMax role, account and stream boundaries."""
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent_box import (api_models, config, external_launch, mcode_account, mcode_bridge, mcode_launch,
+                       mcode_result, mcode_tools, provider_runner, workflow)
+from agent_box.errors import AgentBoxError
+from agent_box.external_config import MCODE_FORMATS, parse_connections
+from agent_box.launch_options import parse_spec
+from workflow_fixtures import WorkflowCase, candidate, routing_session
+
+
+def connection(protocol="openai-completions"):
+    return parse_connections({"fixture": {"enabled": True, "api_key": "private-test-key",
+        "models": {"org/model": {"context_window": 8192, "max_output_tokens": 512}},
+        "mcode": {"url": "https://example.invalid/v1", "api_format": protocol, "default_model": "org/model"}}})
+
+
+def events(model, text):
+    identity = dict(schemaVersion=1, runId="run", sessionId="session", turnId="turn")
+    usage = dict(inputTokens=12, outputTokens=4, secret="private")
+    item = dict(id="a", type="agent_message")
+    result = dict(identity, type="exec.result", status="succeeded", model=model, requestedModel=model,
+                  output=text, usage=usage, usageIncomplete=False)
+    rows = [dict(type=kind) for kind in ("exec.started", "session.started", "turn.started")]
+    rows.extend([dict(type="item.started", item=item), dict(type="item.completed", item=dict(item, content=text)),
+                 dict(type="turn.completed", model=model, usage=usage), dict(type="exec.completed", result=result)])
+    return [dict(identity, sequence=i, **row) for i, row in enumerate(rows, 1)]
+
+
+def stream(rows):
+    return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+
+class MiniMaxTests(unittest.TestCase):
+    def test_denied_tools_replacement_and_incomplete_turns_cannot_claim_success(self):
+        """The provider can exit zero after a denied tool and even print a plausible verdict."""
+        model = {"modelId": "fixture"}
+        rows = events(model, "Verdict: PASS")
+        meta = {}
+        self.assertEqual(mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), meta), b"Verdict: PASS")
+        self.assertEqual(meta["usage"]["input_tokens"], 12)
+        self.assertNotIn("private", str(meta))
+        for i, change in [(0, {"schemaVersion": True}), (2, {"sequence": 4}), (3, {"turnId": "other"}),
+                          (3, {"item": dict(id="a", type="tool_call", toolCall=dict(name="task"))}),
+                          (5, {"type": "turn.failed"}), (6, {"result": dict(rows[-1]["result"], model={})}),
+                          (6, {"result": dict(rows[-1]["result"], output="other")})]:
+            broken = rows.copy()
+            broken[i] = dict(rows[i], **change)
+            with self.subTest(change=change), self.assertRaises(provider_runner.ProviderFailure):
+                mcode_result.final_message(io.BytesIO(stream(broken)), 0, model, set(), {})
+        for data, code in [(stream(rows), 1), (stream(rows[:-1]), 0), (stream(rows) + b"bad", 0)]:
+            with self.assertRaises(provider_runner.ProviderFailure):
+                mcode_result.final_message(io.BytesIO(data), code, model, set(), {})
+
+    def test_upstream_status_is_diagnostic_only_even_on_an_empty_turn(self):
+        """Runtime strings may include upstream text. They never establish safe replay."""
+        model = {"modelId": "fixture"}
+        for code, category in ((401, "authentication"), (429, "quota"), (404, "model-unavailable")):
+            rows = events(model, "")[:3]
+            error = dict(category="runtime", message=f"BYOK provider custom_provider:lab upstream error: {code} secret")
+            identity = {k: v for k, v in rows[0].items() if k not in ("type", "sequence")}
+            result = dict(identity, type="exec.result", status="failed", error=error)
+            rows.extend([dict(identity, sequence=4, type="turn.failed", status="failed", error=error),
+                         dict(identity, sequence=5, type="exec.completed", result=result)])
+            with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                mcode_result.final_message(io.BytesIO(stream(rows)), 4, model, set(), {})
+            self.assertEqual(caught.exception.category, category)
+            self.assertFalse(caught.exception.before_work)
+            self.assertNotIn("secret", str(caught.exception))
+
+    def test_external_launch_keeps_wrapper_and_original_account(self):
+        """Bridge flags precede the CLI and a nested built-in run restores its account."""
+        for protocol in MCODE_FORMATS:
+            conf = config.Config()
+            conf.agents.external_apis = connection(protocol)
+            with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as tmp:
+                original = {"MINIMAX_DATA_DIR": "/original", "MINIMAX_API_KEY": "parent"}
+                command = mcode_bridge.command(["mcode", "exec", "--effort", "high"], {})
+                argv, env = external_launch.prepare(command, "fixture", "mcode", conf, tmp, original)
+                self.assertEqual(argv[:len(command)-2], command[:-2])
+                self.assertIn("custom_provider:agentbox/org/model", argv)
+                self.assertNotIn("private-test-key", str(argv))
+                profile = Path(env["MINIMAX_DATA_DIR"])
+                self.assertEqual(profile.parent, Path(tmp))
+                doc = json.loads((profile / "config.yaml").read_text())
+                entry = doc["custom_provider"]["agentbox"]
+                self.assertEqual(entry["api"], protocol)
+                self.assertEqual(entry["options"]["apiKey"], "${AGENT_BOX_EXTERNAL_API_KEY}")
+                self.assertEqual(entry["models"]["org/model"]["limit"]["output"], 512)
+                self.assertEqual(external_launch.builtin_environment(env), original)
+                self.assertNotIn("private-test-key", str(doc))
+
+    def test_concrete_key_provider_cannot_replace_the_requested_model_or_billing_source(self):
+        """MiniMax reports minimax_api on a completed key request but minimax on the request."""
+        model = dict(providerId="minimax", providerKind="minimax-api-key", modelId="MiniMax-M3")
+        rows = events(model, "text")
+        actual = dict(providerId="minimax_api", modelId="MiniMax-M3")
+        rows[-2]["model"] = rows[-1]["result"]["model"] = actual
+        self.assertEqual(mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), {}), b"text")
+        for changed in (dict(actual, modelId="other"), dict(actual, providerId="minimax")):
+            rows[-2]["model"] = rows[-1]["result"]["model"] = changed
+            with self.assertRaises(provider_runner.ProviderFailure):
+                mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), {})
+
+    def test_mini_coordinator_inherits_codex_marker_but_cannot_dispatch_native_codex(self):
+        """The MiniMax tool broker survives in Bash together with an outer Codex marker."""
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "outer", "__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT": "local"}):
+            self.assertEqual(workflow.session_provider(), "mcode")
+            with self.assertRaises(AgentBoxError):
+                workflow.native_session_provider("codex")
+
+    def test_model_and_effort_checks_precede_dispatch(self):
+        """M3 refuses effort selection even though M4 accepts it with the same account."""
+        for model, effort in (("minimax/MiniMax-M3", "high"), ("minimax/MiniMax-M4#none-thinking", "default"),
+                              ("minimax/unknown", "default")):
+            with self.assertRaises(provider_runner.ProviderFailure):
+                provider_runner.check_settings(candidate("mcode", model, effort))
+        provider_runner.check_settings(candidate("mcode", "minimax/MiniMax-M4#thinking", "high"))
+        self.assertEqual(config.model_entry({"provider": "mcode"})["effort"], "default")
+
+    def test_sync_only_delivers_the_complete_text_on_stdin(self):
+        """Long descriptions never become shell commands and cannot select tracker lifecycle operations."""
+        settings = dict(launcher=["agent-box"], environment={})
+        args = dict(action="update", task="1", text="é" * 20827, revision="r")
+        with patch.object(mcode_tools.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            mcode_tools.tracker(".", settings, args)
+            self.assertEqual(run.call_args.args[0], ["agent-box", "tracker", "update", "1", "--revision", "r",
+                                                    "--description-file", "-"])
+            self.assertEqual(run.call_args.kwargs["input"], args["text"])
+            with self.assertRaises(ValueError):
+                mcode_tools.tracker(".", settings, dict(args, action="state"))
+            run.assert_called_once()
+
+    def test_management_commands_and_alternate_billing_are_refused(self):
+        """A named endpoint must own the destination and model of every supported invocation."""
+        conf = config.Config()
+        conf.agents.external_apis = connection()
+        for args in (["login"], ["--advisor", "other"], ["exec", "--config=other"], ["--session", "id"],
+                     ["--model", "org/model#invented"], ["--model", "org/model#none-thinking", "--effort", "high"]):
+            with self.subTest(args=args), self.assertRaises(AgentBoxError):
+                external_launch.selected_model(conf, "fixture", "mcode", args)
+
+    def test_google_discovery_keeps_key_out_of_cursor_and_reports_only_generators(self):
+        """The second page must stay on the selected server even for URL-shaped tokens."""
+        provider = connection("google-generative-ai")["fixture"].to_dict()
+        pages = [{"models": [{"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}],
+                  "nextPageToken": "https://other.invalid"},
+                 {"models": [{"name": "models/gen", "displayName": "Generate", "inputTokenLimit": 8192,
+                              "supportedGenerationMethods": ["generateContent"]}]}]
+        with patch.object(api_models, "_fetch", side_effect=pages) as fetch:
+            models, error = api_models.load(provider, require_complete=True)
+        self.assertIsNone(error)
+        self.assertEqual(models, {"gen": {"display_name": "Generate", "context_window": 8192}})
+        for call in fetch.call_args_list:
+            url, headers = call.args
+            self.assertTrue(url.startswith("https://example.invalid/v1/models?"))
+            self.assertNotIn("private-test-key", url)
+            self.assertEqual(headers["x-goog-api-key"], "private-test-key")
+
+    def test_worker_never_edits_git_siblings_or_link_targets(self):
+        """Write authority stops at project files even when a directory is a symlink."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "link").symlink_to(tmp)
+            outside = Path(tmp) / "original"
+            outside.write_text("keep")
+            (root / "hard").hardlink_to(outside)
+            for path in ("link/original", "../original", ".git/config", str(outside)):
+                with self.assertRaises((OSError, ValueError)):
+                    mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"))
+            for path in ("hard", "new/file"):
+                mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"))
+                self.assertEqual((root / path).read_text(), "change")
+            self.assertEqual(outside.read_text(), "keep")
+
+    def test_only_a_prelaunch_failure_allows_fallback(self):
+        """A clean tree after timeout cannot establish that the first attempt did nothing."""
+        selected = candidate("mcode", "minimax/MiniMax-M3", "default")
+        selected["fallbacks"] = [candidate("claude", "other", "high")]
+        for role in ("worker", "scout", "reviewer", "sync"):
+            for stage in ("launch", "execution"):
+                failure = provider_runner.ProviderFailure("failed", "unavailable", stage=stage)
+                with self.subTest(role=role, stage=stage), patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
+                    if stage == "launch":
+                        self.assertEqual(workflow.execute(config.Config().workflow, selected, role, ".", "go")["report"], "ok")
+                    else:
+                        with self.assertRaises(workflow.ProviderFailures):
+                            workflow.execute(config.Config().workflow, selected, role, ".", "go")
+                        self.assertEqual(run.call_count, 1)
+
+    def test_native_account_billing_and_role_grants_are_isolated(self):
+        """One managed worker must never load project servers or mutate a live database."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "config.yaml").write_text('minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: ${KEY}\n')
+            for role in ("worker", "reviewer", "scout", "sync"):
+                private = root / role
+                private.mkdir()
+                account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key")
+                with patch.object(mcode_account, "configured_environment", return_value=account):
+                    cmd, env, cwd, expected, allowed, _ = mcode_launch.managed(
+                        candidate("mcode", "minimax/MiniMax-M3", "default"), role, config.Config(),
+                        private, account, source, [])
+                self.assertFalse(cwd.is_relative_to(source))
+                self.assertEqual(expected["providerKind"], "minimax-api-key")
+                self.assertEqual("mcp__scope__save_file" in allowed, role == "worker")
+                self.assertEqual("mcp__scope__tracker" in allowed, role == "sync")
+                self.assertNotIn("stub-key", str(cmd))
+                self.assertEqual(env[external_launch.API_ENV], "stub-key")
+                self.assertNotIn("stub-key", (Path(env["MINIMAX_DATA_DIR"]) / "config.yaml").read_text())
+            self.assertEqual([p.name for p in source.iterdir()], ["config.yaml"])
+
+
+class MixedWorkflowTests(WorkflowCase):
+    def test_minimax_session_uses_managed_roles_and_preserves_pins_over_reserve(self):
+        """Subscription reserve, tiers, pins and authors use the same routing rules across CLIs."""
+        self.run_as("mcode")
+        model = "minimax/MiniMax-M4"
+        mini = candidate("mcode", model, "high")
+        other = candidate("claude", "worker", "high")
+        self.config.workflow.worker.tiers["1"] = [mini, other]
+        self.config.workflow.review.models = [mini, other]
+        self.config.workflow.review.other_vendor_first = True
+        self.assertEqual(workflow.author_vendors(self.config, ["mcode"]), ("mcode",))
+        route = workflow.execution(self.config, "worker", 1, "1")
+        self.assertEqual(route["native"], {})
+        self.assertEqual(route["for_this_session"], "managed")
+        self.assertEqual(self.config.workflow.models_for("reviewer", 1, ("mcode",))[1][0]["provider"], "claude")
+        quota = {"windows": [{"remaining": 0, "reset_at": 1e12}]}
+        with patch.object(workflow, "usage_snapshot", side_effect=lambda p, **kw: quota if p == "mcode" else {}):
+            self.assertEqual(workflow.candidates(self.config, "worker", 1)["provider"], "claude")
+            self.config.workflow.pins["worker"] = parse_spec("--worker", "mcode:" + model + ":high")
+            self.assertEqual(workflow.candidates(self.config, "worker", 1)["provider"], "mcode")
+
+    def test_mixed_worker_and_independent_review_reconcile_the_selected_model(self):
+        """A real task branch and receipt must reflect the process that answered each role."""
+        self.config.agents.external_apis = connection()
+        mini = parse_spec("--reviewer", "mcode@fixture:org/model:high")[0]
+        self.config.workflow.worker.models = [candidate("claude", "worker", "high")]
+        self.config.workflow.review.models = [*self.config.workflow.worker.models, mini]
+        self.config.workflow.review.other_vendor_first = True
+        self.config.workflow.review.policy = "always"
+        bin_dir = Path(self.directory.name) / "bin"
+        bin_dir.mkdir()
+        model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
+                     protocol="openai-completions", providerSource="custom_provider", variant="thinking")
+        for name, script in (("claude", "open('change', 'w').write('done')\nprint('{\u0022result\u0022:\u0022Edited\u0022}')"),
+                             ("mcode", "import sys\nsys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")")):
+            exe = bin_dir / name
+            exe.write_text("#!/usr/bin/env python3\n" + script)
+            exe.chmod(0o700)
+        with routing_session("codex"), patch.object(config, "effective_config", return_value=self.config), \
+                patch.dict(os.environ, {"PATH": str(bin_dir) + ":" + os.environ["PATH"]}):
+            worker = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
+            self.assertEqual(worker["route"]["provider"], "claude")
+            self.assertEqual((self.root / "change").read_text(), "done")
+            workflow.gw.git(self.root, "add", "change")
+            workflow.gw.git(self.root, "commit", "-m", "Fixture change")
+            result = self.run_workflow("review", "1", "--managed", "--author", "claude")
+            self.assertEqual(result["reconciliation"]["status"], "applied")
+            saved = workflow.read_evidence(self.root, self.task)["review"]
+            self.assertEqual(saved["verdict"], "PASS")
+            self.assertEqual(saved["route"]["provider"], "mcode")
+            self.assertEqual(saved["route"]["api_provider"], "fixture")

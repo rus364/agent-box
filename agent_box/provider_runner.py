@@ -210,7 +210,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None):
 
 def failure_metadata(route, role):
     def identifier(value):
-        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", value) else None
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/#-]{1,128}", value) else None
     return {**{key: identifier(route.get(key)) for key in ("provider", "model", "effort")},
             **({"api_provider": identifier(route["api_provider"])} if route.get("api_provider") else {}),
             "speed": route.get("speed", "inherit") if route.get("speed", "inherit") in ("inherit", "standard", "fast") else None,
@@ -303,10 +303,21 @@ def save_failure(metadata, directory=None):
 
 def check_settings(route):
     """Reject known unsupported requests before preparation or launch."""
-    if route.get("provider") not in ("codex", "claude"):
+    from .config import AGENT_PROVIDERS
+    if route.get("provider") not in AGENT_PROVIDERS:
         raise ProviderFailure("Unsupported managed provider", "unsupported")
     if not route.get("model") or not route.get("effort"):
         raise ProviderFailure("Managed execution requires a candidate with a model and an effort", "unsupported")
+    if route["provider"] == "mcode":
+        from .external_config import valid_model, API_EFFORTS
+        if not valid_model(route["model"], "mcode"):
+            raise ProviderFailure("Invalid MiniMax model or variant", "unsupported")
+        if not route.get("api_provider"):
+            from .mcode import model_error
+            if reason := model_error(route["model"], route["effort"]):
+                raise ProviderFailure(reason, "unsupported")
+        elif route["effort"] not in API_EFFORTS["mcode"]:
+            raise ProviderFailure("Unsupported MiniMax effort", "unsupported")
     from .speed import configuration_error
     error = configuration_error(route["provider"], route)
     if error:
@@ -338,6 +349,8 @@ def preflight(route):
 
 def build_command(route, role, root, result_path, read_paths=()):
     check_settings(route)
+    if route["provider"] == "mcode":
+        raise ProviderFailure("MiniMax requires a private role profile", "unsupported")
     readonly = role != "worker"
     sync = role == "sync"
     speed = route.get("speed", "inherit")
@@ -381,7 +394,7 @@ def build_command(route, role, root, result_path, read_paths=()):
     return command
 
 
-def codex_events(stream, limit):
+def json_events(stream, limit):
     stream.seek(0)
     while line := stream.readline(limit + 1):
         if len(line) > limit:
@@ -400,7 +413,7 @@ def codex_final_message(stream):
     """Codex exec JSONL carries the last completed agent message and the turn outcome."""
     message = completed = None
     # A UTF-8 byte in the answer can occupy up to six bytes in the JSON string.
-    for event in codex_events(stream, 6 * RESPONSE_LIMIT + 4096):
+    for event in json_events(stream, 6 * RESPONSE_LIMIT + 4096):
         kind = event.get("type")
         if not kind or kind in ("thread.started", "turn.started", "turn.failed", "error"):
             message = completed = None
@@ -423,7 +436,7 @@ def codex_initial_rejection(stream):
     """Only a complete first failed turn without agent activity proves a safe restart."""
     if os.fstat(stream.fileno()).st_size > RESPONSE_LIMIT:
         return
-    events = codex_events(stream, RESPONSE_LIMIT)
+    events = json_events(stream, RESPONSE_LIMIT)
     if next(events, {}).get("type") != "thread.started":
         return
     started = False
@@ -454,7 +467,7 @@ def codex_initial_rejection(stream):
 def codex_usage(stream):
     """Read turn counters from JSONL; the final report file contains no usage."""
     totals = {}
-    for event in codex_events(stream, RESPONSE_LIMIT):
+    for event in json_events(stream, RESPONSE_LIMIT):
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
@@ -559,8 +572,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             exc.diagnostic = metadata
 
         private = directory
+        cwd = root
+        mini = route["provider"] == "mcode"
         try:
-            command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
+            if mini:
+                check_settings(route)
+            else:
+                command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
             if route.get("api_provider"):
                 from .external_launch import check_model_effort, check_route
                 try:
@@ -569,8 +587,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
                 # API setup can hold credentials. Keep it in process-local temporary storage.
-                if key:
-                    private = Path(temporary.enter_context(private_api_temp(env, root)))
+            if mini or key and route.get("api_provider"):
+                private = Path(temporary.enter_context(private_api_temp(env, root)))
+            if mini:
+                from .mcode_launch import managed
+                command, env, cwd, expected, allowed, failed = managed(
+                    route, role, api_config, private, env, root, read_paths)
+                if role == "sync":
+                    from .plan_sync import tool_prompt
+                    prompt = tool_prompt(prompt)
+                prompt = ("Project root: " + str(root) + ". Use only these scope tools: "
+                          + ", ".join(sorted(allowed)) + ". Paths are relative to the project.\n" + prompt)
+            elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"])
         except ProviderFailure as exc:
@@ -605,7 +633,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     if threading.current_thread() is threading.main_thread():
                         handlers = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
                     try:
-                        process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stdout,
+                        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout,
                                                    stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
                         try:
                             process.communicate(prompt, timeout=timeout)
@@ -635,7 +663,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         metadata["response_source"] = "stdout.turn.failed"
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
-                if json_reply and not process.returncode:
+                if mini:
+                    from .mcode_result import final_message
+                    output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata)
+                    if failed.exists():
+                        raise ProviderFailure("MiniMax role tool failed; inspect effects", "denied")
+                elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
                 elif route["provider"] == "codex" and not json_reply and result.exists():

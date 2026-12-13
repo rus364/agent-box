@@ -783,16 +783,15 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(call.call_args.kwargs["cwd"], str(nested.cwd))
         self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], expected)
 
-    def test_default_external_agent_is_rejected_before_native_executable_lookup(self):
-        """Installing MiniMax cannot enable a provider connection it does not implement."""
+    def test_missing_external_connection_is_rejected_before_native_executable_lookup(self):
+        """Installing MiniMax cannot enable a missing provider connection."""
         with (mock.patch.object(runtime.shutil, "which", return_value=None),
-              self.assertRaisesRegex(AgentBoxError, "does not support mcode") as host):
+              self.assertRaisesRegex(AgentBoxError, "missing or disabled") as host):
             runtime.host_main(None, [], api_provider="sample")
         with self.assertRaises(AgentBoxError) as box:
             runtime.runtime_main([], runtime.PACKAGE_ROOT, api_provider="sample")
         self.assertEqual(str(host.exception), str(box.exception))
-        for cli in ("claude", "codex"):
-            self.assertIn(cli, str(host.exception))
+        self.assertIn("sample", str(host.exception))
 
     def test_json_diagnostics_reach_a_terminal_without_an_unattachable_tmux_client(self):
         """Only mcode can diagnose misplaced JSON options, even at an interactive terminal."""

@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 from .errors import AgentBoxError
 
 EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
-API_EFFORTS = {'codex': EFFORTS, 'claude': ('default', 'low', 'medium', 'high', 'xhigh', 'max')}
+MCODE_FORMATS = ('openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai')
+API_EFFORTS = {'mcode': ('default', 'low', 'medium', 'high', 'xhigh'), 'codex': EFFORTS, 'claude': ('default', 'low', 'medium', 'high', 'xhigh', 'max')}
 CODEX_OWNED_CONFIG = {'model', 'model_provider', 'model_providers', 'model_catalog_json',
                       'forced_login_method', 'cli_auth_credentials_store', 'chatgpt_base_url',
                       'profiles', 'profile'}
@@ -110,6 +111,8 @@ def codex_options(raw, path, *, provider=False):
 
 def valid_model(model, cli=None):
     """A configured ID never carries ``[1m]``; Claude accepts it on an explicit launch ID."""
+    if cli == 'mcode':
+        return isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*(?:#(?:thinking|none-thinking))?', model) is not None
     suffix = r'(?:\[1m\])?' if cli == 'claude' else ''
     return isinstance(model, str) and re.fullmatch(r'~?[A-Za-z0-9][A-Za-z0-9._:/-]*' + suffix, model) is not None
 
@@ -118,13 +121,14 @@ CLI_MODEL_DEFAULTS = {
     'codex': dict(auto_compact_token_limit=0, env={}, supports_parallel_tool_calls=False,
                   supports_reasoning_summaries=False, metadata={}),
     'claude': dict(auto_compact_token_limit=0, env={}),
+    'mcode': {},
 }
 SHARED_DEFAULTS = dict(effort='default', supported_efforts=[], context_window=0,
                        max_output_tokens=0, input_modalities=['text'])
 
 
 def model_defaults():
-    """One model for both CLIs: what the API describes is shared, CLI tuning has its own block."""
+    """Keep API metadata shared and client tuning separate."""
     return copy.deepcopy(dict(display_name='', **SHARED_DEFAULTS, **CLI_MODEL_DEFAULTS))
 
 
@@ -183,6 +187,9 @@ def cli_settings(spec, cli):
         flat['effort_unavailable'] = True
     if cli == 'codex':
         flat['input_modalities'] = spec['input_modalities']
+    elif cli == 'mcode':
+        flat['input_modalities'] = spec['input_modalities']
+        flat['env'] = {}
     else:
         flat['effort'] = spec['effort'] if spec['effort'] in API_EFFORTS['claude'] else 'default'
     return flat
@@ -225,13 +232,15 @@ def parse_env(value, path, cli):
 
 def model_settings(models, model, fallback):
     """An unconfigured ID can use connection defaults without inheriting a sibling's settings."""
-    return models.get(model, models.get(model.removesuffix('[1m]'), fallback))
+    return models.get(model, models.get(model.partition('#')[0].removesuffix('[1m]'), fallback))
 
 
 def model_default_effort(endpoint, spec, cli):
     """A published restriction can rule out a native endpoint default for this model alone."""
     if spec['effort'] != 'default':
         return spec['effort']
+    if cli == 'mcode':
+        return None
     if cli == 'claude':
         if 'CLAUDE_CODE_EFFORT_LEVEL' in spec['env']:
             return spec['env']['CLAUDE_CODE_EFFORT_LEVEL']
@@ -248,6 +257,10 @@ def model_effort_error(endpoint, model, cli, effort):
     spec = model_settings(endpoint.models, model, endpoint.fallback)
     if effort in (None, 'default'):
         effort = model_default_effort(endpoint, spec, cli)
+    if cli == 'mcode' and (effort is not None and effort not in API_EFFORTS[cli]
+                           or endpoint.api_format == 'google-generative-ai' and effort == 'xhigh'
+                           or model.endswith('#none-thinking') and (effort or spec.get('reasoning_required'))):
+        return 'MiniMax effort or variant conflicts with model settings'
     if (spec.get('reasoning_required') and effort == 'none'
             or (spec['supported_efforts'] or spec.get('effort_unavailable'))
             and effort not in (None, 'default') and effort not in spec['supported_efforts']):
@@ -296,7 +309,7 @@ def parse_models(raw, path, connection_defaults):
             spec[cli] = {**defaults[cli], **spec[cli]}
             if any(type(spec[cli][key]) is not type(default) for key, default in block.items()):
                 invalid()
-        for cli in CLI_MODEL_DEFAULTS:
+        for cli in ('codex', 'claude'):
             context, compact = effective['context_window'], spec[cli]['auto_compact_token_limit']
             if compact < 0 or context and compact >= context:
                 invalid()
@@ -340,12 +353,18 @@ class CodexEndpoint(Endpoint):
 
 
 @dataclass
+class MCodeEndpoint(Endpoint):
+    api_format: str = 'openai-completions'
+
+
+@dataclass
 class ExternalProvider:
     enabled: bool = False
     api_key: str = ""
     models: dict[str, dict] = field(default_factory=dict)
     codex: CodexEndpoint = field(default_factory=CodexEndpoint)
     claude: Endpoint = field(default_factory=Endpoint)
+    mcode: MCodeEndpoint = field(default_factory=MCodeEndpoint)
     model_defaults: dict = field(default_factory=lambda: copy.deepcopy(SHARED_DEFAULTS))
 
     def to_dict(self):
@@ -368,7 +387,7 @@ def parse_connections(data):
         if not valid_name(name):
             invalid("provider name must match [a-z][a-z0-9_-]{0,47}")
         path = f"agents.external_apis.{name}"
-        if not isinstance(raw, dict) or set(raw) - {"enabled", "api_key", "models", "codex", "claude", "model_defaults"}:
+        if not isinstance(raw, dict) or set(raw) - {"enabled", "api_key", "models", *CLI_MODEL_DEFAULTS, "model_defaults"}:
             invalid(path)
         unspelled = unspelled_path(raw, path)
         if unspelled:
@@ -385,9 +404,13 @@ def parse_connections(data):
             invalid(f'{path}.model_defaults.display_name')
         spec.model_defaults.update(fallback)
         spec.models = parse_models(raw.get('models', {}), f'{path}.models', spec.model_defaults)
-        for cli in ("codex", "claude"):
+        for cli in CLI_MODEL_DEFAULTS:
             endpoint = raw.get(cli, {})
             allowed = {'url', 'default_model', 'env'} | ({'provider_options', 'config'} if cli == 'codex' else set())
+            if cli == 'mcode':
+                allowed = {'url', 'default_model', 'api_format', 'env'}
+                if not isinstance(endpoint, dict) or endpoint.get('env') or endpoint.get('api_format', MCODE_FORMATS[0]) not in MCODE_FORMATS:
+                    invalid(f'{path}.mcode: choose a supported api_format and leave env empty')
             if not isinstance(endpoint, dict) or set(endpoint) - allowed:
                 invalid(f"{path}.{cli}")
             url = endpoint.get("url", "")
@@ -414,13 +437,17 @@ def parse_connections(data):
             if not isinstance(default, str) or default and default not in models:
                 invalid(f'{path}.{cli}.default_model must name a configured model')
             env = parse_env(endpoint.get('env', {}), f'{path}.{cli}.env', cli)
-            parsed_endpoint = (CodexEndpoint(url, models, default, env,
-                               codex_options(endpoint.get('provider_options', {}), f'{path}.codex.provider_options', provider=True),
-                               codex_options(endpoint.get('config', {}), f'{path}.codex.config'))
-                               if cli == 'codex' else Endpoint(url, models, default, env))
+            if cli == 'codex':
+                parsed_endpoint = CodexEndpoint(url, models, default, env,
+                    codex_options(endpoint.get('provider_options', {}), f'{path}.codex.provider_options', provider=True),
+                    codex_options(endpoint.get('config', {}), f'{path}.codex.config'))
+            elif cli == 'mcode':
+                parsed_endpoint = MCodeEndpoint(url, models, default, env, endpoint.get('api_format', MCODE_FORMATS[0]))
+            else:
+                parsed_endpoint = Endpoint(url, models, default, env)
             parsed_endpoint.fallback = cli_settings(effective_model({}, spec.model_defaults), cli)
             for model in models:
-                if model_effort_error(parsed_endpoint, model, cli, 'default'):
+                if (url or cli != 'mcode') and model_effort_error(parsed_endpoint, model, cli, 'default'):
                     invalid(f'{path}.{cli}.models: default effort is not supported')
             setattr(spec, cli, parsed_endpoint)
         result[name] = spec
@@ -430,13 +457,13 @@ def parse_connections(data):
 def validate_connections(config):
     errors = []
     for name, spec in config.agents.external_apis.items():
-        if spec.enabled and (not spec.api_key.strip() or not (spec.codex.url or spec.claude.url)):
+        if spec.enabled and (not spec.api_key.strip() or not any(getattr(spec, cli).url for cli in CLI_MODEL_DEFAULTS)):
             errors.append(f"agents.external_apis.{name}: enabled provider requires an API key and a CLI URL")
     for path, candidate in config.workflow.candidates():
         api, cli = candidate.get('api_provider'), candidate.get('provider')
         # A malformed name is WorkflowConfig.validate's error to report, not a lookup to crash on.
         connection = config.agents.external_apis.get(api) if isinstance(api, str) else None
-        if connection and cli in ('codex', 'claude') and candidate.get('model'):
+        if connection and cli in CLI_MODEL_DEFAULTS and candidate.get('model'):
             error = model_effort_error(getattr(connection, cli), candidate['model'], cli, candidate['effort'])
             if error:
                 errors.append(f'{path}: {error}')
@@ -449,7 +476,7 @@ def model_warnings(config):
     for path, candidate in config.workflow.candidates():
         api, model = candidate.get('api_provider'), candidate.get('model', '')
         connection = config.agents.external_apis.get(api) if isinstance(api, str) else None
-        if connection and connection.enabled and model and model.removesuffix('[1m]') not in connection.models:
+        if connection and connection.enabled and model and model.partition('#')[0].removesuffix('[1m]') not in connection.models:
             warnings.append(f'{path}: {candidate["provider"]}@{api}:{model} has no configured model settings; '
                             'shared settings follow the connection defaults; CLI-specific settings use generic defaults. '
                             f'Match the model ID or add it under agents.external_apis.{api}.models.')

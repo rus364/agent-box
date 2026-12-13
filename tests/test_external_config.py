@@ -78,8 +78,8 @@ class ExternalConfigTests(unittest.TestCase):
         for index, part in enumerate(path):
             prefix += [*menu_tests.select(part, path[:index]), *(['\n'] if index < len(path) - 1 else [])]
         save = ['\x1b'] * 2 + [curses.KEY_END, curses.KEY_UP, '\n']
-        external = len(menu_tests.BUNDLED_MODELS['codex']) + len(menu_tests.BUNDLED_MODELS['claude'])
-        keys = [*prefix, '\n', '\n', curses.KEY_HOME, *[curses.KEY_DOWN] * (4 + external), '\n', '\x1b', *save]
+        external = sum(map(len, menu_tests.BUNDLED_MODELS.values()))
+        keys = [*prefix, '\n', '\n', curses.KEY_HOME, *[curses.KEY_DOWN] * (len(menu_tests.BUNDLED_MODELS) + 2 + external), '\n', '\x1b', *save]
         edited, screen = menu_tests.ConfigMenuTests().edit(config, keys, project={})
         self.assertEqual(edited.project['workflow']['scout']['models'],
                          [{'provider': 'codex', 'model': model, 'effort': 'medium', 'speed': 'inherit', 'api_provider': 'deepseek'}])
@@ -214,7 +214,7 @@ class ExternalConfigTests(unittest.TestCase):
             keys = []
             for index, part in enumerate(path):
                 keys += [*menu_tests.select(part, path[:index]), '\n']
-            row = 0 if deleted else 2
+            row = 0 if deleted else len(menu_tests.BUNDLED_MODELS)
             keys += ['\n', '\n', curses.KEY_HOME, *[curses.KEY_DOWN] * row, '\n', '\x15', *'manual-model', '\n', '\x1b']
             keys += ['\x1b'] * 2 + [curses.KEY_END, curses.KEY_UP, '\n']
             with self.subTest(deleted=deleted):

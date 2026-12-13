@@ -12,7 +12,7 @@ from pathlib import Path
 from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models
 from .errors import AgentBoxError
-from .external_config import (API_EFFORTS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
+from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
                               external_model_entry, model_settings, valid_model, valid_name,
                               validate_connections)
 from .model_catalog import load_model_catalogs
@@ -92,7 +92,7 @@ HELP = {
     "credentials.git": "Configure how much host Git configuration is copied into workspace boxes.",
     "credentials.git.identity": "Copy only user.name and user.email for commit attribution. This exposes no Git credential settings.",
     "credentials.git.full_config": "Copy the complete host Git configuration, which may include credential helpers, headers, URL rewrites, and included files.",
-    "agents.external_apis": "Named external APIs, such as DeepSeek or OpenRouter. Enable explicitly to expose their keys to agent-box sessions. One model list serves both CLIs, each with its own URL; opening a provider loads the models it publishes. `ext NAME` without claude/codex uses the default agent.",
+    "agents.external_apis": "Named external APIs, such as DeepSeek or OpenRouter. Enable explicitly to expose their keys to agent-box sessions. One model list serves all configured CLIs, each with its own URL; opening a provider loads the models it publishes. `ext NAME` without a CLI uses the default agent.",
     "agents.host_env": "Control which provider-related environment variables are forwarded from the host.",
     "agents.host_env.api_keys": "Forward Anthropic credentials by name to Claude, Codex, shell and doctor. Disabled by default.",
     "agents.host_env.transport": "Forward proxy and CA settings. Claude, Codex, shell and doctor also receive Anthropic endpoint, Bedrock and Vertex settings. Proxy URLs may contain credentials.",
@@ -152,7 +152,7 @@ HELP = {
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
     "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. The launch command returns a native handoff when the pick matches the session CLI's own profile and built-in API; otherwise it runs managed.",
-    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude or configured external API names; values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
+    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode or configured external API names; values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
     "workflow.merge_mode": "Finish parent work through a GitHub pull request or a local fast-forward into origin's default branch.",
     "workflow.scout": "Read-only scouts the coordinator dispatches for bounded questions, and the models they run.",
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
@@ -183,7 +183,7 @@ HELP = {
     "workflow.review.final_reviewer.effort": "Reasoning effort of the selected final reviewer.",
     "workflow.review.final_reviewer.speed": "Speed of the selected final reviewer.",
     "workflow.review.tiers": "Optional reviewer candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
-    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude). The coordinator names the authors with --author on workflow inspect and review. It orders configured candidates only: with an empty list the session's own native reviewer runs. A --reviewer pin and a GitHub cloud provider are unaffected.",
+    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode). The coordinator names the authors with --author on workflow inspect and review. It orders configured candidates only: with an empty list the session's own native reviewer runs. A --reviewer pin and a GitHub cloud provider are unaffected.",
     "workflow.review.policy": "Off skips workflow review. Auto triggers on file/line thresholds, sensitive paths, or the review label. Always requires review for every task and the complete parent diff. GitHub merge may still require independent approval.",
     "workflow.review.max_files": "Automatic-review threshold for changed file count. The Review preset action can set this together with max lines.",
     "workflow.review.max_lines": "Automatic-review threshold for changed line count. The Review preset action can set this together with max files.",
@@ -219,7 +219,7 @@ LABELS = {
     "telegram_chat_id": "Telegram chat ID",
     "worker": "Workers", "scout": "Scouts", "use_tiers": "Use tiers",
     "github_provider": "GitHub review provider", "other_vendor_first": "Other vendor first",
-    "external_apis": "External APIs", "api_provider": "API provider", "api_key": "API key",
+    "external_apis": "External APIs", "api_provider": "API provider", "api_format": "API format", "api_key": "API key",
     "model_defaults": "Model defaults",
 }
 #: Labels a bare key cannot carry because the same key means something else elsewhere.
@@ -402,7 +402,9 @@ def menu_keys(data, path=(), *, include_storage=False):
         data = {key: value for key, value in data.items() if key != "final_reviewer"}
     rel = external(path)
     if rel and len(rel) == 3 and rel[1] == 'models':
-        return [key for key in data if key != 'discovered']
+        return [key for key in data if key != 'discovered' and (key != 'mcode' or include_storage)]
+    if rel and len(rel) == 2 and rel[1] == 'mcode' and not include_storage:
+        return ['url', 'api_format', 'default_model']
     ordered = [key for _, keys in MENU_GROUPS.get(path, ()) for key in keys if key in data]
     return ordered + [key for key in data if key not in ordered]
 
@@ -506,12 +508,13 @@ def help_for(path):
         if len(rel) == 4 and rel[1] == "models" and path[-1] in EXTERNAL_AGENTS:
             return f"Settings only {path[-1]} uses for this model."
         text = {"enabled": "Expose this API connection to agent-box sessions. Off by default.",
+                "api_format": "Protocol MiniMax uses for model discovery and requests to this URL.",
                 "api_key": "Stored in the protected global config; masked in displays and excluded from command arguments.",
                 "url": ("HTTP(S) API base URL for this CLI, without credentials, query or fragment. Codex requires the Responses API, "
                         "for example https://api.deepseek.com or https://openrouter.ai/api/v1; Claude requires the Anthropic "
                         "Messages API, for example https://api.deepseek.com/anthropic or https://openrouter.ai/api."),
                 "model_defaults": "Fallback settings for models on this connection, including custom IDs. Model overrides and published values take precedence.",
-                "models": ("Models of this API for both CLIs, keyed by ID. Opening this list loads the provider's model list "
+                "models": ("Models of this API for all configured CLIs, keyed by ID. Opening this list loads the provider's model list "
                            "(GET {Codex URL}/models, else {Claude URL}/v1/models): add a model from it with its settings filled in, "
                            "or enter an ID by hand. A listed model is a suggestion, not proof of account access."),
                 "default_model": "Configured model used without --model; empty uses the first entry. Explicit selection is stable across file ordering.",
@@ -635,12 +638,20 @@ def candidate_efforts(spec, tree):
     """Efforts a candidate may request: its CLI's, narrowed by a configured API model's declaration."""
     provider, api, value = spec["provider"], spec.get("api_provider"), spec["effort"]
     if not api:
+        if provider == "mcode" and spec["model"].partition("#")[0] == "minimax/MiniMax-M3":
+            return tuple(dict.fromkeys(["default", value]))
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
     connection = tree["agents"]["external_apis"].get(api, {})
     defaults = connection.get('model_defaults', {})
     models = cli_models(connection.get('models', {}), provider, defaults)
     model = model_settings(models, spec["model"], cli_settings(effective_model({}, defaults), provider))
-    return effort_choices(model, API_EFFORTS[provider], value)
+    levels = API_EFFORTS[provider]
+    if provider == "mcode":
+        if spec["model"].endswith("#none-thinking"):
+            levels = ("default",)
+        elif connection.get("mcode", {}).get("api_format") == "google-generative-ai":
+            levels = tuple(e for e in levels if e != "xhigh")
+    return effort_choices(model, levels, value)
 
 
 def value_choices(path, section, tree):
@@ -652,6 +663,8 @@ def value_choices(path, section, tree):
         if name == 'effort' and (len(rel) == 4 and rel[1] == 'models' or len(rel) == 3 and rel[1] == 'model_defaults'):
             section = menu_model_values(section, path[:-1], tree) or section
             options = effort_choices(section, EFFORTS, section[name])
+        elif len(rel) == 3 and rel[1:] == ('mcode', 'api_format'):
+            options = MCODE_FORMATS
         elif len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and name == 'default_model':
             options = ['', *tree['agents']['external_apis'][rel[0]]['models']]
     return options
@@ -1265,7 +1278,7 @@ def edit(config, *, project=None):
         Asked once per combination in a menu session: entering the provider again
         after editing its key or a URL asks again, browsing does not."""
         spec = draft["agents"]["external_apis"][api]
-        identity = (spec["api_key"], spec["codex"]["url"], spec["claude"]["url"])
+        identity = (spec["api_key"], *(spec[cli]["url"] for cli in EXTERNAL_AGENTS), spec["mcode"]["api_format"])
         cached = published.get(api)
         if sync or not cached or cached[0] != identity:
             paint(screen, [f"Loading the {api} model list..."], 0, "agent-box config / External APIs / " + api,
@@ -1312,7 +1325,7 @@ def edit(config, *, project=None):
                     notice = notice or (f"Model list: {len(listed)} models published by {rel[0]}; "
                                         "rows marked 'not listed' are absent from it.")
             if path == EXTERNAL and not project_mode:
-                extras = [("Add provider", "add_provider", "Create a disabled provider with separate Codex/Claude endpoints.")]
+                extras = [("Add provider", "add_provider", "Create a disabled provider with separate CLI endpoints.")]
             elif rel is not None and len(rel) == 1 and not project_mode:
                 extras = [("Delete provider", "delete_provider", "Remove this definition from the draft. Existing workflow references remain visible and must be changed before use.")]
             elif rel is not None and not project_mode:
@@ -1325,7 +1338,7 @@ def edit(config, *, project=None):
                     extras.insert(0, ('Sync all models from API', 'sync_models',
                                       'Fetch the full list again. Refresh published settings and remove absent IDs, including manual IDs. Save and apply commits the draft.'))
                 elif len(rel) == 3 and rel[1] == 'models':
-                    extras = [('Use as default', 'default_model', 'Select this model for Codex and Claude launches without --model; '
+                    extras = [('Use as default', 'default_model', 'Select this model for launches without --model; '
                                'each CLI endpoint keeps its own Default model field.'),
                               ('Delete model', 'delete_model', 'Remove this model and clear any default selection naming it.')]
                     if listed and rel[2] in listed:

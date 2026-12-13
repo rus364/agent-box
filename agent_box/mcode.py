@@ -11,6 +11,19 @@ from .errors import AgentBoxError
 from .paths import CONTAINER_MCODE_ROOT, expand_user
 
 VERSION = "0.8.8"
+# Pinned local catalog. provider list --json reports no models for built-in accounts.
+BUILTIN_MODELS = ("minimax/MiniMax-M4", "minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M3")
+EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
+
+
+def model_error(model, effort):
+    base, marker, variant = model.partition("#")
+    if base not in BUILTIN_MODELS or marker and variant != "thinking":
+        return "Choose a built-in MiniMax model with automatic thinking or #thinking"
+    if effort not in EFFORTS or base == "minimax/MiniMax-M3" and effort != "default":
+        return f"{base} does not support this effort, use default"
+    return None
+
 BINARY = "/usr/local/bin/mcode"
 STATE_UNAVAILABLE = ("This box has no MiniMax profiles. Save active sessions, run agent-box stop on the host, "
                      "then create the box with agent-box mcode or agent-box --mcode-state shell.")

@@ -2,10 +2,10 @@
 
 Open `agent-box config` → **Agents** → **External APIs** → **Add provider**.
 Choose a name such as `deepseek`, enter the API key, and set the URL under
-Codex, Claude, or both. Under **Models**, use **Sync all models from API** for
+each CLI you intend to use. Under **Models**, use **Sync all models from API** for
 the entire catalog. To select individual IDs, use **Add from provider list** or
 **Add model**, edit its fields, then **Use as default**. One model list serves
-both CLIs; each CLI has its own endpoint, and there is one key per named
+all configured CLIs. Each CLI has its own endpoint and there is one key per named
 connection. Enable the connection and save. New connections start disabled.
 
 ## Provider model lists
@@ -13,7 +13,7 @@ connection. Enable the connection and save. New connections start disabled.
 Opening a provider, its **Models** or one of its models asks the provider for
 the models it publishes: `GET {Codex URL}/models` (OpenAI shape, Bearer key)
 first, then `GET {Claude URL}/v1/models` (Anthropic shape, `x-api-key`).
-Either list serves both CLIs: DeepSeek's Anthropic URL has none, while its
+MiniMax is tried next using its configured format. The first successful list is shared. DeepSeek's Anthropic URL has none, while its
 OpenAI-compatible one does. Pages are followed only on the configured host.
 Browsing reuses the list for the same key and URLs during the menu session.
 **Sync all models from API** requests it again on every press, also after a
@@ -131,6 +131,28 @@ URLs or keys. Cancel leaves the saved configuration unchanged.
 
 ## Launch
 
+For MiniMax, set `mcode.url` and choose `mcode.api_format` under the named
+connection. Choose `openai-completions` (default), `openai-responses`,
+`anthropic-messages` or `google-generative-ai`. Use the API base URL,
+including any version prefix required by the endpoint. Google model discovery
+uses `x-goog-api-key` and follows page tokens at the same URL.
+
+```bash
+agent-box ext lab mcode --model org/model
+agent-box --host ext lab mcode exec --model org/model --effort high 'Read README.md'
+```
+
+Each run selects one model in a disposable profile. The CLI reads the key
+through an environment reference. The profile has no saved account or history
+to resume on a later launch. Live attach remains available with a detachable
+terminal. Use the ordinary `agent-box mcode` command for profile management.
+Named connections own the model source and disable the advisor. Use shared
+model settings for input modalities, token limits and effort. Leave the
+MiniMax endpoint environment empty. Explicit efforts are low, medium, high
+and xhigh (Google supports up to high). Select `#thinking` or `#none-thinking`
+on a launch ID where supported. The latter conflicts with explicit effort or
+required reasoning. The shared catalog uses base IDs without a variant.
+
 ```bash
 agent-box ext deepseek                 # when the default is Claude or Codex
 agent-box ext deepseek codex
@@ -139,8 +161,7 @@ agent-box --host ext deepseek codex exec 'Inspect this repository'
 agent-box --host ext deepseek claude -p 'Inspect this repository'
 ```
 
-If `agents.default` is `claude` or `codex`, you can omit the CLI name.
-With `mcode` as the default, specify `claude` or `codex` explicitly.
+Omitting the CLI selects `agents.default`.
 The connection must configure an endpoint for the selected CLI.
 
 The selected CLI's `default_model` starts the session unless `--model` selects
@@ -406,7 +427,7 @@ remove the candidate. For example, a project may select this global connection:
 
 A native subagent always runs on its parent's API: both CLIs send the child's
 requests to the session's endpoint with the session's credentials. A candidate on
-another API therefore runs as a separate managed `codex exec` or `claude -p`
+another API therefore runs as a separate managed `codex exec`, `claude -p` or `mcode exec`
 process, and a built-in candidate called from an external session uses one with
 the original API environment restored. Configured candidates for
 `workflow delegate`, `workflow review` and `workflow sync` run managed from

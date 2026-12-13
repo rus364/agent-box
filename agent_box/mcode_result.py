@@ -1,0 +1,119 @@
+"""Validate a single mcode exec turn before exposing its Markdown to the workflow."""
+import re
+
+from .provider_runner import HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, response_metadata
+
+
+def _identity(event):
+    return tuple(event.get(key) for key in ("runId", "sessionId", "turnId"))
+
+
+def _matches(event, ids):
+    return (type(event.get("schemaVersion")) is int and event["schemaVersion"] == 1
+            and _identity(event) == ids)
+
+
+def _usage(result):
+    usage = result.get("usage")
+    if not isinstance(usage, dict) or result.get("usageIncomplete") is not False:
+        return None
+    return response_metadata({"usage": {"input_tokens": usage.get("inputTokens"),
+                                        "output_tokens": usage.get("outputTokens")}})["usage"]
+
+
+def failure_category(status, error, code):
+    """The CLI emits some upstream status codes only in text. Never authorize retry from it."""
+    if status in ("timeout", "limit_exceeded", "cancelled"):
+        return {"timeout": "timeout", "limit_exceeded": "limit", "cancelled": "interrupted"}[status]
+    if not isinstance(error, dict):
+        return {2: "unsupported", 3: "configuration", 6: "timeout", 7: "limit", 130: "interrupted"}.get(
+            code, "provider-error")
+    if error.get("code") in ("STRUCTURED_OUTPUT_INVALID", "REVIEW_RESULT_INVALID", "REVIEW_RESULT_MISSING"):
+        return "invalid-report"
+    if error.get("category") == "config":
+        return "configuration"
+    message = error.get("message")
+    if isinstance(message, str):
+        match = re.match(r"BYOK provider [^ ]+ upstream error: (\d{3})\b", message)
+        if match:
+            return HTTP_REJECTIONS.get(int(match[1]), "provider-error")
+        if message.startswith('Model "') and '" is not available for the "' in message:
+            return "model-unavailable"
+    return "provider-error"
+
+
+def final_message(stream, exit_code, expected, allowed_tools, metadata):
+    """A denied tool can still produce exit zero and a successful final message."""
+    prefix = ("exec.started", "session.started", "turn.started")
+    ids = turn = result = message = None
+    active = {}
+    for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
+        if number == 1:
+            ids = _identity(event)
+            if not all(isinstance(value, str) and value for value in ids):
+                invalid("stream", "missing MiniMax run identity")
+        if (not _matches(event, ids) or type(event.get("sequence")) is not int
+                or event["sequence"] != number or result is not None):
+            invalid("stream", "inconsistent MiniMax event sequence")
+        kind = event.get("type")
+        if number <= len(prefix):
+            if kind != prefix[number - 1]:
+                invalid("stream", "unexpected MiniMax startup")
+        elif turn is not None:
+            result = event.get("result")
+            if (kind != "exec.completed" or not isinstance(result, dict)
+                    or result.get("type") != "exec.result" or not _matches(result, ids)):
+                invalid("stream", "invalid MiniMax terminal event")
+        elif kind in ("turn.completed", "turn.failed"):
+            turn = event
+        elif kind in ("item.started", "item.updated", "item.completed"):
+            item = event.get("item")
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                invalid("stream", "invalid MiniMax item")
+            name = None
+            if item.get("type") == "tool_call":
+                call = item.get("toolCall")
+                name = call.get("name") if isinstance(call, dict) else None
+                if not isinstance(name, str) or name not in allowed_tools:
+                    raise ProviderFailure("MiniMax attempted a tool outside the role", "denied")
+                if kind == "item.completed" and (name != "mcp__scope__inspect_path" and call.get("status") != 2):
+                    raise ProviderFailure("MiniMax role operation did not succeed", "denied")
+            elif item.get("type") not in ("agent_message", "reasoning"):
+                invalid("stream", "unknown MiniMax item")
+            key = item["id"]
+            signature = (item["type"], name)
+            if kind == "item.started" and key not in active:
+                active[key] = signature
+            elif kind == "item.started" or active.get(key) != signature:
+                invalid("stream", "inconsistent MiniMax item")
+            if kind == "item.completed":
+                del active[key]
+                message = item.get("content") if item["type"] == "agent_message" else None
+        else:
+            invalid("stream", "unknown MiniMax event")
+    if result is None and exit_code and ids is None:
+        category = failure_category(None, None, exit_code)
+        raise ProviderFailure(f"MiniMax exited without a report ({category}, exit {exit_code})", category)
+    if result is None:
+        invalid("stream", "missing MiniMax terminal event")
+    metadata.update(response_source="stdout.exec.completed", usage=_usage(result))
+    status = result.get("status")
+    if exit_code or turn["type"] != "turn.completed" or status != "succeeded":
+        # The runtime's retryable flag and upstream error text do not prove
+        # that an earlier request or tool had no effects.
+        category = failure_category(status, result.get("error"), exit_code)
+        raise ProviderFailure(f"MiniMax failed ({category}, exit {exit_code})", category)
+    # The native key route reports its concrete billing provider only after a
+    # completed response. The requested identity must still match in full.
+    actual = ({"providerId": "minimax_api", "modelId": expected["modelId"]}
+              if expected.get("providerKind") == "minimax-api-key" else expected)
+    if (active or "modelReplacement" in result or "error" in result or "error" in turn or result.get("model") != actual
+            or result.get("requestedModel") != expected or turn.get("model") != actual
+            or turn.get("usage") != result.get("usage")):
+        invalid("envelope", "inconsistent MiniMax turn or model")
+    if not isinstance(message, str) or message != result.get("output"):
+        invalid("response", "inconsistent MiniMax final message")
+    try:
+        return message.encode("utf-8")
+    except UnicodeEncodeError:
+        invalid("response", "invalid MiniMax text")

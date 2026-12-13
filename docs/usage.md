@@ -88,8 +88,10 @@ account. From `agent-box --mcode-state shell`, the same command uses the current
 and workspace profiles. A nested `agent-box --host mcode` keeps its parent
 profile unless you select another with `--profile`. An explicitly supplied
 data directory still takes precedence. Use `--env MCODE_PROVIDER_API_KEY` to forward an
-exported key by name. For custom providers, use `mcode provider add` with
-`--api-key-env NAME` and forward that variable by name.
+exported key by name. To use a [named connection](integrations/external-providers.md#launch)
+in a disposable profile, run `agent-box ext NAME mcode`. The native
+`mcode provider add` command can persist a literal key in the selected profile
+even when you supply it through `--api-key-env NAME`.
 
 ## The workspace box
 

@@ -690,7 +690,7 @@ class ConfigMenuTests(unittest.TestCase):
         opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n", *select("models", ("workflow", "scout")), "\n"]
         claude_suggestion = len(BUNDLED_MODELS["codex"])  # suggestions list every Codex model before Claude's
         keys = [*opened,
-                "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * (2 + claude_suggestion), "\n",   # add the first Claude suggestion
+                "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * (len(BUNDLED_MODELS) + claude_suggestion), "\n",   # add the first Claude suggestion
                 curses.KEY_END, "\n", curses.KEY_HOME, "\n", *"gpt-6-astra", "\n",       # add a custom Codex model
                 curses.KEY_HOME, curses.KEY_DOWN, "\n", *[curses.KEY_DOWN] * 3, "\n",        # move it up
                 curses.KEY_HOME, "\n", curses.KEY_DOWN, "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * 3, "\n",  # effort high
@@ -792,10 +792,10 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(result.config.workflow.scout.models[0]["speed"], speed)
                 self.assertEqual(config.workflow.scout.models[0]["speed"], "fast")
 
-    def test_picker_offers_both_clis_keeps_an_unknown_current_model_and_refreshes_catalogs_once(self):
+    def test_picker_offers_all_clis_keeps_an_unknown_current_model_and_refreshes_catalogs_once(self):
         """Any CLI's model may serve any role, so a Codex list offers Claude models too."""
         import curses
-        catalogs = {"codex": ("new-codex",), "claude": ("new-claude",)}
+        catalogs = {cli: ("new-" + cli,) for cli in BUNDLED_MODELS}
         for project in (None, {}):
             config = Config()
             config.workflow.review.tiers["2"] = [{"provider": "claude", "model": "private-model", "effort": "medium",
@@ -809,6 +809,7 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertIn("private-model [claude] (current)", screen.drawn)
                 self.assertIn("new-codex [codex]", screen.drawn)
                 self.assertIn("new-claude [claude]", screen.drawn)
+                self.assertIn("new-mcode [mcode]", screen.drawn)
                 self.assertIn("Enter a custom model ID... [codex]", screen.drawn)
                 # A kept ID is described as entered by hand, never as coming from a catalog it is not in.
                 text = [" ".join(frame.split()) for frame in screen.frames]

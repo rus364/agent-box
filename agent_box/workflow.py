@@ -35,7 +35,7 @@ from types import SimpleNamespace
 from .agent_profiles import PROJECT_REVIEWER_PROFILE, PROJECT_REVIEWER_TIER
 from .atomicio import atomic_write_bytes, atomic_write_chunks, atomic_write_file, atomic_write_text
 from . import migrations
-from .config import effective_config, effective_config_source, vendor
+from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw
@@ -1274,7 +1274,7 @@ def review_descriptor(identity, task, fingerprint, round_id, final_review=None):
             **({"final_reviewer": final_review["reviewer"], "review_stage": final_review["stage"]} if final_review else {})}
 
 
-AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude or an "
+AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode or an "
                "agents.external_apis name), or --author unknown")
 
 
@@ -1292,7 +1292,7 @@ def author_vendors(config, values):
         if len(values) > 1:
             raise AgentBoxError("--author unknown cannot be combined with vendors")
         return ()
-    known = ("codex", "claude", *config.agents.external_apis)
+    known = (*AGENT_PROVIDERS, *config.agents.external_apis)
     unknown = [value for value in values if value not in known]
     if unknown:
         raise AgentBoxError(f"Unknown --author vendor {', '.join(unknown)}; expected {', '.join(known)} or unknown")
@@ -1313,7 +1313,7 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None):
     subscribed = {spec["provider"] for spec in models if not spec.get("api_provider")}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
-                    available=[p for p in ("codex", "claude") if shutil.which(p)],
+                    available=[p for p in AGENT_PROVIDERS if shutil.which(p)],
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
         bind_api_route(candidate, config)
@@ -1369,6 +1369,10 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
                 if exc.category not in ("unavailable", "model-unavailable", "authentication", "quota"):
                     raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
+            if candidate["provider"] == "mcode" and role != "sync" and not (
+                    exc.before_work and exc.category in ("unavailable", "model-unavailable", "authentication", "quota")):
+                raise ProviderFailures("MiniMax did not establish an initial rejection; no provider fallback",
+                                       failures) from None
             if role == "reviewer" and exc.category not in (
                     "unavailable", "model-unavailable", "authentication", "quota", "timeout"):
                 raise ProviderFailures("Reviewer failure does not establish provider unavailability; "
@@ -1989,7 +1993,7 @@ def parser():
                 "Optional UTF-8 English note on what the tracker lacks: risks and validation limits. Keep it outside the working tree"))
         if name in ("inspect", "review"):
             cmd.add_argument("--author", nargs="+", metavar="VENDOR", help=(
-                "Vendors that wrote the reviewed code: codex, claude, an agents.external_apis name, or unknown. "
+                "Vendors that wrote the reviewed code: codex, claude, mcode, an agents.external_apis name, or unknown. "
                 "Required with workflow.review.other_vendor_first to order reviewer candidates"))
         if name == "review":
             mode = cmd.add_mutually_exclusive_group()
@@ -2154,6 +2158,9 @@ def native_candidate_limitation(candidate):
     if session_external_api():
         return "native subagents inherit this session's external API"
     provider = candidate["provider"]
+    from .agent_profiles import PROFILE_SUFFIXES
+    if provider not in PROFILE_SUFFIXES:
+        return f"{provider} requires managed execution"
     if provider == "claude":
         if os.environ.get(CLAUDE_SAFE_MODE_ENV) == "1":
             return "Claude safe mode hides custom agent profiles"
@@ -2233,6 +2240,8 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
         if role != "reviewer":
             return {"mode": "unconfigured" if role == "sync" else "self", "models": path}
         route = {"mode": "native", "models": path}
+        if (provider or session_provider()) == "mcode":
+            route["native_limitation"] = "Configure a managed reviewer for a MiniMax session"
         if (provider or session_provider()) == "codex":
             if installed_project_reviewer():
                 route["native"] = {"codex": PROJECT_REVIEWER_PROFILE}
@@ -2286,6 +2295,8 @@ def session_provider():
     they run. CODEX_HOME is no marker: agent-box sets it in every box. Both
     markers mean one CLI runs inside the other, so neither is guessed.
     """
+    if os.environ.get("__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT"):
+        return "mcode"
     found = [provider for provider, name in SESSION_MARKERS if os.environ.get(name)]
     return found[0] if len(found) == 1 else None
 
@@ -2613,6 +2624,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                identity, brief, review_context)
     path, models = config.workflow.models_for("reviewer", tier)
     if not models and not final_reviewer:
+        if session_provider() == "mcode":
+            raise AgentBoxError(f"Configure a managed reviewer in {path} for a MiniMax session")
         raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with "
                             f"workflow review {task.id} --native")
     authors = author_vendors(config, getattr(args, "author", None))

@@ -122,7 +122,7 @@ class CandidateTests(unittest.TestCase):
             "deepseek": unittest.mock.Mock(enabled=True), "idle": unittest.mock.Mock(enabled=False)}
         with unittest.mock.patch("agent_box.config.effective_config", return_value=config):
             self.assertEqual(words("ext ")[1], ["deepseek"])
-            self.assertEqual(words("ext deepseek ")[1], ["claude", "codex"])
+            self.assertEqual(words("ext deepseek ")[1], ["claude", "codex", "mcode"])
 
     def test_simple_commands_do_not_offer_a_word_twice(self):
         self.assertEqual(words("uninstall --purge --")[1], ["--yes"])

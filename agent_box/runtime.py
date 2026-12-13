@@ -42,7 +42,7 @@ from . import k3s, browser, host_k3s, mcode, mcode_bridge
 from . import host_podman, nested_podman, runtime_bundle
 from . import cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
-from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS
+from .config import AGENT_PROVIDERS, EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
@@ -1215,7 +1215,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     external = {name: spec.to_dict() for name, spec in config.agents.external_apis.items() if spec.enabled}
     if isolated_network:
         for spec in external.values():
-            for cli in ("codex", "claude"):
+            for cli in EXTERNAL_AGENTS:
                 spec[cli]["url"] = container_tracker_url(spec[cli]["url"])
     rendered = {
         **({"workflow_guidance": guidance} if guidance else {}),
@@ -1395,7 +1395,7 @@ def tracker_host_args(config: Config) -> list[str]:
         return []
     urls = [connection.url for connection in config.tracker.connections.values()] if config.tracker.enabled else []
     urls += [getattr(spec, cli).url for spec in config.agents.external_apis.values() if spec.enabled
-             for cli in ("codex", "claude")]
+             for cli in EXTERNAL_AGENTS]
     hosts = {tracker_host_alias(url) for url in urls}
     return [f"--add-host={host}:{CONTAINER_HOST_GATEWAY}" for host in sorted(hosts) if host]
 
@@ -1412,7 +1412,7 @@ def rendered_workflow(config: Config, external: dict) -> dict:
     workflow = config.workflow.to_dict()
     balance = workflow["balance"]
     balance["weights"] = {name: weight for name, weight in balance["weights"].items()
-                          if name in ("codex", "claude") or name in external}
+                          if name in AGENT_PROVIDERS or name in external}
     if not any(balance["weights"].values()):
         balance["mode"] = "off"
     return workflow

@@ -9,11 +9,13 @@ import signal
 import subprocess
 import tempfile
 
+from .mcode import BUILTIN_MODELS
 from .paths import CLAUDE_HOME, CODEX_HOME
 
 
 # Offline fallback from the providers' model configuration documentation.
 BUNDLED_MODELS = {
+    "mcode": tuple(name + suffix for name in BUILTIN_MODELS for suffix in ("", "#thinking")),
     "codex": ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"),
     "claude": ("opus", "sonnet", "haiku", "claude-opus-5", "claude-sonnet-5"),
 }
@@ -75,6 +77,8 @@ def _probe(command, *, env, cwd=None, request=None):
 def load_models(provider):
     """Each probe is bounded and failures stay quiet so the editor remains usable."""
     try:
+        if provider == "mcode":
+            return BUNDLED_MODELS[provider]
         executable = shutil.which(provider)
         if not executable:
             return BUNDLED_MODELS[provider]

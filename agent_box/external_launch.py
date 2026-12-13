@@ -21,7 +21,8 @@ from .paths import SESSION_TEMP_ROOT
 API_ENV = 'AGENT_BOX_EXTERNAL_API_KEY'
 BASELINE_ENV = 'AGENT_BOX_API_BASELINE'
 _AUTH_NAMES = {
-    'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',
+    'MCODE_PROVIDER_API_KEY', 'MINIMAX_API_KEY', 'MAVIS_ACCESS_TOKEN', 'MCODE_AUTH_PROVIDER',
+    'MCODE_AUTH_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',
     'OPENAI_PROJECT_ID', 'CODEX_API_KEY', API_ENV,
     'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
     'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'CLAUDE_CODE_USE_BEDROCK',
@@ -139,6 +140,10 @@ def value_options(cli):
 
 def invocation_settings(cli, args, *, managed=False):
     """Read model/effort and enforce launch ownership in one argument walk."""
+    if cli == 'mcode':
+        from .mcode_launch import arguments
+        model, effort, rest = arguments(args)
+        return model, effort, 'exec' in rest
     model, effort = None, None
     commands = ({'agents', 'login', 'logout', 'mcp', 'plugin',
                 'app-server', 'remote-control', 'completion', 'update', 'doctor', 'sandbox',
@@ -273,6 +278,10 @@ def catalog(models):
 def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
+    wrapper = []
+    if cli == 'mcode' and '_mcode-start' in command and command[1:3] in (['-B', '-I'], ['-I', '-S']):
+        pos = command.index('_mcode-start') + 2
+        wrapper, command = command[:pos], command[pos:]
     explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=model is not None)
     model = choose_model(endpoint, cli, model or explicit_model)
     settings = model_settings(endpoint.models, model, endpoint.fallback)
@@ -314,12 +323,29 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if settings['auto_compact_token_limit']:
             custom_env['CLAUDE_CODE_AUTO_COMPACT_WINDOW'] = str(settings['auto_compact_token_limit'])
     directory = Path(directory)
+    if cli == 'mcode':
+        from . import mcode
+        profile = directory / 'profile'
+        profile.mkdir(mode=0o700)
+        custom_env.update({mcode.DATA_ENV: str(profile), mcode.PROFILE_DIR_ENV: '', 'MINIMAX_PROFILE': '',
+                           'MAVIS_DATA_DIR': ''})
     baseline = directory / 'api-baseline.json'
     atomic_write_json(baseline, {**{k: v for k, v in original.items() if auth_name(k)},
                                  **{k: original.get(k) for k in custom_env}}, 0o600)
     env = {k: v for k, v in original.items() if not auth_name(k)}
     env[BASELINE_ENV] = str(baseline)
     env.update(custom_env)
+    if cli == 'mcode':
+        from .mcode_launch import arguments, external
+        _, _, args = arguments(command[1:])
+        env[API_ENV] = spec.api_key
+        level = default_effort if effort in (None, 'default') else effort
+        target, _ = external(profile, endpoint, model, settings, level, API_ENV)
+        flags = ['--model', target, '--advisor', 'off']
+        if level and args[:1] == ['exec']:
+            flags.extend(['--effort', level])
+        offset = 1 if args[:1] == ['exec'] else 0
+        return [*wrapper, command[0], *args[:offset], *flags, *args[offset:]], env
     models = {**endpoint.models, model: settings}
     if cli == 'claude' and model.endswith('[1m]'):
         models.pop(model.removesuffix('[1m]'), None)
