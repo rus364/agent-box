@@ -815,7 +815,7 @@ def delta_review(root, config, task, tasks, head=None):
     report, reviewed = value["output"]["report"], descriptor.get("head")
     ceiling = SEVERITIES.index(review.incremental)
     if report["verdict"] == "NEEDS_WORK":
-        if any(SEVERITIES.index(item["severity"]) > ceiling for item in report["findings"]):
+        if not report["findings"] or any(SEVERITIES.index(item["severity"]) > ceiling for item in report["findings"]):
             return None
     elif report["verdict"] != "PASS":
         return None
@@ -1389,7 +1389,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if not retryable:
                     raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
                 continue
-            if scoped_prompt is not None or exc.category == "denied":
+            if selected.get("prework_only") or scoped_prompt is not None or exc.category == "denied":
                 if exc.before_work and retryable:
                     continue
                 raise ProviderFailures(f"Managed {role} failed ({exc.category}) without a confirmed pre-work "
@@ -1426,7 +1426,10 @@ def managed_review_route(selected):
                              "stage": "preflight", "reason": str(exc)})
     if not candidates:
         raise AgentBoxError("No managed review route can start: " + json.dumps(failures))
-    return {**candidates[0], "fallbacks": candidates[1:]}, failures
+    route = {**candidates[0], "fallbacks": candidates[1:]}
+    if selected.get("prework_only") or any(f["provider"] == "mcode" for f in failures):
+        route["prework_only"] = True
+    return route, failures
 
 
 def file_identity(value):

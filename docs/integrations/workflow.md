@@ -158,6 +158,7 @@ A MiniMax coordinator needs configured managed candidates for delegated work.
   Stricter rules apply to any candidate list containing MiniMax, to Plan sync
   and to scouts summarizing supplied pages. Every candidate in these lists
   needs evidence of unavailability or an initial rejection before work.
+  This still applies when CLI, reserve or version checks exclude MiniMax.
   MiniMax can establish this only before launch. A tool call or timeout stops
   the chain even if the next candidate uses a different CLI. Inspect the
   attempt before starting a new round.
@@ -386,8 +387,10 @@ and retain their original model and effort pins.
 
 Review launches follow the shared [delegation approval rule](#delegation-approvals).
 
-- **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE with
-  findings by severity. The coordinator verifies each finding, fixes what is
+- **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
+  PASS must have no findings. NEEDS_WORK requires at least one finding
+  in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
+  preserve severity. The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
   the task.
 - **Budget.** `workflow.review.max_rounds` (default 3) counts received

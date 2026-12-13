@@ -62,6 +62,13 @@ class DeltaReviewTests(WorkflowCase):
         self.assertIsNone(inspected["review"]["verdict"])
         self.assertEqual(self.run_workflow("land", "1", "merge")["state"], "Done")
 
+    def test_numbered_high_finding_cannot_be_cleared_by_a_small_followup_commit(self):
+        """A LOW bullet cannot conceal a HIGH numbered finding from the incremental ceiling."""
+        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo\n1. [HIGH] change.py:2 — wrong result")
+        self.commit("change.py", 1, "fix typo")
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual((inspected["required"], inspected["delta"]), (True, None))
+
     def test_a_finding_above_the_level_requires_a_round_whatever_the_delta(self):
         """The setting bounds what may stay unreviewed; a HIGH finding's fix is exactly what review must see."""
         self.reviewed("Verdict: NEEDS_WORK\n\n- [HIGH] change.py:1 — unbounded\n- [LOW] change.py:2 — typo\n")

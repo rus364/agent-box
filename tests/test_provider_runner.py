@@ -178,6 +178,22 @@ class ProviderRunnerTests(unittest.TestCase):
             self.assertEqual((caught.exception.category, caught.exception.stage, caught.exception.reason),
                              ("invalid-report", "verdict", reason))
 
+    def test_list_formatting_cannot_remove_a_severity_or_validate_a_contradictory_pass(self):
+        """All Markdown list markers retain the same severity across secret removal and verdict parsing."""
+        from agent_box import provider_runner as runner
+        for prefix in ("1.", "2)", "+", "-", "*"):
+            line = f"{prefix} [HIGH] file:1 — HIGH private"
+            with self.subTest(prefix=prefix):
+                report = runner.redact_report("Verdict: NEEDS_WORK\n" + line, set(), {"HIGH", "private"}, set())
+                self.assertEqual(runner.review_report(report)["findings"], [{"severity": "HIGH", "location": "file:1"}])
+                self.assertNotIn("HIGH private", report)
+                with self.assertRaises(runner.ProviderFailure):
+                    runner.review_report("Verdict: PASS\n" + line)
+        for text in ("No actionable details", "- [LOW] a:1 — typo\n1. **[HIGH]** b:2 — unsafe",
+                     "- [LOW] a:1 — typo\n- [CRITICAL]", "- [HIGH]missing-location"):
+            with self.subTest(text=text), self.assertRaises(runner.ProviderFailure):
+                runner.review_report("Verdict: NEEDS_WORK\n" + text)
+
     def test_read_only_claude_reviewer_has_tool_restrictions_and_no_model_guess(self):
         r = importlib.import_module("agent_box.provider_runner")
         from pathlib import Path

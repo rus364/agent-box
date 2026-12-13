@@ -41,7 +41,8 @@ REPORT_FORMAT = REVIEW_SCOPE + (
     "CRITICAL — data loss, a security breach or the task's core goal broken; HIGH — a stated requirement or a safety "
     "check fails in a normal scenario; MEDIUM — a real defect in an edge or error path, or a test gap hiding one; "
     "LOW — a minor defect, misleading text, or needless complexity with a simpler alternative. PASS has no findings; "
-    "INCONCLUSIVE states what could not be established about the code. Add a short summary and limitations after "
+    "NEEDS_WORK requires at least one finding. INCONCLUSIVE states what could not be established about the code. "
+    "Add a short summary and limitations after "
     "the verdict line."
 )
 

@@ -74,8 +74,10 @@ def invalid(stage, reason):
 
 VERDICT_LINE = re.compile(r"^[ \t>#*_]*Verdict[*_]*:")
 VERDICT = re.compile(r"^[ \t>#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
-FINDING = re.compile(r"^[ \t]*[-*][ \t]+\[(LOW|MEDIUM|HIGH|CRITICAL)\][ \t]+(\S+)")
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+_SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
+FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY + r"[ \t]+(\S+)")
+_FINDING_LINE = re.compile(r"^[\s#>*_`+•.()0-9-]*" + _SEVERITY, re.I)
 
 
 def redact_report(report, urls, secrets, custom):
@@ -134,7 +136,7 @@ def redact_report(report, urls, secrets, custom):
         for line in text.splitlines():
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
-            elif finding := FINDING.match(line):
+            elif finding := _FINDING_LINE.match(line):
                 yield finding[1]
 
     cleaned = "".join(clean_line(line) for line in report.splitlines(keepends=True))
@@ -158,10 +160,16 @@ def review_report(text):
     verdict = VERDICT.match(lines[0])
     if not verdict:
         invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
-    findings = [{"severity": match[1], "location": match[2]}
-                for match in map(FINDING.match, text.splitlines()) if match]
+    findings = []
+    for line in text.splitlines():
+        if match := FINDING.match(line):
+            findings.append({"severity": match[1], "location": match[2]})
+        elif _FINDING_LINE.match(line):
+            invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
     if verdict[1] == "PASS" and findings:
         invalid("verdict", "PASS must not list findings")
+    if verdict[1] == "NEEDS_WORK" and not findings:
+        invalid("verdict", "NEEDS_WORK requires at least one severity-tagged finding")
     return {"verdict": verdict[1], "findings": findings}
 
 

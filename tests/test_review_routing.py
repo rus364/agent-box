@@ -124,6 +124,29 @@ class ReviewRoutingTests(unittest.TestCase):
         self.assertEqual(selected["provider"], "claude")
         self.assertEqual(failures[0]["category"], "unavailable")
 
+    def test_filtered_minimax_cannot_relax_the_remaining_reviewers_retry_rule(self):
+        """Removing an unavailable CLI must not permit replay of a timed-out reviewer."""
+        config = reviewer_config()
+        config.review.tiers["2"].insert(0, model_entry({"provider": "mcode", "model": "minimax/MiniMax-M3"}))
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        for cause in ("missing", "reserve", "version"):
+            available = ["codex", "claude"] if cause == "missing" else None
+            usage = {"mcode": exhausted} if cause == "reserve" else {}
+            route = select(config, "reviewer", 2, usage, available=available)
+            checks = [ProviderFailure("Wrong version", "unavailable")] if cause == "version" else []
+            with patch.object(workflow, "preflight", side_effect=[*checks, None, None]):
+                selected, _ = workflow.managed_review_route(route)
+            self.assertEqual(chain(selected), ["codex-reviewer", "claude-reviewer"])
+            with self.subTest(cause=cause), patch.object(workflow, "run", side_effect=[
+                    ProviderFailure("Timed out", "timeout"), "backup"]) as run:
+                with self.assertRaises(workflow.ProviderFailures):
+                    workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
+                run.assert_called_once()
+            with patch.object(workflow, "run", side_effect=[
+                    ProviderFailure("Expired", "authentication", stage="initial-rejection"), "backup"]):
+                result = workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
+                self.assertEqual(result["route"]["provider"], "claude")
+
     def test_unsupported_backup_preserves_primary_and_preflight_diagnostics(self):
         """An unusable backup must not prevent an available primary from reviewing."""
         config = reviewer_config()
