@@ -244,7 +244,7 @@ def billing_key(raw, environment):
         if source == "token_plan":
             return None
         api = mapping.get("minimax_api")
-        if not api or api.value.strip() or api.start + 1 >= api.end:
+        if not api or api.value.partition("#")[0].strip() or api.start + 1 >= api.end:
             raise ValueError
         first = lines[api.start + 1]
         nested = fields(lines, api.start + 1, api.end, len(first) - len(first.lstrip()))

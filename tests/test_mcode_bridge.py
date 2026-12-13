@@ -247,6 +247,27 @@ print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), str(custom) if root == custom else "default")
 
+    def test_box_checks_native_default_skills_without_linking_them(self):
+        """Returning to native discovery must not silently use a stale mount from another client."""
+        default = self.root / "default"
+        source = default / "skills"
+        (source / "native").mkdir(parents=True)
+        (source / "native/SKILL.md").write_text("native")
+        with (mock.patch.object(bridge.paths, "DEFAULT_AGENTS_DIR", default),
+              mock.patch.object(bridge.paths, "AGENT_SKILLS_DIR", source)):
+            command = bridge.command(["mcode"], {}, container=True, skills=bridge.shared_skills())
+            options = json.loads(command[command.index("_mcode-start") + 1])
+            self.assertNotIn("skills", options)
+            with bridge.registrations(self.root, {}, launch=options):
+                self.assertFalse(list(self.root.glob("skills/*")))
+            source.rename(default / "old")
+            for stale in (False, True):
+                if stale:
+                    source.mkdir()
+                with (self.subTest(stale=stale), self.assertRaisesRegex(bridge.AgentBoxError, "--mount"),
+                      bridge.registrations(self.root, {}, launch=options)):
+                    self.fail("admitted a different native skill directory")
+
     def test_box_requires_the_selected_skill_tree_even_when_the_path_exists(self):
         """A reused box can have no mount or a stale mount at the same path."""
         source = self.root / "external"

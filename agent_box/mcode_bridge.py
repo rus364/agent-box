@@ -61,9 +61,9 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
         options["replacement"] = replacement
     if skills:
         options["skills"] = skills
-        if container:
-            info = os.stat(skills)
-            options["skills_identity"] = [info.st_dev, info.st_ino]
+    if container and (skills or (root == paths.DEFAULT_AGENTS_DIR and paths.AGENT_SKILLS_DIR.is_dir())):
+        info = os.stat(skills or paths.AGENT_SKILLS_DIR)
+        options["skills_identity"] = [info.st_dev, info.st_ino]
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
@@ -74,13 +74,29 @@ SKILLS_FD = 192
 SKILLS_VIEW = Path(f"/proc/self/fd/{SKILLS_FD}")
 
 
+def verify_skills_mount(source, expected, fd=None):
+    # MiniMax discovers the native tree by path. Custom links use the pinned descriptor.
+    try:
+        info = os.stat(source if fd is None else fd)
+        if [info.st_dev, info.st_ino] == expected:
+            return
+    except OSError:
+        pass
+    raise AgentBoxError(
+        f"MiniMax skills directory {source} is unavailable or different in the box. "
+        "Finish active sessions, run agent-box stop, then start with "
+        "--mount for each additional agents directory.")
+
+
 @contextlib.contextmanager
 def skill_view(source, inherit, expected=None):
     warning = None
+    if expected and not source:
+        verify_skills_mount(paths.DEFAULT_AGENTS_DIR / "skills", expected)
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     if limit != resource.RLIM_INFINITY and limit <= SKILLS_FD:
         message = f"MiniMax: shared skills need a file descriptor limit above {SKILLS_FD}"
-        if expected:
+        if expected and source:
             raise AgentBoxError(message)
         yield message if source else None
         return
@@ -90,14 +106,8 @@ def skill_view(source, inherit, expected=None):
         warning = f"MiniMax: cannot open shared skills: {exc}"
         fd = os.open(os.devnull, os.O_PATH)
     try:
-        if expected:
-            # A running box retains its original binds even after a host directory replacement.
-            info = os.fstat(fd)
-            if warning or [info.st_dev, info.st_ino] != expected:
-                raise AgentBoxError(
-                    f"MiniMax skills directory {source} is unavailable or different in the box. "
-                    "Finish active sessions, run agent-box stop, then start with "
-                    "--mount for each additional AGENT_BOX_AGENTS_DIR.")
+        if expected and source:
+            verify_skills_mount(source, expected, fd)
         if fd != SKILLS_FD:
             slot = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, SKILLS_FD)
             if slot != SKILLS_FD:
