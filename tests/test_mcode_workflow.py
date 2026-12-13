@@ -267,6 +267,7 @@ class MiniMaxTests(unittest.TestCase):
             for text in ("- [x] shipped\n1. [X] pending", "- [ ] shipped\n1. [ ] pending",
                          "- [ ] shipped\n1. [x] pending", "- [x] pending\n1. [ ] shipped",
                          "- [x] shipped", "<!--\n" + task.description + "\n\n-->",
+                         "<pre>\n" + task.description + "\n</pre>",
                          "~~~\n" + task.description + "\n~~~",
                          task.description + "\n* [x] extra"):
                 with self.subTest(text=text), patch.object(cli.sys, "stdin", io.StringIO(text)), \

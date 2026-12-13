@@ -166,6 +166,37 @@ class TrackerWorkflowTests(unittest.TestCase):
         self.assertEqual([item["text"] for item in c.checkboxes(body)], ["visible"])
         self.assertEqual(c.set_checkboxes(body, [1], True), body.replace("[ ] visible", "[x] visible"))
 
+    def test_raw_html_blocks_cannot_hide_completed_items_from_sync(self):
+        """An HTML literal has no checkbox, even if its contents look like a list."""
+        c = self.core()
+        item = "- [x] evidence"
+        for start, end in (("<PRE class='sample'>", "</pre>"), ("<script>", "</SCRIPT>"),
+                           ("<style>", "</style>"), ("<textarea>", "</textarea>"),
+                           ("<![CDATA[", "]]>"), ("<?xml", "?>"), ("<!DOCTYPE", ">"),
+                           ("<div>", "</div>\n"), ("<custom-tag id='example'>", "</custom-tag>\n")):
+            with self.subTest(start=start):
+                wrapped = f"{start}\n{item}\n{end}"
+                self.assertNotEqual(c.sync_progress(wrapped), c.sync_progress(item))
+                body = wrapped + "\n- [ ] visible"
+                self.assertEqual(c.set_checkboxes(body, [1], True), wrapped + "\n- [x] visible")
+        self.assertEqual(c.checkboxes("<pre>\n\n- [x] hidden\n</pre>"), [])
+        self.assertEqual(c.checkboxes("1. <pre>\n\n   - [x] hidden\n   </pre>"), [])
+        self.assertEqual(c.checkboxes("- <pre>\n  - [ ] hidden\n- [x] real")[0]["text"], "real")
+        self.assertEqual(c.checkboxes("<div>\n</div>\n- [ ] hidden\n\n- [ ] real")[0]["text"], "real")
+
+    def test_empty_list_marker_opens_a_container_only_for_immediate_content(self):
+        """A nested requirement can block landing while a separated code example cannot."""
+        c = self.core()
+        for marker in ("10.", "10)   ", "1.\t", "-", "* ", "+", "- -"):
+            with self.subTest(marker=marker):
+                body = marker + "\r\n    - [ ] recovery"
+                task = c.Task("1", "p", "Work", description=body, state="In progress", assignees=["7"])
+                self.assertIn("Acceptance or validation checklist remains incomplete",
+                              c.completion_reasons(task, [task], "7"))
+                self.assertEqual(c.set_checkboxes(body, [1], True), body.replace("[ ]", "[x]"))
+        for prefix in ("10.\n\n", "Paragraph\n10.\n", "10.\n  \n", "10.\n    example\n\n    "):
+            self.assertEqual(c.checkboxes(prefix + "    - [ ] code"), [])
+
     def test_setup_is_idempotent_and_refuses_edited_blocks_without_partial_writes(self):
         b = importlib.import_module("agent_box.repo_binding")
         with tempfile.TemporaryDirectory() as tmp:

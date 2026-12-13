@@ -264,13 +264,46 @@ def _thematic_break(text):
     return re.fullmatch(r"([-*_])(?: *\1){2,}", text.rstrip(" \r\n"))
 
 
-_LIST_MARKER = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +)")
-_BLOCK_START = re.compile(
-    r"#{1,6}(?:\s|$)|>|`{3,}[^`]*$|~{3,}|(?:[-+*]|[0-9]{1,9}[.)])(?:\s|$)|<[!?]|"
+_LIST_MARKER = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +|(?=\r?\n?$))")
+_BLOCK_TAG = re.compile(
     r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
     r"dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|"
     r"html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|"
     r"search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:\s|/?>|$)", re.I)
+_TAG_LINE = re.compile(
+    r"""(?:</[a-zA-Z][\w-]*\s*>|<[a-zA-Z][\w-]*"""
+    r"""(?:\s+[a-zA-Z_:][\w.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>)\s*$""")
+_HTML_BLOCKS = (
+    (re.compile(r"<(?:script|pre|style|textarea)(?:\s|>|$)", re.I),
+     re.compile(r"</(?:script|pre|style|textarea)>", re.I)),
+    (re.compile(r"<!--"), re.compile(r"-->")),
+    (re.compile(r"<\?"), re.compile(r"\?>")),
+    (re.compile(r"<![a-zA-Z]"), re.compile(">")),
+    (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
+)
+_BLANK = re.compile(r"^\s*$")
+
+
+def _html_end(text, paragraph):
+    """Raw blocks use terminators, other HTML blocks run to the next blank line."""
+    if text.startswith("<"):
+        for start, end in _HTML_BLOCKS:
+            if start.match(text):
+                return end
+        # A complete inline tag alone cannot interrupt a paragraph.
+        if _BLOCK_TAG.match(text) or (not paragraph and _TAG_LINE.match(text)):
+            return _BLANK
+
+
+def _fence(text):
+    match = re.match(r"(`{3,}|~{3,})", text)
+    if match and (match[1][0] == "~" or "`" not in text[match.end():]):
+        return match[1]
+
+
+def _interrupts(text):
+    return (_LIST_MARKER.match(text) or _fence(text) or _thematic_break(text)
+            or re.match(r"#{1,6}(?:\s|$)|>", text) or _html_end(text, True))
 
 
 def _checkbox(line, offset, index):
@@ -288,28 +321,31 @@ def _checklist(body):
     # Each list container inherits the enclosing completed claim until
     # a nested checkbox establishes its own (possibly pending) requirement.
     containers = [(0, None)]
-    fence = None
-    comment = paragraph = False
+    fence = html_end = None
+    paragraph = empty_item = False
     offset = 0
     for line in body.splitlines(keepends=True):
         expanded = line.expandtabs(4)
         stripped = expanded.lstrip()
         indent = len(expanded) - len(stripped)
+        if empty_item and not stripped:
+            containers.pop()
+        empty_item = False
         # Only ordinary paragraph text can continue at a lesser indentation.
         # A block opener belongs to the enclosing item even without a blank.
-        if stripped and indent < containers[-1][0] and (
-                not paragraph or _BLOCK_START.match(stripped) or _thematic_break(stripped)):
+        if stripped and indent < containers[-1][0] and (not paragraph or _interrupts(stripped)):
             while indent < containers[-1][0]:
                 containers.pop()
-            fence = None
-            comment = False
-        paragraph = False
+            fence = html_end = None
+            paragraph = False
+        continuing, paragraph = paragraph, False
         if fence is not None:
             if (indent < containers[-1][0] + 4 and stripped.startswith(fence)
                     and not stripped.rstrip().strip(fence[0])):
                 fence = None
-        elif comment:
-            comment = "-->" not in stripped
+        elif html_end is not None:
+            if html_end.search(stripped):
+                html_end = None
         elif stripped:
             list_item = False
             while indent < containers[-1][0] + 4:
@@ -317,26 +353,28 @@ def _checklist(body):
                 bullet = _LIST_MARKER.match(stripped)
                 if not bullet or _thematic_break(stripped):
                     break
-                list_item = True
-                column = indent + bullet.start(1) + (len(bullet[1]) if len(bullet[1]) <= 4 else 1)
+                empty_item = not stripped[bullet.end():].strip()
+                if empty_item and continuing:
+                    empty_item = False
+                    break
+                list_item, continuing = True, False
+                padding = len(bullet[1])
+                column = indent + bullet.start(1) + (padding if not empty_item and padding <= 4 else 1)
                 containers.append((column, containers[-1][1]))
                 indent += bullet.end()
                 stripped = stripped[bullet.end():]
             if indent < containers[-1][0] + 4:
-                match = re.match(r"(`{3,}|~{3,})", stripped)
-                if stripped.startswith("<!--"):
-                    comment = "-->" not in stripped
-                elif match and (match[1][0] == "~" or "`" not in stripped[match.end():]):
-                    fence = match[1]
-                else:
-                    paragraph = bool(stripped.strip() and not _BLOCK_START.match(stripped)
-                                     and not _thematic_break(stripped))
-                    if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
-                        items.append(item)
-                        claim = [] if item["checked"] else None
-                        if claim is not None:
-                            claims.append(claim)
-                        containers[-1] = (indent, claim)
+                fence = _fence(stripped)
+                html_end = _html_end(stripped, continuing)
+                if html_end and html_end.search(stripped):
+                    html_end = None
+                paragraph = bool(stripped.strip() and not _interrupts(stripped) and not html_end)
+                if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
+                    items.append(item)
+                    claim = [] if item["checked"] else None
+                    if claim is not None:
+                        claims.append(claim)
+                    containers[-1] = (indent, claim)
         if (owner := containers[-1][1]) is not None:
             owner.append(line.rstrip("\r\n"))
         offset += len(line)

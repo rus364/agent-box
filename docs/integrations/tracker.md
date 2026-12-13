@@ -86,6 +86,13 @@ agent-box tracker relation 124 blocked-by 123
 agent-box tracker state 123 Done --reason "Superseded by #130"
 ```
 
+For portable checklists, start each requirement on its own line with
+`- [ ]` or `- [x]`. Indent nested items under their parent's content.
+The tracker also recognizes ordered markers and stacked markers such as
+`- - [ ]`, which some renderers display as literal brackets in a nested list.
+Use fenced code blocks for examples. The checklist, review, Plan sync and
+landing checks share one reader that skips code and raw HTML blocks.
+
 With `--context`, the root and its neighbors carry their ID, project, number, URL,
 title, lifecycle and full description. Use ordinary `get`
 for write metadata such as revision. Each `context` page
