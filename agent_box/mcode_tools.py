@@ -15,8 +15,8 @@ def tools(role):
         return dict(name=name, description=description, inputSchema=dict(
             type="object", required=required, additionalProperties=False,
             properties={k: {"type": v} for k, v in fields.items()}))
-    result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Start at line 1.",
-                   ["path"], path="string", start="integer", limit="integer")]
+    result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Start at line 1. Resume with start and character offset.",
+                   ["path"], path="string", start="integer", limit="integer", offset="integer")]
     if role == "worker":
         result.append(tool("save_file", "Create or replace a project text file. Parent directories may be new.",
                            ["path", "text"], path="string", text="string"))
@@ -25,8 +25,8 @@ def tools(role):
                            ["path", "destination"], path="string", destination="string"))
     if role in ("reviewer", "sync"):
         result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs. "
-                           "Skip commits with skip. Page output with start (line 1).",
-                           [], base="string", head="string", commit="string", skip="integer", start="integer"))
+                           "Skip commits with skip. Page with start (line 1) and character offset.",
+                           [], base="string", head="string", commit="string", skip="integer", start="integer", offset="integer"))
     if role == "sync":
         result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision).",
                            ["action", "task"], action="string", task="string", text="string", revision="string", include_done="boolean", comments="boolean"))
@@ -154,15 +154,23 @@ def file_tool(root, paths, name, args, writes=()):
 
 def page(lines, args):
     start, count = args.get("start", 1), args.get("limit", 200)
-    if start < 1 or not 1 <= count <= 2000:
+    offset = args.get("offset", 0)
+    if type(offset) is not int or offset < 0 or start < 1 or not 1 <= count <= 2000:
         raise ValueError
     result = []
     size = 0
     for i, line in enumerate(lines, 1):
         if i < start:
             continue
-        if i >= start + count or size + len(line) > 65536:
+        if i == start:
+            line = line[offset:]
+        if i >= start + count or size == 65536:
             result.append(f"[more at line {i}]")
+            break
+        if size + len(line) > 65536:
+            take = 65536 - size
+            cursor = take + (offset if i == start else 0)
+            result.append(f"{i}\t{line[:take]}\n[more at line {i}, offset {cursor}]")
             break
         result.append(f"{i}\t{line}")
         size += len(line)

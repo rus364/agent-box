@@ -65,7 +65,8 @@ def compact(text, config, root, *, label, budget=None, protected=()):
                                            "path": str(path / pages[0][0])}))
         try:
             with scout_slot(root, config.workflow.scout.limit):
-                output = workflow.execute(config.workflow, selected, "scout", root, prompt, read_paths=(path,))
+                output = workflow.execute(config.workflow, selected, "scout", root, prompt, read_paths=(path,),
+                                          assignment={"pages_only": True})
         except AgentBoxError as exc:
             raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; {exc}. Original retained; stop and tell the user.") from exc
     answer = output["report"]

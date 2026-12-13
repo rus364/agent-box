@@ -25,6 +25,7 @@ def model_error(model, effort):
     return None
 
 BINARY = "/usr/local/bin/mcode"
+BROKER = "__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT"
 STATE_UNAVAILABLE = ("This box has no MiniMax profiles. Save active sessions, run agent-box stop on the host, "
                      "then create the box with agent-box mcode or agent-box --mcode-state shell.")
 
@@ -226,6 +227,15 @@ def check_profile(profile):
             or ".." in profile or profile.endswith(".")
             or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
         raise AgentBoxError("Invalid MiniMax Code profile name")
+
+
+def managed_binary(provider):
+    """A keeper distinguishes admitted workspaces from unrelated development containers."""
+    if provider == "mcode":
+        from . import runtime
+        if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
+            return BINARY
+    return provider
 
 
 def version_command():

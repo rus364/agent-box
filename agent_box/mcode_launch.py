@@ -113,6 +113,12 @@ def managed(route, role, config, private, env, root, read_paths):
     from .external_launch import API_ENV, auth_name, connection
     from .provider_runner import ProviderFailure
 
+    binary = mcode.managed_binary("mcode")
+    if binary == mcode.BINARY:
+        try:
+            mcode.check_image()
+        except AgentBoxError as exc:
+            raise ProviderFailure(str(exc), "unavailable", stage="preflight") from None
     profile = private / "profile"
     profile.mkdir(mode=0o700)
     original = {k: v for k, v in env.items() if k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
@@ -151,7 +157,7 @@ def managed(route, role, config, private, env, root, read_paths):
                   args=["-I", "-S", str(Path(mcode_tools.__file__).resolve()), str(scope)])
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
     allowed = {"mcp__scope__" + item["name"] for item in mcode_tools.tools(role)}
-    command = ["mcode", "exec", "--model", target, "--advisor", "off", "--permission", "smart",
+    command = [binary, "exec", "--model", target, "--advisor", "off", "--permission", "smart",
                "--no-ptc", "--input", "-", "--output-format", "stream-json"]
     if effort and effort != "default":
         command.extend(["--effort", effort])

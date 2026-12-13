@@ -38,7 +38,7 @@ from . import migrations
 from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
-from . import git_workflow as gw
+from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import WORKFLOW_STATE
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, preflight, require_sync_coordinator,
@@ -1313,7 +1313,7 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None):
     subscribed = {spec["provider"] for spec in models if not spec.get("api_provider")}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
-                    available=[p for p in AGENT_PROVIDERS if shutil.which(p)],
+                    available=[p for p in AGENT_PROVIDERS if shutil.which(mcode.managed_binary(p))],
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
         bind_api_route(candidate, config)
@@ -2299,7 +2299,7 @@ def session_provider():
     they run. CODEX_HOME is no marker: agent-box sets it in every box. Both
     markers mean one CLI runs inside the other, so neither is guessed.
     """
-    if os.environ.get("__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT"):
+    if os.environ.get(mcode.BROKER):
         return "mcode"
     found = [provider for provider, name in SESSION_MARKERS if os.environ.get(name)]
     return found[0] if len(found) == 1 else None

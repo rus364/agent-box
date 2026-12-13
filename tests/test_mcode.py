@@ -232,6 +232,22 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertIn(str(paths.CONTAINER_LAUNCH_ENV / path.name), command)
                 self.assertEqual(spec.binds[paths.CONTAINER_LAUNCH_ENV], (path.parent, False))
 
+    def test_host_cli_started_from_minimax_does_not_inherit_its_broker(self):
+        """A new native session must identify itself even after Codex → MiniMax → Claude."""
+        with (mock.patch.dict(os.environ, {mcode.BROKER: "outer", "CODEX_THREAD_ID": "old"}, clear=True),
+              mock.patch.object(runtime.shutil, "which", return_value="/usr/bin/fixture"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for agent, args in (("codex", ["exec", "hello"]), ("claude", ["-p", "hello"])):
+                runtime.host_main(agent, args)
+                env = call.call_args.kwargs["env"]
+                self.assertNotIn(mcode.BROKER, env)
+                self.assertNotIn("CODEX_THREAD_ID", env)
+                self.assertIn(mcode.BROKER, os.environ)
+                self.config.box.env.forward = [mcode.BROKER]
+                flags, child = runtime.invocation_env(self.config, agent)
+                self.assertNotIn(mcode.BROKER, flags)
+                self.assertNotIn(mcode.BROKER, child)
+
     def test_nested_box_without_profiles_refuses_implicit_login(self):
         """A shell-first box may use a custom directory but cannot silently lose a login."""
         with (mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),

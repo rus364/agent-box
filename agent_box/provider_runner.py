@@ -343,7 +343,8 @@ def preflight(route):
             check_model_effort(config, route)
         except AgentBoxError as exc:
             raise ProviderFailure(str(exc), 'unsupported') from None
-    if not shutil.which(route["provider"]):
+    from .mcode import managed_binary
+    if not shutil.which(managed_binary(route["provider"])):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
 
 
@@ -522,7 +523,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         # A CLI can print its proxy environment on failure. Keep only metadata
         # in durable diagnostics for this launch, even if the CLI dumps headers.
         streams = None
-    for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE"):
+    from .mcode import BROKER
+    for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE", BROKER):
         env.pop(key, None)
     from .notify import SUPPRESS_NOTIFY_ENV
     env[SUPPRESS_NOTIFY_ENV] = "1"
@@ -591,6 +593,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 private = Path(temporary.enter_context(private_api_temp(env, root)))
             if mini:
                 from .mcode_launch import managed
+                if role == "scout" and route.get("assignment", {}).get("pages_only"):
+                    # The summary has exactly one private directory. Never include
+                    # the checkout in the MiniMax scope or its launch instructions.
+                    root, = read_paths
+                    read_paths = ()
                 command, env, cwd, expected, allowed, failed = managed(
                     route, role, api_config, private, env, root, read_paths)
                 if role == "sync":

@@ -3714,6 +3714,9 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
         forwarded.extend(user_env(config, environment=env))
+    if agent in ("codex", "claude"):
+        env.pop(mcode.BROKER, None)
+        forwarded = [item for item in forwarded if item[6:].partition("=")[0] != mcode.BROKER]
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
         if sep and name in AGENT_PROXY_VARIABLES:
@@ -5111,6 +5114,10 @@ def _host_main(
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
+        if agent in ("codex", "claude") and env.pop(mcode.BROKER, None):
+            # MiniMax's Bash may itself have inherited the outer CLI markers.
+            env.pop("CODEX_THREAD_ID", None)
+            env.pop("CLAUDECODE", None)
         if nested:
             env.pop(host_k3s.ENV, None)
             env.pop(host_k3s.CHILD_ENV, None)

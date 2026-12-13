@@ -213,6 +213,33 @@ class MiniMaxTests(unittest.TestCase):
                 self.assertEqual((root / path).read_text(), "change")
             self.assertEqual(outside.read_text(), "keep")
 
+    def test_long_line_can_resume_at_unicode_character_boundaries(self):
+        """A cursor must eventually reach the end of even a single minified input line."""
+        lines = ["header\n", "é" * 140000 + "\n", "tail\n"]
+        first = mcode_tools.page(lines, {})
+        self.assertTrue(first.endswith("[more at line 2, offset 65529]"))
+        middle = mcode_tools.page(lines, dict(start=2, offset=65529))
+        self.assertTrue(middle.endswith("[more at line 2, offset 131065]"))
+        last = mcode_tools.page(lines, dict(start=2, offset=131065))
+        self.assertTrue(last.endswith("3\ttail\n"))
+        self.assertEqual((first + middle + last).count("é"), 140000)
+
+    def test_box_role_uses_the_admitted_binary_even_with_a_path_shadow(self):
+        """A different mcode on PATH cannot replace the CLI enforcing role permissions."""
+        from agent_box import runtime, mcode
+        route = parse_spec("--scout", "mcode@fixture:org/model:high")[0]
+        conf = config.Config()
+        conf.agents.external_apis = connection()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runtime, "inside_box", return_value=True), \
+                patch.object(runtime, "KEEPER_PATH", Path(__file__)), patch.object(mcode, "check_image") as probe:
+            root = Path(tmp)
+            cmd, *_ = mcode_launch.managed(route, "scout", conf, root, {"PATH": "/shadow"}, root, [])
+            self.assertEqual(cmd[0], mcode.BINARY)
+            probe.assert_called_once_with()
+            probe.side_effect = AgentBoxError("wrong version")
+            with self.assertRaisesRegex(provider_runner.ProviderFailure, "wrong version"):
+                mcode_launch.managed(route, "scout", conf, root, {}, root, [])
+
     def test_worker_moves_and_removes_only_assigned_files(self):
         """Renames need both grants and must preserve existing destinations."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -295,6 +322,28 @@ class MixedWorkflowTests(WorkflowCase):
             self.assertEqual(workflow.candidates(self.config, "worker", 1)["provider"], "claude")
             self.config.workflow.pins["worker"] = parse_spec("--worker", "mcode:" + model + ":high")
             self.assertEqual(workflow.candidates(self.config, "worker", 1)["provider"], "mcode")
+
+    def test_summary_scout_can_only_open_its_temporary_pages(self):
+        """An endpoint chosen to shorten a brief has no assignment to read the project."""
+        from agent_box import text_summary
+        self.config.agents.external_apis = connection()
+        self.config.workflow.scout.models = parse_spec("--scout", "mcode@fixture:org/model:high")
+        (self.root / "unrelated").write_text("other work")
+        original = mcode_launch.managed
+
+        def inspect(route, role, conf, private, env, root, paths):
+            original(route, role, conf, private, env, root, paths)
+            scope = json.loads((private / "scope.json").read_text())
+            base = Path(scope["root"])
+            grants = list(map(Path, scope["paths"]))
+            self.assertIn("supplied", mcode_tools.file_tool(base, grants, "inspect_path", dict(path="page-000001.txt")))
+            with self.assertRaises(ValueError):
+                mcode_tools.file_tool(base, grants, "inspect_path", dict(path=str(self.root / "unrelated")))
+            raise RuntimeError("scope verified")
+
+        with routing_session("codex"), patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
+            text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
     def test_delegate_requires_worker_grants_and_history_survives_integration(self):
         """The managed candidate receives concrete paths and a reviewer can see an earlier patch."""
