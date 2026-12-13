@@ -260,61 +260,97 @@ def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None 
     return sorted(ready, key=lambda t: (-t.priority, t.project, t.id))
 
 
-def checkboxes(body: str):
-    result = []
+def _thematic_break(text):
+    return re.fullmatch(r"([-*_])(?: *\1){2,}", text.rstrip(" \r\n"))
+
+
+_LIST_MARKER = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +)")
+_BLOCK_START = re.compile(
+    r"#{1,6}(?:\s|$)|>|`{3,}[^`]*$|~{3,}|(?:[-+*]|[0-9]{1,9}[.)])(?:\s|$)|<[!?]|"
+    r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
+    r"dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|"
+    r"html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|pre|script|"
+    r"search|section|style|summary|table|tbody|td|textarea|tfoot|th|thead|title|tr|track|ul)(?:\s|/?>|$)", re.I)
+
+
+def _checkbox(line, offset, index):
+    # Only the prefix was expanded for indentation. Keep literal tabs
+    # and offsets in the text that the tracker will edit.
+    match = re.match(r"\[([ xX])\](?:[ \t]+(.*))?$", line[line.index("["):].rstrip("\r\n"))
+    if match:
+        return {"index": index, "checked": match[1].lower() == "x", "text": match[2] or "",
+                "offset": offset, "line": line}
+
+
+def _checklist(body):
+    """Track items and completed text together so sync and landing agree on list boundaries."""
+    items, claims = [], []
+    # Each list container inherits the enclosing completed claim until
+    # a nested checkbox establishes its own (possibly pending) requirement.
+    containers = [(0, None)]
     fence = None
-    comment = False
-    columns = [0]
+    comment = paragraph = False
     offset = 0
     for line in body.splitlines(keepends=True):
         expanded = line.expandtabs(4)
         stripped = expanded.lstrip()
         indent = len(expanded) - len(stripped)
-        # A dedent ends the enclosing list, including any unclosed block in it.
-        while stripped and indent < columns[-1]:
-            columns.pop()
+        # Only ordinary paragraph text can continue at a lesser indentation.
+        # A block opener belongs to the enclosing item even without a blank.
+        if stripped and indent < containers[-1][0] and (
+                not paragraph or _BLOCK_START.match(stripped) or _thematic_break(stripped)):
+            while indent < containers[-1][0]:
+                containers.pop()
             fence = None
             comment = False
+        paragraph = False
         if fence is not None:
-            if (indent < columns[-1] + 4 and stripped.startswith(fence)
+            if (indent < containers[-1][0] + 4 and stripped.startswith(fence)
                     and not stripped.rstrip().strip(fence[0])):
                 fence = None
-            offset += len(line)
-            continue
-        list_item = False
-        if not comment and stripped:
-            # List markers may be stacked on the same line as an opening
-            # fence. Code indentation is relative to the innermost list.
-            while indent < columns[-1] + 4:
-                # A thematic break takes precedence over list markers at
-                # every depth, so it cannot indent the following block.
-                if re.fullmatch(r"([-*_])(?: *\1){2,}", stripped.rstrip()):
-                    break
-                bullet = re.match(r"(?:[-+*]|\d{1,9}[.)])( +)", stripped)
-                if not bullet:
+        elif comment:
+            comment = "-->" not in stripped
+        elif stripped:
+            list_item = False
+            while indent < containers[-1][0] + 4:
+                # A thematic break takes precedence over stacked markers.
+                bullet = _LIST_MARKER.match(stripped)
+                if not bullet or _thematic_break(stripped):
                     break
                 list_item = True
-                columns.append(indent + bullet.start(1) + (len(bullet[1]) if len(bullet[1]) <= 4 else 1))
+                column = indent + bullet.start(1) + (len(bullet[1]) if len(bullet[1]) <= 4 else 1)
+                containers.append((column, containers[-1][1]))
                 indent += bullet.end()
                 stripped = stripped[bullet.end():]
-            if indent >= columns[-1] + 4:
-                offset += len(line)
-                continue
-        match = re.match(r"(`{3,}|~{3,})", stripped)
-        if comment or stripped.startswith("<!--"):
-            # Markdown comment blocks can contain blank lines and example fences.
-            comment = "-->" not in stripped
-        elif match and (match[1][0] == "~" or "`" not in stripped[match.end():]):
-            fence = match[1]
-        elif list_item and stripped.startswith("["):
-            # Preserve literal tabs and line offsets for edits. Only the list
-            # prefix was expanded to measure Markdown indentation.
-            match = re.match(r"\[([ xX])\](?:[ \t]+(.*))?$", line[line.index("["):].rstrip("\r\n"))
-            if match:
-                result.append({"index": len(result) + 1, "checked": match[1].lower() == "x",
-                               "text": match[2] or "", "offset": offset, "line": line})
+            if indent < containers[-1][0] + 4:
+                match = re.match(r"(`{3,}|~{3,})", stripped)
+                if stripped.startswith("<!--"):
+                    comment = "-->" not in stripped
+                elif match and (match[1][0] == "~" or "`" not in stripped[match.end():]):
+                    fence = match[1]
+                else:
+                    paragraph = bool(stripped.strip() and not _BLOCK_START.match(stripped)
+                                     and not _thematic_break(stripped))
+                    if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
+                        items.append(item)
+                        claim = [] if item["checked"] else None
+                        if claim is not None:
+                            claims.append(claim)
+                        containers[-1] = (indent, claim)
+        if (owner := containers[-1][1]) is not None:
+            owner.append(line.rstrip("\r\n"))
         offset += len(line)
-    return result
+    return items, claims
+
+
+def checkboxes(body: str):
+    return _checklist(body)[0]
+
+
+def sync_progress(body):
+    """Pending requirements may be clarified. Completed work keeps its original claim."""
+    items, claims = _checklist(body)
+    return [item["checked"] for item in items], ["\n".join(lines).rstrip("\n") for lines in claims]
 
 
 def set_checkboxes(body: str, indices, checked: bool) -> str:

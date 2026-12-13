@@ -169,7 +169,7 @@ class MiniMaxTests(unittest.TestCase):
                             failed=str(root / "failed"))
             def call(action, task, body="saved"):
                 run.return_value = Mock(returncode=0, stdout=json.dumps(dict(id=task, description=body)))
-                role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
+                return role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
 
             call("get", "1")
             with self.assertRaises(ValueError):
@@ -187,15 +187,19 @@ class MiniMaxTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     call("comment", task)
             self.assertEqual(run.call_count, count)
-            with self.assertRaises(ValueError):
-                call("get", "2", "different")
+            self.assertIn("Sync: ERROR", call("get", "2", "different"))
+            self.assertFalse((root / "failed").exists())
+            self.assertTrue(list(root.glob("pending-read-*")))
             with self.assertRaises(ValueError):
                 call("comment", "2")
             self.assertEqual(len(list(root.glob("journal-*"))), 1)
+            # A concurrent edit is not a transient failure. Later reads
+            # cannot authorize writes or erase the conflict.
             call("get", "2")
-            self.assertEqual(len(list(root.glob("journal-*"))), 1)
-            call("comment", "2")
-            self.assertFalse(list(root.glob("journal-*")))
+            self.assertTrue(list(root.glob("pending-read-*")))
+            for action, task in (("comment", "2"), ("update", "3")):
+                with self.assertRaises(ValueError):
+                    call(action, task)
 
     def test_final_role_prompt_is_bounded_before_any_launch(self):
         """A fitting brief does not entitle the provider to an over-budget assignment."""
@@ -289,6 +293,21 @@ class MiniMaxTests(unittest.TestCase):
         self.assertEqual(sync_progress(body), sync_progress(body.replace("pending", "clarified").replace("details", "more")))
         for part in ("parent", "child", "parent evidence"):
             self.assertNotEqual(sync_progress(body), sync_progress(body.replace(part, "changed")))
+
+    def test_parent_blocks_after_pending_children_remain_completed_evidence(self):
+        """Dedenting to the parent can start a block without a blank line."""
+        from agent_box.tracker.cli import sync_progress
+        for block in ("~~~yaml\n  value\n  ~~~", "```\n  value\n  ```", "<!-- value -->",
+                      "> value", "## value", "___\n  value", "- value", "<p>value</p>"):
+            with self.subTest(block=block):
+                body = "- [x] parent\n  - [ ] pending\n  " + block
+                self.assertNotEqual(sync_progress(body), sync_progress(body.replace("value", "other")))
+                self.assertEqual(sync_progress(body), sync_progress(body.replace("pending", "clarified")))
+                child = body.replace("[x] parent", "[ ] parent").replace("[ ] pending", "[x] child")
+                self.assertEqual(sync_progress(child), sync_progress(child.replace("value", "other")))
+        for continuation in ("<https://example.org/value>", "<em>value</em>", "ordinary value"):
+            body = "- [ ] parent\n  - [x] child\n  " + continuation
+            self.assertNotEqual(sync_progress(body), sync_progress(body.replace("value", "other")))
 
     def test_sync_accepts_unmapped_status_only_with_live_native_open_evidence(self):
         """An empty GitHub Status must not hide that a bound issue is open."""

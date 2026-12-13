@@ -220,8 +220,13 @@ def tracker(root, config, args):
                             retry.unlink()
                 journal = obligation(canonical)
                 if journal.exists() and (expected := journal.read_bytes()):
+                    # A conflicting readback is evidence for reconciliation.
+                    # Do not let a later read clear it or fail the MCP turn.
+                    conflict = failed.with_name("pending-read-conflict-" + journal.name)
                     if hashlib.sha256(found["description"].encode()).digest() != expected:
-                        raise ValueError
+                        conflict.touch()
+                    if conflict.exists():
+                        return f"Verification conflict for task {canonical}. Stop and report Sync: ERROR."
                     journal.write_bytes(b"")
                     failed.with_name("tracker-verified").touch()
                 if canonical == source:

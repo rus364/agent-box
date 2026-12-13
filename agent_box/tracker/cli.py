@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from dataclasses import asdict
 from functools import cache
@@ -17,7 +16,7 @@ from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, repository_root, server_identity, write_setup
 from .audit import audit_project
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
-                   root_task, set_checkboxes, task_context)
+                   root_task, set_checkboxes, sync_progress, task_context)
 from .registry import make_adapter
 
 
@@ -256,35 +255,6 @@ def unintegrated(root, adapter, task):
                 f"{' and '.join(targets)} do not contain. Use agent-box workflow inspect {task.id} "
                 "for the next integration step")
     return None
-
-
-def sync_progress(body):
-    """Pending requirements may be clarified. Completed work keeps its original claim."""
-    items = {item["offset"]: item["checked"] for item in checkboxes(body)}
-    marks = list(items.values())
-    claims = []
-    stack = []
-    offset = 0
-    blank = False
-    for raw in body.splitlines(keepends=True):
-        line = raw.rstrip("\r\n")
-        expanded = line.expandtabs(4)
-        indent = len(expanded) - len(expanded.lstrip())
-        # Keep lazy continuations. A dedent at a block boundary can return
-        # ownership to a checked ancestor after a pending nested item.
-        if line.strip() and (blank or re.match(r"\s*(?:#{1,6}|[-*+]|\d+[.)])(?:\s|$)", line)):
-            while stack and indent < stack[-1][0]:
-                stack.pop()
-        if offset in items:
-            claim = [] if items[offset] else None
-            if claim is not None:
-                claims.append(claim)
-            stack.append((expanded.index("["), claim))
-        if stack and stack[-1][1] is not None:
-            stack[-1][1].append(line)
-        blank = not line.strip()
-        offset += len(raw)
-    return marks, ["\n".join(lines).rstrip("\n") for lines in claims]
 
 
 def sync_readable(projects, task, get):
