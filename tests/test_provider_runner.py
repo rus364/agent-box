@@ -15,6 +15,35 @@ from workflow_fixtures import codex_reply
 
 
 class ProviderRunnerTests(unittest.TestCase):
+    def test_scoped_worker_rejects_client_side_cancellation_even_with_a_success_message(self):
+        """Codex exec can cancel a write before the scope server sees it and still exit zero."""
+        from agent_box import config, provider_runner as runner
+
+        def launch(command, **kwargs):
+            self.assertNotIn("workspace-write", command)
+            self.assertIn("shell_tool", command)
+            self.assertEqual({arg for arg in command if "approval_mode" in arg},
+                             {f'mcp_servers.scope.tools.{tool}.approval_mode="approve"'
+                              for tool in ("save_file", "move_file", "remove_file")})
+            item = dict(type="mcp_tool_call", server="scope", tool="save_file", status="failed")
+            kwargs["stdout"].write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+            if "-o" in command:
+                Path(command[command.index("-o") + 1]).write_text("saved")
+            codex_reply(kwargs["stdout"], "saved")
+            return unittest.mock.Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["docs"]})
+            with self.assertRaises(runner.ProviderFailure) as caught:
+                runner.run(route, "worker", root, "brief")
+            self.assertEqual(caught.exception.category, "denied")
+            self.assertFalse(caught.exception.before_work)
+
     def test_summary_exposes_only_the_supplied_pages(self):
         """An oversized assignment does not grant a scout access to the checkout."""
         import tomllib

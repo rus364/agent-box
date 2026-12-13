@@ -112,12 +112,13 @@ def server(route, role, private, root, read_paths):
         from . import runtime_bundle
         script = runtime_bundle.prepare(script.parent, private / "runtime") / script.name
     server = dict(type="stdio", command=sys.executable,
-                  args=["-B", "-I", "-S", str(script), str(scope)])
+                  args=["-B", "-I", "-S", "-X", "utf8", str(script), str(scope)])
     return server, failed
 
 
 def uses_scope(provider, role, assignment):
     return (provider == "mcode" or provider == "claude" and role == "sync"
+            or role == "worker" and bool((assignment or {}).get("writes"))
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 
 
@@ -231,6 +232,9 @@ def tracker(root, config, args):
     env = dict(config["environment"])
     env["PATH"] = os.defpath
     env.update(config.get("git", {}))
+    # Tracker stdin, stdout and argv must agree with the UTF-8 MCP transport
+    # before computing a digest of the text the coordinator actually sent.
+    env["LC_ALL"] = "C.UTF-8"
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     env.update(sync_environment(config["assignment"]))
     if action in ("comment", "update"):
@@ -261,7 +265,7 @@ def tracker(root, config, args):
         key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
         pending = Path(config["failed"]).with_name("pending-read-" + key)
     try:
-        result = subprocess.run(cmd, cwd=root, env=env, input=data, text=True, capture_output=True, timeout=90)
+        result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True, timeout=90)
         if result.returncode:
             if action in ("get", "comment") and isinstance(result.stderr, str):
                 try:
@@ -510,7 +514,8 @@ def serve(config):
     role = config["role"]
     root = Path(config["root"])
     catalog = tools(role)
-    for line in sys.stdin:
+    # Decode complete JSON frames from bytes, independently of stdio's locale.
+    for line in getattr(sys.stdin, "buffer", sys.stdin):
         request = json.loads(line)
         if "id" not in request:
             continue

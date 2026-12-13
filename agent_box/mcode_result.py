@@ -46,6 +46,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata):
     """A denied tool can still produce exit zero and a successful final message."""
     prefix = ("exec.started", "session.started", "turn.started")
     ids = turn = result = message = None
+    denial = None
     active = {}
     for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
         if number == 1:
@@ -75,9 +76,9 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata):
                 call = item.get("toolCall")
                 name = call.get("name") if isinstance(call, dict) else None
                 if not isinstance(name, str) or name not in allowed_tools:
-                    raise ProviderFailure("MiniMax attempted a tool outside the role", "denied")
-                if kind == "item.completed" and call.get("status") != 2:
-                    raise ProviderFailure("MiniMax role operation did not succeed", "denied")
+                    denial = "MiniMax attempted a tool outside the role"
+                elif kind == "item.completed" and call.get("status") != 2:
+                    denial = denial or "MiniMax role operation did not succeed"
             elif item.get("type") not in ("agent_message", "reasoning"):
                 invalid("stream", "unknown MiniMax item")
             key = item["id"]
@@ -96,7 +97,12 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata):
         raise ProviderFailure(f"MiniMax exited without a report ({category}, exit {exit_code})", category)
     if result is None:
         invalid("stream", "missing MiniMax terminal event")
-    metadata.update(response_source="stdout.exec.completed", usage=_usage(result))
+    # A denied operation can still be billed. Retain only counters confirmed
+    # by both events, and never let a later success authorize the denied turn.
+    metadata.update(response_source="stdout.exec.completed",
+                    usage=_usage(result) if turn.get("usage") == result.get("usage") else None)
+    if denial:
+        raise ProviderFailure(denial, "denied")
     status = result.get("status")
     if exit_code or turn["type"] != "turn.completed" or status != "succeeded":
         # The runtime's retryable flag and upstream error text do not prove

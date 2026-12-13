@@ -130,7 +130,8 @@ relative to the checkout. Both sides of a move need permission.
 Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. The worker cannot edit Git metadata, alternate
 object stores, `.agent-box.json` or workflow storage inside the project.
-Other providers receive these paths as instructions.
+With explicit paths, all worker candidates use these same managed file
+tools, including Codex and Claude Code after a preflight failure.
 
 Only sync can use the tracker tool for reads, revision-checked description
 updates and journal comments. Writes require an open task in the bound

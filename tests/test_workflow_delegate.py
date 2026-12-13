@@ -44,6 +44,16 @@ class DelegateCommandTests(WorkflowCase):
     def delegate(self, role, *flags, brief=None):
         return self.run_workflow("delegate", "1", "--role", role, "--brief", str(brief or self.review_brief), *flags)
 
+    def test_scoped_writes_cannot_turn_into_an_unrestricted_profile(self):
+        """Even an exact native match cannot enforce a per-launch filesystem grant."""
+        with routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run:
+            for options in ((), ("--model", "claude:worker-model:high")):
+                with self.assertRaisesRegex(AgentBoxError, "--write-path.*managed"):
+                    self.delegate("worker", "--write-path", "docs", "--native", *options)
+                self.delegate("worker", "--write-path", "docs", *options)
+                self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["docs"]})
+                run.reset_mock()
+
     def test_foreign_task_never_reaches_a_delegate_or_its_summary_scout(self):
         """A readable canonical ID alone does not place that task inside the bound project."""
         self.task.project = "unrelated"

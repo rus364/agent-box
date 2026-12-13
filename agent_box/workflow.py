@@ -2009,7 +2009,7 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Worker file or subtree relative to checkout, repeatable. Required for managed MiniMax workers. Use . for project-wide work")
+                             help="Restrict every worker candidate to these files or subtrees. Managed only, required for MiniMax. Repeat or use . for project-wide work")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when this session's installed profile runs exactly that model; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -2467,6 +2467,8 @@ def delegate(args, root, binding, adapter, config):
     if writes and (args.role != "worker" or any(not p or Path(p).is_absolute() or
                    set(Path(p).parts) & {"..", ".git", ".agent-box.json"} for p in writes)):
         raise AgentBoxError("--write-path requires a worker and relative project paths outside Git and the binding")
+    if writes and args.native:
+        raise AgentBoxError("--write-path requires managed tools to enforce the grant; omit --native")
     if args.role == "worker":
         _, info, current, _ = resolve(root, adapter, task)
         branch = current.get("branch") or info["branch"]
@@ -2481,7 +2483,7 @@ def delegate(args, root, binding, adapter, config):
                               *(f"--write-path={p}" for p in writes)])
         # Validate the explicit choice before an oversized brief can trigger a summary model call.
         selected = candidates(launch_config, args.role, tier)
-        route = None if args.managed else model_native_route(
+        route = None if args.managed or writes else model_native_route(
             config, args.role, tier, selected, managed, args.provider)
         if args.native and not route:
             raise AgentBoxError(f"--model {args.model} matches no installed native profile of this session "
@@ -2500,12 +2502,13 @@ def delegate(args, root, binding, adapter, config):
         require_native_reserve(config.workflow, route, models[0])
     elif args.model is None:
         selected = candidates(config, args.role, tier)
-        route = None if args.managed else launch_native_route(config, args.role, tier, task.id, selected)
+        route = None if args.managed or writes else launch_native_route(config, args.role, tier, task.id, selected)
     if not route and args.role == "worker" and not writes and any(
             item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]]):
         raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
+    assignment = {"writes": writes}
     if not route:
-        fixed = managed_prompt(config.workflow, selected, args.role, root, fixed) or fixed
+        fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
@@ -2523,7 +2526,7 @@ def delegate(args, root, binding, adapter, config):
     slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     try:
         with slot:
-            output = execute(config.workflow, selected, args.role, root, prompt, assignment={"writes": writes})
+            output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment)
     except ProviderFailures as exc:
         exc.failures = [diagnostic_path(item) for item in exc.failures]
         raise

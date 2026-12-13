@@ -490,7 +490,9 @@ def build_command(route, role, root, result_path, read_paths=()):
     check_settings(route)
     if route["provider"] == "mcode":
         raise ProviderFailure("MiniMax requires a private role profile", "unsupported")
-    readonly = role != "worker"
+    from . import role_tools
+    scoped = role_tools.uses_scope(route["provider"], role, route.get("assignment"))
+    readonly = role != "worker" or scoped
     sync = role == "sync"
     speed = route.get("speed", "inherit")
     if route["provider"] == "codex":
@@ -522,8 +524,6 @@ def build_command(route, role, root, result_path, read_paths=()):
         command += ["--settings", json.dumps({"fastMode": speed == "fast"})]
     if route["effort"] != "default":
         command += ["--effort", route["effort"]]
-    from . import role_tools
-    scoped = role_tools.uses_scope("claude", role, route.get("assignment"))
     if not scoped:
         for path in read_paths:
             command += ["--add-dir", str(path)]
@@ -613,9 +613,15 @@ def codex_initial_rejection(stream):
 
 
 def codex_usage(stream):
-    """Read turn counters from JSONL; the final report file contains no usage."""
+    """The final text omits both turn counters and client-side tool failures."""
     totals = {}
+    denied = False
     for event in json_events(stream, RESPONSE_LIMIT):
+        if event.get("type") == "item.completed":
+            item = event.get("item")
+            if (isinstance(item, dict) and item.get("type") == "mcp_tool_call"
+                    and item.get("server") == "scope" and item.get("status") == "failed"):
+                denied = True
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
@@ -624,7 +630,10 @@ def codex_usage(stream):
             value = usage.get(key)
             if value is not None:
                 totals[key] = totals.get(key, 0) + value
-    return response_metadata({"usage": totals or None})
+    counters = response_metadata({"usage": totals or None})
+    if denied:
+        counters["scope_failed"] = True
+    return counters
 
 
 def managed_environment(env):
@@ -790,8 +799,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 cwd.mkdir(mode=0o700)
                 server, failed = role_tools.server(route, role, private, root, read_paths)
                 if route["provider"] == "codex":
-                    # Summaries are supplied data, not repository investigations.
-                    # A read-only shell or image viewer could still read unrelated files.
+                    # Shell and native tools would bypass the assignment's file grants.
                     command[command.index("-C") + 1] = str(cwd)
                     command[-1:-1] = [
                         "--skip-git-repo-check", "--disable", "shell_tool",
@@ -799,6 +807,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         "-c", 'web_search="disabled"', "-c", "mcp_servers.scope.required=true",
                         "-c", "mcp_servers.scope.command=" + toml_string(server["command"]),
                         "-c", "mcp_servers.scope.args=[" + ",".join(map(toml_string, server["args"])) + "]"]
+                    if role == "worker":
+                        # Exec cannot prompt. Only these project file operations
+                        # have an explicit grant, checked by the scope server.
+                        for tool in ("save_file", "move_file", "remove_file"):
+                            command[-1:-1] = ["-c", f'mcp_servers.scope.tools.{tool}.approval_mode="approve"']
                 else:
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
             if mini:
@@ -902,6 +915,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
                     output = stdout.buffer.read(RESPONSE_LIMIT + 1)
+                if route["provider"] == "codex":
+                    counters = codex_usage(stdout.buffer)
+                    metadata["usage"] = counters["usage"]
+                    if scoped and counters.get("scope_failed"):
+                        raise ProviderFailure("Codex could not complete a scoped tool call; inspect effects", "denied")
                 if scoped and (failed.exists() or (private / "tracker-pending").exists()):
                     raise ProviderFailure("Managed role tool failed; inspect effects", "denied")
                 if len(output) > RESPONSE_LIMIT:
@@ -938,8 +956,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     report = clean_report(report)
                 if reviewer:
                     report = {**review_report(report), "text": report}
-                if route["provider"] == "codex":
-                    metadata.update(codex_usage(stdout.buffer))
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
                     if scoped and role == "sync" and (updates := role_tools.outstanding_updates(private, clean_report)):

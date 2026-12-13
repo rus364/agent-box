@@ -39,6 +39,54 @@ def stream(rows):
 
 
 class MiniMaxTests(unittest.TestCase):
+    def test_denied_turn_retains_only_confirmed_terminal_usage(self):
+        """Failed and forbidden tools can incur cost even if the CLI emits a success message."""
+        model = {"modelId": "fixture"}
+        for name, status in (("task", 2), ("inspect", 3)):
+            rows = events(model, "Verdict: PASS")
+            for item in rows[3:5]:
+                item["item"] = dict(type="tool_call", id="a", toolCall=dict(name=name, status=status))
+            for change in ({}, {"usageIncomplete": True}, {"usage": {"inputTokens": 100}}):
+                rows[-1]["result"]["usageIncomplete"] = False
+                rows[-1]["result"].update(change)
+                meta = {}
+                with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                    mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, {"inspect"}, meta)
+                self.assertEqual(caught.exception.category, "denied")
+                if change:
+                    self.assertIsNone(meta.get("usage"))
+                else:
+                    self.assertEqual((meta["usage"]["input_tokens"], meta["usage"]["output_tokens"]), (12, 4))
+                self.assertNotIn("private", str(meta))
+
+    def test_explicit_worker_paths_survive_every_managed_candidate_order(self):
+        """A preflight fallback cannot gain a shell or workspace-wide native edits."""
+        grants = {"writes": ["docs"]}
+        routes = [candidate("mcode", "minimax/MiniMax-M3", "default"),
+                  candidate("codex", "fixture", "high"), candidate("claude", "fixture", "high")]
+        for first in routes:
+            for second in routes:
+                if first is second:
+                    continue
+                selected = dict(first, fallbacks=[second])
+                refusal = provider_runner.ProviderFailure("missing", "authentication", stage="preflight")
+                with patch.object(workflow, "run", side_effect=[refusal, "ok"]) as run:
+                    workflow.execute(config.Config().workflow, selected, "worker", ".", "go", assignment=grants)
+                for launch in run.call_args_list:
+                    route = launch.args[0]
+                    self.assertEqual(route.get("assignment"), grants)
+                    self.assertIn("mcp__scope__save_file", launch.args[3])
+                    if route["provider"] == "mcode":
+                        continue
+                    command = provider_runner.build_command(route, "worker", ".", None)
+                    if route["provider"] == "codex":
+                        self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+                        self.assertNotIn("sandbox_workspace_write.network_access=true", command)
+                    else:
+                        self.assertEqual(command[command.index("--tools") + 1], "")
+                        self.assertEqual(set(command[command.index("--allowedTools") + 1].split(",")),
+                                         role_tools.names("worker"))
+
     def test_denied_tools_replacement_and_incomplete_turns_cannot_claim_success(self):
         """The provider can exit zero after a denied tool and even print a plausible verdict."""
         model = {"modelId": "fixture"}
@@ -124,6 +172,36 @@ class MiniMaxTests(unittest.TestCase):
                 provider_runner.check_settings(candidate("mcode", model, effort))
         provider_runner.check_settings(candidate("mcode", "minimax/MiniMax-M4#thinking", "high"))
         self.assertEqual(config.model_entry({"provider": "mcode"})["effort"], "default")
+
+    def test_sync_utf8_survives_a_non_utf8_parent_at_both_pipe_boundaries(self):
+        """A successful reread is insufficient when the tool already corrupted the text."""
+        import subprocess
+        import sys
+        from agent_box import runtime
+        message = "Проверка 🐍"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            helper = base / "helper.py"
+            helper.write_text("""import json, sys
+from pathlib import Path
+target = Path('saved')
+if sys.argv[2] == 'update':
+    target.write_bytes(sys.stdin.read().encode('utf-8'))
+print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if target.exists() else ''), ensure_ascii=False))
+""")
+            python = [sys.executable, "-X", "utf8=0", "-I", "-S", str(helper)]
+            with patch.dict(os.environ, LC_ALL="C"), patch.object(runtime, "helper", return_value=python):
+                server, failed = role_tools.server({"assignment": {"parent": "", "source": "1"}}, "sync", base, base, [])
+            payload = ""
+            for i, action in enumerate(("get", "update", "get", "comment")):
+                params = dict(name="tracker", arguments=dict(action=action, task="1", text=message, revision="r"))
+                payload += json.dumps(dict(id=i, method="tools/call", params=params), ensure_ascii=False) + "\n"
+            result = subprocess.check_output([server["command"], "-X", "utf8=0", *server["args"]],
+                                             env={"LC_ALL": "C"}, cwd=base, input=payload.encode())
+            self.assertEqual((base / "saved").read_bytes(), message.encode())
+            self.assertFalse(failed.exists())
+            self.assertIn(message, json.loads(result.splitlines()[2])["result"]["content"][0]["text"])
+            self.assertFalse(list(base.glob("journal-*")))
 
     def test_sync_only_delivers_the_complete_text_on_stdin(self):
         """Long descriptions never become shell commands and cannot select tracker lifecycle operations."""
@@ -1235,7 +1313,9 @@ open('consumed', 'w').close()
                     args.extend(["--write-path", "docs"])
                 with patch.object(workflow, "run", return_value="done") as run:
                     self.run_workflow(*args)
-                    scoped = role_tools.role_prompt(role, self.root, run.call_args.args[3])
+                    scoped = run.call_args.args[3]
+                    if role == "scout":
+                        scoped = role_tools.role_prompt(role, self.root, scoped)
                     self.assertEqual(len(scoped.encode()), 65536)
             self.config.workflow.review.models = [mini]
             self.config.workflow.review.policy = "always"
