@@ -301,6 +301,32 @@ class MiniMaxTests(unittest.TestCase):
         self.assertIn("malformed URL", error)
         self.assertEqual(provider["mcode"]["url"], "https://[")
 
+    def test_missing_optional_instructions_are_data_but_outside_reads_fail(self):
+        """MiniMax must be able to probe an optional file before reading the actual inputs."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            server, failed = role_tools.server({"assignment": {"writes": ["nested"]}}, "worker", base, {}, root, [])
+            def request(name, entry, **args):
+                params = dict(name=name, arguments=dict(entry=entry, **args))
+                return json.dumps(dict(id=1, method="tools/call", params=params)) + "\n"
+            def invoke(payload):
+                run = subprocess.run([server["command"], *server["args"]], input=payload, text=True,
+                                     capture_output=True, check=True)
+                return [json.loads(line)["result"] for line in run.stdout.splitlines()]
+            missing, saved, found = invoke(request("inspect_path", "nested/AGENTS.md")
+                                           + request("save_file", "nested/input", text="available")
+                                           + request("inspect_path", "nested/input"))
+            self.assertEqual(missing["content"][0]["text"], "Not found")
+            self.assertFalse(missing.get("isError"))
+            self.assertEqual(saved["content"][0]["text"], "Saved")
+            self.assertIn("available", found["content"][0]["text"])
+            self.assertFalse(failed.exists())
+            self.assertTrue(invoke(request("inspect_path", "../absent"))[0]["isError"])
+            self.assertTrue(failed.exists())
+
     def test_worker_never_edits_git_siblings_or_link_targets(self):
         """Write authority stops at project files even when a directory is a symlink."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -541,6 +567,23 @@ class MixedWorkflowTests(WorkflowCase):
                 with self.assertRaises(ValueError):
                     apply("move_file", "ordinary", destination=path + ".new")
             self.assertEqual((root / "ordinary").read_text(), "safe")
+
+    def test_scoped_git_uses_explicit_common_objects_without_inheriting_caller_overrides(self):
+        """A worktree HEAD alone cannot resolve the assignment's history."""
+        common = self.root / ".git"
+        head = workflow.gw.head_sha(self.root)
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp)
+            (local / "HEAD").write_text(head + "\n")
+            with patch.dict(os.environ, GIT_DIR=str(local), GIT_WORK_TREE=str(self.root),
+                            GIT_COMMON_DIR=str(common)):
+                self.assertEqual(workflow.gw.head_sha(self.root), head)
+                role_tools.server({"assignment": {"parent": ""}}, "sync", local, {}, self.root, [])
+            scope = json.loads((local / "scope.json").read_bytes())
+            self.assertIn(head, role_tools.history(self.root, {}, scope["git"]))
+            with patch.object(role_tools.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")) as run:
+                role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                self.assertEqual(run.call_args.kwargs["env"]["GIT_COMMON_DIR"], str(common))
 
     def test_scoped_history_and_tracker_share_the_selected_external_git_directory(self):
         """A worktree need not contain .git when the coordinator has selected it explicitly."""

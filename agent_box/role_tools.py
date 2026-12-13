@@ -28,18 +28,19 @@ def server(route, role, private, original, root, read_paths):
     from .atomicio import atomic_write_json
     git = {}
     protected = []
-    if role == "worker" and (os.path.lexists(Path(root) / ".git") or os.environ.get("GIT_DIR")
-                              or os.environ.get("GIT_COMMON_DIR") or os.environ.get("GIT_WORK_TREE")):
+    selected = any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"))
+    if role == "worker" and (os.path.lexists(Path(root) / ".git") or selected):
         from .repo_binding import git_dir
         protected = [str(git_dir(root, common=common).resolve()) for common in (False, True)]
-    if role in ("sync", "reviewer") and (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
+    if role in ("sync", "reviewer") and selected:
         from .repo_binding import git_dir, repository_root
         from .errors import AgentBoxError
         # Resolve the coordinator's selection before the role changes cwd.
         # Never forward arbitrary Git configuration or a different checkout.
         if repository_root(root) != Path(root).resolve():
             raise AgentBoxError("Selected Git worktree does not match the role assignment")
-        git = dict(GIT_DIR=str(git_dir(root)), GIT_WORK_TREE=str(Path(root).resolve()))
+        git = dict(GIT_DIR=str(git_dir(root)), GIT_WORK_TREE=str(Path(root).resolve()),
+                   GIT_COMMON_DIR=str(git_dir(root, common=True)))
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
@@ -63,14 +64,16 @@ def tools(role):
                     inputSchema=dict(
             type="object", required=required, additionalProperties=False,
             properties={k: {"type": v} for k, v in fields.items()}))
+    # MiniMax classifies a field named "path" as a native write even for
+    # read-only MCP tools. The server resolves each entry under its own grants.
     result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Start at line 1. Resume with start and character offset.",
-                   ["path"], path="string", start="integer", limit="integer", offset="integer")]
+                   ["entry"], entry="string", start="integer", limit="integer", offset="integer")]
     if role == "worker":
         result.append(tool("save_file", "Create or replace a project text file. Parent directories may be new.",
-                           ["path", "text"], path="string", text="string", executable="boolean"))
-        result.append(tool("remove_file", "Remove a regular project file.", ["path"], path="string"))
+                           ["entry", "text"], entry="string", text="string", executable="boolean"))
+        result.append(tool("remove_file", "Remove a regular project file.", ["entry"], entry="string"))
         result.append(tool("move_file", "Move a regular project file to a new path.",
-                           ["path", "destination"], path="string", destination="string"))
+                           ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
         result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs. "
                            "Skip commits with skip. Page with start (line 1) and character offset.",
@@ -327,12 +330,16 @@ def serve(config):
                 elif name == "history":
                     text = history(root, args, config.get("git"))
                 else:
-                    text = file_tool(root, list(map(Path, config["paths"])), name, args,
-                                     config["assignment"].get("writes", ()), config["protected"])
+                    try:
+                        text = file_tool(root, list(map(Path, config["paths"])), name, dict(args, path=args["entry"]),
+                                         config["assignment"].get("writes", ()), config["protected"])
+                    except FileNotFoundError:
+                        if name != "inspect_path":
+                            raise
+                        text = "Not found"
                 result = {"content": [{"type": "text", "text": text}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-                if params.get("name") != "inspect_path":
-                    Path(config["failed"]).touch()
+                Path(config["failed"]).touch()
                 result = {"isError": True, "content": [{"type": "text", "text": "Operation failed or outside scope"}]}
         else:
             reply["error"] = {"code": -32601, "message": "Unknown method"}

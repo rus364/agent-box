@@ -76,7 +76,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata):
                 name = call.get("name") if isinstance(call, dict) else None
                 if not isinstance(name, str) or name not in allowed_tools:
                     raise ProviderFailure("MiniMax attempted a tool outside the role", "denied")
-                if kind == "item.completed" and (name != "mcp__scope__inspect_path" and call.get("status") != 2):
+                if kind == "item.completed" and call.get("status") != 2:
                     raise ProviderFailure("MiniMax role operation did not succeed", "denied")
             elif item.get("type") not in ("agent_message", "reasoning"):
                 invalid("stream", "unknown MiniMax item")

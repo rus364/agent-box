@@ -847,11 +847,13 @@ class PlanSyncTests(WorkflowCase):
                 ([], {"result": "Sync: UNCHANGED"}, False),
                 (["read"], {"result": "Sync: UNCHANGED"}, True),
                 (["read"], {"result": "Sync: UPDATED"}, False),
-                (["read", "attempted", "written"], {"result": "Sync: UPDATED"}, True),
-                (["read", "attempted", "written"], {"result": "Sync: UNCHANGED"}, False),
+                (["read", "attempted"], {"result": "Sync: UPDATED"}, False),
+                (["read", "attempted"], {"result": "Sync: UNCHANGED"}, False),
+                (["read", "attempted", "verified"], {"result": "Sync: UPDATED"}, True),
+                (["read", "attempted", "verified"], {"result": "Sync: UNCHANGED"}, False),
                 (["read"], {"result": "Sync: UNCHANGED", "permission_denials": [{"tool_name": "Bash"}]}, False),
-                (["read", "attempted", "written", "unverified"], {"result": "Sync: UPDATED"}, False),
-                (["read", "attempted", "written", "pending"], {"result": "Sync: UPDATED"}, False),
+                (["read", "attempted", "verified", "unverified"], {"result": "Sync: UPDATED"}, False),
+                (["read", "attempted", "verified", "pending"], {"result": "Sync: UPDATED"}, False),
                 (["read", "attempted"], json.loads(quota), False)):
             def launch(argv, **kwargs):
                 self.assertFalse(Path(kwargs["cwd"]).is_relative_to(self.root))
