@@ -629,6 +629,17 @@ class ReviewWorkflowTests(WorkflowCase):
                                                       "--author", "codex", "--brief", str(brief), "--managed"])
                 self.assertEqual(self.native_result()["verdict"], "PASS")
 
+    def test_empty_list_in_minimax_requires_managed_review_before_opening_a_round(self):
+        """A named API session cannot substitute the coordinator for an independent reviewer."""
+        self.config.workflow.review.models = []
+        self.run_as("mcode")
+        with patch.dict(os.environ, AGENT_BOX_API_BASELINE="named"):
+            route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
+            self.assertIn("managed reviewer", route["native_limitation"])
+            with self.assertRaisesRegex(AgentBoxError, "managed reviewer"):
+                self.native_round()
+            self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+
     def test_empty_list_codex_review_uses_the_unpinned_memory_free_profile(self):
         """Model selection stays free while the reviewer's role disables inherited memories."""
         self.config.workflow.review.models = []

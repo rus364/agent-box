@@ -222,8 +222,9 @@ A MiniMax coordinator needs configured managed candidates for delegated work.
   `workflow.scout.delegate` off does the same while keeping the saved models;
   inspect reports `self` with that reason and `workflow delegate` refuses. A
   launch pin or one-launch `--model` still delegates, and oversized-text
-  summaries still use the scout models. An empty reviewer list means a
-  fresh native reviewer in a separate agent. On Codex, the empty-list route
+  summaries still use the scout models. With an empty reviewer list, Codex
+  and Claude Code use a fresh native reviewer in a separate agent. MiniMax
+  requires a configured managed reviewer. On Codex, the empty-list route
   requires the current owned `ab-reviewer-project` profile and leaves model
   and effort unpinned. To restore a missing or stale profile, move any custom
   profile aside, run `agent-box config apply` and start a new session. You can

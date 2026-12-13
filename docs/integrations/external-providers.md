@@ -438,7 +438,7 @@ remove the candidate. For example, a project may select this global connection:
 }
 ```
 
-A native subagent always runs on its parent's API: both CLIs send the child's
+A native subagent runs on its parent's API. Codex and Claude Code send the child's
 requests to the session's endpoint with the session's credentials. A candidate on
 another API therefore runs as a separate managed `codex exec`, `claude -p` or `mcode exec`
 process, and a built-in candidate called from an external session uses one with
@@ -446,8 +446,9 @@ the original API environment restored. Configured candidates for
 `workflow delegate`, `workflow review` and `workflow sync` run managed from
 external sessions, including launch-time picks of the session's own CLI.
 A changed endpoint, a deleted or disabled connection or a missing key fails
-before anything runs. An empty reviewer list still allows a fresh native
-reviewer on the coordinator's own API.
+before anything runs. With an empty reviewer list, Codex and Claude Code
+can launch a fresh native reviewer on the coordinator's own API. MiniMax
+coordinators require a configured managed reviewer, including on named APIs.
 
 Pinned native profiles use only built-in candidates and are removed when none
 remain. With configured candidates, the project Codex reviewer profile requires

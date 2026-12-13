@@ -375,24 +375,47 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
 def page(lines, args):
     start, count = args.get("start", 1), args.get("limit", 200)
     offset = args.get("offset", 0)
-    if type(offset) is not int or offset < 0 or start < 1 or not 1 <= count <= 2000:
+    if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
+            or type(count) is not int or not 1 <= count <= 2000):
         raise ValueError
     result = []
     size = 0
-    for i, line in enumerate(lines, 1):
+    def chunks():
+        if not hasattr(lines, "readline"):
+            yield from enumerate(lines, 1)
+            return
+        # A single source line can be much larger than the role's memory.
+        # Beyond the requested range one character proves there is another page.
+        number = 1
+        while True:
+            limit = 1 if number >= start + count else 65537 - size
+            chunk = lines.readline(limit)
+            if not chunk:
+                return
+            yield number, chunk
+            if chunk.endswith("\n"):
+                number += 1
+
+    previous = None
+    cursor = 0
+    for i, line in chunks():
         if i < start:
             continue
-        if i == start:
-            line = line[offset:]
-        if i >= start + count or size == 65536:
+        if i >= start + count or size == 65536 and i != previous:
             result.append(f"[more at line {i}]")
             break
+        if i != previous:
+            result.append(f"{i}\t")
+            previous, cursor = i, 0
+        skip = min(len(line), max(0, offset - cursor)) if i == start else 0
+        cursor += len(line)
+        line = line[skip:]
         if size + len(line) > 65536:
             take = 65536 - size
-            cursor = take + (offset if i == start else 0)
-            result.append(f"{i}\t{line[:take]}\n[more at line {i}, offset {cursor}]")
+            result.append(f"{line[:take]}\n[more at line {i}, offset {cursor - len(line) + take}]")
             break
-        result.append(f"{i}\t{line}")
+        if line:
+            result.append(line)
         size += len(line)
     return "".join(result)
 

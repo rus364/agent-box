@@ -343,7 +343,7 @@ class MiniMaxTests(unittest.TestCase):
                     cli.dispatch(args)
             for continuation in ("  required protocol", "lazy continuation", "\n  more details",
                                  "  - nested requirement", "\n  - [ ] nested requirement",
-                                 "  2. [ ] Use staging only"):
+                                 "  2. [ ] Use staging only", "  > Target:\nstaging only"):
                 task.description = "- [x] shipped\n" + continuation + "\n1. [ ] pending"
                 changed = (continuation.replace("staging", "production") if "staging" in continuation
                            else "  changed")
@@ -380,6 +380,19 @@ class MiniMaxTests(unittest.TestCase):
         for continuation in ("<https://example.org/value>", "<em>value</em>", "ordinary value"):
             body = "- [ ] parent\n  - [x] child\n  " + continuation
             self.assertNotEqual(sync_progress(body), sync_progress(body.replace("value", "other")))
+
+    def test_quoted_paragraphs_keep_lazy_continuations_inside_the_completed_item(self):
+        """A quote can contain nested paragraphs, but a heading or a fence ends lazy continuation."""
+        from agent_box.tracker.core import sync_progress
+        for quote in ("> target", ">> nested", "> - list", "> 2. ordered", "> > - > nested"):
+            body = "- [x] ship\n  " + quote + "\nstaging only\nmore detail\n- [ ] pending"
+            for text in ("staging only", "more detail"):
+                with self.subTest(quote=quote, text=text):
+                    self.assertNotEqual(sync_progress(body), sync_progress(body.replace(text, "changed")))
+        for quote in (">", "> # heading", "> ---", "> ~~~", ">     code", "> <pre>", "> target\n"):
+            body = "- [x] ship\n  " + quote + "\nindependent"
+            with self.subTest(quote=quote):
+                self.assertEqual(sync_progress(body), sync_progress(body.replace("independent", "changed")))
 
     def test_sync_accepts_unmapped_status_only_with_live_native_open_evidence(self):
         """An empty GitHub Status must not hide that a bound issue is open."""
@@ -534,6 +547,26 @@ class MiniMaxTests(unittest.TestCase):
         last = role_tools.page(lines, dict(start=2, offset=131065))
         self.assertTrue(last.endswith("3\ttail\n"))
         self.assertEqual((first + middle + last).count("é"), 140000)
+
+    def test_paging_never_materializes_a_whole_long_line_even_outside_the_selected_range(self):
+        """The first line, skipped lines and distant cursors must use bounded reads."""
+        class Guard(io.StringIO):
+            def __iter__(self):
+                raise AssertionError("unbounded line iteration")
+
+            def readline(self, size=-1):
+                if not 0 < size <= 65537:
+                    raise AssertionError("unbounded readline")
+                return super().readline(size)
+
+        text = "first\n" + "🍎" * 200000 + "tail\nend"
+        stream = Guard(text)
+        self.assertEqual(role_tools.page(stream, dict(limit=1)), "1\tfirst\n[more at line 2]")
+        self.assertEqual(stream.tell(), len("first\n") + 1)
+        self.assertEqual(role_tools.page(Guard(text), dict(start=3)), "3\tend")
+        self.assertEqual(role_tools.page(Guard(text), dict(start=2, offset=200000)), "2\ttail\n3\tend")
+        self.assertEqual(role_tools.page(Guard("x" * 65536), {}), "1\t" + "x" * 65536)
+        self.assertTrue(role_tools.page(Guard("x" * 65537), {}).endswith("[more at line 1, offset 65536]"))
 
     def test_unconfigured_node_shim_does_not_veto_a_standalone_minimax(self):
         """Only a successful isolated version probe proves the optional runtime is unnecessary."""

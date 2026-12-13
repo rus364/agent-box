@@ -318,6 +318,21 @@ def _interrupts(text):
             or re.match(r"#{1,6}(?:\s|$)|>", text) or _html_end(text, True))
 
 
+def _quoted_paragraph(text):
+    """Only paragraph content can continue without a quote marker or list indentation."""
+    while text.startswith(">"):
+        text = text[1:]
+        spaces = len(text) - len(text.lstrip(" "))
+        if spaces > 4:
+            return False
+        text = text[spaces:]
+        while (bullet := _LIST_MARKER.match(text)) and not _thematic_break(text):
+            if len(bullet["space"]) > 4:
+                return False
+            text = text[bullet.end():]
+    return bool(text.strip() and not _interrupts(text) and not _html_end(text, False))
+
+
 def _checkbox(line, offset, index):
     # Only the prefix was expanded for indentation. Keep literal tabs
     # and offsets in the text that the tracker will edit.
@@ -386,7 +401,8 @@ def _checklist(body):
                 html_end = _html_end(stripped, continuing)
                 if html_end and html_end.search(stripped):
                     html_end = None
-                paragraph = bool(stripped.strip() and not _interrupts(stripped) and not html_end)
+                paragraph = (_quoted_paragraph(stripped) if stripped.startswith(">") else
+                             bool(stripped.strip() and not _interrupts(stripped) and not html_end))
                 if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
                     items.append(item)
                     claim = [] if item["checked"] else None
