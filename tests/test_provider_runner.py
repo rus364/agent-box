@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from workflow_fixtures import codex_reply
+
 
 class ProviderRunnerTests(unittest.TestCase):
     def test_summary_exposes_only_the_supplied_pages(self):
@@ -92,7 +94,10 @@ class ProviderRunnerTests(unittest.TestCase):
                         self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], "/fixture/ca")
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
                         self.assertNotIn(marker, os.environ)
-                        if provider == "codex":
+                        if provider == "codex" and api:
+                            self.assertNotIn("-o", command)
+                            codex_reply(kwargs["stdout"], report)
+                        elif provider == "codex":
                             Path(command[command.index("-o") + 1]).write_text(report)
                         else:
                             kwargs["stdout"].write(json.dumps({"result": report}))
@@ -545,6 +550,31 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(data["streams"]["stdout"]["base64"]), b"secret-stdout\xff")
         self.assertNotIn("private prompt", artifact.read_text())
 
+    def test_external_gateway_cannot_archive_echoed_credentials(self):
+        """Even failed responses or successful reports can repeat a gateway's request headers."""
+        from agent_box import config, mcode_launch
+        options = config.Config()
+        options.agents.external_apis = config.parse_connections({"fixture": {
+            "enabled": True, "api_key": "synthetic-secret", "models": {"example": {}},
+            "codex": {"url": "https://example.invalid/v1"}, "claude": {"url": "https://example.invalid"},
+            "mcode": {"url": "https://example.invalid/v1", "api_format": "openai-completions"}}})
+        with (patch.object(config, "effective_config", return_value=options),
+              patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode")):
+            for provider in ("claude", "codex", "mcode"):
+                with self.subTest(provider=provider):
+                    spec = dict(provider=provider, api_provider="fixture", model="example", effort="default")
+                    streams = unittest.mock.Mock()
+                    failure = self.fail_response(b"echo synthetic-secret", stderr=b"synthetic-secret",
+                                                 route=spec, code=1, streams=streams)
+                    self.assertEqual(failure.diagnostic["stderr_bytes"], len(b"synthetic-secret"))
+                    data = (self.state / failure.diagnostic["artifact"]).read_bytes()
+                    self.assertEqual(json.loads(data)["streams"], {})
+                    self.assertNotIn(b"synthetic-secret", data)
+                    streams.assert_not_called()
+            result = self.run_response(json.dumps({"result": self.text + "synthetic-secret"}).encode(),
+                                       route=dict(spec, provider="claude"))
+            self.assertNotIn("synthetic-secret", result["text"])
+
     def test_proxy_credentials_disable_persistent_raw_diagnostics(self):
         """A client may dump its proxy URL or authentication header on failure."""
         from agent_box import config
@@ -585,7 +615,8 @@ class FailureDiagnosticsTests(unittest.TestCase):
             for name, value in selected.environment().items():
                 self.assertEqual(env[name], value)
             if command[0] == 'codex':
-                Path(command[command.index('-o') + 1]).write_text(self.text)
+                self.assertNotIn("-o", command)
+                codex_reply(stdout, self.text)
             else:
                 stdout.buffer.write(self.envelope)
             return unittest.mock.Mock(returncode=0)

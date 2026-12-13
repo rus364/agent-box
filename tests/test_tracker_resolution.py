@@ -1,4 +1,5 @@
 """Visible numbers must never select a global ID or a text-search accident."""
+import os
 import unittest
 from unittest.mock import patch
 
@@ -187,6 +188,29 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(caught.exception.category, 'conflict')
         with self.assertRaisesRegex(TrackerError, 'No exact'):
             self.get('999')
+
+    def test_managed_sync_verifies_by_canonical_id_without_reading_unrelated_tasks(self):
+        """ID 21 must verify its own update while out-of-scope descriptions and journals stay private."""
+        def read(*argv):
+            return cli.dispatch(cli.parser().parse_args(argv))
+        with (patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="", AGENT_BOX_SYNC_SOURCE="21"),
+              patch.object(cli, "context", return_value=(self.adapter, self.binding, None)),
+              patch.object(self.adapter, "comments", return_value=["note"]) as comments,
+              patch.object(self.adapter, "context_relations") as relations):
+            self.assertEqual(read("get", "21", "--no-comments")["id"], "21")
+            self.assertEqual(read("get", self.client.url + "/tasks/21", "--no-comments")["id"], "21")
+            for argv in (("get", "400"), ("comments", "400"), ("get", "21", "--context"),
+                         ("search", "--project", "3"), ("search", "--recursive")):
+                with self.subTest(argv=argv), self.assertRaises(TrackerError):
+                    read(*argv)
+            comments.assert_not_called()
+            relations.side_effect = lambda ref, links: links.add("related", "400")
+            self.assertEqual(read("get", "400")["comments"], ["note"])
+            comments.assert_called_once_with("400")
+            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="21"):
+                with self.assertRaisesRegex(TrackerError, "scope"):
+                    read("get", "319")
+                self.assertNotIn("319", [t["id"] for t in read("search", "Reviewer")])
 
     def test_uncertain_write_recovery_reads_the_journal_of_the_original_task(self):
         """ID 21 collides with a visible number; the verified task URL still identifies its journal."""

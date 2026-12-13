@@ -526,7 +526,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     what the streams have to explain.
     """
     from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, effective_config
-    from .external_launch import builtin_environment, prepare
+    from .external_launch import API_ENV, builtin_environment, prepare
     from .runtime import agent_proxy_environment
     from .herdr import PRIVATE_ENV
     env = builtin_environment(os.environ)
@@ -539,9 +539,16 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     env.update(proxy)
     authenticated_urls = {value for name, value in proxy.items() if name in AGENT_PROXY_VARIABLES
                           and name.upper() != "NO_PROXY" and "@" in value}
-    if authenticated_urls:
-        # A CLI can print its proxy environment on failure. Keep only metadata
-        # in durable diagnostics for this launch, even if the CLI dumps headers.
+    # A provider can echo credentials in either stream, including on failure.
+    # Never publish raw captures for a route with a launcher-supplied secret.
+    secret_names = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                    "OPENAI_API_KEY", "CODEX_API_KEY", API_ENV}
+    secrets = set()
+    confidential = bool(authenticated_urls or route.get("api_provider") or route["provider"] == "mcode"
+                        or any(env.get(name) for name in secret_names))
+    if confidential:
+        if streams is not None and diagnostics is not None:
+            diagnostics["raw_streams"] = "temporary"
         streams = None
     from .mcode import BROKER
     for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE", BROKER):
@@ -577,9 +584,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     diagnostics["raw_streams"] = "temporary"
         result = output_directory / "result.json"
         # Only the protected archive may name a verdict-bearing capture.
-        anonymous = bool(authenticated_urls) or (key and reviewer and streams is None)
+        anonymous = confidential or (key and reviewer and streams is None)
         # Leave raw replies unlinked and keep stdin independent of the CLI's output.
-        json_reply = key and anonymous and route["provider"] == "codex"
+        json_reply = anonymous and route["provider"] == "codex"
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
@@ -636,7 +643,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if mini:
                 from .mcode_launch import managed
                 command, env, cwd, expected, allowed, failed = managed(
-                    route, role, api_config, private, env, root, read_paths)
+                    route, role, api_config, private, env, root, read_paths, redactions=secrets)
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"])
@@ -657,6 +664,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             env[SYNC_EXECUTOR_ENV] = "1"
             if "parent" in route.get("assignment", {}):
                 env["AGENT_BOX_SYNC_PARENT"] = route["assignment"]["parent"]
+                env["AGENT_BOX_SYNC_SOURCE"] = route["assignment"].get("source", "")
             # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
             sync_temp = private / "tmp"
             sync_temp.mkdir(mode=0o700)
@@ -753,6 +761,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 for url in authenticated_urls:
                     report = report.replace(url, "<redacted proxy URL>")
+                if confidential:
+                    # Non-authentication headers can be ordinary text or single digits.
+                    # Only redact credentials actually delivered to this process.
+                    secrets.update(env[name] for name in secret_names if env.get(name))
+                    for secret in sorted(secrets, key=len, reverse=True):
+                        report = report.replace(secret, "<redacted credential>")
                 if reviewer:
                     report = {**review_report(report), "text": report}
                 if route["provider"] == "codex":

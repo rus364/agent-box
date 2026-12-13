@@ -72,7 +72,7 @@ def external(directory, endpoint, model, settings, effort, key_name):
     return target, expected
 
 
-def builtin(profile, config, env, model):
+def builtin(profile, config, env, model, redactions):
     """Isolate the SQLite session and never grant refresh authority to the disposable login."""
     from . import mcode_account as account
     from .atomicio import read_shared_file
@@ -91,6 +91,7 @@ def builtin(profile, config, env, model):
         env[API_ENV] = key
     else:
         login = account.login(directory, source)
+        redactions.add(login.token)
         expected.update(providerKind="minimax-managed")
         settings.update(minimaxModelSource="token_plan")
         env["MAVIS_REGION"] = login.region
@@ -152,7 +153,7 @@ def host_binary(private, env, original):
                           "unavailable", stage="preflight")
 
 
-def managed(route, role, config, private, env, root, read_paths):
+def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
     from . import role_tools
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, auth_name, connection
@@ -187,7 +188,7 @@ def managed(route, role, config, private, env, root, read_paths):
         target, expected = external(profile, endpoint, model, settings, effort, API_ENV)
     else:
         try:
-            target, expected = builtin(profile, config, env, model)
+            target, expected = builtin(profile, config, env, model, redactions if redactions is not None else set())
         except (AgentBoxError, ValueError, OSError, KeyError, TypeError, RecursionError):
             raise ProviderFailure("Check MiniMax login or API-key settings", "authentication", stage="preflight") from None
     # Project MCP servers load even with a fresh HOME. Keep cwd outside the checkout.

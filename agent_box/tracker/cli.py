@@ -14,7 +14,7 @@ from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, repository_root, server_identity, write_setup
 from .audit import audit_project
-from .core import (NORMALIZED_LABEL, STATES, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
+from .core import (NORMALIZED_LABEL, STATES, ContextLinks, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
                    root_task, set_checkboxes, task_context)
 from .registry import make_adapter
 
@@ -254,9 +254,27 @@ def unintegrated(root, adapter, task):
     return None
 
 
+def sync_readable(adapter, projects, task, *, linked=True):
+    """Only the assigned tree or project and its directly linked evidence are readable."""
+    parent = os.environ["AGENT_BOX_SYNC_PARENT"]
+    if task.project in projects:
+        if not parent or root_task(task, adapter.get).id == parent:
+            return True
+    if linked:
+        links = ContextLinks()
+        for origin in dict.fromkeys((os.environ.get("AGENT_BOX_SYNC_SOURCE"), parent)):
+            if origin:
+                adapter.context_relations(origin, links)
+                if any(task.id in ids for ids in links.by_kind.values()):
+                    return True
+    return False
+
+
 def dispatch(args):
     if "AGENT_BOX_SYNC_PARENT" in os.environ:
-        if args.adoption or args.command not in {"get", "comments", "search", "comment", "update"}:
+        if (args.adoption or args.provider or args.command not in {"get", "comments", "search", "comment", "update"}
+                or getattr(args, "project", None) or getattr(args, "recursive", False)
+                or getattr(args, "context_page", None) is not None):
             raise TrackerError("Plan sync only reads tasks, updates descriptions and adds comments", "conflict")
         if args.command == "update" and (not args.revision or not args.description_file
                                          or args.title is not None or args.priority is not None):
@@ -327,6 +345,22 @@ def dispatch(args):
                 "lifecycle": report}
     adapter, binding, root = context(args.provider, args.command in ("ready", "next", "claim", "state", "move", "delete-project"),
                                     args.adoption)
+    sync = "AGENT_BOX_SYNC_PARENT" in os.environ
+    if sync and not binding:
+        raise TrackerError("Plan sync requires a repository binding", "conflict")
+    if sync and args.command in {"get", "comments"}:
+        # A visible number may identify another Vikunja task. The writer,
+        # verification read and journal must all address the canonical ID.
+        task = (adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)
+                if args.task.startswith(("https://", "http://")) else adapter.get(args.task))
+        if not sync_readable(adapter, set(adapter.subtree(binding.project, binding.recursive)), task):
+            raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
+        if args.command == "comments":
+            return adapter.comments(task.id)
+        result = task.to_dict()
+        if args.comments:
+            result["comments"] = adapter.comments(task.id)
+        return result
     if args.command == "status":
         user = adapter.identity()
         config = effective_config()
@@ -386,6 +420,9 @@ def dispatch(args):
         options = {"open_only": not args.include_done} if args.command == "search" else {}
         tasks = adapter.search(project, getattr(args, "query", ""), args.recursive or bool(binding and binding.recursive),
                                **options)
+        if sync:
+            projects = set(adapter.subtree(binding.project, binding.recursive))
+            tasks = [task for task in tasks if sync_readable(adapter, projects, task, linked=False)]
         if args.command == "search" and args.exclude_label:
             tasks = [task for task in tasks if args.exclude_label not in task.labels]
         if args.command in ("ready", "next"):

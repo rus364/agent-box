@@ -491,8 +491,9 @@ would also need to earn back its own usage while preserving review coverage.
   receipts. A failed removal is reported as `review_streams_error` and leaves
   the task Done. If the host denies durable capture for an authorized round, the
   scoped runner uses anonymous captures and reports `raw_streams: temporary`.
-  When agent-box supplies an authenticated proxy, it skips raw
-  review stream retention and captures stdout and stderr in unnamed files.
+  Managed MiniMax runs, named endpoints, explicit provider keys and
+  authenticated proxies skip raw stream retention and capture stdout
+  and stderr in unnamed files. Only failure metadata is retained on error.
   For anonymous Codex capture, the completed turn supplies the final agent message and usage through JSONL.
 - Any failed managed run, workers and scouts included, writes
   `provider-failures/<id>.json` under global workflow storage (0700/0600) with safe metadata and

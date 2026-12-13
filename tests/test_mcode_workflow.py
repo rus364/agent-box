@@ -214,7 +214,7 @@ class MiniMaxTests(unittest.TestCase):
                 parse_connections({"fixture": spec})
 
     def test_sync_scope_checks_live_task_before_either_write(self):
-        """A sibling tree or a closed task remains readable but must never receive a sync write."""
+        """Neither a sibling tree nor a closed task may receive a sync write."""
         from agent_box.tracker import cli
         from agent_box.tracker.core import Task
         task = Task("1", "p", "child", parent="42", revision="r")
@@ -490,8 +490,8 @@ class MixedWorkflowTests(WorkflowCase):
         other = self.root.parent / "other-project"
         other.mkdir()
 
-        def inspect(route, role, conf, private, env, root, paths):
-            _, child, cwd, *_ = original(route, role, conf, private, env, root, paths)
+        def inspect(route, role, conf, private, env, root, paths, **kwargs):
+            _, child, cwd, *_ = original(route, role, conf, private, env, root, paths, **kwargs)
             self.assertFalse(cwd.is_relative_to(other))
             for key in ("TMPDIR", "TEMP", "TMP"):
                 self.assertEqual(child[key], str(private))
@@ -517,7 +517,7 @@ class MixedWorkflowTests(WorkflowCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_DIR=str(git), GIT_WORK_TREE=str(self.root)):
             private = Path(tmp)
             head = workflow.gw.head_sha(self.root)
-            role_tools.server({}, "sync", private, {}, self.root, [])
+            role_tools.server({"assignment": {"parent": ""}}, "sync", private, {}, self.root, [])
             scope = json.loads((private / "scope.json").read_bytes())
             with patch.dict(os.environ, GIT_DIR="/wrong", GIT_WORK_TREE="/wrong"):
                 self.assertIn(head, role_tools.history(self.root, {}, scope["git"]))

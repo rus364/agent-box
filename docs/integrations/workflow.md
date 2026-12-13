@@ -454,7 +454,10 @@ matching reread followed by a journal comment on that task before accepting
 completion. After an uncertain write, inspect the task before reconciliation. Codex sync retains
 its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned scope,
-open state and description revision. This guards against accidental edits.
+open state and description revision. Search stays in the assigned project
+or parent tree. Direct links from the source or assigned parent also grant
+read-only evidence access. Use canonical IDs for verification reads so a
+visible task number cannot select another card. This guards against accidental edits.
 Codex has a shell and can change its own environment.
 Native Claude sync still uses its own session permissions. If its shell
 cannot pass a long description, reconcile any partial changes before

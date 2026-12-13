@@ -13,6 +13,7 @@ from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 from test_external_config import external_config
 from test_runtime import IsolatedRuntimeTest
+from workflow_fixtures import codex_reply
 
 
 class ExternalProcessTests(unittest.TestCase):
@@ -346,7 +347,8 @@ class ExternalProcessTests(unittest.TestCase):
                 for name, value in config.agents.proxy.environment().items():
                     self.assertEqual(kwargs['env'][name], value)
                 if cli == 'codex':
-                    Path(command[command.index('-o') + 1]).write_text(report)
+                    self.assertNotIn("-o", command)
+                    codex_reply(kwargs['stdout'], report)
                 else:
                     kwargs['stdout'].write(json.dumps({'result': report, 'is_error': False}))
                 return Mock(returncode=0)

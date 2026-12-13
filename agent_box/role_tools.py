@@ -138,6 +138,8 @@ def tracker(root, config, args):
     env.update(config.get("git", {}))
     env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
+    env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
+    env["AGENT_BOX_SYNC_SOURCE"] = source or ""
     if action in ("comment", "update"):
         if not isinstance(data, str) or not data.strip() or failed.exists() or any(failed.parent.glob("pending-read-*")):
             raise ValueError
@@ -148,7 +150,6 @@ def tracker(root, config, args):
         journal = obligation(task)
         if journal.exists() and (action == "update" or journal.read_bytes()):
             raise ValueError
-        env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
         # A lost reply cannot prove a mutation did not reach the tracker.
         failed.with_name("tracker-attempted").touch()
         failed.with_name("tracker-pending").touch()

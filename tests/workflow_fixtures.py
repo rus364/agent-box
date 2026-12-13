@@ -4,6 +4,7 @@ Test modules import these from here rather than from each other, so deleting
 one module's tests never breaks another's setup.
 """
 import inspect
+import json
 import os
 import subprocess
 import tempfile
@@ -72,6 +73,14 @@ def clone(directory, name="clone"):
     for args in (["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"]):
         subprocess.run(["git", *args], cwd=target, check=True, capture_output=True)
     return target
+
+
+def codex_reply(stream, report):
+    """Credential-bearing runs use the completed turn without a named result file."""
+    for event in ({"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": report}},
+                  {"type": "turn.completed"}):
+        stream.write(json.dumps(event) + "\n")
 
 
 def managed_runner(provider):
