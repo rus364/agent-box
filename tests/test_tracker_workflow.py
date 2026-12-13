@@ -184,6 +184,17 @@ class TrackerWorkflowTests(unittest.TestCase):
         self.assertEqual(c.checkboxes("- <pre>\n  - [ ] hidden\n- [x] real")[0]["text"], "real")
         self.assertEqual(c.checkboxes("<div>\n</div>\n- [ ] hidden\n\n- [ ] real")[0]["text"], "real")
 
+    def test_ordered_continuations_do_not_split_completed_paragraphs(self):
+        """Only an ordered list starting at one can interrupt an open paragraph."""
+        c = self.core()
+        for prefix in ("", "  2. still part of the claim\n", "        continued\n"):
+            body = "- [x] rollout\n" + prefix + "  2) [ ] staging only"
+            self.assertEqual([item["text"] for item in c.checkboxes(body)], ["rollout"])
+            self.assertNotEqual(c.sync_progress(body), c.sync_progress(body.replace("staging", "production")))
+        for body in ("1. [x] done\n2. [ ] sibling", "- [x] done\n  01. [ ] nested",
+                     "- [x] done\n\n  2) [ ] nested", "- [x] done\n  1. [ ] nested"):
+            self.assertEqual([i["checked"] for i in c.checkboxes(body)], [True, False])
+
     def test_empty_list_marker_opens_a_container_only_for_immediate_content(self):
         """A nested requirement can block landing while a separated code example cannot."""
         c = self.core()

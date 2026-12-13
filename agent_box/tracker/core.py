@@ -264,7 +264,7 @@ def _thematic_break(text):
     return re.fullmatch(r"([-*_])(?: *\1){2,}", text.rstrip(" \r\n"))
 
 
-_LIST_MARKER = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)])( +|(?=\r?\n?$))")
+_LIST_MARKER = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|(?=\r?\n?$))")
 _BLOCK_TAG = re.compile(
     r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
     r"dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|"
@@ -353,17 +353,23 @@ def _checklist(body):
                 bullet = _LIST_MARKER.match(stripped)
                 if not bullet or _thematic_break(stripped):
                     break
-                empty_item = not stripped[bullet.end():].strip()
-                if empty_item and continuing:
-                    empty_item = False
+                # A noninitial number can start a sibling after dedent,
+                # but cannot interrupt the current item's paragraph.
+                empty = not stripped[bullet.end():].strip()
+                if continuing and (empty or bullet["number"] and int(bullet["number"]) != 1):
+                    paragraph = True
                     break
+                empty_item = empty
                 list_item, continuing = True, False
-                padding = len(bullet[1])
-                column = indent + bullet.start(1) + (padding if not empty_item and padding <= 4 else 1)
+                padding = len(bullet["space"])
+                column = indent + bullet.start("space") + (padding if not empty_item and padding <= 4 else 1)
                 containers.append((column, containers[-1][1]))
                 indent += bullet.end()
                 stripped = stripped[bullet.end():]
-            if indent < containers[-1][0] + 4:
+            if indent >= containers[-1][0] + 4:
+                # Indented code cannot interrupt a paragraph either.
+                paragraph = continuing
+            elif not paragraph:
                 fence = _fence(stripped)
                 html_end = _html_end(stripped, continuing)
                 if html_end and html_end.search(stripped):

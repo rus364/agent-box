@@ -274,10 +274,13 @@ class MiniMaxTests(unittest.TestCase):
                         self.assertRaisesRegex(AgentBoxError, "checklist progress"):
                     cli.dispatch(args)
             for continuation in ("  required protocol", "lazy continuation", "\n  more details",
-                                 "  - nested requirement", "\n  - [ ] nested requirement"):
+                                 "  - nested requirement", "\n  - [ ] nested requirement",
+                                 "  2. [ ] Use staging only"):
                 task.description = "- [x] shipped\n" + continuation + "\n1. [ ] pending"
+                changed = (continuation.replace("staging", "production") if "staging" in continuation
+                           else "  changed")
                 with self.subTest(continuation=continuation), \
-                        patch.object(cli.sys, "stdin", io.StringIO(task.description.replace(continuation, "  changed"))), \
+                        patch.object(cli.sys, "stdin", io.StringIO(task.description.replace(continuation, changed))), \
                         self.assertRaisesRegex(AgentBoxError, "checklist progress"):
                     cli.dispatch(args)
             task.description = "- [x] shipped\n1. [ ] pending"
