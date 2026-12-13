@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from dataclasses import asdict
 from functools import cache
@@ -259,7 +260,28 @@ def unintegrated(root, adapter, task):
 
 def sync_progress(body):
     """Pending requirements may be clarified. Completed work keeps its original claim."""
-    return [item["text"] if item["checked"] else None for item in checkboxes(body)]
+    items = {item["offset"]: item["checked"] for item in checkboxes(body)}
+    marks = list(items.values())
+    claims = []
+    active = None
+    offset = 0
+    blank = False
+    for raw in body.splitlines(keepends=True):
+        line = raw.rstrip("\r\n")
+        indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+        # Markdown allows lazy paragraph continuations and indented blocks
+        # after blank lines. Keep nested lists inside the completed claim.
+        if active is not None and line.strip() and indent <= active:
+            if blank or re.match(r"\s*(?:#{1,6}|[-*+]|\d+[.)])(?:\s|$)", line):
+                active = None
+        if active is None and items.get(offset):
+            active = indent
+            claims.append([])
+        if active is not None:
+            claims[-1].append(line)
+        blank = not line.strip()
+        offset += len(raw)
+    return marks, ["\n".join(lines).rstrip("\n") for lines in claims]
 
 
 def sync_readable(projects, task, get):
@@ -271,9 +293,12 @@ def sync_linked(adapter, task_id):
     links = ContextLinks()
     for origin in dict.fromkeys((os.environ.get("AGENT_BOX_SYNC_SOURCE"), os.environ["AGENT_BOX_SYNC_PARENT"])):
         if origin:
-            adapter.context_relations(origin, links)
+            with links.reading(origin):
+                adapter.context_relations(origin, links)
             if any(task_id in ids for ids in links.by_kind.values()):
                 return True
+    if links.errors:
+        raise TrackerError("Cannot verify Plan sync read scope from incomplete links", "provider")
     return False
 
 

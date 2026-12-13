@@ -128,6 +128,19 @@ class ResolutionTests(unittest.TestCase):
                 cli.dispatch(cli.parser().parse_args(["update", "21", "--description-file", "-", "--revision", "r"]))
         self.assertFalse(self.client.writes)
 
+    def test_sync_linked_evidence_can_be_verified_by_the_parent_alone(self):
+        """An unavailable source neither vetoes a parent link nor authorizes unrelated reads."""
+        def relations(origin, links):
+            if origin == "319":
+                raise TrackerError("source unavailable")
+            links.add("related", "400")
+
+        with (patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="21", AGENT_BOX_SYNC_SOURCE="319"),
+              patch.object(self.adapter, "context_relations", side_effect=relations)):
+            self.assertEqual(self.get(self.client.url + "/tasks/400", "--no-comments")["id"], "400")
+            with self.assertRaisesRegex(TrackerError, "incomplete links"):
+                self.get("322", "--no-comments")
+
     def test_sync_search_reuses_shared_ancestors_only_within_one_search(self):
         """A common parent can cost a full issue and journal read per child on Jira."""
         from agent_box.tracker.core import Task
