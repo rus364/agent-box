@@ -354,8 +354,7 @@ class InvocationEnvironmentTests(unittest.TestCase):
 
     def test_every_launch_keeps_background_managed_runs_through_pressure_spikes(self):
         """Claude Code's PSI reaper killed a background managed review, CLI and all.
-        A box's tmux server keeps its first launch's environment, so a Codex or
-        shell launch must carry the opt-out for a later Claude pane. It is per
+        A Codex or shell launch may itself run managed Claude children. It is per
         exec, so enabling it never recreates a box, and env.set still wins."""
         name = runtime.PRESSURE_REAP_OPT_OUT
         for agent in ("claude", "codex", "shell"):
@@ -957,7 +956,7 @@ class HostModeTests(IsolatedRuntimeTest):
                     runtime.host_main(agent, ["--model", "example"])
                     command = [f"/usr/bin/{agent}", "--model", "example"]
                     if enabled:
-                        self.assertEqual(self.agent_command(call)[2:], ["_session", agent, *command])
+                        self.assertEqual(self.agent_command(call), [*runtime.helper(False), "_session", agent, *command])
                     else:
                         self.assertEqual(self.agent_command(call), command)
 

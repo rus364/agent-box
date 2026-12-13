@@ -108,19 +108,6 @@ def builtin(profile, config, env, model):
     return model, expected
 
 
-def role_tools(role):
-    from . import mcode_tools
-    return {"mcp__scope__" + item["name"] for item in mcode_tools.tools(role)}
-
-
-def role_prompt(role, root, prompt):
-    if role == "sync":
-        from .plan_sync import tool_prompt
-        prompt = tool_prompt(prompt)
-    return (f"Project root: {root}. Use only these scope tools: "
-            + ", ".join(sorted(role_tools(role))) + ". Paths are relative to the project.\n" + prompt)
-
-
 def host_binary(private, env, original):
     """Check the executable with the role's isolated home before granting credentials."""
     import os
@@ -166,9 +153,7 @@ def host_binary(private, env, original):
 
 
 def managed(route, role, config, private, env, root, read_paths):
-    from pathlib import Path
-    import sys
-    from . import mcode_bridge, mcode_tools
+    from . import role_tools
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, auth_name, connection
     from .provider_runner import ProviderFailure, managed_environment
@@ -212,15 +197,10 @@ def managed(route, role, config, private, env, root, read_paths):
               "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke").split()
     atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
         dict(tool_name=name, matcher=dict(kind="tool")) for name in denied]), 0o600)
-    failed = private / "tool-failed"
-    scope = private / "scope.json"
-    atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
-                                  launcher=mcode_bridge.helper(), failed=str(failed), environment=original,
-                                  assignment=route.get("assignment", {})), 0o600)
-    server = dict(enabled=True, type="stdio", command=sys.executable,
-                  args=["-I", "-S", str(Path(mcode_tools.__file__).resolve()), str(scope)])
+    server, failed = role_tools.server(route, role, private, original, root, read_paths)
+    server["enabled"] = True
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
-    allowed = role_tools(role)
+    allowed = role_tools.names(role)
     command = [binary, "exec", "--model", target, "--advisor", "off", "--permission", "smart",
                "--no-ptc", "--input", "-", "--output-format", "stream-json"]
     if effort and effort != "default":

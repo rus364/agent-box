@@ -255,6 +255,12 @@ def unintegrated(root, adapter, task):
 
 
 def dispatch(args):
+    if "AGENT_BOX_SYNC_PARENT" in os.environ:
+        if args.adoption or args.command not in {"get", "comments", "search", "comment", "update"}:
+            raise TrackerError("Plan sync only reads tasks, updates descriptions and adds comments", "conflict")
+        if args.command == "update" and (not args.revision or not args.description_file
+                                         or args.title is not None or args.priority is not None):
+            raise TrackerError("Plan sync requires a revision and a description-only update", "conflict")
     if args.adoption and args.command not in {"audit", "status", "search", "resolve", "get", "comments", "checklist",
                                              "update", "tier", "relation", "comment", "check", "state", "normalized",
                                              "move", "delete-project"}:

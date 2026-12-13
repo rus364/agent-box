@@ -1351,11 +1351,13 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
             delivery = prompt
-            if candidate["provider"] == "mcode":
-                from .mcode_launch import role_prompt
+            from .role_tools import role_prompt, uses_scope
+            scoped = uses_scope(candidate["provider"], role, assignment)
+            if scoped or role == "sync" and assignment:
                 candidate = dict(candidate, assignment=assignment or {})
+            if scoped:
                 delivery = role_prompt(role, read_paths[0] if candidate["assignment"].get("pages_only") else root, prompt)
-                check_size(len(delivery.encode("utf-8")), config, f"MiniMax {role} assignment")
+                check_size(len(delivery.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
                          **({"on_completed": lambda report: on_completed(completed(report))} if on_completed else {}))

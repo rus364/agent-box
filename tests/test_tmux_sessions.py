@@ -50,6 +50,17 @@ class TmuxSessionCommandTests(unittest.TestCase):
             root=Path(self.tmp.name), git=Path(self.tmp.name) / "git", gh=Path(self.tmp.name) / "gh", glab=Path(self.tmp.name) / "glab",
         )
 
+    def test_box_recorder_ignores_other_clients_shell_startup(self):
+        """A stale PATH or BASH_ENV must not run before the selected session."""
+        startup = self.state.root / "startup"
+        startup.write_text("exit 77")
+        for agent in ("claude", "codex", "mcode", "shell"):
+            session = runtime.tmux_session(agent, self.state)
+            argv = session.wrap(["/bin/sh", "-c", "exit 23"])
+            subprocess.run(argv[argv.index("--") + 1:], check=True,
+                           env={"PATH": "/missing", "BASH_ENV": str(startup)})
+            self.assertEqual(session.status_path.read_text(), "23")
+
     def test_session_is_per_launch_not_per_agent(self):
         """Two `agent-box claude` runs stay two independent Claude sessions."""
         session = runtime.tmux_session("claude", self.state)

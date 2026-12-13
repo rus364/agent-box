@@ -16,6 +16,13 @@ from test_runtime import IsolatedRuntimeTest
 
 
 class ExternalProcessTests(unittest.TestCase):
+    def test_box_helpers_ignore_workspace_python_configuration(self):
+        """Named credentials and session control must use the image interpreter."""
+        for agent in ("claude", "codex", "mcode"):
+            cmd = runtime.external_command([agent], agent, "fixture", container=True)
+            self.assertEqual(cmd[:cmd.index("_external")],
+                             ["/usr/bin/python3", "-I", "-S", str(runtime.CONTAINER_LAUNCHER)])
+
     def test_external_provider_does_not_inherit_native_desktop_identity_hooks(self):
         """An external child must not bind a native account through its configured hooks."""
         from agent_box.herdr import IDENTITY_ENV

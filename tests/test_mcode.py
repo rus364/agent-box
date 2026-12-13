@@ -460,7 +460,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 env = pane[2]
             wrapper = command.index("_external")
             self.assertLess(before, wrapper)
-            self.assertEqual(command[wrapper - 4:wrapper], runtime.mcode_bridge.BOX_HELPER)
+            self.assertEqual(command[wrapper - 4:wrapper], runtime.BOX_HELPER)
             self.assertEqual(env[mcode.DATA_ENV], "/native")
             self.assertNotIn("named-key", str(command))
             with tempfile.TemporaryDirectory() as tmp:
@@ -502,7 +502,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             runtime.write_session_environment(path, values)
             runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
             command[command.index(str(paths.CONTAINER_LAUNCH_ENV / path.name))] = str(path)
-            target = runtime.mcode_bridge.BOX_HELPER[0] if interactive else mcode.BINARY
+            target = runtime.BOX_HELPER[0] if interactive else mcode.BINARY
             output = subprocess.check_output([
                 sys.executable, str(runtime.HOST_SESSION_RUNNER), *command[runner + 1:command.index(target, runner + 1)],
                 sys.executable, "-c", "import os; print(os.environ['PATH'], os.environ['KEY'], os.environ['TERM'])",
@@ -1020,7 +1020,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         bot = self.config.host.notifications
         bot.enabled = True
         bot.telegram_token, bot.telegram_chat_id = "configured-token", "configured-chat"
-        keys = runtime.mcode_bridge.BOT_KEYS
+        keys = runtime.notify_module.BOT_KEYS
         self.config.box.env.forward = list(keys)
         self.config.box.env.set[keys[0]] = "literal"
         for args in (["--version"], ["--help"], ["login"], ["exec", "prompt"]):
@@ -1067,8 +1067,36 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 for argv, environment in ((call.call_args.args[0], call.call_args.kwargs["env"]), (command, env)):
                     observer = json.loads(argv[argv.index("_mcode-start") + 1])
                     self.assertEqual(observer["notifications"], expected)
-                    for key, value in runtime.mcode_bridge.bot_environment(bot).items():
+                    for key, value in runtime.notify_module.bot_environment(bot).items():
                         self.assertEqual(environment.get(key), value if expected else None)
+
+    def test_existing_agents_keep_notification_choices_private_per_pane(self):
+        """A Claude or Codex pane must neither seed tmux with a token nor inherit another pane's decision."""
+        bot = self.config.host.notifications
+        bot.enabled = True
+        bot.telegram_token, bot.telegram_chat_id = "sensitive-token", "sensitive-chat"
+        off = runtime.notify_module.NOTIFY_OFF_ENV
+        for agent in ("codex", "claude"):
+            for pane in (False, True):
+                for inherited, explicit, expected in (("1", None, False), ("1", "", True), ("", "1", False)):
+                    self.config.box.env.set = {} if explicit is None else {off: explicit}
+                    with (self.subTest(agent=agent, pane=pane, explicit=explicit),
+                          mock.patch.dict(os.environ, {off: inherited, **dict.fromkeys(runtime.notify_module.BOT_KEYS, "old")}),
+                          mock.patch.object(runtime, "announce_existing_sessions"),
+                          mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+                          mock.patch.object(runtime, "tmux_enabled", return_value=pane),
+                          self.assertRaises(SystemExit)):
+                        runtime.runtime_main([agent], runtime.PACKAGE_ROOT)
+                    _, _, command, flags, env = self.launch.call_args.args
+                    self.assertNotIn("sensitive-", str((command, flags)))
+                    if pane:
+                        self.assertTrue(set(flags).isdisjoint(runtime.notify_module.BOT_KEYS))
+                        handoff = self.launch.call_args.kwargs.get("pane_env")
+                        sent = handoff[2] if handoff else {}
+                    else:
+                        sent = {key: env[key] for key in flags if "=" not in key}
+                    for key, value in runtime.notify_module.bot_environment(bot).items():
+                        self.assertEqual(sent.get(key), value if expected else None)
 
     def test_notification_secrets_are_scoped_to_the_observer_launch(self):
         """Never send bot keys in public argv, to login commands or to the tmux server."""
@@ -1088,11 +1116,11 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertNotIn("sensitive-", str((command, flags)))
                 self.assertEqual(json.loads(command[command.index("_mcode-start") + 1])["notifications"], expected)
                 if pane and not args:
-                    self.assertTrue(set(flags).isdisjoint(runtime.mcode_bridge.BOT_KEYS))
+                    self.assertTrue(set(flags).isdisjoint(runtime.notify_module.BOT_KEYS))
                     sent = self.launch.call_args.kwargs["pane_env"][2]
                 else:
                     sent = {key: env[key] for key in flags if "=" not in key}
-                for key, value in runtime.mcode_bridge.bot_environment(bot).items():
+                for key, value in runtime.notify_module.bot_environment(bot).items():
                     self.assertEqual(sent.get(key), value if expected else None)
 
     def test_provider_key_opt_in_does_not_grant_minimax_anthropic_credentials(self):
@@ -1168,7 +1196,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.write_session_environment(path, {"HOME": "/box"} | values)
                 runner = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
                 command[command.index(str(paths.CONTAINER_LAUNCH_ENV / path.name))] = str(path)
-                args = command[runner + 1:command.index(runtime.mcode_bridge.BOX_HELPER[0], runner + 1)]
+                args = command[runner + 1:command.index(runtime.BOX_HELPER[0], runner + 1)]
                 output = subprocess.check_output([
                     sys.executable, str(runtime.HOST_SESSION_RUNNER), *args, sys.executable,
                     "-c", "import json, os; print(json.dumps(dict(os.environ)))",

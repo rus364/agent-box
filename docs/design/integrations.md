@@ -48,8 +48,8 @@ host stays the source of truth; changes made in the box disappear with it.
   launch, which is how renewed host logins (for example a 12-hour Yandex IAM
   token) reach a running box. Git, `gh` and `glab` configuration copies are seeded only
   when the box is created. The GitHub token is not a copy: it is forwarded per
-  exec, but tmux sessions inherit the environment of the launch that started
-  the box's tmux server.
+  direct exec or handed to a single tmux pane through a private file.
+  The shared server receives the terminal type and box defaults.
 - **Git.** Identity is read key by key with `git config --get`. The GitHub
   token is forwarded by name (`--env=GH_TOKEN`, or the existing
   `GH_TOKEN`/`GITHUB_TOKEN`) so its value never lands in argv, which `/proc`

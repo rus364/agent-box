@@ -135,7 +135,7 @@ def value_options(cli):
              '--mcp-config', '--agent', '--agents', '--permission-mode', '--tools', '--allowedTools',
              '--allowed-tools', '--disallowedTools', '--disallowed-tools', '--append-system-prompt',
              '--system-prompt', '--output-format', '--input-format', '--json-schema', '--max-turns',
-             '--settings'})
+             '--settings', '--setting-sources'})
 
 
 def invocation_settings(cli, args, *, managed=False):
@@ -159,6 +159,7 @@ def invocation_settings(cli, args, *, managed=False):
                 '--environment', '--tmux', '--background', '--bg'})
     if managed:
         blocked.discard('--settings')
+        blocked.discard('--setting-sources')
     values = value_options(cli)
     index, subcommand, print_mode, positionals = 0, None, False, []
     headless = False

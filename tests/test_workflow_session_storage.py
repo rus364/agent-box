@@ -493,7 +493,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                     self.assertEqual(overlay["GIT_WORK_TREE"], str(root))
                     self.assertEqual(overlay["GIT_LITERAL_PATHSPECS"], "1")
                     self.assertEqual(overlay["GIT_CONFIG_GLOBAL"], runtime.box_global_git_config())
-                    self.assertIn("GIT_LITERAL_PATHSPECS", invocation)
+                    self.assertNotIn("GIT_LITERAL_PATHSPECS", invocation)
                     self.assertNotIn("GIT_LITERAL_PATHSPECS=1", invocation)
                 pane = {command[i + 1] for i, arg in enumerate(command) if arg == "-e"}
                 key = workflow_state.repository_key(root)
@@ -503,7 +503,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 if enabled:
                     expected.add("AGENT_BOX_WORKFLOW_STATE=/mounted/workflow")
                 self.assertEqual(pane, expected)
-                self.assertTrue(expected.issubset(invocation))
+                self.assertTrue(expected.isdisjoint(invocation))
+                self.assertTrue(expected.issubset({f"{k}={v}" for k, v in pane_env[2].items()}))
                 paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
                 key = workflow_state.repository_key(root)
                 grants = {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "plan-sync")}

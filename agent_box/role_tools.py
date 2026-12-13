@@ -1,4 +1,4 @@
-"""Private stdio MCP server for a single managed MiniMax role. Runs under python -I -S."""
+"""Private stdio MCP server for a single managed workflow role. Runs under python -I -S."""
 import contextlib
 import hashlib
 import json
@@ -11,9 +11,42 @@ import sys
 import tempfile
 
 
+def names(role):
+    return {"mcp__scope__" + item["name"] for item in tools(role)}
+
+
+def role_prompt(role, root, prompt):
+    if role == "sync":
+        from .plan_sync import tool_prompt
+        prompt = tool_prompt(prompt)
+    return (f"Project root: {root}. Use only these scope tools: "
+            + ", ".join(sorted(names(role))) + ". Paths are relative to the project.\n" + prompt)
+
+
+def server(route, role, private, original, root, read_paths):
+    from . import runtime
+    from .atomicio import atomic_write_json
+    failed = private / "tool-failed"
+    scope = private / "scope.json"
+    atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
+                                  launcher=runtime.helper(), failed=str(failed), environment=original,
+                                  assignment=route.get("assignment", {})), 0o600)
+    server = dict(type="stdio", command=sys.executable,
+                  args=["-I", "-S", str(Path(__file__).resolve()), str(scope)])
+    return server, failed
+
+
+def uses_scope(provider, role, assignment):
+    return (provider == "mcode" or provider == "claude" and role == "sync"
+            or role == "scout" and (assignment or {}).get("pages_only") is True)
+
+
 def tools(role):
     def tool(name, description, required, **fields):
-        return dict(name=name, description=description, inputSchema=dict(
+        read_only = name in ("inspect_path", "history")
+        return dict(name=name, description=description,
+                    annotations=dict(readOnlyHint=read_only, destructiveHint=not read_only, openWorldHint=name == "tracker"),
+                    inputSchema=dict(
             type="object", required=required, additionalProperties=False,
             properties={k: {"type": v} for k, v in fields.items()}))
     result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Start at line 1. Resume with start and character offset.",
@@ -81,14 +114,22 @@ def tracker(root, config, args):
         raise ValueError
     data = args["text"] if action in ("comment", "update") else ""
     env = dict(os.environ, **config["environment"])
-    env.pop("AGENT_BOX_EXTERNAL_API_KEY", None)
+    for key in list(env):
+        if key.startswith(("ANTHROPIC_", "CLAUDE_", "AGENT_BOX_EXTERNAL_", "GIT_")):
+            del env[key]
+    env.pop("AGENT_BOX_API_BASELINE", None)
     env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     if action in ("comment", "update"):
         failed = Path(config["failed"])
-        if failed.exists() or any(failed.parent.glob("pending-read-*")):
+        if not data.strip() or failed.exists() or any(failed.parent.glob("pending-read-*")):
+            raise ValueError
+        if config["assignment"].get("source") and not failed.with_name("tracker-read").exists():
             raise ValueError
         env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
+        # A lost reply cannot prove a mutation did not reach the tracker.
+        failed.with_name("tracker-attempted").touch()
+        failed.with_name("tracker-pending").touch()
     pending = None
     if action in ("get", "comments", "search"):
         key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
@@ -106,6 +147,17 @@ def tracker(root, config, args):
         return "Tracker read failed. Retry the same read before proceeding."
     if pending is not None:
         pending.unlink(missing_ok=True)
+        if action == "get":
+            source = config["assignment"].get("source")
+            if not source or task == source or str(json.loads(result.stdout)["id"]) == source:
+                Path(config["failed"]).with_name("tracker-read").touch()
+            if args.get("comments"):
+                plain = [*cmd[:-1], "--no-comments"]
+                key = hashlib.sha256(json.dumps(plain).encode()).hexdigest()
+                pending.with_name("pending-read-" + key).unlink(missing_ok=True)
+    else:
+        failed.with_name("tracker-written").touch()
+        failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
 
 

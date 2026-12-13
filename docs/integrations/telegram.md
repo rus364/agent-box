@@ -83,3 +83,6 @@ to prompts in the terminal. Phone control is unavailable with MiniMax Code
 **Where the token goes.** The bot token stays in
 `~/.config/agent-box/config.json` (mode 0600). Boxes never see that file; they
 receive only the token and chat ID, and only while notifications are usable.
+A box pane receives them through a private one-use file, keeping them out
+of the shared tmux server. Managed workflow roles drop both variables.
+Use `--no-notify` to disable notices for one launch.

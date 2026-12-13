@@ -1452,11 +1452,6 @@ IMAGE_TOOLS_ENV = "AGENT_BOX_TOOLS"
 BROWSER_ENABLED_ENV = "AGENT_BOX_BROWSER"
 BROWSER_SESSION_GRACE_SECONDS = 60
 
-def browser_mcp_args(session_dir: Path) -> list[str]:
-    """The workspace speaks MCP through a private host-owned stdio bridge."""
-    return ["python3", str(session_dir / "client.py"), str(session_dir / "mcp.sock")]
-
-
 def browser_codex_overrides(session_dir: Path | None, server_command: list[str] | None = None, *, server_name=BROWSER_MCP_SERVER_NAME) -> list[str]:
     """``-c`` overrides registering the browser MCP for one Codex launch.
 
@@ -1469,7 +1464,7 @@ def browser_codex_overrides(session_dir: Path | None, server_command: list[str] 
     """
     if session_dir is None:
         return []
-    command, *args = server_command or browser_mcp_args(session_dir)
+    command, *args = server_command or browser.box_client(session_dir)
     table = (
         f"command={toml_string(command)}, "
         f"args=[{', '.join(toml_string(arg) for arg in args)}]"
@@ -1492,7 +1487,7 @@ def browser_claude_args(session_dir: Path | None, server_command: list[str] | No
     """
     if session_dir is None:
         return []
-    command, *args = server_command or browser_mcp_args(session_dir)
+    command, *args = server_command or browser.box_client(session_dir)
     config_path = session_dir / "mcp.json"
     atomic_write_json(config_path, {
         "mcpServers": {server_name: {"command": command, "args": args}},
@@ -2176,6 +2171,18 @@ def confirm_k3s(spec: WorkspaceContainerSpec) -> None:
         raise AgentBoxError("the k3s cluster was stopped or recreated while this launch was starting; "
                             "run the command again")
     k3s.confirm_retention(spec.workspace_id, config.box.k3s)
+
+
+BOX_HELPER = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER)]
+
+
+def helper(container=None):
+    """Keep launcher imports independent of the workspace and the previous tmux client."""
+    if container is None:
+        container = inside_box() and KEEPER_PATH.is_file()
+    if container:
+        return BOX_HELPER
+    return [sys.executable, "-B", "-I", "-S", str(HOST_LAUNCHER)]
 
 
 def inside_box() -> bool:
@@ -3172,12 +3179,12 @@ class TmuxSession:
         # `finish` tells a detached session from a finished one.
         recorder = 'status=$1; shift; "$@"; printf %s "$?" >"$status"'
         if desktop_session(self.name):
-            prefix = ([sys.executable, str(HOST_LAUNCHER)] if host_root else ["/usr/bin/python3", str(CONTAINER_LAUNCHER)])
+            prefix = helper(container=not host_root)
             run = [*prefix, "_herdr-record", str(self.status_path), *command]
         else:
             # A shared server may pass another client's BASH_ENV, imported
             # functions or PATH to the recorder before the private runner.
-            interpreter = ["/bin/bash", "-p"] if not host_root and self.name.startswith("mcode-") else [shell]
+            interpreter = ["/bin/bash", "-p"] if not host_root else [shell]
             run = [*interpreter, "-c", recorder, "agent-box-session", str(self.status_path), *command]
         return tmux_argv(
             "new-session", "-s", self.name, *(arg for value in environment for arg in ("-e", value)),
@@ -3689,6 +3696,11 @@ def launch_in_workspace_container(
 PRESSURE_REAP_OPT_OUT = "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"
 
 
+def box_notifications(config):
+    off = notify_module.NOTIFY_OFF_ENV
+    return config.host.notifications.usable and not config.box.env.set.get(off, os.environ.get(off))
+
+
 def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None = None,
                    tmux: bool = False, inherited_proxy: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
     """Per-exec env flags and the host environment from which named values flow.
@@ -3708,9 +3720,9 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         env.update({name: inherited_proxy[name] for name in config.box.env.forward if name in inherited_proxy})
     # MiniMax consumes literal assignments inside the box. In particular a
     # project PATH must never participate in resolving the host Podman client.
+    for name in notify_module.BOT_KEYS:
+        env.pop(name, None)
     if agent == "mcode":
-        for name in mcode_bridge.BOT_KEYS:
-            env.pop(name, None)
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
         forwarded.extend(user_env(config, environment=env))
@@ -3726,18 +3738,13 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in proxy]
         env.update(proxy)
         forwarded.extend(f"--env={name}" for name in proxy)
-    if config.host.notifications.usable and agent in {"claude", "codex"}:
-        env[notify_module.NOTIFY_TOKEN_ENV] = config.host.notifications.telegram_token
-        env[notify_module.NOTIFY_CHAT_ID_ENV] = config.host.notifications.telegram_chat_id
-        forwarded += [
-            f"--env={notify_module.NOTIFY_TOKEN_ENV}",
-            f"--env={notify_module.NOTIFY_CHAT_ID_ENV}",
-        ]
+    forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in notify_module.BOT_KEYS]
+    if agent in {"claude", "codex"} and box_notifications(config):
+        env.update(notify_module.bot_environment(config.host.notifications))
+        forwarded.extend(f"--env={name}" for name in notify_module.BOT_KEYS)
     # `--env=NAME` means inherit NAME from the local podman client. Convert
     # the existing helpers' argv spelling into exec_argv's compact form.
-    # Every agent gets the reaper opt-out, not only Claude: a tmux server keeps
-    # the environment of the launch that started it, so a later Claude session
-    # in a box first opened by `agent-box codex` would otherwise lack it.
+    # Other agents may also run managed Claude children.
     # Listed before user flags so an explicit box.env.set still wins.
     return [f"TERM={env.get('TERM', 'xterm-256color')}", f"{PRESSURE_REAP_OPT_OUT}=1",
             *(item[6:] for item in forwarded)], env
@@ -4101,7 +4108,7 @@ def _runtime_main(
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items()
-                    if k not in herdr.PRIVATE_ENV and k not in mcode_bridge.BOT_KEYS}
+                    if k not in herdr.PRIVATE_ENV and k not in notify_module.BOT_KEYS}
         settings = forwarded_user_values(config, os.environ) | literals
         data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
@@ -4236,11 +4243,9 @@ def _runtime_main(
             else:
                 command = ["claude", *rest]
         elif agent == "mcode":
-            browsers = {name: ["/usr/bin/python3", "-I", "-S", *browser_mcp_args(directory)[1:]] for name, directory in
+            browsers = {name: browser.box_client(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            off = notify_module.NOTIFY_OFF_ENV
-            mcode_notify = (session_tools and config.host.notifications.usable
-                            and not settings.get(off, os.environ.get(off)))
+            mcode_notify = session_tools and box_notifications(config)
             command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
                                             desktop=bool(herdr_key) and apply_integrations,
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
@@ -4283,30 +4288,16 @@ def _runtime_main(
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
                                                      inherited_proxy=inherited_proxy)
-            if herdr_key:
-                # The outer tmux client needs the terminal type even when the
-                # collector takes the entire provider environment privately.
-                terminal_env = [item for item in invocation if item.startswith("TERM=")]
-            pane_settings = {}
+            # The first client seeds the shared server. Only TERM belongs
+            # there. Deliver the rest to this pane after tmux starts it.
+            terminal_env = [item for item in invocation if item.startswith("TERM=")]
             if agent == "mcode":
                 if mcode_notify:
-                    process_env.update(mcode_bridge.bot_environment(config.host.notifications))
-                    invocation.extend(mcode_bridge.BOT_KEYS)
+                    process_env.update(notify_module.bot_environment(config.host.notifications))
+                    invocation.extend(notify_module.BOT_KEYS)
                 invocation = [item for item in invocation if item not in data
                               and item not in {"MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED"}]
-                if session:
-                    # The first client seeds a shared tmux server. Deliver the
-                    # account, API keys and proxy only to the intended pane.
-                    pane_settings = {key: process_env[key] for key in invocation
-                                     if "=" not in key and key not in herdr.PRIVATE_ENV}
-                    invocation = [item for item in invocation if "=" in item]
-                    defaults = dict(item.split("=", 1) for item in invocation)
-                    pane_settings = defaults | pane_settings | literals | data
-                    if herdr_key:
-                        # The collector replaces the private file and applies
-                        # launch policy after the user's pane environment.
-                        invocation = []
-                else:
+                if not session:
                     process_env.update(data)
                     invocation.extend(data)
                     owned = {item.partition("=")[0] for item in [*extra_env, *pane_workflow]}
@@ -4345,43 +4336,39 @@ def _runtime_main(
                     selected_git = {k: v for k, v in git_env.items() if k.startswith("GIT_")}
                     process_env = {**process_env, **selected_git}
                     invocation = [item for item in invocation if not item.startswith("GIT_")] + list(selected_git)
+                route_env = {}
+                for item in invocation:
+                    key, sep, val = item.partition("=")
+                    if sep or key in process_env:
+                        route_env[key] = val if sep else process_env[key]
+                if agent == "mcode":
+                    route_env.update(literals | data)
+                if agent != "shell":
+                    route_env.update(proxy)
+                route_env.update(item.split("=", 1) for item in policy if "=" in item)
+                invocation = terminal_env
                 if herdr_key:
                     if not api_provider:
-                        invocation.append(f"{herdr.RUN_ENV}={agent}/{herdr_key}")
-                    route_env = pane_settings | proxy if pane_settings else {}
-                    for item in invocation:
-                        key, sep, val = item.partition("=")
-                        if sep or key in process_env:
-                            route_env[key] = val if sep else process_env[key]
+                        route_env[herdr.RUN_ENV] = f"{agent}/{herdr_key}"
                     provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        created_ms=desktop_created, spec=spec,
                                                        workflow_dirs=roots if not codex_remote else (),
                                                        route_env=route_env, telegram=bool(channel))
                     herdr_rollback.callback(herdr.cancel_box_start, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
-                    command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-start", agent, herdr_key, *command]
-                    command = ["/usr/bin/python3", "-I", "-S", str(CONTAINER_LAUNCHER), "_herdr-pane", agent, herdr_key, *command]
-                    # Only the pane-bound collector receives provider credentials. The shared tmux
-                    # server starts with the box defaults even if this is its first client.
-                    invocation = terminal_env
-                elif agent == "shell":
-                    command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
-                               *(f"{name}={value}" for name, value in proxy.items()), *command]
-                elif proxy or pane_git or pane_settings:
-                    overlay = pane_settings | proxy
-                    if pane_settings:
-                        overlay.update(item.split("=", 1) for item in policy if "=" in item)
-                    if pane_git:
-                        overlay.update(selected_git)
+                    command = [*BOX_HELPER, "_herdr-start", agent, herdr_key, *command]
+                    command = [*BOX_HELPER, "_herdr-pane", agent, herdr_key, *command]
+                else:
+                    if agent == "shell":
+                        command = ["env", "-u", AGENT_PROXY_ACTIVE, "-u", AGENT_PROXY_FILE,
+                                   *(f"{name}={value}" for name, value in proxy.items()), *command]
                     path = session_environment_path(session, runtime_state.launch_env)
                     source = str(CONTAINER_LAUNCH_ENV / path.name)
-                    pane_env = (path, session, overlay)
+                    pane_env = (path, session, route_env)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                    if pane_settings:
-                        command = ["/usr/bin/python3", "-I", "-S", str(runner), source, *command]
-                    else:
-                        mode = "--overlay-git" if pane_git else "--overlay"
-                        command = ["python3", str(runner), mode, source, *command]
+                    # MiniMax already captured a clean baseline in its image probe.
+                    mode = [] if agent == "mcode" else ["--overlay-git" if pane_git else "--overlay"]
+                    command = ["/usr/bin/python3", "-I", "-S", str(runner), *mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
             return command, invocation, process_env, pane_env
 
@@ -5156,6 +5143,11 @@ def _host_main(
             env[CLAUDE_SAFE_MODE_ENV] = "1"
         if getattr(config, "_launch", {}).get("notify") is False:
             env[notify_module.NOTIFY_OFF_ENV] = "1"
+        if not nested or env.get(notify_module.NOTIFY_OFF_ENV):
+            # Host hooks read their own credential file. A nested box still
+            # needs the explicit grant from the parent session.
+            for key in notify_module.BOT_KEYS:
+                env.pop(key, None)
         # agent-box's own request channel is not part of the session it describes.
         for key in [k for k in env if k.startswith(ENV_PREFIX)]:
             del env[key]
@@ -5210,11 +5202,11 @@ def _host_main(
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
             # Information commands exec directly, without the observer wrapper.
-            for key in mcode_bridge.BOT_KEYS:
+            for key in notify_module.BOT_KEYS:
                 env.pop(key, None)
             mcode_notify = session_tools and config.host.notifications.usable and not env.get(notify_module.NOTIFY_OFF_ENV)
             if mcode_notify:
-                env.update(mcode_bridge.bot_environment(config.host.notifications))
+                env.update(notify_module.bot_environment(config.host.notifications))
         remote = not api_provider and remote_control_invocation(agent, rest, options)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
@@ -5251,7 +5243,7 @@ def _host_main(
                 if herdr_terminal:
                     key = uuid.uuid4().hex
                     desktop_env = env | {herdr.RUN_ENV: f"{agent}/{key}"}
-                    desktop_command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, *command]
+                    desktop_command = [*helper(False), "_herdr-pane", agent, *command]
                     with ExitStack() as rollback:
                         def prepare_recovery():
                             herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
@@ -5270,7 +5262,7 @@ def _host_main(
                             if herdr.recovering():
                                 raise
                             warn(f"{exc}; starting an ordinary tmux session")
-                            command = [sys.executable, str(HOST_LAUNCHER), "_herdr-pane", agent, "--status-only", *command]
+                            command = [*helper(False), "_herdr-pane", agent, "--status-only", *command]
                             env[herdr.HELPERS_ENV] = str(Path(tmux).resolve())
                 try:
                     return host_tmux_launch(workspace, agent, command, env, tmux)
@@ -5295,9 +5287,7 @@ def _host_main(
 
 
 def external_command(command: list[str], agent: str, name: str, *, container: bool, herdr_desktop=False) -> list[str]:
-    launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
-    if container and agent == "mcode":
-        launcher = mcode_bridge.BOX_HELPER
+    launcher = helper(container)
     probe = ["--herdr-desktop"] if herdr_desktop and agent == "codex" else []
     return [*launcher, "_external", *probe, name, agent, *command]
 
@@ -5306,7 +5296,7 @@ def remote_control_command(command: list[str], agent: str, config: Config, *, co
                            herdr_desktop=False) -> list[str]:
     if not getattr(config.agents, agent).remote_control:
         return command
-    launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
+    launcher = helper(container)
     # Only the ordinary local fallback receives the host-verified directories.
     local = ["--local-handoffs", *map(str, fallback_roots)] if fallback_roots else []
     desktop = ["--herdr-fallback"] if herdr_desktop and agent == "codex" else []

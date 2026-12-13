@@ -619,7 +619,8 @@ class PlanSyncTests(WorkflowCase):
         envelope = (Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text()
         def command(route, role, root, result, read_paths):
             if route["provider"] == "claude":
-                return [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", envelope]
+                return [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", envelope,
+                        "--mcp-config", "{}"]
             return [sys.executable, "-c", "from pathlib import Path; import sys; "
                     "Path(sys.argv[1]).write_text('Sync: UNCHANGED')", str(result)]
 
@@ -775,6 +776,99 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(result["plan_sync"]["status"], "REQUIRED")
         self.assertIn("workflow sync 1 --event after", self.run_workflow("inspect", "1")["next_step"])
 
+    def test_sync_stdio_delivers_long_text_once_after_source_read(self):
+        """No shell or command-size filter may reinterpret an assigned Unicode description."""
+        import tempfile
+        from agent_box import role_tools, runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            stub = private / "tracker.py"
+            stub.write_text(
+                "import json, os, sys\nfrom pathlib import Path\n"
+                "assert os.environ['AGENT_BOX_RUNTIME_CONFIG'] == 'fixture'\n"
+                "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
+                "if sys.argv[2] == 'get': print(json.dumps({'id':'1'}))\n"
+                "else:\n"
+                "    assert sys.argv[1:] == ['tracker','update','1','--revision','rev','--description-file','-']\n"
+                "    assert os.environ['AGENT_BOX_SYNC_PARENT'] == '42'\n"
+                "    with Path(__file__).with_suffix('.out').open('xb') as f: f.write(sys.stdin.buffer.read())\n")
+            with patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(stub)]):
+                server, failed = role_tools.server({"assignment": {"parent": "42", "source": "1"}},
+                                                   "sync", private, {}, self.root, [])
+            body = "## Пример 🦊\n\n$(exit 1)\nEOF\n" + "ü" * 12000 + "\n"
+            operations = [dict(action="get", task="https://tracker/1"),
+                          dict(action="update", task="1", revision="rev", text=body),
+                          dict(action="get", task="1")]
+            request = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(name="tracker", arguments=op)))
+                              + "\n" for i, op in enumerate(operations))
+            replies = subprocess.check_output([server["command"], *server["args"]], input=request, text=True,
+                                              env=dict(os.environ, AGENT_BOX_RUNTIME_CONFIG="fixture",
+                                                       ANTHROPIC_API_KEY="synthetic"), timeout=10)
+            self.assertEqual(len(replies.splitlines()), 3)
+            self.assertNotIn("isError", replies)
+            self.assertFalse(failed.exists())
+            self.assertEqual(stub.with_suffix(".out").read_bytes(), body.encode())
+
+    def test_codex_sync_carries_the_same_parent_through_fallback(self):
+        """A replacement sync must not gain permission to edit another task tree."""
+        from agent_box import config
+        def launch(argv, **kwargs):
+            if argv[0] == "claude":
+                raise FileNotFoundError
+            self.assertEqual(kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
+            Path(argv[argv.index("-o") + 1]).write_text("Sync: UNCHANGED")
+            return Mock(returncode=0)
+        spec = dict(candidate("claude", "haiku", "default"), fallbacks=[candidate("codex", "fixture", "high")])
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
+            result = workflow.execute(self.config.workflow, spec, "sync", self.root, "brief",
+                                      assignment={"source": "1", "parent": "42"})
+            self.assertEqual(result["route"]["provider"], "codex")
+
+    def test_sync_rejects_lifecycle_and_unversioned_edits_before_dispatch(self):
+        """The CLI must apply the same constraints to shell and structured sync calls."""
+        from agent_box.tracker import cli
+        for argv in (["state", "1", "Done"], ["update", "1", "--description-file", "-"],
+                     ["update", "1", "--revision", "r", "--description-file", "-", "--title", "changed"]):
+            with self.subTest(argv=argv), patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), \
+                    patch.object(cli, "context") as context, self.assertRaisesRegex(cli.TrackerError, "Plan sync"):
+                cli.dispatch(cli.parser().parse_args(argv))
+            context.assert_not_called()
+
+    def test_claude_sync_checks_tool_activity_before_acceptance_or_retry(self):
+        """A denied write, missing MCP server or late error must not conceal tracker effects."""
+        from agent_box import config
+        spec = dict(candidate("claude", "haiku", "default"), assignment={"parent": "1", "source": "1"})
+        quota = (Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text()
+        for events, response, accepted in (
+                ([], {"result": "Sync: UNCHANGED"}, False),
+                (["read"], {"result": "Sync: UNCHANGED"}, True),
+                (["read"], {"result": "Sync: UPDATED"}, False),
+                (["read", "attempted", "written"], {"result": "Sync: UPDATED"}, True),
+                (["read", "attempted", "written"], {"result": "Sync: UNCHANGED"}, False),
+                (["read"], {"result": "Sync: UNCHANGED", "permission_denials": [{"tool_name": "Bash"}]}, False),
+                (["read", "attempted", "written", "pending"], {"result": "Sync: UPDATED"}, False),
+                (["read", "attempted"], json.loads(quota), False)):
+            def launch(argv, **kwargs):
+                self.assertFalse(Path(kwargs["cwd"]).is_relative_to(self.root))
+                cfg = json.loads(argv[argv.index("--mcp-config") + 1])
+                path = Path(cfg["mcpServers"]["scope"]["args"][-1])
+                self.assertEqual(json.loads(path.read_text())["assignment"], spec["assignment"])
+                for event in events:
+                    (path.parent / ("tracker-" + event)).touch()
+                kwargs["stdout"].write(json.dumps(response))
+                return Mock(returncode=0)
+
+            with self.subTest(events=events, result=response.get("result")), \
+                    patch.object(config, "effective_config", return_value=self.config), \
+                    patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
+                if accepted:
+                    self.assertEqual(provider_runner.run(spec, "sync", self.root, "brief"), response["result"])
+                else:
+                    with self.assertRaises(ProviderFailure) as error:
+                        provider_runner.run(spec, "sync", self.root, "brief")
+                    self.assertFalse(error.exception.before_work)
+
     def test_profile_and_runner_keep_tracker_access_separate_from_file_editing(self):
         self.assertLess(len(plan_sync.RULES.split()), 300)
         spec = candidate("codex", "gpt-sync", "high")
@@ -787,10 +881,11 @@ class PlanSyncTests(WorkflowCase):
         self.assertIn("permissions.agent_box_sync.network.enabled=true", command)
         claude = provider_runner.build_command(candidate("claude", "haiku", "default"), "sync", self.root, self.report)
         tools = claude[claude.index("--tools") + 1]
-        self.assertIn("Bash", tools)
-        self.assertNotIn("Edit", tools)
-        self.assertNotIn("Write", tools)
-        self.assertIn("Bash(agent-box tracker *)", claude[claude.index("--allowedTools") + 1])
+        self.assertEqual(tools, "")
+        allowed = claude[claude.index("--allowedTools") + 1]
+        self.assertIn("mcp__scope__tracker", allowed)
+        self.assertNotIn("Bash", allowed)
+        self.assertIn("--strict-mcp-config", claude)
 
     def test_codex_sync_may_spill_long_heredocs_only_into_temporary_directories(self):
         """Bash writes a heredoc of 8 KiB or more to a temporary file; a fully read-only

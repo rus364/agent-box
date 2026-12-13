@@ -145,8 +145,8 @@ class BrowserSessionStateTests(IsolatedRuntimeTest):
 class BrowserMcpArgvTests(unittest.TestCase):
     def test_workspace_client_can_only_connect_to_its_session(self):
         """The agent receives a byte relay, never arbitrary host Podman execution."""
-        args = runtime.browser_mcp_args(Path("/state/browser/claude-1"))
-        self.assertEqual(args, ["python3", "/state/browser/claude-1/client.py",
+        args = runtime.browser.box_client(Path("/state/browser/claude-1"))
+        self.assertEqual(args, ["/usr/bin/python3", "-I", "-S", "/state/browser/claude-1/client.py",
                                 "/state/browser/claude-1/mcp.sock"])
 
     def test_browser_mounts_cannot_expose_a_core_socket_from_the_host(self):
@@ -185,7 +185,7 @@ class CodexBrowserInjectionTests(IsolatedRuntimeTest):
             ["exec", "hi"], browser_config(), Path("/state/browser/codex-7"))
         override = command[command.index("-c") + 1]
         self.assertTrue(override.startswith("mcp_servers.agent_box_browser={"))
-        self.assertIn('command="python3"', override)
+        self.assertIn('command="/usr/bin/python3"', override)
         self.assertIn('"/state/browser/codex-7/mcp.sock"', override)
 
     def test_override_is_valid_toml_naming_a_stdio_server(self):
@@ -195,8 +195,8 @@ class CodexBrowserInjectionTests(IsolatedRuntimeTest):
         key, _, value = override.partition("=")
         parsed = tomllib.loads(f"x = {value}")["x"]
         self.assertEqual(key, "mcp_servers.agent_box_browser")
-        self.assertEqual(parsed["command"], "python3")
-        self.assertEqual(parsed["args"], runtime.browser_mcp_args(Path("/state/browser/codex-7"))[1:])
+        self.assertEqual(parsed["command"], "/usr/bin/python3")
+        self.assertEqual(parsed["args"], runtime.browser.box_client(Path("/state/browser/codex-7"))[1:])
 
     def test_composes_with_chatgpt_desktop_mcp_filtering(self):
         """Both kinds of override reach Codex through the same ephemeral -c
@@ -243,9 +243,10 @@ class ClaudeBrowserInjectionTests(unittest.TestCase):
             self.assertEqual(args[0], "--mcp-config")
             written = json.loads(Path(args[1]).read_text())
         server = written["mcpServers"]["agent_box_browser"]
-        self.assertEqual(server["command"], "python3")
+        self.assertEqual(server["command"], "/usr/bin/python3")
         self.assertTrue(server["args"][-1].endswith("mcp.sock"))
-        self.assertTrue(server["args"][0].endswith("client.py"))
+        self.assertEqual(server["args"][:2], ["-I", "-S"])
+        self.assertTrue(server["args"][-2].endswith("client.py"))
 
     def test_config_file_lives_in_the_workspace_runtime_state(self):
         with tempfile.TemporaryDirectory() as tmp:

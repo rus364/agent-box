@@ -41,9 +41,9 @@ rather than mounting keys or disabling host-key checks.
 Git, `gh` and `glab` configuration is copied into the box when it is created; changes
 made inside the box disappear with it, and changed settings take effect for the
 next box (`agent-box stop`, then launch). The forwarded token is read again at
-every launch: direct commands (`--no-tmux`, pipes, `claude -p`) get the current
-one, while interactive sessions share the box's tmux server, which keeps the
-environment it started with, so a renewed `gh` login reaches them in a new box.
+every launch. Direct commands and new tmux panes use the current selection.
+A renewed `gh` login reaches the next pane without restarting the box.
+Existing sessions retain their original environment.
 
 ## One-session overrides
 

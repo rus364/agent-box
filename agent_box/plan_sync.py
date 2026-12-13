@@ -28,7 +28,7 @@ SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 
 
 def tool_prompt(prompt):
-    """The managed MiniMax tracker tool supplies stdin and never exposes a shell."""
+    """The managed tracker tool supplies stdin and never exposes a shell."""
     rules = RULES.replace("Use the tracker CLI", "Use the tracker tool for tracker CLI operations")
     return prompt.replace(RULES, rules.replace(CLI_DELIVERY, TOOL_DELIVERY), 1)
 
@@ -347,7 +347,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         save(root, task, result)
         try:
             output = workflow.execute(config.workflow, selected, "sync", root, prompt,
-                                      assignment={"parent": parent.id if settings.scope == "parent" else ""})
+                                      assignment={"parent": parent.id if settings.scope == "parent" else "", "source": task.id})
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
             if output.get("failures"):

@@ -19,25 +19,10 @@ from . import atomicio, herdr, mcode, mcode_account, notify, paths, personal_bro
 from .errors import AgentBoxError, SharedFileConflict
 
 
-BOX_HELPER = ["/usr/bin/python3", "-I", "-S", str(paths.CONTAINER_LAUNCHER)]
 LOCK = ".agent-box-mcode.lock"
-
-
-def helper():
-    from . import runtime
-    if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
-        return BOX_HELPER
-    return [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER)]
-
-
 NOTICE_EVENTS = ("Stop", "PermissionRequest")
 HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
 HOOK_BYTES = 256 * 1024
-BOT_KEYS = (notify.NOTIFY_TOKEN_ENV, notify.NOTIFY_CHAT_ID_ENV)
-
-
-def bot_environment(config):
-    return {notify.NOTIFY_TOKEN_ENV: config.telegram_token, notify.NOTIFY_CHAT_ID_ENV: config.telegram_chat_id}
 
 
 def shared_skills():
@@ -49,7 +34,8 @@ def shared_skills():
 def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None, setup=False):
     if mcode.invocation(argv[1:]).info:
         return argv
-    launcher = BOX_HELPER if container else helper()
+    from . import runtime
+    launcher = runtime.BOX_HELPER if container else runtime.helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
     if container:
         # Nested launches must inherit this client's selection, including a return to the default.
@@ -660,7 +646,7 @@ def serve(pid, life, server, browsers, events):
                 elif name in browsers:
                     peer.settimeout(None)
                     children = [child for child in children if child.poll() is None]
-                    env = {k: v for k, v in os.environ.items() if k not in BOT_KEYS}
+                    env = {k: v for k, v in os.environ.items() if k not in notify.BOT_KEYS}
                     try:
                         children.append(subprocess.Popen(browsers[name], stdin=peer, stdout=peer, env=env))
                     except (OSError, ValueError):
@@ -675,7 +661,7 @@ def serve(pid, life, server, browsers, events):
 
 
 def session_events(settings, pid):
-    events = NOTICE_EVENTS if settings["notifications"] and all(os.environ.get(k) for k in BOT_KEYS) else ()
+    events = NOTICE_EVENTS if settings["notifications"] and all(os.environ.get(k) for k in notify.BOT_KEYS) else ()
     if (settings.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
             and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
         events += herdr.EVENTS
@@ -722,7 +708,8 @@ def watch():
 
 
 def start_observer(directory, settings):
-    observer = subprocess.Popen([*helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    from . import runtime
+    observer = subprocess.Popen([*runtime.helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
     with observer.stdin:
         observer.stdin.write(json.dumps({"pid": os.getpid(), "directory": str(directory),
@@ -759,7 +746,7 @@ def start(options, argv):
                 warn(notice)
             if session and not settings.get("setup") and (settings["browsers"] or events or skills):
                 start_observer(directory, settings)
-            for key in BOT_KEYS:
+            for key in notify.BOT_KEYS:
                 os.environ.pop(key, None)
             if "replacement" in settings:
                 root, expected = settings["replacement"]

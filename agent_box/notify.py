@@ -45,6 +45,7 @@ NOTIFY_COMMAND = "agent-box notify claude"
 SUPPRESS_NOTIFY_ENV = "AGENT_BOX_SUPPRESS_NOTIFY"
 NOTIFY_TOKEN_ENV = "AGENT_BOX_NOTIFY_TOKEN"
 NOTIFY_CHAT_ID_ENV = "AGENT_BOX_NOTIFY_CHAT_ID"
+BOT_KEYS = (NOTIFY_TOKEN_ENV, NOTIFY_CHAT_ID_ENV)
 #: Set by ``agent-box --no-notify``. Host hooks would otherwise still find the
 #: credential file, so the session says "none" instead of withholding values.
 NOTIFY_OFF_ENV = "AGENT_BOX_NOTIFY_OFF"
@@ -103,6 +104,10 @@ def sync_credentials(config: Any, path: Path = NOTIFY_CREDENTIALS) -> None:
         }, stat.S_IRUSR | stat.S_IWUSR)
     else:
         path.unlink(missing_ok=True)
+
+
+def bot_environment(config):
+    return {NOTIFY_TOKEN_ENV: config.telegram_token, NOTIFY_CHAT_ID_ENV: config.telegram_chat_id}
 
 
 def load_credentials(path: Path = NOTIFY_CREDENTIALS) -> tuple[str, str] | None:

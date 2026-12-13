@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_box import (api_models, config, external_launch, mcode_account, mcode_bridge, mcode_launch,
-                       mcode_result, mcode_tools, provider_runner, workflow)
+                       mcode_result, role_tools, provider_runner, workflow)
 from agent_box.errors import AgentBoxError
 from agent_box.external_config import MCODE_FORMATS, parse_connections
 from agent_box.launch_options import parse_spec
@@ -130,36 +130,36 @@ class MiniMaxTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "42"}, failed=str(Path(tmp) / "failed"))
         args = dict(action="update", task="1", text="é" * 20827, revision="r")
-        with patch.object(mcode_tools.subprocess, "run") as run:
+        with patch.object(role_tools.subprocess, "run") as run:
             run.return_value.returncode = 0
-            mcode_tools.tracker(".", settings, args)
+            role_tools.tracker(".", settings, args)
             self.assertEqual(run.call_args.args[0], ["agent-box", "tracker", "update", "1", "--revision", "r",
                                                     "--description-file", "-"])
             self.assertEqual(run.call_args.kwargs["input"], args["text"])
             self.assertEqual(run.call_args.kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
             with self.assertRaises(ValueError):
-                mcode_tools.tracker(".", settings, dict(args, action="state"))
+                role_tools.tracker(".", settings, dict(args, action="state"))
             run.assert_called_once()
 
     def test_retried_tracker_read_clears_only_its_own_failure(self):
         """A verified retry permits reconciliation, but another task cannot confirm this write."""
-        with tempfile.TemporaryDirectory() as tmp, patch.object(mcode_tools.subprocess, "run") as run:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
             settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "1"},
                             failed=str(Path(tmp) / "failed"))
             args = dict(action="get", task="1")
             run.side_effect = [Mock(returncode=1), Mock(returncode=0, stdout="other"),
                                Mock(returncode=0, stdout="verified"), Mock(returncode=1)]
-            self.assertIn("Retry", mcode_tools.tracker(".", settings, args))
-            mcode_tools.tracker(".", settings, dict(args, task="2"))
+            self.assertIn("Retry", role_tools.tracker(".", settings, args))
+            role_tools.tracker(".", settings, dict(args, task="2"))
             self.assertTrue(list(Path(tmp).glob("pending-read-*")))
             for action in ("comment", "update"):
                 with self.assertRaises(ValueError):
-                    mcode_tools.tracker(".", settings, dict(args, action=action, text="premature", revision="r"))
+                    role_tools.tracker(".", settings, dict(args, action=action, text="premature", revision="r"))
             self.assertEqual(run.call_count, 2)
-            self.assertEqual(mcode_tools.tracker(".", settings, args), "verified")
+            self.assertEqual(role_tools.tracker(".", settings, args), "verified")
             self.assertFalse(list(Path(tmp).glob("pending-read-*")))
             with self.assertRaises(ValueError):
-                mcode_tools.tracker(".", settings, dict(args, action="comment", text="note"))
+                role_tools.tracker(".", settings, dict(args, action="comment", text="note"))
 
     def test_final_role_prompt_is_bounded_before_any_launch(self):
         """A fitting brief does not entitle the provider to an over-budget assignment."""
@@ -280,20 +280,20 @@ class MiniMaxTests(unittest.TestCase):
             (root / "hard").hardlink_to(outside)
             for path in ("link/original", "../original", ".git/config", ".agent-box.json", str(outside)):
                 with self.assertRaises((OSError, ValueError)):
-                    mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
+                    role_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
             for path in ("hard", "new/file"):
-                mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
+                role_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
                 self.assertEqual((root / path).read_text(), "change")
             self.assertEqual(outside.read_text(), "keep")
 
     def test_long_line_can_resume_at_unicode_character_boundaries(self):
         """A cursor must eventually reach the end of even a single minified input line."""
         lines = ["header\n", "é" * 140000 + "\n", "tail\n"]
-        first = mcode_tools.page(lines, {})
+        first = role_tools.page(lines, {})
         self.assertTrue(first.endswith("[more at line 2, offset 65529]"))
-        middle = mcode_tools.page(lines, dict(start=2, offset=65529))
+        middle = role_tools.page(lines, dict(start=2, offset=65529))
         self.assertTrue(middle.endswith("[more at line 2, offset 131065]"))
-        last = mcode_tools.page(lines, dict(start=2, offset=131065))
+        last = role_tools.page(lines, dict(start=2, offset=131065))
         self.assertTrue(last.endswith("3\ttail\n"))
         self.assertEqual((first + middle + last).count("é"), 140000)
 
@@ -325,7 +325,7 @@ class MiniMaxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for settings, mode in (({}, 0o600), ({"executable": True}, 0o700), ({}, 0o700), ({"executable": False}, 0o600)):
-                mcode_tools.file_tool(root, [], "save_file", dict(path="run", text="#!/bin/sh\n", **settings), ["run"])
+                role_tools.file_tool(root, [], "save_file", dict(path="run", text="#!/bin/sh\n", **settings), ["run"])
                 self.assertEqual((root / "run").stat().st_mode & 0o777, mode)
 
     def test_box_role_uses_the_admitted_binary_even_with_a_path_shadow(self):
@@ -349,7 +349,7 @@ class MiniMaxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def invoke(tool, path, **extra):
-                return mcode_tools.file_tool(root, [], tool, dict(path=path, **extra), ["docs", "old"])
+                return role_tools.file_tool(root, [], tool, dict(path=path, **extra), ["docs", "old"])
             (root / "old").write_text("keep")
             (root / "other").write_text("private")
             invoke("save_file", "docs/taken", text="taken")
@@ -377,7 +377,7 @@ class MiniMaxTests(unittest.TestCase):
                 if os.access(source.parent, os.W_OK):
                     self.skipTest("privileged user bypasses directory permissions")
                 with self.assertRaises(PermissionError):
-                    mcode_tools.file_tool(root, [], "move_file", dict(path="locked/file", destination="new"), ["."])
+                    role_tools.file_tool(root, [], "move_file", dict(path="locked/file", destination="new"), ["."])
                 self.assertFalse((root / "new").exists())
                 self.assertEqual(source.read_text(), "original")
             finally:
@@ -409,6 +409,7 @@ class MiniMaxTests(unittest.TestCase):
                 private = root / role
                 private.mkdir()
                 account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key", NODE_OPTIONS="--require=./project",
+                               AGENT_BOX_NOTIFY_TOKEN="bot", AGENT_BOX_NOTIFY_CHAT_ID="id",
                                NODE_PATH="/project", LD_PRELOAD="unsafe", BASH_ENV="/project/script",
                                NODE_EXTRA_CA_CERTS="/trust/roots")
                 with patch.object(mcode_account, "configured_environment", return_value=account), \
@@ -417,7 +418,8 @@ class MiniMaxTests(unittest.TestCase):
                         candidate("mcode", "minimax/MiniMax-M3", "default"), role, config.Config(),
                         private, account, source, [])
                 self.assertFalse(cwd.is_relative_to(source))
-                self.assertFalse({"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "BASH_ENV"} & env.keys())
+                self.assertFalse({"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "BASH_ENV",
+                                  "AGENT_BOX_NOTIFY_TOKEN", "AGENT_BOX_NOTIFY_CHAT_ID"} & env.keys())
                 self.assertEqual(env["NODE_EXTRA_CA_CERTS"], "/trust/roots")
                 self.assertEqual(expected["providerKind"], "minimax-api-key")
                 self.assertEqual("mcp__scope__save_file" in allowed, role == "worker")
@@ -468,9 +470,9 @@ class MixedWorkflowTests(WorkflowCase):
             scope = json.loads((private / "scope.json").read_text())
             base = Path(scope["root"])
             grants = list(map(Path, scope["paths"]))
-            self.assertIn("supplied", mcode_tools.file_tool(base, grants, "inspect_path", dict(path="page-000001.txt")))
+            self.assertIn("supplied", role_tools.file_tool(base, grants, "inspect_path", dict(path="page-000001.txt")))
             with self.assertRaises(ValueError):
-                mcode_tools.file_tool(base, grants, "inspect_path", dict(path=str(self.root / "unrelated")))
+                role_tools.file_tool(base, grants, "inspect_path", dict(path=str(self.root / "unrelated")))
             raise RuntimeError("scope verified")
 
         with routing_session("codex"), patch.object(config, "effective_config", return_value=self.config), \
@@ -496,14 +498,14 @@ class MixedWorkflowTests(WorkflowCase):
         workflow.gw.git(self.root, "commit", "-m", "Earlier change")
         head = workflow.gw.head_sha(self.root)
         workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Later change")
-        self.assertIn(head, mcode_tools.history(self.root, {}))
+        self.assertIn(head, role_tools.history(self.root, {}))
         shadow = self.root / "git"
         shadow.write_text("#!/bin/sh\nexit 99\n")
         shadow.chmod(0o700)
         with patch.dict(os.environ, PATH=str(self.root), GIT_DIR="/missing", GIT_WORK_TREE="/missing"):
-            self.assertIn("+original patch", mcode_tools.history(self.root, dict(commit=head)))
+            self.assertIn("+original patch", role_tools.history(self.root, dict(commit=head)))
         with self.assertRaises(ValueError):
-            mcode_tools.history(self.root, dict(commit="--output=bad"))
+            role_tools.history(self.root, dict(commit="--output=bad"))
 
     def test_mixed_worker_and_independent_review_reconcile_the_selected_model(self):
         """A real task branch and receipt must reflect the process that answered each role."""

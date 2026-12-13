@@ -13,6 +13,48 @@ from unittest.mock import patch
 
 
 class ProviderRunnerTests(unittest.TestCase):
+    def test_summary_exposes_only_the_supplied_pages(self):
+        """An oversized assignment does not grant a scout access to the checkout."""
+        import tomllib
+        from agent_box import config, provider_runner, role_tools, workflow
+
+        def popen(command, **kwargs):
+            self.assertNotIn(str(root), command)
+            self.assertFalse(Path(kwargs["cwd"]).is_relative_to(root))
+            self.assertNotIn("--add-dir", command)
+            if provider == "codex":
+                self.assertEqual(command[command.index("-C") + 1], str(kwargs["cwd"]))
+                disabled = {command[i+1] for i, flag in enumerate(command) if flag == "--disable"}
+                self.assertTrue({"shell_tool", "view_image", "multi_agent"} <= disabled)
+                setting = next(item for item in command if item.startswith("mcp_servers.scope.args="))
+                args = tomllib.loads(setting)["mcp_servers"]["scope"]["args"]
+                Path(command[command.index("-o") + 1]).write_text("summary")
+            else:
+                self.assertEqual(command[command.index("--tools") + 1], "")
+                self.assertEqual(command[command.index("--allowedTools") + 1], "mcp__scope__inspect_path")
+                args = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]["args"]
+                kwargs["stdout"].write(json.dumps({"result": "summary"}))
+            scope = json.loads(Path(args[-1]).read_bytes())
+            self.assertEqual((scope["root"], scope["paths"]), (str(pages.resolve()), []))
+            tool, = role_tools.tools(scope["role"])
+            self.assertTrue(tool["annotations"]["readOnlyHint"])
+            return unittest.mock.Mock(returncode=0)
+
+        settings = config.Config()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=settings),
+              patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(provider_runner.subprocess, "Popen", side_effect=popen)):
+            root, pages = Path(tmp) / "repo", Path(tmp) / "pages"
+            root.mkdir()
+            pages.mkdir()
+            for provider in ("claude", "codex"):
+                with self.subTest(provider=provider):
+                    route = dict(provider=provider, model="fixture", effort="high", fallbacks=[])
+                    result = workflow.execute(settings.workflow, route, "scout", root, "brief",
+                                              read_paths=[pages], assignment={"pages_only": True})
+                    self.assertEqual(result["report"], "summary")
+
     def test_builtin_managed_launch_reads_the_saved_proxy(self):
         """Workflow from a host shell must use the same opt-in proxy as an interactive CLI."""
         from agent_box import config, provider_runner
@@ -43,6 +85,9 @@ class ProviderRunnerTests(unittest.TestCase):
                     def popen(command, **kwargs):
                         self.assertNotIn("AGENT_BOX_HERDR_RUN", kwargs["env"])
                         self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+                        self.assertNotIn("AGENT_BOX_NOTIFY_TOKEN", kwargs["env"])
+                        self.assertNotIn("AGENT_BOX_NOTIFY_CHAT_ID", kwargs["env"])
+                        self.assertEqual(kwargs["env"]["AGENT_BOX_NOTIFY_OFF"], "1")
                         self.assertNotIn("BASH_ENV", kwargs["env"])
                         self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], "/fixture/ca")
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
@@ -59,6 +104,7 @@ class ProviderRunnerTests(unittest.TestCase):
                     with self.subTest(provider=provider, api=api, role=role), tempfile.TemporaryDirectory() as directory, \
                             patch.dict(os.environ, {**{key: value for key, value in os.environ.items() if key != marker},
                                                     "AGENT_BOX_HERDR_RUN": "coordinator", "NODE_OPTIONS": "--require=project",
+                                                    "AGENT_BOX_NOTIFY_TOKEN": "bot", "AGENT_BOX_NOTIFY_CHAT_ID": "id",
                                                     "NODE_EXTRA_CA_CERTS": "/fixture/ca"}, clear=True), \
                             patch.object(r.subprocess, "Popen", side_effect=popen), \
                             patch.object(config, "effective_config", return_value=config.Config()), \

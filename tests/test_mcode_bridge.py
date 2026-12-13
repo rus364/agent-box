@@ -265,7 +265,7 @@ print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/
         probe = "import os;print(os.getenv('AGENT_BOX_AGENTS_DIR', 'default'))"
         env = {"MINIMAX_DATA_DIR": str(self.root), "AGENT_BOX_AGENTS_DIR": str(self.root / "old")}
         for root in (custom, bridge.paths.DEFAULT_AGENTS_DIR):
-            with (self.subTest(root=root), mock.patch.object(bridge, "BOX_HELPER", bridge.helper()),
+            with (self.subTest(root=root), mock.patch.object(runtime, "BOX_HELPER", runtime.helper()),
                   mock.patch.object(bridge.paths, "AGENT_SKILLS_DIR", root / "skills")):
                 command = bridge.command([sys.executable, "-c", probe], {}, container=True, skills=bridge.shared_skills())
                 result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
@@ -458,7 +458,7 @@ input()
         hooks = self.root / "hooks.json"
         original = {"enabled": True, "hooks": {"Stop": [{"hooks": [{"command": "another tool", "type": "command"}]}]}}
         hooks.write_text(json.dumps(original))
-        with mock.patch.object(bridge, "helper", return_value=bridge.BOX_HELPER):
+        with mock.patch.object(runtime, "helper", return_value=runtime.BOX_HELPER):
             runtime.apply_config(None, mcode_session=(self.root, {ISOLATED}, bridge.NOTICE_EVENTS))
         with bridge.registrations(self.root, {ISOLATED}, bridge.NOTICE_EVENTS):
             self.assertEqual(json.loads(self.registry.read_text())["mcpServers"][ISOLATED], bridge.server_entry(ISOLATED))
@@ -648,11 +648,11 @@ input()
 
     def test_mixed_host_and_box_profiles_have_one_portable_client(self):
         """Neither the first launcher path nor its lifetime can constrain the shared profile."""
-        for launchers in ([bridge.helper(), bridge.BOX_HELPER], [bridge.BOX_HELPER, bridge.helper()]):
+        for launchers in ([runtime.helper(), runtime.BOX_HELPER], [runtime.BOX_HELPER, runtime.helper()]):
             for reverse in (False, True):
                 with contextlib.ExitStack() as first, contextlib.ExitStack() as second:
                     for stack, command in zip((first, second), launchers):
-                        with mock.patch.object(bridge, "helper", return_value=command):
+                        with mock.patch.object(runtime, "helper", return_value=command):
                             notices = stack.enter_context(bridge.registrations(self.root, {ISOLATED}, ["Stop"]))
                             self.assertFalse(notices)
                     (second if reverse else first).close()
@@ -848,11 +848,11 @@ input()
             if invalid:
                 (self.root / "hooks.json").write_text("broken")
             args = bridge.command(probe, {}, notifications=True)
-            env = {"MINIMAX_DATA_DIR": str(self.root), **dict.fromkeys(bridge.BOT_KEYS, "test-only")}
+            env = {"MINIMAX_DATA_DIR": str(self.root), **dict.fromkeys(notify.BOT_KEYS, "test-only")}
             result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=10, check=True)
             self.assertNotIn("test-only", result.stderr)
             self.assertEqual("hooks.json" in result.stderr, invalid)
-            for key in bridge.BOT_KEYS:
+            for key in notify.BOT_KEYS:
                 self.assertNotIn(key, result.stdout)
 
     def test_setup_preserves_even_abandoned_registrations_and_checks_both_claims(self):

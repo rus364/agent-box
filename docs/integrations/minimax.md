@@ -105,7 +105,8 @@ still need separate evidence before claiming parity.
 ## Managed workflow roles
 
 Use `mcode` in worker, scout, reviewer and sync lists, including tiers and
-session pins. Host and box roles require MiniMax Code 0.8.8 and check the\nversion before passing the assignment. Its provider
+session pins. Host and box roles require MiniMax Code 0.8.8 and check the
+version before passing the assignment. Its provider
 list returns no built-in model IDs. Use `minimax/MiniMax-M4` or
 `minimax/MiniMax-M3.1-Flash` with default, low, medium, high, xhigh or max.
 `minimax/MiniMax-M3` accepts default effort only. The managed built-ins use
@@ -125,7 +126,8 @@ to read project text and review evidence. Reviewers and sync can list commits
 and inspect patches. Only workers can save, move or remove regular files.
 For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
-relative to the checkout. Both sides of a move need permission.\nUse `executable: true` on save to grant owner execution. Use `.` for
+relative to the checkout. Both sides of a move need permission.
+Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Git metadata and `.agent-box.json` stay protected.
 Other providers receive these paths as instructions.
 

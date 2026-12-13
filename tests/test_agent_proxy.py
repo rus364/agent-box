@@ -326,19 +326,41 @@ class AgentProxyTests(IsolatedRuntimeTest):
                 self.assertFalse(bootstrap.keys() & os.environ.keys())
             self.assertEqual({key: os.environ[key] for key in bootstrap}, bootstrap)
 
+    def test_shared_server_never_receives_client_credentials(self):
+        """Switching CLI or withdrawing a grant should not require a box restart."""
+        self.proxy.enabled = False
+        self.config.box.env.forward = ["CUSTOM_API_KEY"]
+        with (mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=self.existing),
+              mock.patch.object(runtime, "tmux_enabled", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+              mock.patch.object(runtime, "github_env", return_value=["--env=GH_TOKEN"]) as github,
+              mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch):
+            for agent, grant in (("shell", True), ("codex", False), ("claude", True), ("claude", False)):
+                github.return_value = ["--env=GH_TOKEN"] if grant else []
+                with (self.subTest(agent=agent, grant=grant), self.assertRaises(SystemExit),
+                      mock.patch.dict(os.environ, GH_TOKEN="secret-git", CUSTOM_API_KEY="secret-key" if grant else "")):
+                    runtime.runtime_main([agent], runtime.PACKAGE_ROOT)
+                _, _, command, flags, _ = launch.call_args.args
+                self.assertTrue(all(item.startswith("TERM=") for item in flags))
+                self.assertNotIn("secret-", str(command))
+                settings = launch.call_args.kwargs["pane_env"][2]
+                self.assertEqual(settings.get("GH_TOKEN"), "secret-git" if grant else None)
+                self.assertEqual(settings.get("CUSTOM_API_KEY"), "secret-key" if grant else None)
+
     def test_workspace_tmux_replaces_stale_proxy_and_consumes_the_private_file(self):
-        """The one-shot overlay leaves the legacy environment for later disabled launches."""
+        """A disabled proxy must restore this client’s selection, even in an existing server."""
         legacy = 'http://old-user:old-secret@old:80'
         self.config.box.env.set['HTTPS_PROXY'] = legacy
 
         def launch(spec, workspace, command, invocation, env, **kwargs):
-            self.assertIn('HTTPS_PROXY', invocation)
+            self.assertNotIn('HTTPS_PROXY', invocation)
             self.assertNotIn('old-secret', str(invocation))
             self.assertEqual(env['HTTPS_PROXY'], legacy)
-            if not self.proxy.enabled:
-                self.assertNotIn('--overlay', command)
-                self.assertNotIn('pane_env', kwargs)
-                return 0
             idx = command.index('--overlay')
             path = kwargs['pane_env'][0]
             self.assertEqual(Path(command[idx + 1]), paths.CONTAINER_LAUNCH_ENV / path.name)
@@ -346,7 +368,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
             runtime.write_session_environment(path, kwargs['pane_env'][2])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertNotIn(self.proxy.password, str(command))
-            self.assertNotEqual(env.get('HTTPS_PROXY'), self.proxy.environment()['HTTPS_PROXY'])
+            if self.proxy.enabled:
+                self.assertNotEqual(env.get('HTTPS_PROXY'), self.proxy.environment()['HTTPS_PROXY'])
             pane_env = {**os.environ, 'HTTPS_PROXY': 'http://old:80', 'KEEP_ME': 'unchanged'}
             received = subprocess.check_output([
                 sys.executable, str(runtime.HOST_SESSION_RUNNER), '--overlay', str(path),
@@ -355,6 +378,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
             received = json.loads(received)
             for name, value in self.proxy.environment().items():
                 self.assertEqual(received[name], value)
+            if not self.proxy.enabled:
+                self.assertEqual(received["HTTPS_PROXY"], legacy)
             self.assertEqual(received['KEEP_ME'], 'unchanged')
             self.assertFalse(path.exists())
             return 0
@@ -384,7 +409,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
         retired = []
 
         def launch(spec, workspace, command, invocation, env, **kwargs):
-            self.assertNotIn('pane_env', kwargs)
+            self.assertIn('--overlay', command)
+            self.assertNotIn(AGENT_PROXY_FILE, kwargs['pane_env'][2])
             self.assertNotIn(AGENT_PROXY_FILE, invocation)
             settings = kwargs.get('shell_proxy')
             if settings is not None:

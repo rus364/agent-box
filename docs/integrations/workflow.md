@@ -439,6 +439,25 @@ its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
 unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
+Automatic summary scouts on all three CLIs use a private reader rooted at the
+supplied pages. They receive no shell or checkout tool.
+
+Managed Claude Code and MiniMax sync use a private stdio MCP server for
+project reads, Git history and bound tracker operations. The tracker tool
+delivers the entire description or journal entry through stdin. No shell
+command contains that text. Claude Code uses a private working directory,
+an empty built-in tool list, disabled setting sources and only this MCP
+server. Named Claude endpoints also use `--bare`. An unsuccessful tracker
+read needs a successful retry before further writes. After an uncertain
+write, inspect the affected task before reconciliation. Codex sync retains
+its read-only workspace and private temporary directory for heredocs.
+For every managed sync route the tracker CLI checks the assigned scope,
+open state and description revision. This guards against accidental edits.
+Codex has a shell and can change its own environment.
+Native Claude sync still uses its own session permissions. If its shell
+cannot pass a long description, reconcile any partial changes before
+switching to a managed run.
+
 A rejected native or managed report is retained with its format diagnostic.
 If all attempts ended before work, the sync stays `REQUIRED`. Restore an
 available provider or correct the reported configuration error and rerun the same event.

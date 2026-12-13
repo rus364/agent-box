@@ -164,6 +164,11 @@ def serve(directory, argv, owner, desktop=()):
         (directory / "mcp.sock").unlink(missing_ok=True)
 
 
+def box_client(directory):
+    """Resolve the relay independently of the provider's PATH and Python startup hooks."""
+    return ["/usr/bin/python3", "-I", "-S", str(directory / "client.py"), str(directory / "mcp.sock")]
+
+
 def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=(), output_dir=None):
     """Prepare one invocation; host stdio naturally follows the agent/tmux lifetime."""
     ensure_image()
@@ -176,14 +181,14 @@ def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", s
     bundle = runtime_bundle.prepare(PACKAGE_ROOT, STATE_ROOT / "runtime/launcher", managed=True)
     # Keep the immutable package visible in argv after the broker changes cwd.
     # The same bundle can be mounted as the box's verified Herdr runtime.
-    launcher = [str(Path(sys.executable).resolve()), "-B", str(bundle / "__main__.py"), "_browser"]
+    launcher = [str(Path(sys.executable).resolve()), "-B", "-I", "-S", str(bundle / "__main__.py"), "_browser"]
     if not container:
         # The absolute package runner survives an installer replacing its old tree.
         command = [*launcher, "run", json.dumps(argv), json.dumps(desktop)]
     else:
         client = directory / "client.py"
         shutil.copyfile(PACKAGE_ROOT / "browser_client.py", client)
-        command = ["python3", str(client), str(directory / "mcp.sock")]
+        command = box_client(directory)
         owner = {"pid": os.getpid(), "identity": process_identity(os.getpid()),
                  "container": container, "session": session}
         with (directory / "broker.log").open("ab") as log:

@@ -199,6 +199,8 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None):
         raise ProviderFailure(f"{provider} failed ({category}: {reason}, exit {returncode}); no task verdict",
                               category, stage=stage, reason=reason)
     if provider == "claude":
+        if envelope.get("permission_denials"):
+            raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied")
         if not isinstance(result, dict) or not isinstance(result.get("result"), str):
             invalid("envelope", "Claude envelope has no result text")
         metadata["response_source"] = "stdout.result"
@@ -383,15 +385,23 @@ def build_command(route, role, root, result_path, read_paths=()):
         command += ["--settings", json.dumps({"fastMode": speed == "fast"})]
     if route["effort"] != "default":
         command += ["--effort", route["effort"]]
-    for path in read_paths:
-        command += ["--add-dir", str(path)]
-    sync_tools = "Read,Grep,Glob,Bash"
-    sync_allowed = ("Read,Grep,Glob,Bash(agent-box tracker *),Bash(git diff *),Bash(git show *),"
-                    "Bash(git log *),Bash(git status *),Bash(git rev-parse *)")
-    command += ["--output-format", "json", "--no-session-persistence", "--safe-mode", "--strict-mcp-config",
-               "--mcp-config", '{"mcpServers":{}}', "--permission-mode", "dontAsk",
-               "--tools", sync_tools if sync else "Read,Grep,Glob" if readonly else "Read,Grep,Glob,Bash,Edit,Write",
-               "--allowedTools", sync_allowed if sync else "Read,Grep,Glob" if readonly else "Read,Grep,Glob,Bash,Edit,Write"]
+    from . import role_tools
+    scoped = role_tools.uses_scope("claude", role, route.get("assignment"))
+    if not scoped:
+        for path in read_paths:
+            command += ["--add-dir", str(path)]
+    command += ["--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+                "--mcp-config", '{"mcpServers":{}}', "--permission-mode", "dontAsk"]
+    if scoped:
+        # Safe mode hides even an explicitly granted MCP server. No built-in
+        # tools, shell, user settings or project configuration are needed here.
+        command += ["--setting-sources", "", "--disable-slash-commands", "--tools", "",
+                    "--allowedTools", ",".join(sorted(role_tools.names(role)))]
+        if route.get("api_provider"):
+            command.append("--bare")
+    else:
+        tools = "Read,Grep,Glob" if readonly else "Read,Grep,Glob,Bash,Edit,Write"
+        command += ["--safe-mode", "--tools", tools, "--allowedTools", tools]
     return command
 
 
@@ -482,8 +492,9 @@ def codex_usage(stream):
 
 def managed_environment(env):
     """Startup hooks run before CLI role restrictions, including on named routes."""
+    from .notify import BOT_KEYS
     return {k: v for k, v in env.items()
-            if k not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
+            if k not in {*BOT_KEYS, "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
                          "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
             and not k.startswith(("LD_", "DYLD_", "BASH_FUNC_"))
             and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
@@ -535,8 +546,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     from .mcode import BROKER
     for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE", BROKER):
         env.pop(key, None)
-    from .notify import SUPPRESS_NOTIFY_ENV
-    env[SUPPRESS_NOTIFY_ENV] = "1"
+    from .notify import NOTIFY_OFF_ENV, SUPPRESS_NOTIFY_ENV
+    env[SUPPRESS_NOTIFY_ENV] = env[NOTIFY_OFF_ENV] = "1"
     metadata = failure_metadata(route, role)
     started = time.monotonic()
     process = None
@@ -584,7 +595,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         private = directory
         cwd = root
+        from . import role_tools
         mini = route["provider"] == "mcode"
+        scoped = role_tools.uses_scope(route["provider"], role, route.get("assignment"))
         try:
             if mini:
                 check_settings(route)
@@ -598,17 +611,30 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
                 # API setup can hold credentials. Keep it in process-local temporary storage.
-            if mini or key and route.get("api_provider"):
-                # MiniMax discovers project settings from its startup directory.
-                # Never place the role or its secrets under a caller-selected project.
-                private = Path(temporary.enter_context(private_api_temp({} if mini else env, root)))
+            if scoped or key and route.get("api_provider"):
+                # Do not start a scoped CLI in a caller-selected project.
+                private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
+            if scoped and role == "scout" and route.get("assignment", {}).get("pages_only"):
+                root, = read_paths
+                read_paths = ()
+            if scoped and not mini:
+                cwd = private / "work"
+                cwd.mkdir(mode=0o700)
+                server, failed = role_tools.server(route, role, private, {}, root, read_paths)
+                if route["provider"] == "codex":
+                    # Summaries are supplied data, not repository investigations.
+                    # A read-only shell or image viewer could still read unrelated files.
+                    command[command.index("-C") + 1] = str(cwd)
+                    command[-1:-1] = [
+                        "--skip-git-repo-check", "--disable", "shell_tool", "--disable", "multi_agent",
+                        "--disable", "memories", "--disable", "view_image", "--disable", "goals",
+                        "-c", 'web_search="disabled"', "-c", "mcp_servers.scope.required=true",
+                        "-c", "mcp_servers.scope.command=" + toml_string(server["command"]),
+                        "-c", "mcp_servers.scope.args=[" + ",".join(map(toml_string, server["args"])) + "]"]
+                else:
+                    command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
             if mini:
                 from .mcode_launch import managed
-                if role == "scout" and route.get("assignment", {}).get("pages_only"):
-                    # The summary has exactly one private directory. Never include
-                    # the checkout in the MiniMax scope or its launch instructions.
-                    root, = read_paths
-                    read_paths = ()
                 command, env, cwd, expected, allowed, failed = managed(
                     route, role, api_config, private, env, root, read_paths)
             elif route.get("api_provider"):
@@ -629,6 +655,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             env.pop(name, None)
         if role == "sync":
             env[SYNC_EXECUTOR_ENV] = "1"
+            if "parent" in route.get("assignment", {}):
+                env["AGENT_BOX_SYNC_PARENT"] = route["assignment"]["parent"]
             # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
             sync_temp = private / "tmp"
             sync_temp.mkdir(mode=0o700)
@@ -681,8 +709,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if mini:
                     from .mcode_result import final_message
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata)
-                    if failed.exists() or any(failed.parent.glob("pending-read-*")):
-                        raise ProviderFailure("MiniMax role tool failed; inspect effects", "denied")
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -696,6 +722,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
                     output = stdout.buffer.read(RESPONSE_LIMIT + 1)
+                if scoped and (failed.exists() or (private / "tracker-pending").exists()
+                               or any(private.glob("pending-read-*"))):
+                    raise ProviderFailure("Managed role tool failed; inspect effects", "denied")
                 if len(output) > RESPONSE_LIMIT:
                     if not process.returncode:
                         invalid("response", "response exceeds 4 MiB limit")
@@ -712,6 +741,16 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         invalid("response", "response is not valid UTF-8")
                 report = parse_result(route["provider"], process.returncode, output,
                                       error.decode("utf-8", errors="replace"), metadata=metadata)
+                if scoped and role == "sync" and route.get("assignment", {}).get("source"):
+                    from .plan_sync import outcome
+                    status = None
+                    # Plan sync retains malformed reports with their format diagnostic.
+                    with contextlib.suppress(AgentBoxError):
+                        status = outcome(report)
+                    if status in ("UPDATED", "UNCHANGED") and (
+                            not (private / "tracker-read").exists()
+                            or (status == "UPDATED") != (private / "tracker-written").exists()):
+                        raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 for url in authenticated_urls:
                     report = report.replace(url, "<redacted proxy URL>")
                 if reviewer:
@@ -724,6 +763,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     on_completed(report)
                 return report
             except ProviderFailure as exc:
+                if scoped and role == "sync" and (private / "tracker-attempted").exists():
+                    exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
                 record(exc, stdout, stderr)
