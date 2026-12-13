@@ -469,8 +469,11 @@ description (`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. Reread affected tasks and
 comments before reconciliation. Codex sync retains
 its read-only workspace and private temporary directory for heredocs.
-For every managed sync route the tracker CLI checks the assigned scope,
-open state and description revision. Description edits must preserve checklist
+For every managed sync route the tracker CLI checks the assigned checkout,
+tracker binding and, for GitHub, the repository owning local issue numbers.
+The last task read before a journal entry must still match the authorized
+task. This cannot prevent concurrent edits after that read. Writes require
+an open task and description edits require a matching revision. Edits must preserve checklist
 length, checkbox states in order and the text of completed items. Pending
 requirements may be clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant

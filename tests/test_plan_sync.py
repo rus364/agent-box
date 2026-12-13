@@ -306,6 +306,26 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(choose.call_args.args[1], "sync")
         self.assertNotIn(self.task.description, execute.call_args.args[4])
         self.assertIn("Source: 1", execute.call_args.args[4])
+        self.assertEqual(execute.call_args.kwargs["assignment"]["scope"],
+                         plan_sync.tracker_scope(self.root, self.binding, self.adapter))
+
+    def test_sync_refuses_another_checkout_board_or_github_repository_before_reading(self):
+        """Two repositories on the same board can both have an issue numbered 1."""
+        from dataclasses import replace
+        from agent_box.tracker import cli
+        binding = replace(BINDING, provider="github", project="owner/2")
+        self.adapter.repository.return_value = "owner/first"
+        scope = plan_sync.tracker_scope(self.root, binding, self.adapter)
+        for root, board, repo in ((self.root.parent, binding, "owner/first"),
+                                  (self.root, replace(binding, recursive=True), "owner/first"),
+                                  (self.root, binding, "owner/second")):
+            self.adapter.repository.return_value = repo
+            with self.subTest(root=root, board=board, repo=repo), \
+                    patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="", AGENT_BOX_SYNC_SCOPE=scope), \
+                    patch.object(cli, "context", return_value=(self.adapter, board, root)), \
+                    self.assertRaisesRegex(cli.TrackerError, "assigned repository"):
+                cli.dispatch(cli.parser().parse_args(["get", "1", "--canonical-id"]))
+        self.adapter.get.assert_not_called()
 
     def sync_assignment(self, task_id):
         with patch.object(workflow, "resolve", REAL_RESOLVE), patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}), \
@@ -798,6 +818,7 @@ class PlanSyncTests(WorkflowCase):
             stub.write_text(
                 "import json, os, sys\nfrom pathlib import Path\n"
                 "assert os.environ['AGENT_BOX_RUNTIME_CONFIG'] == 'fixture'\n"
+                "assert os.environ['AGENT_BOX_SYNC_SCOPE'] == 'same-assignment'\n"
                 "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
                 "assert os.environ['https_proxy'] == 'http://coordinator'\n"
                 "assert os.environ['NO_PROXY'] == 'tracker.test'\n"
@@ -814,7 +835,7 @@ class PlanSyncTests(WorkflowCase):
             with patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(stub)]), \
                     patch.dict(os.environ, clear=True, AGENT_BOX_RUNTIME_CONFIG="fixture", NO_PROXY="tracker.test",
                                https_proxy="http://outer", Http_Proxy="http://outer", AGENT_BOX_API_BASELINE=str(baseline)):
-                server, failed = role_tools.server({"assignment": {"parent": "42", "source": "1"}},
+                server, failed = role_tools.server({"assignment": {"parent": "42", "source": "1", "scope": "same-assignment"}},
                                                    "sync", private, self.root, [])
             body = "## Пример 🦊\r\n\r\n$(exit 1)\nEOF\r" + "ü" * 12000 + "\r\n"
             operations = [dict(action="get", task="https://tracker/1"),
@@ -855,13 +876,14 @@ class PlanSyncTests(WorkflowCase):
             if Path(argv[0]).name == "claude":
                 raise FileNotFoundError
             self.assertEqual(kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
+            self.assertEqual(kwargs["env"]["AGENT_BOX_SYNC_SCOPE"], "same-assignment")
             Path(argv[argv.index("-o") + 1]).write_text("Sync: UNCHANGED")
             return Mock(returncode=0)
         spec = dict(candidate("claude", "haiku", "default"), fallbacks=[candidate("codex", "fixture", "high")])
         with patch.object(config, "effective_config", return_value=self.config), \
                 patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
             result = workflow.execute(self.config.workflow, spec, "sync", self.root, "brief",
-                                      assignment={"source": "1", "parent": "42"})
+                                      assignment={"source": "1", "parent": "42", "scope": "same-assignment"})
             self.assertEqual(result["route"]["provider"], "codex")
 
     def test_sync_rejects_lifecycle_and_unversioned_edits_before_dispatch(self):

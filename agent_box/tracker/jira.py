@@ -6,7 +6,7 @@ import json
 import re
 from urllib.parse import quote, urlsplit
 
-from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, neighbor_lifecycle
+from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, check_journal_task, neighbor_lifecycle
 from .jira_api import JiraClient
 
 KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
@@ -328,8 +328,8 @@ class JiraAdapter:
         return [{"id": str(row["id"]), "comment": row.get("body") or "", "created": row.get("created"),
                  "updated": row.get("updated"), "author": (row.get("author") or {}).get("displayName")} for row in rows]
 
-    def comment(self, task_id, text):
-        self.writable(task_id)
+    def comment(self, task_id, text, *, expected=None):
+        check_journal_task(self.writable(task_id), expected)
         if not text.strip():
             raise TrackerError("Comment must not be empty")
         result = self.client.request("POST", f"/issue/{task_id}/comment", {"body": text})

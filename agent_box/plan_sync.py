@@ -1,6 +1,7 @@
 """A tracker-writing delegate reads its own sources; Git remains read-only."""
 import fnmatch
 import hashlib
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -255,6 +256,13 @@ def integration(root, adapter, task):
     return f"Integration: not yet in {target}; do not propagate its unmerged changes"
 
 
+def tracker_scope(root, binding, adapter):
+    """A GitHub project can contain the same issue number from several repositories."""
+    repository = adapter.repository().casefold() if binding.provider == "github" else ""
+    identity = [str(Path(root).resolve()), binding.provider, binding.server, binding.project, binding.recursive, repository]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
         reconcile_file=None, provider=None):
     from . import workflow
@@ -344,7 +352,8 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
                     "message": bootstrap("sync", artifact), "input": artifact,
                     "result_command": f"agent-box workflow sync {task.id} --result FILE"}
-        assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id}
+        assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
+                      "scope": tracker_scope(root, binding, adapter)}
         workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
         save(root, task, result)
         try:

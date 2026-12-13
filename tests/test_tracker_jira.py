@@ -81,6 +81,15 @@ def adapter(cloud=False):
 
 
 class JiraContractTests(unittest.TestCase):
+    def test_journal_refuses_a_description_changed_on_the_final_issue_read(self):
+        """A moved or edited task cannot receive stale verification from Plan sync."""
+        tracker, fixture = adapter()
+        task = tracker.get("TEST-1")
+        fixture.issues["TEST-1"]["fields"]["description"] = "changed"
+        with self.assertRaisesRegex(TrackerError, "description changed"):
+            tracker.comment(task.id, "journal", expected=task)
+        self.assertFalse(fixture.writes)
+
     def test_claim_and_checklists_keep_the_portable_workflow_contract(self):
         """A successful claim confirms the actor and state; comments invalidate stale checklist reads."""
         for cloud, user in ((False, "alice"), (True, "cloud-alice")):

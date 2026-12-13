@@ -16,13 +16,10 @@ from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, repository_root, server_identity, write_setup
 from .audit import audit_project
-from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, DescriptionConflict,
+                   Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
                    root_task, set_checkboxes, sync_progress, task_context)
 from .registry import make_adapter
-
-
-class DescriptionConflict(TrackerError):
-    """The comment was refused before dispatch because its verified text changed."""
 
 
 def text_file(path):
@@ -358,6 +355,10 @@ def dispatch(args):
     sync = "AGENT_BOX_SYNC_PARENT" in os.environ
     if sync and not binding:
         raise TrackerError("Plan sync requires a repository binding", "conflict")
+    if sync and "AGENT_BOX_SYNC_SCOPE" in os.environ:
+        from ..plan_sync import tracker_scope
+        if not root or tracker_scope(root, binding, adapter) != os.environ["AGENT_BOX_SYNC_SCOPE"]:
+            raise TrackerError("Plan sync requires the assigned repository and tracker binding", "conflict")
     if sync and args.command in {"get", "comments"}:
         # Resolve user references before checking scope. A failed or ambiguous
         # lookup must never fall through to a different linked task by ID.
@@ -602,7 +603,8 @@ def dispatch(args):
             raise TrackerError("Task changed since that revision; reread tracker checklist before editing", "conflict")
         return adapter.update(task, {"description": set_checkboxes(task.description, args.index, not args.undo)})
     if args.command == "comment":
-        return adapter.comment(task.id, text_file(args.file))
+        text = text_file(args.file)
+        return adapter.comment(task.id, text, expected=task) if sync else adapter.comment(task.id, text)
     if args.command == "normalized":
         return [adapter.set_normalized(found.id, not args.undo).to_dict(full=False) for found in tasks]
     if args.command == "tier":

@@ -312,7 +312,7 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         custom_env = managed_environment(custom_env)
         # Keep the coordinator's CLI and helper lookup, including in
         # Claude's settings file which can override the process environment.
-        custom_env.pop("PATH", None)
+        custom_env = {k: v for k, v in custom_env.items() if k != "PATH" and not k.startswith("GIT_")}
     if private_names is not None:
         # Only explicit endpoint/model settings can carry custom credentials.
         private_names.update(custom_env)

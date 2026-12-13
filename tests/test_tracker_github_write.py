@@ -1,5 +1,6 @@
 """GitHub writes: both halves of the lifecycle, native relations, and the binding as the write boundary."""
 import unittest
+from unittest.mock import patch
 
 from agent_box.tracker.core import TrackerError, claim
 from github_fixtures import REPO, issue, project, writable
@@ -125,6 +126,18 @@ class BoundaryTests(unittest.TestCase):
 
 
 class FieldWriteTests(unittest.TestCase):
+    def test_final_issue_read_cannot_overwrite_or_journal_an_intervening_edit(self):
+        """The writable issue can differ from the task read just before the write."""
+        tracker, client = writable([issue(1, status="Ready", body="verified")])
+        task = tracker.get("1")
+        raw(client, 1)["body"] = "newer"
+        with patch.object(tracker, "get", return_value=task):
+            with self.assertRaisesRegex(TrackerError, "Task changed"):
+                tracker.update(task, {"description": "overwrite"})
+            with self.assertRaisesRegex(TrackerError, "description changed"):
+                tracker.comment("1", "journal", expected=task)
+        self.assertEqual(client.writes, [])
+
     def test_update_refuses_a_task_changed_since_it_was_read(self):
         """A Status move changes only the card's timestamp; it must still count as a change."""
         tracker, client = writable([issue(1, status="Ready")])

@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, neighbor_lifecycle
+from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, check_journal_task, neighbor_lifecycle
 from . import github_api as api
 
 #: Priority options, highest first, as the board lists them: the board sorts and
@@ -640,14 +640,13 @@ class GitHubAdapter:
                     raise
 
     def update(self, task, fields):
-        current = self.get(task.id)
-        if current != task:
+        raw, item, bound = self.writable(task.id)
+        if self.normalize(raw, bound) != task:
             raise TrackerError("Task changed; reread before updating", "conflict")
         fields = dict(fields)
         unsupported = fields.keys() - {"title", "description", "priority", "assignees"}
         if unsupported:
             raise TrackerError(f"Unsupported task fields: {sorted(unsupported)}")
-        raw, item, bound = self.writable(task.id)
         priority = self.priority_choice(bound, fields["priority"]) if "priority" in fields else None
         text = {name: fields[key] for key, name in (("title", "title"), ("description", "body")) if key in fields}
         if text:
@@ -698,10 +697,12 @@ class GitHubAdapter:
         resolved = self.board(bound["id"])
         return next(option["name"] for option in resolved["options"] if option["id"] == resolved["states"][state])
 
-    def comment(self, task_id, text):
+    def comment(self, task_id, text, *, expected=None):
         if not text.strip():
             raise TrackerError("Comment must not be empty")
-        raw, _, _ = self.writable(task_id)
+        raw, _, bound = self.writable(task_id)
+        if expected is not None:
+            check_journal_task(self.normalize(raw, bound), expected)
         node = api.mutate(self.client, "AddComment", subjectId=raw["id"], body=text)["addComment"]["commentEdge"]["node"]
         return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text)}
 

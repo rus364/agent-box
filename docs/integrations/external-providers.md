@@ -37,7 +37,9 @@ or 501 on its initial request. Any later page failure stops the sync.
 The menu reports the change counts.
 Use **Save and apply** to persist the result or **Cancel** to discard it.
 Sync includes every ID, including rolling aliases such as `~vendor/model-latest`,
-embedding models and models that only serve a different protocol. Check that
+embedding models and models that only serve a different protocol. The default
+and workflow pickers filter IDs by CLI syntax. **Use as default** leaves
+MiniMax unchanged for a leading-`~` alias. Check that
 your chosen model supports the client's API.
 
 **Model defaults** belongs to the connection. Set a known common context
@@ -165,7 +167,8 @@ Omitting the CLI selects `agents.default`.
 The connection must configure an endpoint for the selected CLI.
 
 The selected CLI's `default_model` starts the session unless `--model` selects
-another ID. An empty default uses the first entry; choose a default explicitly
+another ID. An empty default uses the first ID accepted by the selected CLI.
+Choose a default explicitly
 to make selection independent of JSON object ordering. Empty models require an
 explicit ID. Configured models supply workflow suggestions; manual IDs remain available. Codex
 gets a separate model catalog and Claude gets a replacement model picker whose

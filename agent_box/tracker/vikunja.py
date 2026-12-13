@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .core import NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES, neighbor_lifecycle, root_task
+from .core import NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES, check_journal_task, neighbor_lifecycle, root_task
 from . import vikunja_api as api
 
 
@@ -546,9 +546,11 @@ class VikunjaAdapter:
     def comments(self, task_id):
         return self.client.paginate(f"/tasks/{int(task_id)}/comments", {"format": "markdown"})
 
-    def comment(self, task_id, text):
+    def comment(self, task_id, text, *, expected=None):
         if not text.strip():
             raise TrackerError("Comment must not be empty")
+        if expected is not None:
+            check_journal_task(self.get(task_id), expected)
         return self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
 
     def relate(self, task_id, kind, other, remove=False):

@@ -760,8 +760,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if role == "sync":
                 env[SYNC_EXECUTOR_ENV] = "1"
                 if "parent" in route.get("assignment", {}):
-                    env["AGENT_BOX_SYNC_PARENT"] = route["assignment"]["parent"]
-                    env["AGENT_BOX_SYNC_SOURCE"] = route["assignment"].get("source", "")
+                    env.update(role_tools.sync_environment(route["assignment"]))
                 # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
                 sync_temp = private / "tmp"
                 sync_temp.mkdir(mode=0o700)

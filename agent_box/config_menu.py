@@ -517,7 +517,7 @@ def help_for(path):
                 "models": ("Models of this API for all configured CLIs, keyed by ID. Opening this list loads the provider's model list "
                            "(GET {Codex URL}/models, else {Claude URL}/v1/models): add a model from it with its settings filled in, "
                            "or enter an ID by hand. A listed model is a suggestion, not proof of account access."),
-                "default_model": "Configured model used without --model; empty uses the first entry. Explicit selection is stable across file ordering.",
+                "default_model": "Configured model used without --model. Empty uses the first ID accepted by this CLI. Explicit selection is stable across file ordering.",
                 "display_name": "Optional model picker label; the model ID sent to the API stays unchanged.",
                 "effort": "Model reasoning default; default leaves the CLI/provider choice. Explicit CLI/workflow effort takes priority. Claude launches a level it lacks with its own default.",
                 "supported_efforts": "Effort names the model supports. None checked means unknown; declared levels constrain explicit requests. Claude uses the ones among its own levels.",
@@ -666,7 +666,8 @@ def value_choices(path, section, tree):
         elif len(rel) == 3 and rel[1:] == ('mcode', 'api_format'):
             options = MCODE_FORMATS
         elif len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and name == 'default_model':
-            options = ['', *tree['agents']['external_apis'][rel[0]]['models']]
+            models = tree['agents']['external_apis'][rel[0]]['models']
+            options = ['', *(model for model in models if valid_model(model, rel[1]))]
     return options
 
 
@@ -674,7 +675,7 @@ def option_help(path, options):
     """What each offered value means, or None when only the field's own help describes them."""
     rel = external(path)
     if rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and path[-1] == 'default_model':
-        return ["Launches without --model use the first configured model." if not option
+        return ["Launches without --model use the first configured ID accepted by this CLI." if not option
                 else f"Launches without --model use {option}." for option in options]
     if rel is not None and path[-1] in ('effort', 'supported_efforts'):
         known = EFFORT_HELP
@@ -722,12 +723,15 @@ def sync_models(api, provider, listed, *, workflow=None):
     added = len(models.keys() - current.keys())
     candidate = {**provider, 'models': models}
     cleared = [cli for cli in EXTERNAL_AGENTS if provider[cli]['default_model'] in removed]
-    implicit = next(iter(current), None)
     # JSON storage sorts keys. Pin the surviving implicit choice only if the new order would change it.
-    kept = [cli for cli in EXTERNAL_AGENTS if not provider[cli]['default_model']
-            and implicit in models and implicit != next(iter(models), None)]
+    kept = {}
+    for cli in EXTERNAL_AGENTS:
+        implicit = next((model for model in current if valid_model(model, cli)), None)
+        first = next((model for model in models if valid_model(model, cli)), None)
+        if not provider[cli]['default_model'] and implicit in models and implicit != first:
+            kept[cli] = implicit
     for cli in [*cleared, *kept]:
-        candidate[cli] = {**provider[cli], 'default_model': implicit if cli in kept else ''}
+        candidate[cli] = {**provider[cli], 'default_model': kept.get(cli, '')}
     proposed = Config.from_dict({'agents': {'external_apis': {api: candidate}}, 'workflow': workflow})
     errors = validate_connections(proposed)
     if errors:
@@ -739,8 +743,8 @@ def sync_models(api, provider, listed, *, workflow=None):
     notice = f'Synced draft: {added} added, {updated} updated, {len(removed)} removed.'
     if cleared:
         notice += ' Cleared default for ' + ', '.join(cleared) + '.'
-    if kept:
-        notice += f' Kept {implicit} as default for ' + ', '.join(kept) + '.'
+    for model in dict.fromkeys(kept.values()):
+        notice += f' Kept {model} as default for ' + ', '.join(cli for cli in kept if kept[cli] == model) + '.'
     return notice
 
 
@@ -1154,6 +1158,8 @@ def edit(config, *, project=None):
             connection = draft['agents']['external_apis'].get(api)
             if connection:
                 for model, entry in connection['models'].items():
+                    if not valid_model(model, provider):
+                        continue
                     label = effective_model(entry, connection['model_defaults'])['display_name'] or model
                     suggestions.append((provider, api, model, f'{label} [{provider}@{api}: {model}]'))
         unlisted = current and current not in [row[:3] for row in suggestions]
@@ -1338,8 +1344,7 @@ def edit(config, *, project=None):
                     extras.insert(0, ('Sync all models from API', 'sync_models',
                                       'Fetch the full list again. Refresh published settings and remove absent IDs, including manual IDs. Save and apply commits the draft.'))
                 elif len(rel) == 3 and rel[1] == 'models':
-                    extras = [('Use as default', 'default_model', 'Select this model for launches without --model; '
-                               'each CLI endpoint keeps its own Default model field.'),
+                    extras = [('Use as default', 'default_model', 'Select this model for each CLI that accepts its ID.'),
                               ('Delete model', 'delete_model', 'Remove this model and clear any default selection naming it.')]
                     if listed and rel[2] in listed:
                         extras.insert(0, ('Update from API', 'update_listed',
@@ -1548,9 +1553,10 @@ def edit(config, *, project=None):
                     if action in ('default_model', 'delete_model'):
                         provider = draft['agents']['external_apis'][path[2]]
                         if action == 'default_model':
-                            for cli in EXTERNAL_AGENTS:
+                            eligible = [cli for cli in EXTERNAL_AGENTS if valid_model(path[4], cli)]
+                            for cli in eligible:
                                 provider[cli]['default_model'] = path[4]
-                            notice = 'Draft default for ' + ', '.join(AGENT_LABELS[cli] for cli in EXTERNAL_AGENTS)
+                            notice = 'Draft default for ' + ', '.join(AGENT_LABELS[cli] for cli in eligible)
                         elif choose(screen, ['Keep model', 'Delete model'], 'Delete ' + path[4], 0) == 1:
                             del provider['models'][path[4]]
                             for cli in EXTERNAL_AGENTS:
@@ -1667,7 +1673,7 @@ def edit(config, *, project=None):
                         accepted = True
                     else:
                         empty_label = ("Not selected" if full == ("tracker", "provider") else
-                                       "First configured model" if name == "default_model" else "Built-in API")
+                                       "First compatible ID" if name == "default_model" else "Built-in API")
                         picked = choose(screen, [option or empty_label for option in options], ".".join(full), options.index(value) if value in options else 0, help_for(full),
                                         details=option_help(full, options))
                         if picked is not None:

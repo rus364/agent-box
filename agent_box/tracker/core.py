@@ -20,6 +20,18 @@ class TrackerError(AgentBoxError):
         self.retryable = retryable
 
 
+class DescriptionConflict(TrackerError):
+    """The comment was refused before dispatch because its verified text changed."""
+
+
+def check_journal_task(current, expected):
+    """Any later adapter read must still agree with the task authorized by Plan sync."""
+    if expected is not None and current != expected:
+        if current.description != expected.description:
+            raise DescriptionConflict("Task description changed before journaling", "conflict")
+        raise TrackerError("Task changed before journaling", "conflict")
+
+
 class AmbiguousReference(TrackerError):
     """A scoped reader may retry with either explicit identity without exposing task text."""
 
@@ -102,7 +114,7 @@ class Adapter(Protocol):
     def create(self, project: str, title: str, description: str = "", parent: str | None = None,
                priority: int = 0) -> Task: ...
     def set_state(self, task: Task, state: str, unimplemented: bool = False) -> Task: ...
-    def comment(self, task_id: str, text: str) -> dict: ...
+    def comment(self, task_id: str, text: str, *, expected: Task | None = None) -> dict: ...
     def identity(self) -> dict: ...
     def projects(self) -> list[dict]: ...
     def project(self, reference: str) -> dict: ...

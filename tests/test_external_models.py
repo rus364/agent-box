@@ -32,6 +32,26 @@ def rich_config():
 
 
 class ExternalModelTests(unittest.TestCase):
+    def test_rolling_alias_is_only_a_default_for_clients_that_can_launch_it(self):
+        """Catalog sync must preserve each client's own first launchable model."""
+        data = external_config().to_dict()
+        provider = data['agents']['external_apis']['deepseek']
+        alias = '~vendor/model-latest'
+        provider['mcode']['url'] = 'https://api.example/v1'
+        provider['models'] = {alias: external_model_entry(), 'z-model': external_model_entry()}
+        connection = Config.from_dict(data).agents.external_apis['deepseek']
+        self.assertEqual(ext.choose_model(connection.mcode, 'mcode', None), 'z-model')
+        for cli in ('codex', 'claude', 'mcode'):
+            path = ('agents', 'external_apis', 'deepseek', cli, 'default_model')
+            options = config_menu.value_choices(path, provider[cli], data)
+            self.assertEqual(alias in options, cli != 'mcode')
+        config_menu.sync_models('deepseek', provider, {alias: {}, 'a-model': {}, 'z-model': {}})
+        for cli in ('codex', 'claude', 'mcode'):
+            self.assertEqual(provider[cli]['default_model'], 'z-model' if cli == 'mcode' else alias)
+        provider['mcode']['default_model'] = alias
+        with self.assertRaisesRegex(AgentBoxError, 'mcode.default_model'):
+            Config.from_dict(data)
+
     def test_claude_terminal_picker_can_override_defaults_only_for_selectable_models(self):
         """A startup env pin defeats /effort, while a default-only model must suppress Claude's saved level."""
         data = external_config().to_dict()
@@ -574,6 +594,12 @@ class ExternalModelTests(unittest.TestCase):
         self.assertEqual((provider.codex.default_model, provider.claude.default_model, provider.mcode.default_model),
                          ('metadata', 'metadata', 'metadata'))
         self.assertIn('MiniMax Code', next(line for line in screen.drawn if 'Draft default' in line))
+        alias = '~vendor/model-latest'
+        select_alias = [*keys, curses.KEY_END, '\n', *alias, '\n', curses.KEY_END, curses.KEY_UP, '\n']
+        changed, _ = menu_tests.ConfigMenuTests().edit(edited.config, [*select_alias, *save])
+        defaults = changed.config.agents.external_apis['deepseek']
+        self.assertEqual((defaults.codex.default_model, defaults.claude.default_model, defaults.mcode.default_model),
+                         (alias, alias, 'metadata'))
         self.assertEqual(provider.models['metadata']['display_name'], 'Nice model')
         self.assertEqual(provider.claude.models['metadata']['display_name'], 'Nice model')
         self.assertNotIn('metadata', config.agents.external_apis['deepseek'].models)

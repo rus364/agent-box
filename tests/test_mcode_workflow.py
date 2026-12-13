@@ -266,7 +266,7 @@ class MiniMaxTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             call("comment")
                     else:
-                        adapter.comment.assert_called_once_with("1", "note")
+                        adapter.comment.assert_called_once_with("1", "note", expected=task)
                         self.assertEqual(role_tools.outstanding_updates(root, str), [])
 
     def test_final_role_prompt_is_bounded_before_any_launch(self):

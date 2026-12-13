@@ -28,6 +28,18 @@ def configure(policy, role, tier, models):
 
 
 class ExternalRoutingTests(unittest.TestCase):
+    def test_managed_model_settings_cannot_select_a_different_git_checkout(self):
+        """All managed Git commands must see the repository selected before endpoint preparation."""
+        settings = external_config()
+        for cli in ("codex", "claude"):
+            api = getattr(settings.agents.external_apis["deepseek"], cli)
+            api.env.update(GIT_DIR="/other/.git", GIT_CONFIG_COUNT="1")
+            api.models["external-small"]["env"] = {"GIT_WORK_TREE": "/other"}
+            with tempfile.TemporaryDirectory() as tmp:
+                _, env = external_launch.prepare([cli], "deepseek", cli, settings, Path(tmp),
+                                                 {"GIT_DIR": "/selected"}, model="external-small")
+                self.assertEqual({k: v for k, v in env.items() if k.startswith("GIT_")}, {"GIT_DIR": "/selected"})
+
     def test_managed_endpoints_cannot_replace_the_coordinators_cli_or_helper_path(self):
         """The coordinator and endpoint fixtures return different verdicts to expose PATH changes."""
         from agent_box import config

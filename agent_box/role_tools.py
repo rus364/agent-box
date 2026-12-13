@@ -143,6 +143,13 @@ def history(root, args, git=None):
         return page(out, args)
 
 
+def sync_environment(assignment):
+    env = {"AGENT_BOX_SYNC_PARENT": assignment["parent"], "AGENT_BOX_SYNC_SOURCE": assignment.get("source") or ""}
+    if "scope" in assignment:
+        env["AGENT_BOX_SYNC_SCOPE"] = assignment["scope"]
+    return env
+
+
 def tracker(root, config, args):
     from agent_box.atomicio import atomic_write_json
 
@@ -174,8 +181,7 @@ def tracker(root, config, args):
     env.update(config.get("git", {}))
     env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
-    env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
-    env["AGENT_BOX_SYNC_SOURCE"] = source or ""
+    env.update(sync_environment(config["assignment"]))
     if action in ("comment", "update"):
         if not isinstance(data, str) or not data.strip() or failed.exists() or any(failed.parent.glob("pending-read-*")):
             raise ValueError
