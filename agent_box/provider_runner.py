@@ -848,16 +848,17 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 if confidential:
                     secrets.update(env[name] for name in secret_names if env.get(name))
-                    # Gateways may echo only one header or strip the authentication scheme.
+                    custom = {env[name] for name in private_names if env.get(name)}
+                    # Gateways can return just one header or strip its authentication scheme.
                     for line in env.get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
                         _, separator, value = line.partition(":")
                         value = (value if separator else line).strip()
                         if value:
                             secrets.add(value)
-                            parts = value.split(None, 1)
-                            if len(parts) == 2:
-                                secrets.add(parts[1])
-                    custom = {env[name] for name in private_names if env.get(name)}
+                    for value in secrets | custom:
+                        parts = value.split(None, 1)
+                        if len(parts) == 2:
+                            secrets.add(parts[1].strip())
                     report = redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
                 if reviewer:
                     report = {**review_report(report), "text": report}

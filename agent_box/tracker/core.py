@@ -263,11 +263,15 @@ def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None 
 def checkboxes(body: str):
     result = []
     fence = None
+    comment = False
     offset = 0
     for line in body.splitlines(keepends=True):
         stripped = line.lstrip()
         match = re.match(r"(`{3,}|~{3,})", stripped)
-        if match:
+        if fence is None and (comment or stripped.startswith("<!--")):
+            # Markdown comment blocks can contain blank lines and example fences.
+            comment = "-->" not in stripped
+        elif match:
             marker = match.group(1)
             if fence is None:
                 fence = marker

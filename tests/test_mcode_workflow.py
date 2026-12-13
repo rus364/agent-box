@@ -262,7 +262,8 @@ class MiniMaxTests(unittest.TestCase):
               patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="1")):
             for text in ("- [x] shipped\n1. [X] pending", "- [ ] shipped\n1. [ ] pending",
                          "- [ ] shipped\n1. [x] pending", "- [x] pending\n1. [ ] shipped",
-                         "- [x] shipped", "~~~\n" + task.description + "\n~~~",
+                         "- [x] shipped", "<!--\n" + task.description + "\n\n-->",
+                         "~~~\n" + task.description + "\n~~~",
                          task.description + "\n* [x] extra"):
                 with self.subTest(text=text), patch.object(cli.sys, "stdin", io.StringIO(text)), \
                         self.assertRaisesRegex(AgentBoxError, "checklist progress"):

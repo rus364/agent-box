@@ -591,11 +591,12 @@ class FailureDiagnosticsTests(unittest.TestCase):
             "enabled": True, "api_key": "primary-key", "models": {"example": {}},
             "codex": {"url": "https://example.invalid/v1", "provider_options": {
                 "http_headers": {"X-Tenant": "literal-secret", "X-Version": "1", "X-Gateway-Token": "123456",
-                                 "X-Priority": "HIGH", "X-Mode": "PASS"},
+                                 "X-Priority": "HIGH", "X-Mode": "PASS",
+                                 "X-Gateway-Authorization": "Bearer payload-secret"},
                 "env_http_headers": {"X-Gateway": "GATEWAY_VALUE"}}},
             "claude": {"url": "https://example.invalid"}}})
         with patch.object(config, "effective_config", return_value=options), \
-                patch.dict(os.environ, {"GATEWAY_VALUE": "inherited-secret"}):
+                patch.dict(os.environ, {"GATEWAY_VALUE": "Basic inherited-secret"}):
             for provider in ("codex", "claude"):
                 endpoint = getattr(options.agents.external_apis["fixture"], provider)
                 endpoint.env["CUSTOM"] = "endpoint-secret"
@@ -604,7 +605,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 trial = ("Verdict: NEEDS_WORK\n- [HIGH] README.md:1 — line 112 endpoint-secret model-secret first-private\nsecond-private")
                 if provider == "codex":
                     stream = io.StringIO()
-                    codex_reply(stream, trial + " literal-secret inherited-secret X-Gateway-Token:123456 HIGH PASS")
+                    codex_reply(stream, trial + " literal-secret payload-secret inherited-secret X-Gateway-Token:123456 HIGH PASS")
                     payload = stream.getvalue()
                 else:
                     payload = json.dumps({"result": trial})
