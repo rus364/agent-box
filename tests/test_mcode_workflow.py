@@ -141,6 +141,25 @@ class MiniMaxTests(unittest.TestCase):
                 role_tools.tracker(".", settings, dict(args, action="state"))
             run.assert_called_once()
 
+    def test_sync_search_uses_literal_substrings_without_relaxing_task_ids(self):
+        """Searching for an option must not enable it or prevent a later verified write."""
+        from agent_box.tracker import cli
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "1"},
+                            failed=str(Path(tmp) / "failed"))
+            run.return_value = Mock(returncode=0, stdout="[]")
+            for term in ("", "--no-notify", "--include-done", "--", "two words"):
+                for done in (True, False):
+                    result = role_tools.tracker(".", settings, dict(action="search", task=term, include_done=done))
+                    args = cli.parser().parse_args(run.call_args.args[0][2:])
+                    self.assertEqual((result, args.query, args.include_done), ("[]", term, done))
+            run.reset_mock()
+            for action in ("update", "comment", "comments"):
+                for term in ("", "--help"):
+                    with self.assertRaises(ValueError):
+                        role_tools.tracker(".", settings, dict(action=action, task=term, text="note", revision="r"))
+            run.assert_not_called()
+
     def test_retried_tracker_read_clears_only_its_own_failure(self):
         """A verified retry permits reconciliation, but another task cannot confirm this write."""
         with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
@@ -977,6 +996,28 @@ open('consumed', 'w').close()
                 git.write_text("#!/bin/sh\necho partial\nexit 2\n")
                 with self.assertRaises(subprocess.CalledProcessError):
                     role_tools.history(root, {})
+
+    def test_scoped_history_reads_the_coordinators_selected_object_stores(self):
+        """Review and sync need the same commits even if the ordinary object database is empty."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            subprocess.run(["git", "init", "-q", root], check=True)
+            store = root / "shared:objects"
+            store.mkdir()
+            with patch.dict(os.environ, GIT_OBJECT_DIRECTORY=str(store)):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                "commit", "--allow-empty", "-qm", "only copy"], cwd=root, check=True)
+                oid = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            for role in ("reviewer", "sync"):
+                for key, path in (("GIT_OBJECT_DIRECTORY", store.name),
+                                  ("GIT_ALTERNATE_OBJECT_DIRECTORIES", json.dumps(store.name))):
+                    with patch.dict(os.environ, {key: path, "GIT_CONFIG_COUNT": "ignored"}):
+                        role_tools.server({}, role, base, root, [])
+                    selected = json.loads((base / "scope.json").read_bytes())["git"]
+                    self.assertNotIn("GIT_CONFIG_COUNT", selected)
+                    self.assertIn(oid, role_tools.history(root, {"commit": oid}, selected))
 
     def test_worker_grants_exclude_the_active_in_tree_git_index_and_objects(self):
         """A custom index stores staged work even when it looks like a regular project file."""

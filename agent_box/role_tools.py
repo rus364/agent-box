@@ -44,7 +44,8 @@ def server(route, role, private, root, read_paths):
     git = {}
     protected = []
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
-    probe = git_environment() | selected
+    stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
+    probe = git_environment() | selected | stores
     if role == "worker":
         if os.path.lexists(Path(root) / ".git") or selected:
             from .repo_binding import alternate_object_dirs, git_dir
@@ -54,9 +55,6 @@ def server(route, role, private, root, read_paths):
             if objects.is_symlink():
                 protected.append(str(objects.resolve()))
             if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or os.path.lexists(objects / "info/alternates"):
-                for key in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-                    if value := os.environ.get(key):
-                        probe[key] = value
                 protected.extend(map(str, alternate_object_dirs(root, probe)))
         from .workflow_state import WORKFLOW_STATE
         store = WORKFLOW_STATE.resolve()
@@ -69,14 +67,15 @@ def server(route, role, private, root, read_paths):
                 protected.append(str(path.resolve()))
                 if key == "GIT_INDEX_FILE":
                     protected.append(str(path.resolve()) + ".lock")
-    if role in ("sync", "reviewer") and selected:
+    if role in ("sync", "reviewer") and (selected or stores):
         from .repo_binding import git_dir, repository_root
         from .errors import AgentBoxError
         # Resolve the coordinator's selection before the role changes cwd.
         # Never forward arbitrary Git configuration or a different checkout.
         if repository_root(root, environ=probe) != Path(root).resolve():
             raise AgentBoxError("Selected Git worktree does not match the role assignment")
-        git = dict(GIT_DIR=str(git_dir(root, environ=probe)), GIT_WORK_TREE=str(Path(root).resolve()),
+        # Git decodes quoted alternate lists relative to the assigned root.
+        git = dict(stores, GIT_DIR=str(git_dir(root, environ=probe)), GIT_WORK_TREE=str(Path(root).resolve()),
                    GIT_COMMON_DIR=str(git_dir(root, common=True, environ=probe)))
     failed = private / "tool-failed"
     scope = private / "scope.json"
@@ -185,9 +184,11 @@ def tracker(root, config, args):
         return failed.with_name("journal-" + hashlib.sha256(task_id.encode()).hexdigest())
 
     action, task = args["action"], args["task"]
-    if not isinstance(task, str) or not task or task.startswith("-"):
+    if not isinstance(task, str) or action != "search" and (not task or task.startswith("-")):
         raise ValueError
-    cmd = [*config["launcher"], "tracker", action, task]
+    cmd = [*config["launcher"], "tracker", action]
+    if action != "search":
+        cmd.append(task)
     if action == "get":
         if args.get("canonical_id"):
             cmd.append("--canonical-id")
@@ -195,6 +196,7 @@ def tracker(root, config, args):
     elif action == "search":
         if args.get("include_done"):
             cmd.append("--include-done")
+        cmd.extend(["--", task])
     elif action == "comment":
         cmd.extend(["--file", "-"])
     elif action == "update" and args.get("revision"):

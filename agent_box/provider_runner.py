@@ -24,6 +24,7 @@ from urllib.parse import unquote, urlsplit
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
+from .markdown import code_spans, escaped
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -85,10 +86,17 @@ _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});
 
 def finding_markers(line):
     """Only FINDING accepts a label. Detect malformed labels before they can lower the ceiling."""
-    for part in re.split(r"<br\s*/?>", line, flags=re.I):
-        # An explanation can quote labels verbatim. A rendered line break
-        # starts fresh evidence even on the same physical Markdown line.
-        yield from severity_labels(part)
+    start = 0
+    spans = code_spans(line)
+    span = next(spans, None)
+    for br in re.finditer(r"<br\s*/?>", line, flags=re.I):
+        while span and span[1] <= br.start():
+            span = next(spans, None)
+        if (span and span[0] <= br.start()) or escaped(line, br.start()):
+            continue
+        yield from severity_labels(line[start:br.start()])
+        start = br.end()
+    yield from severity_labels(line[start:])
 
 
 def severity_labels(line):

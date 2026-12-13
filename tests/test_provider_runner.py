@@ -244,6 +244,17 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
                 runner.review_report(invalid)
 
+    def test_literal_html_in_a_code_span_does_not_create_another_finding(self):
+        """Only rendered line breaks can separate findings in an explanation."""
+        from agent_box import provider_runner as runner
+        text = "Verdict: NEEDS_WORK\n- [LOW] f:2 — prints "
+        for sample in ("`<br>[HIGH]`", "``a ` <BR/> [HIGH]``", r"\<br>[HIGH]", "`<br>[HIGH]` and `<br>[LOW]`"):
+            with self.subTest(sample=sample):
+                self.assertEqual(runner.review_report(text + sample)["findings"], [{"severity": "LOW", "location": "f:2"}])
+        for prefix in ("``unclosed", r"\`escaped", "``code``", "`<br>[HIGH]`"):
+            with self.subTest(prefix=prefix), self.assertRaises(runner.ProviderFailure):
+                runner.review_report(text + prefix + "<br>- [HIGH] f:3 — bug`")
+
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner

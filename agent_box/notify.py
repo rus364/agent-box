@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
+from .markdown import code_spans
 from .paths import NOTIFY_CREDENTIALS, NOTIFY_STATE_ROOT
 
 NOTIFY_STATE_TTL = 1800
@@ -182,40 +183,14 @@ def _sanitize_markdown_line(line: str) -> str:
     Code spans are copied byte-for-byte because markup is not active in them.
     """
     result: list[str] = []
+    spans = code_spans(line)
+    span = next(spans, None)
     index = 0
     while index < len(line):
-        if line[index] == "`":
-            end = index + 1
-            while end < len(line) and line[end] == "`":
-                end += 1
-            delimiter = line[index:end]
-            backslashes = 0
-            before = index - 1
-            while before >= 0 and line[before] == "\\":
-                backslashes += 1
-                before -= 1
-            if backslashes % 2:
-                result.append(delimiter)
-                index = end
-                continue
-            closing = end
-            while True:
-                closing = line.find(delimiter, closing)
-                if closing < 0:
-                    break
-                before_is_tick = closing > 0 and line[closing - 1] == "`"
-                after = closing + len(delimiter)
-                after_is_tick = after < len(line) and line[after] == "`"
-                if not before_is_tick and not after_is_tick:
-                    break
-                closing = after
-            if closing >= 0:
-                closing += len(delimiter)
-                result.append(line[index:closing])
-                index = closing
-                continue
-            result.append(delimiter)
-            index = end
+        if span and index == span[0]:
+            result.append(line[index:span[1]])
+            index = span[1]
+            span = next(spans, None)
             continue
         if line.startswith("![", index):
             result.append("&#33;[")
