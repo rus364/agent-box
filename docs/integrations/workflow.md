@@ -492,8 +492,9 @@ tracker binding and, for GitHub, the repository owning local issue numbers.
 The last task read before a journal entry must still match the authorized
 task. This cannot prevent concurrent edits after that read. Writes require
 an open task and description edits require a matching revision. Edits must preserve checklist
-length, checkbox states in order, completed item text and its enclosing
-Markdown headings and ordinary list labels. Pending requirements may be
+length, checkbox states in order, completed item text, its enclosing
+Markdown headings and ordinary list labels, and the link definitions
+they reference. Pending requirements may be
 clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
 read-only evidence access. Resolve evidence with `get REF`. For verification

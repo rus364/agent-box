@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
-from ..markdown import BLOCK_TAG_NAME, OPEN_TAG_END
+from ..markdown import BLOCK_TAG_NAME, OPEN_TAG_END, code_spans, escaped
 
 NORMALIZED_LABEL = "ab:normalized"
 
@@ -383,13 +383,14 @@ class _ListBlock:
         self.headings = tuple(h for h in self.headings if h[0] < level) + ((level, text),)
 
 
-def _checklist(body):
+def _checklist(body, definitions=None):
     """Track items and completed text together so sync and landing agree on list boundaries."""
     items, claims = [], []
     # Each list container inherits the enclosing completed claim until
     # a nested checkbox establishes its own (possibly pending) requirement.
     containers = [_ListBlock(0)]
     paragraph_start = 0
+    definition_end = 0
     fence = html_end = None
     paragraph = quoted = empty_item = table = False
     previous = ""
@@ -457,6 +458,12 @@ def _checklist(body):
                 # Indented code cannot interrupt a paragraph either.
                 paragraph = continuing
             elif not paragraph:
+                # Only a block start or a preceding definition can introduce
+                # a reference. A fenced example must not shadow a live link.
+                if (definitions is not None and (not continuing or offset == definition_end or stripped.startswith(">"))
+                        and (definition := _DEFINITION.match(body, offset))):
+                    definitions.setdefault(_reference_key(definition[1]), []).append(definition[0])
+                    definition_end = definition.end() + 1
                 fence = _fence(stripped)
                 html_end = _html_end(stripped, continuing and not quoted)
                 if html_end and html_end.search(stripped):
@@ -489,10 +496,48 @@ def checkboxes(body: str):
     return _checklist(body)[0]
 
 
+_REFERENCE = re.compile(r"\[((?:\\.|[^\[\]\\]){1,999})\]")
+_DEFINITION = re.compile(
+    r"^(?:[ \t>]|(?:[-+*]|[0-9]{1,9}[.)])[ \t])*" + _REFERENCE.pattern +
+    r":[ \t]*(?:\n[ \t>]*)?(?:<[^>\n]*>|\S+)"
+    r"""(?:(?:[ \t]+|[ \t]*\n[ \t>]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*$""", re.M)
+
+
+def _reference_key(label):
+    return " ".join(label.casefold().split())
+
+
+def _claim_references(text):
+    # The second label of a full reference supplies its key. Collapsed
+    # and shortcut links use their caption, as do reference images.
+    spans = code_spans(text)
+    span = next(spans, None)
+    for match in _REFERENCE.finditer(text):
+        while span and span[1] <= match.start():
+            span = next(spans, None)
+        if span and span[0] <= match.start() or escaped(text, match.start()):
+            continue
+        full = match.start() > 0 and text[match.start() - 1] == "]"
+        if not full and (text.startswith("(", match.end()) or _REFERENCE.match(text, match.end())):
+            continue
+        yield _reference_key(match[1])
+
+
 def sync_progress(body):
     """Pending requirements may be clarified. Completed work keeps its original claim."""
-    items, claims = _checklist(body)
-    return [item["checked"] for item in items], [(scope, "\n".join(lines).rstrip("\n")) for scope, lines in claims]
+    definitions = {}
+    items, claims = _checklist(body.replace("\r\n", "\n").replace("\r", "\n").removeprefix("\ufeff"), definitions)
+    completed = [(scope, "\n".join(lines).rstrip("\n")) for scope, lines in claims]
+    labels = set()
+    for scope, text in completed:
+        labels.update(_claim_references(text.partition("]")[2]))
+        for paragraphs, headings in scope:
+            labels.update(_claim_references("\n".join(paragraphs)))
+            for _, heading in headings:
+                labels.update(_claim_references(heading))
+    # A definition elsewhere in the description can redirect an unchanged
+    # claim. Preserve duplicate order because the first definition wins.
+    return [item["checked"] for item in items], completed, {k: definitions[k] for k in labels & definitions.keys()}
 
 
 def set_checkboxes(body: str, indices, checked: bool) -> str:

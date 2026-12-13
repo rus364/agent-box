@@ -423,8 +423,8 @@ Correct the candidate ID or add that model under **External APIs → Models**.
 An explicit unlisted model remains allowed and uses the connection defaults;
 agent-box never guesses an alias or copies another model's metadata.
 
-In each Codex/Claude candidate of a role's `models` or a worker/reviewer
-`tiers.N` list, open **Model**. The single list includes
+Open **Model** for a Codex, Claude Code or MiniMax Code candidate in any
+role's `models` list or a worker, reviewer or sync `tiers.N` list. The picker includes
 built-in models and configured models from enabled API connections, labeled
 with their API. Selecting a row saves API and model together; project overrides
 pin both, and resetting the model restores inheritance for both. Custom IDs can

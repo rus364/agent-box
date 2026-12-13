@@ -122,6 +122,20 @@ def severity_labels(line):
     if finding:
         yield finding[1]
         line = finding[2]
+    elif "`" in line:
+        # Inline examples in prose are data. Preserve a quoted severity
+        # at the finding prefix or immediately before a source location.
+        word = re.search(r"[^\W\d_]", line)
+        parts, cursor = [], 0
+        for start, end in code_spans(line):
+            if not word or word.start() >= start or "[" not in line[start:end]:
+                continue
+            gap = _AFTER_LINK.match(line, end)
+            if gap and location_follows(line, gap.end()):
+                continue
+            parts.extend((line[cursor:start], line[start:end].replace("[", " ")))
+            cursor = end
+        line = "".join([*parts, line[cursor:]])
     if "&" in line:
         line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
     if finding:

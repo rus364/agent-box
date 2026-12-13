@@ -308,6 +308,18 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(finding=finding), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(f"Verdict: {verdict}\n- {finding}")
 
+    def test_inline_severity_examples_are_prose_but_quoted_finding_prefixes_still_fail(self):
+        """A valid report may describe the review format without adding a second finding."""
+        from agent_box import provider_runner as runner
+        for verdict in ("PASS", "NEEDS_WORK\n- [LOW] f:1 — typo"):
+            prefix = f"Verdict: {verdict}\n"
+            for example in ("The parser preserves the literal `[HIGH]` marker.",
+                            "- Checked ``a ` [MEDIUM]`` and `[CRITICAL]`.", "See `[LOW]` for an example."):
+                self.assertEqual(runner.review_report(prefix + example), runner.review_report(prefix))
+            for marker in ("- `[HIGH]`", "Issue `[HIGH]`", "1. ``[HIGH]``", "- [`HIGH`]"):
+                with self.subTest(marker=marker), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(prefix + marker + " f:2 — unsafe")
+
     def test_severity_words_inside_filenames_are_part_of_the_location(self):
         """A bracketed filename is a location, while a second standalone severity remains ambiguous."""
         from agent_box import provider_runner as runner

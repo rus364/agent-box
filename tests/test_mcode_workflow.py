@@ -546,12 +546,34 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                         patch.object(cli.sys, "stdin", io.StringIO(task.description.replace("Staging", "Production"))), \
                         self.assertRaisesRegex(AgentBoxError, "checklist progress"):
                     cli.dispatch(args)
+            task.description = "- [x] Verified the [deployment endpoint][target]\n\n[target]: https://staging"
+            with patch.object(cli.sys, "stdin", io.StringIO(task.description.replace("staging", "production"))), \
+                    self.assertRaisesRegex(AgentBoxError, "checklist progress"):
+                cli.dispatch(args)
             task.description = "- [x] shipped\n1. [ ] pending"
             adapter.update.assert_not_called()
             corrected = "References\n- [x] shipped\n 1. [ ] clarified\n~~~\n- [x] example\n~~~"
             with patch.object(cli.sys, "stdin", io.StringIO(corrected)):
                 cli.dispatch(args)
             adapter.update.assert_called_once_with(task, {"description": corrected})
+
+    def test_completed_claim_keeps_its_referenced_destinations_and_titles(self):
+        """A remote definition can change the meaning of an unchanged heading, label or checklist item."""
+        from agent_box.tracker.core import sync_progress
+        for claim in ("- [x] [Endpoint][Deploy  Here]", "- [x] [deploy here][]", "- [x] ![deploy here]",
+                      "## [deploy here]\n- [x] tested", "- [deploy here]\n  - [x] tested"):
+            for definition in ('[deploy here]: https://staging "proof"', '[Deploy Here]:\n  <staging>\n  "proof"'):
+                body = claim + "\n- [ ] [pending]\n\n" + definition + "\n[pending]: later"
+                with self.subTest(claim=claim, definition=definition):
+                    for old in ("staging", "proof", definition):
+                        self.assertNotEqual(sync_progress(body), sync_progress(body.replace(old, "other")))
+                    self.assertEqual(sync_progress(body), sync_progress(body.replace("later", "soon")))
+        body = "- [x] `[literal]` and [inline](url)\n\n[literal]: later\n[inline]: later"
+        self.assertEqual(sync_progress(body), sync_progress(body.replace("later", "soon")))
+        body = "- [x] [site]\n\n~~~\n[site]: example\n~~~\n\n[site]: staging\n[site]: production"
+        self.assertEqual(sync_progress(body), sync_progress(body.replace("example", "updated")))
+        self.assertNotEqual(sync_progress(body), sync_progress(body.replace("staging", "other")))
+        self.assertNotEqual(sync_progress(body), sync_progress(body.replace("~~~", "")))
 
     def test_completed_scope_tracks_only_active_headings_and_list_labels(self):
         """Earlier sibling sections, examples and later headings may still be clarified."""
