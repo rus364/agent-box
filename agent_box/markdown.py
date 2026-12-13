@@ -2,6 +2,10 @@
 import re
 
 
+# CommonMark opening tags allow quoted values containing greater-than signs.
+OPEN_TAG_END = r"""(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>"""
+
+
 def escaped(line, index):
     start = index
     while start and line[start - 1] == "\\":

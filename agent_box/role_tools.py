@@ -336,6 +336,21 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         raise ValueError
     if write and (".agent-box.json" in parts or not any(target.is_relative_to(root / p) for p in writes)):
         raise ValueError
+    # The same entry can have another spelling on a case-insensitive mount.
+    # Compare identities before descending into a directory or changing a leaf.
+    excluded = set()
+
+    def exclude(entry, parent=None):
+        with contextlib.suppress(FileNotFoundError):
+            item = os.stat(entry, dir_fd=parent, follow_symlinks=False)
+            excluded.add((item.st_dev, item.st_ino))
+
+    def check_entry(info):
+        if (info.st_dev, info.st_ino) in excluded:
+            raise ValueError
+
+    for metadata in protected:
+        exclude(metadata)
     create = name in ("save_file", "destination")
     # Keep the directory open across replacement. Never follow a project link
     # or truncate an inode that could have another name outside the checkout.
@@ -347,9 +362,14 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
                     os.mkdir(part, dir_fd=fd)
             fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, fd)
+            check_entry(os.fstat(fd))
+            exclude(".git", fd)
+            if write:
+                exclude(".agent-box.json", fd)
         leaf = parts[-1] if parts else "."
         try:
             info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+            check_entry(info)
         except FileNotFoundError:
             if not create:
                 raise

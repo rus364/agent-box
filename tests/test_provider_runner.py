@@ -255,6 +255,17 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.subTest(prefix=prefix), self.assertRaises(runner.ProviderFailure):
                 runner.review_report(text + prefix + "<br>- [HIGH] f:3 — bug`")
 
+    def test_html_break_attributes_cannot_hide_a_second_severity(self):
+        """Rendered breaks can have quoted attributes including a literal greater-than sign."""
+        from agent_box import provider_runner as runner
+        prefix = "Verdict: NEEDS_WORK\n- [LOW] f:1 — typo"
+        for tag in ('<br class="gap">', "<BR hidden/>", "<br title='x > y' data-v=1 />"):
+            second = tag + "- [HIGH] other:2 — wrong account"
+            with self.subTest(tag=tag), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report(prefix + second)
+            self.assertEqual(runner.review_report(prefix + " `" + second + "`")["findings"],
+                             [{"severity": "LOW", "location": "f:1"}])
+
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner

@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .markdown import code_spans, escaped
+from .markdown import OPEN_TAG_END, code_spans, escaped
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -80,6 +80,7 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
+_BREAK = re.compile(r"<br" + OPEN_TAG_END, re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
@@ -89,7 +90,7 @@ def finding_markers(line):
     start = 0
     spans = code_spans(line)
     span = next(spans, None)
-    for br in re.finditer(r"<br\s*/?>", line, flags=re.I):
+    for br in _BREAK.finditer(line):
         while span and span[1] <= br.start():
             span = next(spans, None)
         if (span and span[0] <= br.start()) or escaped(line, br.start()):

@@ -1019,6 +1019,46 @@ open('consumed', 'w').close()
                     self.assertNotIn("GIT_CONFIG_COUNT", selected)
                     self.assertIn(oid, role_tools.history(root, {"commit": oid}, selected))
 
+    def test_worker_checks_protected_entries_by_identity_before_mutating_them(self):
+        """A filesystem can resolve an alternate spelling to a protected file or directory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = root / ".git"
+            git.mkdir()
+            binding = root / ".agent-box.json"
+            binding.write_text("keep")
+            (root / "ordinary").write_text("source")
+            store = root / "metadata"
+            store.mkdir()
+            protected = [store]
+            def apply(action, name, **fields):
+                return role_tools.file_tool(root, [], action, dict(path=name, **fields), ["."], protected)
+            for action in ("save_file", "remove_file", "move_file"):
+                alias = root / action
+                alias.hardlink_to(binding)
+                with self.subTest(action=action):
+                    with self.assertRaises(ValueError):
+                        apply(action, alias.name, text="new", destination="other")
+                    self.assertTrue(binding.samefile(alias))
+            # Simulate case-insensitive directory lookup on a Linux test volume.
+            def lookup(operation):
+                def case_insensitive(path, *args, **kwargs):
+                    if kwargs.get("dir_fd") is not None and path in (".GIT", "METADATA", ".AGENT-BOX.JSON"):
+                        path = path.lower()
+                    return operation(path, *args, **kwargs)
+                return case_insensitive
+            with patch.object(os, "open", lookup(os.open)), patch.object(os, "mkdir", lookup(os.mkdir)), \
+                    patch.object(os, "stat", lookup(os.stat)):
+                with self.assertRaises(ValueError):
+                    apply("save_file", ".AGENT-BOX.JSON", text="new")
+                for alias in (".GIT", "METADATA"):
+                    with self.assertRaises(ValueError):
+                        apply("save_file", alias + "/nested/file", text="new")
+                    with self.assertRaises(ValueError):
+                        apply("move_file", "ordinary", destination=alias + "/moved")
+            self.assertEqual((root / "ordinary").read_text(), "source")
+            self.assertFalse(any(git.iterdir()) or any(store.iterdir()))
+
     def test_worker_grants_exclude_the_active_in_tree_git_index_and_objects(self):
         """A custom index stores staged work even when it looks like a regular project file."""
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_INDEX_FILE="staged",
