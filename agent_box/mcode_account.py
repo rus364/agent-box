@@ -89,6 +89,9 @@ def login(directory, environment):
         auth = directory / "auth"
         store = auth / "prod" / region / "mcode-public"
         state = _document(store / "auth-state.json")
+        # MiniMax publishes this state before replacing credentials, then commits authenticated.
+        if state.get("status") == "refreshing":
+            raise SharedFileConflict("MiniMax login is refreshing")
         credentials = _document(store / "auth.json")
         # An OAuth refresh can replace the pair between two individually stable reads.
         if state != _document(store / "auth-state.json"):
@@ -97,7 +100,12 @@ def login(directory, environment):
         account = base64.urlsafe_b64encode(digest).decode().rstrip("=")
         key = f"com.minimax.mcode.oauth.prod.{region}\0{account}"
         record = credentials["records"][key]
+        if not isinstance(record, dict):
+            raise ValueError
         generation, expires = state["generation"], state["expiresAtMs"]
+        if (state.get("status") == "authenticated" and type(generation) is int
+                and type(record.get("generation")) is int and record["generation"] > generation):
+            raise SharedFileConflict("MiniMax credentials are newer than the login state")
         if (state["schemaVersion"] != 2 or state["status"] != "authenticated" or state["storeKind"] != "file"
                 or state["region"] != region or state["buildEnv"] != "prod"
                 or credentials["schemaVersion"] != 1 or record["schemaVersion"] != 1

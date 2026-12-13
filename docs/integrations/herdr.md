@@ -69,8 +69,10 @@ working directory with your account path substituted.
 agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode --session
 ```
 
-Reapply any other mounts or environment options your project needs. The
-hint omits unrelated paths and credentials. One-off mounts and environment
+The hint keeps explicit account resets such as `--env MINIMAX_DATA_DIR=`
+and access restrictions such as `--no-notify`. Reapply any other mounts or
+environment options your project needs. The hint omits unrelated paths
+and credentials. As with Claude and Codex, one-off mounts and environment
 options support live reattachment and require manual selection after exit.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and

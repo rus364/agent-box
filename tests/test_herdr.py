@@ -2165,6 +2165,22 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(record["cold"])
             self.assertEqual(record["mcode_profile"], "work")
 
+    def test_minimax_picker_keeps_empty_account_overrides(self):
+        """A saved directory can otherwise take precedence over the requested profile."""
+        from agent_box import launch_options
+        import shlex
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
+        for name in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "MINIMAX_PROFILE"):
+            with self.subTest(name=name):
+                options, _ = launch_options.parse(["--env", name + "="])
+                record = herdr.mcode_picker({}, options=options)
+                record["mcode_profile"] = "work"
+                for host in (True, False):
+                    command = herdr.resume_hint(host, "", "mcode", record)
+                    parsed, args = launch_options.parse(shlex.split(command)[1:])
+                    self.assertIn((name, ""), parsed.env)
+                    self.assertEqual(args, ["mcode", "--profile", "work", "--session"])
+
     def test_minimax_picker_preserves_withdrawals_without_replaying_grants(self):
         """A picker must not silently resume sending project names to a saved bot."""
         from agent_box import launch_options

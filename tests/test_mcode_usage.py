@@ -155,6 +155,24 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
         self.http.assert_not_called()
 
+    def test_pending_refresh_may_finish_after_a_stable_pair_of_reads(self):
+        """MiniMax persists refreshing before committing the new credentials and authenticated state."""
+        directory = self.root / ".minimax-work"
+        session = "mvs_" + "c" * 32
+        with mock.patch.object(mcode_account, "session_model", return_value="minimax/model"):
+            original = herdr.confirmed_identity("mcode", session, self.root)
+            path = self.login(directory)
+            updated = json.loads(path.read_bytes())
+            next(iter(updated["records"].values()))["generation"] = 2
+            path.write_text(json.dumps(updated))
+            self.assertIsNone(herdr.confirmed_identity("mcode", session, self.root))
+            self.login(directory, status="refreshing", generation=2)
+            self.assertIsNone(herdr.confirmed_identity("mcode", session, self.root))
+            self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
+            self.http.assert_not_called()
+            self.login(directory)
+            self.assertEqual(herdr.confirmed_identity("mcode", session, self.root), original)
+
     def test_refresh_between_account_reads_can_confirm_the_next_root_event(self):
         """Two stable reads may span a refresh even when neither file changed while open."""
         directory = self.root / ".minimax-work"

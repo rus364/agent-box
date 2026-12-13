@@ -277,11 +277,19 @@ def launcher_hint(host, workspace, *args):
 RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
 
 
+MCODE_ACCOUNT_ENV = (mcode.DATA_ENV, "MAVIS_DATA_DIR", "MINIMAX_PROFILE")
+
+
 def mcode_picker(environment, mounts=(), options=None):
     """Manual recovery carries the account and explicit restrictions, never new grants."""
     from . import notify
     record = mcode_selection(environment, mounts)
     if options:
+        overrides = dict(options.env)
+        cleared = [name for name in MCODE_ACCOUNT_ENV if overrides.get(name) == ""
+                   and not (name == mcode.DATA_ENV and "mcode_directory" in record)]
+        if cleared:
+            record["mcode_cleared"] = cleared
         withdrawn = [name for name, value in options.overrides.items() if value is False]
         if not options.kvm:
             withdrawn.append("kvm")
@@ -324,6 +332,11 @@ def resume_hint(host, workspace, agent, record):
     flags, selection = [], []
     if agent == "mcode":
         from .launch_options import FLAGS
+        cleared = record.get("mcode_cleared", [])
+        if not isinstance(cleared, list) or any(name not in MCODE_ACCOUNT_ENV for name in cleared):
+            raise AgentBoxError("Invalid MiniMax account overrides")
+        for name in cleared:
+            flags.extend(["--env", name + "="])
         if not host and record.get("mcode_default_network"):
             flags.extend(["--network", "default"])
         withdrawals = record.get("mcode_withdrawals", [])
