@@ -340,6 +340,28 @@ class MiniMaxTests(unittest.TestCase):
             self.assertTrue(invoke(request("inspect_path", "../absent"))[0]["isError"])
             self.assertTrue(failed.exists())
 
+    def test_editable_worker_cannot_change_lazy_imports_of_its_own_file_server(self):
+        """Editing the checked-out atomic writer must not change the code executing a later move."""
+        import subprocess
+        from agent_box import runtime_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private"
+            private.mkdir()
+            package = runtime_bundle.prepare(Path(role_tools.__file__).parent, Path(tmp) / "editable")
+            root = package.parent
+            (root / "before").write_text("keep")
+            with patch.object(role_tools, "__file__", str(package / "role_tools.py")):
+                server, _ = role_tools.server({"assignment": {"writes": ["."]}}, "worker", private, {}, root, [])
+            def request(name, **args):
+                params = dict(name=name, arguments=args)
+                return json.dumps(dict(id=1, method="tools/call", params=params)) + "\n"
+            payload = request("save_file", entry="agent_box/atomicio.py", text="edited draft")
+            payload += request("move_file", entry="before", destination="after")
+            subprocess.run([server["command"], *server["args"]], input=payload, text=True,
+                           capture_output=True, check=True)
+            self.assertEqual((package / "atomicio.py").read_text(), "edited draft")
+            self.assertEqual((root / "after").read_text(), "keep")
+
     def test_worker_never_edits_git_siblings_or_link_targets(self):
         """Write authority stops at project files even when a directory is a symlink."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -485,6 +507,23 @@ class MiniMaxTests(unittest.TestCase):
                         with self.assertRaises(workflow.ProviderFailures):
                             workflow.execute(config.Config().workflow, selected, role, ".", "go")
                         self.assertEqual(run.call_count, 1)
+
+    def test_disposable_profile_write_failure_cannot_select_an_authentication_fallback(self):
+        """A full scratch volume cannot be repaired by changing accounts."""
+        selected = candidate("mcode", "minimax/MiniMax-M3", "default")
+        selected["fallbacks"] = [candidate("claude", "backup", "high")]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(config, "effective_config", return_value=config.Config()), \
+                patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
+                patch.object(mcode_account, "configured_environment", return_value={"MINIMAX_DATA_DIR": tmp}), \
+                patch.object(mcode_account, "billing_key", return_value="synthetic-key"), \
+                patch.object(mcode_launch, "atomic_write_json", side_effect=OSError(28, "private")), \
+                patch.object(provider_runner.subprocess, "Popen") as launch, \
+                self.assertRaises(workflow.NoSyncProvider) as failed:
+            workflow.execute(config.Config().workflow, selected, "sync", Path(tmp), "sync")
+        launch.assert_not_called()
+        failure, = failed.exception.failures
+        self.assertEqual((failure["stage"], failure["category"]), ("preflight", "configuration"))
 
     def test_native_account_billing_and_role_grants_are_isolated(self):
         """One managed worker must never load project servers or mutate a live database."""

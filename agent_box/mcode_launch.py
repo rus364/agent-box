@@ -77,10 +77,17 @@ def builtin(profile, config, env, model, redactions):
     from . import mcode_account as account
     from .atomicio import read_shared_file
     from .external_launch import API_ENV
-    source = account.configured_environment(config)
-    directory = account.profile_directory(source)
-    raw, _ = read_shared_file(directory / "config.yaml")
-    key = account.billing_key(raw or b"", source)
+    from .provider_runner import ProviderFailure
+    try:
+        source = account.configured_environment(config)
+        directory = account.profile_directory(source)
+        raw, _ = read_shared_file(directory / "config.yaml")
+        key = account.billing_key(raw or b"", source)
+        login = None if key else account.login(directory, source)
+    except account.MissingProfiles:
+        raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
+    except (AgentBoxError, ValueError, OSError, KeyError, TypeError, RecursionError):
+        raise ProviderFailure("Check MiniMax login or API-key settings", "authentication", stage="preflight") from None
     base, _, variant = model.partition("#")
     expected = dict(providerId="minimax", modelId=base.removeprefix("minimax/"), variant=variant or "thinking",
                     providerSource="provider")
@@ -90,7 +97,6 @@ def builtin(profile, config, env, model, redactions):
         settings.update(minimaxModelSource="minimax_api_key", minimax_api={"apiKey": "${" + API_ENV + "}"})
         env[API_ENV] = key
     else:
-        login = account.login(directory, source)
         redactions.add(login.token)
         expected.update(providerKind="minimax-managed")
         settings.update(minimaxModelSource="token_plan")
@@ -154,7 +160,7 @@ def host_binary(private, env, original):
 
 
 def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
-    from . import mcode_account, role_tools
+    from . import role_tools
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, auth_name, connection
     from .provider_runner import ProviderFailure, managed_environment
@@ -187,12 +193,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
         env[API_ENV] = spec.api_key
         target, expected = external(profile, endpoint, model, settings, effort, API_ENV)
     else:
-        try:
-            target, expected = builtin(profile, config, env, model, redactions if redactions is not None else set())
-        except mcode_account.MissingProfiles:
-            raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
-        except (AgentBoxError, ValueError, OSError, KeyError, TypeError, RecursionError):
-            raise ProviderFailure("Check MiniMax login or API-key settings", "authentication", stage="preflight") from None
+        target, expected = builtin(profile, config, env, model, redactions if redactions is not None else set())
     # Project MCP servers load even with a fresh HOME. Keep cwd outside the checkout.
     cwd = private / "work"
     cwd.mkdir(mode=0o700)

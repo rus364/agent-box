@@ -60,8 +60,14 @@ def server(route, role, private, original, root, read_paths):
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=original, git=git,
                                   protected=protected, assignment=route.get("assignment", {})), 0o600)
+    script = Path(__file__).resolve()
+    if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
+        # Editable installs can run from the very tree the worker will edit.
+        # Freeze both the server and lazy imports before granting any writes.
+        from . import runtime_bundle
+        script = runtime_bundle.prepare(script.parent, private / "runtime") / script.name
     server = dict(type="stdio", command=sys.executable,
-                  args=["-I", "-S", str(Path(__file__).resolve()), str(scope)])
+                  args=["-B", "-I", "-S", str(script), str(scope)])
     return server, failed
 
 
