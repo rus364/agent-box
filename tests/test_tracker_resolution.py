@@ -275,6 +275,30 @@ class ResolutionTests(unittest.TestCase):
                     read("get", "319")
                 self.assertNotIn("319", [t["id"] for t in read("search", "Reviewer")])
 
+    def test_sync_ambiguity_only_discloses_ids_authorized_for_explicit_reads(self):
+        """A title collision must not reveal tasks outside the assigned tree or pick a winner."""
+        self.client.tasks[322]["title"] = "Reviewer problem"
+        def ambiguity(ref):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(cli.main(["get", ref, "--no-comments"]), 2)
+            self.assertEqual(out.getvalue(), "")
+            return json.loads(err.getvalue())
+
+        with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="319", AGENT_BOX_SYNC_SOURCE="319"), \
+                patch.object(cli, "context", return_value=(self.adapter, self.binding, None)):
+            detail = ambiguity("Reviewer problem")
+            self.assertEqual(detail["ambiguous_ids"], ["319"])
+            self.assertNotIn("322", str(detail))
+            self.assertEqual(ambiguity("21")["ambiguous_ids"], ["319"])
+            self.client.tasks[319]["related_tasks"] = {"related": [{"id": 322}]}
+            self.assertEqual(set(ambiguity("Reviewer problem")["ambiguous_ids"]), {"319", "322"})
+            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="21", AGENT_BOX_SYNC_SOURCE="21"):
+                hidden = ambiguity("Reviewer problem")
+                self.assertNotIn("319", str(hidden))
+                self.assertNotIn("322", str(hidden))
+        self.assertFalse(self.client.writes)
+
     def test_sync_retries_an_ambiguous_reference_only_with_matching_evidence(self):
         """A scoped URL or explicit ID must recover the read without dropping journal requirements."""
         def launch(cmd, **kwargs):

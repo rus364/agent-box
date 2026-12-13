@@ -264,17 +264,60 @@ def sync_readable(projects, task, get):
     return task.project in projects and (not parent or root_task(task, get).id == parent)
 
 
-def sync_linked(adapter, task_id):
-    links = ContextLinks()
-    for origin in dict.fromkeys((os.environ.get("AGENT_BOX_SYNC_SOURCE"), os.environ["AGENT_BOX_SYNC_PARENT"])):
-        if origin:
-            with links.reading(origin):
-                adapter.context_relations(origin, links)
-            if any(task_id in ids for ids in links.by_kind.values()):
-                return True
-    if links.errors:
-        raise TrackerError("Cannot verify Plan sync read scope from incomplete links", "provider")
-    return False
+def sync_task(adapter, binding, args):
+    """Apply the same authorization to a single record and each suggested retry ID."""
+    get = cache(adapter.get)
+
+    @cache
+    def projects():
+        return set(adapter.subtree(binding.project, binding.recursive))
+
+    @cache
+    def linked():
+        links = ContextLinks()
+        for origin in dict.fromkeys((os.environ.get("AGENT_BOX_SYNC_SOURCE"), os.environ["AGENT_BOX_SYNC_PARENT"])):
+            if origin:
+                with links.reading(origin):
+                    adapter.context_relations(origin, links)
+        return links
+
+    def read(reference, *, url=False):
+        try:
+            task = get(reference)
+            readable = sync_readable(projects(), task, get)
+        except TrackerError:
+            # Linked requirements remain evidence without a working board.
+            task = adapter.context_neighbor(reference)
+            readable = False
+        # URLs may use a different repository casing from the canonical ID.
+        if not url and task.id != reference:
+            raise TrackerError("Use the exact canonical task ID", "conflict")
+        if not readable:
+            links = linked()
+            if not any(task.id in ids for ids in links.by_kind.values()):
+                if links.errors:
+                    raise TrackerError("Cannot verify Plan sync read scope from incomplete links", "provider")
+                raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
+        return task
+
+    if args.command == "comments" or args.canonical_id:
+        return read(args.task)
+    if args.task.startswith(("https://", "http://")):
+        return read(adapter.task_url_id(args.task), url=True)
+    try:
+        resolved = adapter.resolve(args.task, binding.project, binding.recursive, canonical=True, evidence=True)
+    except AmbiguousReference as exc:
+        visible = []
+        for candidate in dict.fromkeys(exc.ids):
+            try:
+                visible.append(read(candidate).id)
+            except TrackerError:
+                continue
+        # Even a single visible candidate may be the wrong interpretation.
+        if not visible:
+            raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict") from None
+        raise AmbiguousReference("Ambiguous task reference", *visible) from None
+    return read(resolved.id)
 
 
 def dispatch(args):
@@ -360,31 +403,7 @@ def dispatch(args):
         if not root or tracker_scope(root, binding, adapter) != os.environ["AGENT_BOX_SYNC_SCOPE"]:
             raise TrackerError("Plan sync requires the assigned repository and tracker binding", "conflict")
     if sync and args.command in {"get", "comments"}:
-        # Resolve user references before checking scope. A failed or ambiguous
-        # lookup must never fall through to a different linked task by ID.
-        exact = args.command == "comments" or args.canonical_id
-        url = not exact and args.task.startswith(("https://", "http://"))
-        if exact:
-            reference = args.task
-        elif url:
-            reference = adapter.task_url_id(args.task)
-        else:
-            reference = adapter.resolve(args.task, binding.project, binding.recursive,
-                                        canonical=True, evidence=True).id
-        try:
-            task = adapter.get(reference)
-            readable = sync_readable(set(adapter.subtree(binding.project, binding.recursive)), task, adapter.get)
-        except TrackerError:
-            # A directly linked description remains evidence without a usable
-            # board. Never use this reduced representation to authorize writes.
-            task = adapter.context_neighbor(reference)
-            readable = False
-        # URLs can differ in repository casing. Only the returned identity
-        # can authorize a linked read, including after a board failure.
-        if not url and task.id != reference:
-            raise TrackerError("Use the exact canonical task ID", "conflict")
-        if not readable and not sync_linked(adapter, task.id):
-            raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
+        task = sync_task(adapter, binding, args)
         if args.command == "comments":
             return adapter.comments(task.id)
         result = task.to_dict()

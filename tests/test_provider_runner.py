@@ -196,6 +196,17 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: NEEDS_WORK\n" + text)
 
+    def test_formatted_severity_cannot_disappear_beside_a_minor_finding(self):
+        """Markup inside a severity must neither lower the recorded ceiling nor permit a contradictory PASS."""
+        from agent_box import provider_runner as runner
+        for label in ("**HIGH**", "_high_", "~~HIGH~~", "H*I*G*H", "`HIGH`", "** HIGH **", "\\*HIGH\\*"):
+            for verdict in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
+                report = f"Verdict: {verdict}\n- [{label}] b:2 — wrong result"
+                with self.subTest(label=label, verdict=verdict), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(report)
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report("Verdict: PASS\n- [**HIGH**] b:2 — wrong result", set(), {"HIGH"}, set())
+
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner

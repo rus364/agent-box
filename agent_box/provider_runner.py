@@ -78,9 +78,19 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
-# Markdown escapes, quotes and other punctuation must not hide a severity
-# marker when a second, well-formed finding would allow incremental acceptance.
-_FINDING_LINE = re.compile(r"^[\W\d_]*\[\s*(" + "|".join(SEVERITIES) + r")\b", re.I)
+_LABEL = re.compile(r"^[\W\d_]*\[([^\]\r\n]*)")
+
+
+def finding_marker(line):
+    """Detect a severity even when Markdown obscures the label. Only FINDING accepts it."""
+    match = _LABEL.match(line)
+    if match:
+        words = re.findall(r"[^\W\d_]+", match[1].upper())
+        if words and words[0] in SEVERITIES:
+            return words[0]
+        joined = "".join(words)
+        if joined in SEVERITIES:
+            return joined
 
 
 def redact_report(report, urls, secrets, custom):
@@ -139,8 +149,8 @@ def redact_report(report, urls, secrets, custom):
         for line in text.splitlines():
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
-            elif finding := _FINDING_LINE.match(line):
-                yield finding[1]
+            elif severity := finding_marker(line):
+                yield severity
 
     cleaned = "".join(clean_line(line) for line in report.splitlines(keepends=True))
     if list(controls(original)) != list(controls(cleaned)):
@@ -167,7 +177,7 @@ def review_report(text):
     for line in text.splitlines():
         if match := FINDING.match(line):
             findings.append({"severity": match[1], "location": match[2]})
-        elif _FINDING_LINE.match(line):
+        elif finding_marker(line):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
     if verdict[1] == "PASS" and findings:
         invalid("verdict", "PASS must not list findings")
