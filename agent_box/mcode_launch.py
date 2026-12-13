@@ -166,7 +166,8 @@ def host_binary(private, env, original):
 def role_environment(private, env):
     """Use the same isolated binary check at admission and again immediately before dispatch."""
     from .external_launch import auth_name
-    from .provider_runner import ProviderFailure, coordinator_path, managed_environment
+    from .paths import coordinator_path
+    from .provider_runner import ProviderFailure, managed_environment
 
     binary = mcode.managed_binary("mcode")
     if binary == mcode.BINARY:

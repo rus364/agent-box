@@ -13,6 +13,19 @@ import re
 import shutil
 from pathlib import Path
 
+
+def coordinator_path(env):
+    """Keep program and interpreter lookup stable across a change of workspace."""
+    entries = os.get_exec_path(env)
+    if env.get("PATH") == "" or all(map(os.path.isabs, entries)):
+        return os.pathsep.join(entries)
+    anchored = [str(Path(entry).absolute()) for entry in entries]
+    if any(os.pathsep in entry for entry in anchored):
+        from .errors import AgentBoxError
+        raise AgentBoxError("Cannot anchor relative PATH entries from a directory containing ':'")
+    return os.pathsep.join(anchored)
+
+
 def public_launcher() -> Path:
     """Preserve the installer's symlink rather than pinning its current venv."""
     command = shutil.which("agent-box")

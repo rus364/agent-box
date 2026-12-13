@@ -1,7 +1,9 @@
 """External invocations must preserve the parent API and Remote Control session."""
+import contextlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -394,17 +396,22 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
         config.agents.external_apis["deepseek"].mcode.url = "https://model.example/v1"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            parent, outer = root / "parent", root / "outer"
-            for directory in (parent, outer):
+            parent, outer, workspace = root / "parent", root / "outer", root / "workspace"
+            workspace.mkdir()
+            for directory in (parent, outer, workspace / "parent"):
                 directory.mkdir()
-                for name in ("codex", "claude", "mcode", "tmux", "bash"):
+                for name in ("codex", "claude", "mcode", "tmux", "bash", "node"):
                     executable = directory / name
-                    executable.write_text("#!/bin/sh\nexit 1\n")
+                    if name == "node":
+                        executable.write_text(f"#!/bin/sh\nexit {0 if directory == parent else 1}\n")
+                    else:
+                        executable.write_text("#!/usr/bin/env node\n")
                     executable.chmod(0o700)
             config.agents.external_apis["deepseek"].claude.env["PATH"] = str(outer)
-            _, inherited = ext.prepare(["claude"], "deepseek", "claude", config, root, {"PATH": str(parent)})
-            with (patch.dict(os.environ, inherited, clear=True),
-                  patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)),
+            _, inherited = ext.prepare(["claude"], "deepseek", "claude", config, root, {"PATH": "parent"})
+            with (contextlib.chdir(root), patch.dict(os.environ, inherited, clear=True),
+                  patch.object(runtime, "resolved_workspace", return_value=Workspace(workspace, workspace)),
+                  patch.object(runtime, "codex_workflow_storage", return_value=[]),
                   patch.object(runtime, "launch_config", return_value=config),
                   patch.object(runtime, "prepare_repository_guidance"),
                   patch.object(runtime, "inside_box", return_value=False),
@@ -419,6 +426,7 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                         _, _, command, env, tmux = launch.call_args.args
                         self.assertIn(str(parent / agent), command)
                         self.assertEqual(tmux, str(parent / "tmux"))
+                        self.assertEqual(subprocess.run([parent / agent], env=env, cwd=workspace).returncode, 0)
                         self.assertEqual(env["PATH"], str(parent))
                         self.assertEqual(os.environ["PATH"], str(outer))
 

@@ -23,11 +23,21 @@ from .registry import make_adapter
 
 
 def text_file(path):
-    return sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+    # The model shell can change locale. Read the agreed bytes directly,
+    # including CRLF used in the digest of a verified description.
+    if path != "-":
+        return Path(path).read_bytes().decode("utf-8")
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    text = stream.read()
+    return text.decode("utf-8") if isinstance(text, bytes) else text
 
 
 def emit(value):
-    print(json.dumps(value.to_dict() if isinstance(value, Task) else value, ensure_ascii=False, indent=2))
+    text = json.dumps(value.to_dict() if isinstance(value, Task) else value, ensure_ascii=False, indent=2)
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write((text + "\n").encode("utf-8"))
+    else:
+        print(text)
 
 
 def parser():

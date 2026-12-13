@@ -32,7 +32,7 @@ def git_environment():
 
 def git_path(private, environment):
     """Expose only the coordinator's Git to probes, scoped history and the tracker CLI."""
-    from .provider_runner import coordinator_path
+    from .paths import coordinator_path
     from .errors import AgentBoxError
     binary = shutil.which("git", path=coordinator_path(environment))
     system = shutil.which("git", path=os.defpath)
@@ -193,7 +193,9 @@ def history(root, args, git=None):
 
 
 def sync_environment(assignment):
-    env = {"AGENT_BOX_SYNC_PARENT": assignment["parent"], "AGENT_BOX_SYNC_SOURCE": assignment.get("source") or ""}
+    # Shell and MCP launches must agree on UTF-8, including tracker argv.
+    env = {"AGENT_BOX_SYNC_PARENT": assignment["parent"], "AGENT_BOX_SYNC_SOURCE": assignment.get("source") or "",
+           "LC_ALL": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
     if "scope" in assignment:
         env["AGENT_BOX_SYNC_SCOPE"] = assignment["scope"]
     return env
@@ -232,9 +234,6 @@ def tracker(root, config, args):
     env = dict(config["environment"])
     env["PATH"] = os.defpath
     env.update(config.get("git", {}))
-    # Tracker stdin, stdout and argv must agree with the UTF-8 MCP transport
-    # before computing a digest of the text the coordinator actually sent.
-    env["LC_ALL"] = "C.UTF-8"
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     env.update(sync_environment(config["assignment"]))
     if action in ("comment", "update"):

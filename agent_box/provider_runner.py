@@ -25,7 +25,7 @@ from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
 from .markdown import OPEN_TAG_END, code_spans, escaped
-from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
+from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
 
@@ -464,11 +464,6 @@ def check_settings(route):
                                     "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
         if blocked:
             raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported")
-
-
-def coordinator_path(env):
-    """Anchor CLI and helper lookup before a managed role changes directory."""
-    return os.pathsep.join(str(Path(p).absolute()) for p in os.get_exec_path(env))
 
 
 def preflight(route):

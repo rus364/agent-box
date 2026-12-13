@@ -226,6 +226,28 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result.description, "Preserved text with corrected reference\n")
         self.assertEqual(len(self.client.writes), 1)
 
+    def test_sync_pipes_preserve_utf8_even_when_python_uses_a_legacy_locale(self):
+        """A matching JSON reply can hide mojibake saved by the adapter when both pipes use Latin-1."""
+        import io
+        import os
+
+        self.client.tasks[5]["description"] = "old\n- [x] Test"
+        self.client.revisions["/tasks/5"] = "rev"
+        description = "Проверка 🔎\n- [x] Test"
+        for payload in (b"bad \xff\n- [x] Test", description.encode()):
+            stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="latin-1")
+            stdout = io.TextIOWrapper(io.BytesIO(), encoding="latin-1", write_through=True)
+            with (patch.dict(os.environ, AGENT_BOX_SYNC_PARENT=""), patch("sys.stdin", stdin),
+                  patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO())):
+                result = cli.main(["update", "5", "--revision", "rev", "--description-file", "-"])
+            if payload.startswith(b"bad"):
+                self.assertEqual(result, 2)
+                self.assertEqual(self.client.writes, [])
+            else:
+                self.assertEqual(result, 0)
+                self.assertEqual(self.client.tasks[5]["description"], description)
+                self.assertEqual(json.loads(stdout.buffer.getvalue())["description"], description)
+
     def test_empty_description_input_never_erases_the_task(self):
         """A heredoc or pipe that failed in a sandbox delivers empty stdin; saving it erased a real task."""
         import io

@@ -74,6 +74,7 @@ from .paths import (
     CONTAINER_POLICY_RUNTIME_DIR,
     CONTAINER_WORKFLOW_STATE,
     HOST_HOME,
+    coordinator_path,
     glab_config_dir,
     host_browser_output_root,
     private_host_launch_root,
@@ -5050,17 +5051,18 @@ def mcode_explicit_env(config, options):
 @contextmanager
 def host_launch_environment():
     """Restore lookup for the CLI and its helpers before any nested launch probes."""
-    from .external_launch import BASELINE_ENV, builtin_environment
+    from .external_launch import builtin_environment
     env = builtin_environment(os.environ)
-    if not os.environ.get(BASELINE_ENV):
+    previous = os.environ.get("PATH")
+    search = coordinator_path(env)
+    if previous == search:
         yield env
         return
     # tmux, its shell and repository probes also search the launcher's PATH.
     # Bind relative entries before the child changes to the chosen workspace.
-    from .provider_runner import coordinator_path
-    previous = os.environ.get("PATH")
     try:
-        os.environ["PATH"] = coordinator_path(env)
+        # An env-based shebang repeats the search in the child's cwd.
+        os.environ["PATH"] = env["PATH"] = search
         yield env
     finally:
         if previous is None:
@@ -5130,6 +5132,8 @@ def _host_main(
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
         env.update(config.box.env.set)
+        if "PATH" in config.box.env.set:
+            env["PATH"] = coordinator_path(env)
         if agent in ("codex", "claude") and env.pop(mcode.BROKER, None):
             # MiniMax's Bash may itself have inherited the outer CLI markers.
             env.pop("CODEX_THREAD_ID", None)
