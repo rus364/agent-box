@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_box import (api_models, config, external_launch, mcode_account, mcode_bridge, mcode_launch,
                        mcode_result, mcode_tools, provider_runner, workflow)
@@ -126,7 +126,7 @@ class MiniMaxTests(unittest.TestCase):
 
     def test_sync_only_delivers_the_complete_text_on_stdin(self):
         """Long descriptions never become shell commands and cannot select tracker lifecycle operations."""
-        settings = dict(launcher=["agent-box"], environment={})
+        settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "42"})
         args = dict(action="update", task="1", text="é" * 20827, revision="r")
         with patch.object(mcode_tools.subprocess, "run") as run:
             run.return_value.returncode = 0
@@ -134,9 +134,32 @@ class MiniMaxTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0], ["agent-box", "tracker", "update", "1", "--revision", "r",
                                                     "--description-file", "-"])
             self.assertEqual(run.call_args.kwargs["input"], args["text"])
+            self.assertEqual(run.call_args.kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")
             with self.assertRaises(ValueError):
                 mcode_tools.tracker(".", settings, dict(args, action="state"))
             run.assert_called_once()
+
+    def test_sync_scope_checks_live_task_before_either_write(self):
+        """A sibling tree or a closed task remains readable but must never receive a sync write."""
+        from agent_box.tracker import cli
+        from agent_box.tracker.core import Task
+        task = Task("1", "p", "child", parent="42", revision="r")
+        adapter = Mock()
+        adapter.subtree.return_value = ["p"]
+        adapter.get.side_effect = lambda ref: task if ref == "1" else Task(ref, "p", "parent")
+        with patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")):
+            for scope, state, allowed in (("42", "Ready", True), ("", "Ready", True), ("2", "Ready", False),
+                                          ("42", "Done", False), ("", "Unknown", False)):
+                task.state = state
+                for argv in (["comment", "1", "--file", "-"], ["update", "1", "--revision", "r", "--description-file", "-"]):
+                    with self.subTest(argv=argv, scope=scope, state=state), patch.dict(os.environ, AGENT_BOX_SYNC_PARENT=scope), \
+                            patch.object(cli.sys, "stdin", io.StringIO("new")):
+                        args = cli.parser().parse_args(argv)
+                        if allowed:
+                            cli.dispatch(args)
+                        else:
+                            with self.assertRaisesRegex(AgentBoxError, "open task"):
+                                cli.dispatch(args)
 
     def test_management_commands_and_alternate_billing_are_refused(self):
         """A named endpoint must own the destination and model of every supported invocation."""
@@ -164,6 +187,15 @@ class MiniMaxTests(unittest.TestCase):
             self.assertNotIn("private-test-key", url)
             self.assertEqual(headers["x-goog-api-key"], "private-test-key")
 
+    def test_malformed_google_draft_survives_discovery(self):
+        """The endpoint is editable before the user finishes an IPv6 address."""
+        provider = connection("google-generative-ai")["fixture"].to_dict()
+        provider["mcode"]["url"] = "https://["
+        models, error = api_models.load(provider)
+        self.assertEqual(models, {})
+        self.assertIn("malformed URL", error)
+        self.assertEqual(provider["mcode"]["url"], "https://[")
+
     def test_worker_never_edits_git_siblings_or_link_targets(self):
         """Write authority stops at project files even when a directory is a symlink."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,13 +205,34 @@ class MiniMaxTests(unittest.TestCase):
             outside = Path(tmp) / "original"
             outside.write_text("keep")
             (root / "hard").hardlink_to(outside)
-            for path in ("link/original", "../original", ".git/config", str(outside)):
+            for path in ("link/original", "../original", ".git/config", ".agent-box.json", str(outside)):
                 with self.assertRaises((OSError, ValueError)):
-                    mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"))
+                    mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
             for path in ("hard", "new/file"):
-                mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"))
+                mcode_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
                 self.assertEqual((root / path).read_text(), "change")
             self.assertEqual(outside.read_text(), "keep")
+
+    def test_worker_moves_and_removes_only_assigned_files(self):
+        """Renames need both grants and must preserve existing destinations."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def invoke(tool, path, **extra):
+                return mcode_tools.file_tool(root, [], tool, dict(path=path, **extra), ["docs", "old"])
+            (root / "old").write_text("keep")
+            (root / "other").write_text("private")
+            invoke("save_file", "docs/taken", text="taken")
+            for dest in ("docs/taken", "other", "docs/../other", "docs2/new"):
+                with self.assertRaises((OSError, ValueError)):
+                    invoke("move_file", "old", destination=dest)
+            with self.assertRaises(ValueError):
+                invoke("remove_file", "other")
+            invoke("move_file", "old", destination="docs/new/file")
+            self.assertFalse((root / "old").exists())
+            self.assertEqual((root / "docs/new/file").read_text(), "keep")
+            invoke("remove_file", "docs/new/file")
+            self.assertFalse((root / "docs/new/file").exists())
+            self.assertEqual((root / "docs/taken").read_text(), "taken")
 
     def test_only_a_prelaunch_failure_allows_fallback(self):
         """A clean tree after timeout cannot establish that the first attempt did nothing."""
@@ -214,6 +267,7 @@ class MiniMaxTests(unittest.TestCase):
                 self.assertFalse(cwd.is_relative_to(source))
                 self.assertEqual(expected["providerKind"], "minimax-api-key")
                 self.assertEqual("mcp__scope__save_file" in allowed, role == "worker")
+                self.assertEqual("mcp__scope__history" in allowed, role in ("reviewer", "sync"))
                 self.assertEqual("mcp__scope__tracker" in allowed, role == "sync")
                 self.assertNotIn("stub-key", str(cmd))
                 self.assertEqual(env[external_launch.API_ENV], "stub-key")
@@ -241,6 +295,28 @@ class MixedWorkflowTests(WorkflowCase):
             self.assertEqual(workflow.candidates(self.config, "worker", 1)["provider"], "claude")
             self.config.workflow.pins["worker"] = parse_spec("--worker", "mcode:" + model + ":high")
             self.assertEqual(workflow.candidates(self.config, "worker", 1)["provider"], "mcode")
+
+    def test_delegate_requires_worker_grants_and_history_survives_integration(self):
+        """The managed candidate receives concrete paths and a reviewer can see an earlier patch."""
+        self.config.agents.external_apis = connection()
+        args = ["delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed",
+                "--model", "mcode@fixture:org/model:high"]
+        with routing_session("codex"), patch.object(workflow, "run", return_value="done") as run:
+            for suffix in ([], ["--write-path", "../other"], ["--write-path", ".agent-box.json"]):
+                with self.assertRaisesRegex(AgentBoxError, "write-path"):
+                    self.run_workflow(*args, *suffix)
+            run.assert_not_called()
+            self.run_workflow(*args, "--write-path", "docs", "--write-path", "README.md")
+            self.assertEqual(run.call_args.args[0]["assignment"]["writes"], ["docs", "README.md"])
+        (self.root / "old").write_text("original patch\n")
+        workflow.gw.git(self.root, "add", "old")
+        workflow.gw.git(self.root, "commit", "-m", "Earlier change")
+        head = workflow.gw.head_sha(self.root)
+        workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Later change")
+        self.assertIn(head, mcode_tools.history(self.root, {}))
+        self.assertIn("+original patch", mcode_tools.history(self.root, dict(commit=head)))
+        with self.assertRaises(ValueError):
+            mcode_tools.history(self.root, dict(commit="--output=bad"))
 
     def test_mixed_worker_and_independent_review_reconcile_the_selected_model(self):
         """A real task branch and receipt must reflect the process that answered each role."""

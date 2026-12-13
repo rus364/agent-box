@@ -145,7 +145,8 @@ def managed(route, role, config, private, env, root, read_paths):
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
-                                  launcher=mcode_bridge.helper(), failed=str(failed), environment=original), 0o600)
+                                  launcher=mcode_bridge.helper(), failed=str(failed), environment=original,
+                                  assignment=route.get("assignment", {})), 0o600)
     server = dict(enabled=True, type="stdio", command=sys.executable,
                   args=["-I", "-S", str(Path(mcode_tools.__file__).resolve()), str(scope)])
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)

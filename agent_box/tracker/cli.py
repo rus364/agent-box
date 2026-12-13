@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -432,6 +433,13 @@ def dispatch(args):
         if args.command == "relation" and adapter.get(args.other).project not in scope:
             raise TrackerError("Adoption relations must stay inside staging" if args.adoption else
                                "Relations must stay inside the repository binding", "conflict")
+    # Check the same resolved task the write will use. An earlier get could
+    # resolve a different reference or miss a state or parent change.
+    if "AGENT_BOX_SYNC_PARENT" in os.environ and args.command in {"comment", "update"}:
+        parent = os.environ["AGENT_BOX_SYNC_PARENT"]
+        if (not binding or task.state not in STATES or task.state == "Done"
+                or parent and root_task(task, adapter.get).id != parent):
+            raise TrackerError("Plan sync requires an open task in the assigned scope", "conflict")
     if args.command == "get":
         result = task.to_dict()
         if args.comments:

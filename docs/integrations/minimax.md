@@ -121,9 +121,17 @@ coordinates the workflow.
 
 A fresh profile and working directory isolate each role from live sessions,
 project MCP servers and project hooks. MiniMax uses the supplied scope tools
-to read project text and review evidence. Only a worker can save project files.
+to read project text and review evidence. Reviewers and sync can list commits
+and inspect patches. Only workers can save, move or remove regular files.
+For a managed MiniMax worker (including a fallback), pass one
+`workflow delegate` option `--write-path PATH` per assigned file or subtree
+relative to the checkout. Both sides of a move need permission. Use `.` for
+project-wide assignments. Git metadata and `.agent-box.json` stay protected.
+Other providers receive these paths as instructions.
+
 Only sync can use the tracker tool for reads, revision-checked description
-updates and journal comments. Its text goes directly to tracker stdin. The
+updates and journal comments. Writes require an open task in the bound
+project and, for parent scope, the assigned tree. Its text goes directly to tracker stdin. The
 coordinator runs validation and owns Git changes. Shell commands, native
 edits, child tasks and other tools are unavailable to these roles.
 

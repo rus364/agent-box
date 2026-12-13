@@ -1340,7 +1340,7 @@ class NoSyncProvider(ProviderFailures):
     """Every attempted candidate failed before it could write tracker tasks."""
 
 
-def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None):
+def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None):
     from .text_delivery import check_size
     check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
     failures = []
@@ -1350,6 +1350,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             def completed(report):
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
+            if candidate["provider"] == "mcode" and assignment is not None:
+                candidate = dict(candidate, assignment=assignment)
             report = run(candidate, role, root, prompt, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
                          **({"on_completed": lambda report: on_completed(completed(report))} if on_completed else {}))
@@ -1977,6 +1979,8 @@ def parser():
             cmd.add_argument("--reason", required=True, help="The user's explicit acceptance of the current head, recorded by the coordinator")
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
+            cmd.add_argument("--write-path", action="append", metavar="PATH",
+                             help="Worker file or subtree relative to checkout, repeatable. Required for managed MiniMax workers. Use . for project-wide work")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when this session's installed profile runs exactly that model; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -2430,6 +2434,10 @@ def delegate(args, root, binding, adapter, config):
         raise AgentBoxError(f"workflow.{args.role}.delegate is off, so the coordinator does this {args.role} work "
                             f"itself in its own session; switch it on, or pass --model for one launch")
     brief = read_brief(args.brief)
+    writes = getattr(args, "write_path", None) or []
+    if writes and (args.role != "worker" or any(not p or Path(p).is_absolute() or
+                   set(Path(p).parts) & {"..", ".git", ".agent-box.json"} for p in writes)):
+        raise AgentBoxError("--write-path requires a worker and relative project paths outside Git and the binding")
     if args.role == "worker":
         _, info, current, _ = resolve(root, adapter, task)
         branch = current.get("branch") or info["branch"]
@@ -2440,7 +2448,8 @@ def delegate(args, root, binding, adapter, config):
         launch_config = copy.deepcopy(config)
         launch_config.workflow.pins[args.role] = parse_spec("--model", args.model)
         managed = shlex.join(["agent-box", "workflow", "delegate", args.task, "--role", args.role,
-                              "--brief", args.brief, "--model", args.model, "--managed", "--output", args.output])
+                              "--brief", args.brief, "--model", args.model, "--managed", "--output", args.output,
+                              *(f"--write-path={p}" for p in writes)])
         # Validate the explicit choice before an oversized brief can trigger a summary model call.
         selected = candidates(launch_config, args.role, tier)
         route = None if args.managed else model_native_route(
@@ -2452,7 +2461,8 @@ def delegate(args, root, binding, adapter, config):
         raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
                             f"session; configure candidates there to delegate it")
     guidance = repository_instructions(root, config.workflow)
-    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering)
+    grants = f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n" if writes else ""
+    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + grants
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
     if args.native and args.model is None:
@@ -2463,6 +2473,7 @@ def delegate(args, root, binding, adapter, config):
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
+    prompt += grants
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
     if args.model is None and not args.native:
@@ -2474,11 +2485,14 @@ def delegate(args, root, binding, adapter, config):
                 "launch": "native", "profile": next(iter(route["native"].values())),
                 "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result",
                 **({"summary": brief_summary} if brief_summary else {})}
+    if args.role == "worker" and not writes and any(
+            item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]]):
+        raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
     # A worker shares the working tree with validation; scouts only read, up to their limit.
     slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     try:
         with slot:
-            output = execute(config.workflow, selected, args.role, root, prompt)
+            output = execute(config.workflow, selected, args.role, root, prompt, assignment={"writes": writes})
     except ProviderFailures as exc:
         exc.failures = [diagnostic_path(item) for item in exc.failures]
         raise

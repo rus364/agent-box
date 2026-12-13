@@ -124,6 +124,11 @@ and relevant paths, decisions and limitations. Every assignment gets a fresh
 agent with no conversation history. The coordinator checks the answer against
 the code and commits only what it accepts.
 
+When a [managed MiniMax worker](minimax.md) can run, including as a fallback,
+add `--write-path PATH` for each writable file or subtree to the delegate
+command. For example, `--write-path docs --write-path README.md` permits
+documentation edits. Use `--write-path .` only for project-wide work.
+
 These roles are a contract, not credential isolation: a delegated agent works
 in the same workspace with the same credentials.
 

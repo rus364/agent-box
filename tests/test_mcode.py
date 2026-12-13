@@ -146,10 +146,10 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertIn(profiles, runtime.workspace_state_dirs(root.name))
         self.assertFalse(profiles.is_relative_to(root))
 
-        def create(*argv):
+        def create(*argv, api_provider=""):
             options, args = launch_options.parse(list(argv))
             with self.assertRaises(SystemExit):
-                runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                runtime.runtime_main(args, runtime.PACKAGE_ROOT, options, api_provider=api_provider)
             return self.launch.call_args.args[0]
 
         for args in (("mcode", "login"), (), ("--mcode-state", "shell")):
@@ -172,6 +172,10 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with mock.patch.object(runtime, "existing_workspace_spec", return_value=spec):
                 if spec is other:
                     self.assertIs(create("mcode", *server), spec)
+                    with mock.patch("agent_box.external_launch.selected_model"):
+                        self.assertIs(create("mcode", api_provider="fixture"), spec)
+                        with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
+                            create("--mcode-state", "mcode", api_provider="fixture")
                     for args in (("--version",), ("--help",), ("exec", "--help"), ("login", "--help")):
                         self.assertIs(create("mcode", *args), spec)
                     with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
@@ -237,6 +241,9 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
                 runtime.host_main("mcode", ["login"])
             call.assert_not_called()
+            with mock.patch("agent_box.external_launch.selected_model"):
+                runtime.host_main("mcode", [], api_provider="fixture")
+                self.assertNotIn(mcode.DATA_ENV, call.call_args.kwargs["env"])
             for args in (["--version"], ["-h"], ["login", "--help"]):
                 runtime.host_main("mcode", args)
                 self.assertNotIn(mcode.DATA_ENV, call.call_args.kwargs["env"])

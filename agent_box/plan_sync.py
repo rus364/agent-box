@@ -346,7 +346,8 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
                     "result_command": f"agent-box workflow sync {task.id} --result FILE"}
         save(root, task, result)
         try:
-            output = workflow.execute(config.workflow, selected, "sync", root, prompt)
+            output = workflow.execute(config.workflow, selected, "sync", root, prompt,
+                                      assignment={"parent": parent.id if settings.scope == "parent" else ""})
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
             if output.get("failures"):

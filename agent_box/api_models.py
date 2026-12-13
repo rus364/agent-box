@@ -259,8 +259,6 @@ def load(provider, *, require_complete=False):
             return {}, 'choose a MiniMax API format'
         if protocol is ANTHROPIC:
             base = base.removesuffix('/v1')
-        if protocol is GOOGLE and not urlsplit(base).path:
-            base += '/v1beta'
         attempts.append((protocol, base))
     if not attempts:
         return {}, 'set a CLI URL to load the model list'
@@ -268,6 +266,8 @@ def load(provider, *, require_complete=False):
     for protocol, url in attempts:
         try:
             # A draft URL is validated only on save, so a malformed one reaches here.
+            if protocol is GOOGLE and not urlsplit(url).path:
+                url += '/v1beta'
             items = _items(url, protocol, key, require_complete)
         except ValueError:
             errors.append(f'{url}: malformed URL')

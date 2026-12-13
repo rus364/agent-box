@@ -4100,7 +4100,7 @@ def _runtime_main(
         literals = {k: v for k, v in config.box.env.set.items()
                     if k not in herdr.PRIVATE_ENV and k not in mcode_bridge.BOT_KEYS}
         settings = forwarded_user_values(config, os.environ) | literals
-        data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
+        data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
         literals.pop("MAVIS_DATA_DIR", None)
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
@@ -5118,7 +5118,7 @@ def _host_main(
                 env["KUBECONFIG"] = str(kubeconfigs.CONTAINER_K3S_KUBECONFIG)
         if bundled_mcode:
             explicit = mcode_explicit_env(config, options)
-            data = mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, env, cwd=workspace.cwd, explicit=explicit)
+            data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, env, cwd=workspace.cwd, explicit=explicit)
             if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
                 raise AgentBoxError(mcode.STATE_UNAVAILABLE)
             # A managed MiniMax child otherwise ignores both directory aliases
@@ -5126,7 +5126,7 @@ def _host_main(
             for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV):
                 env.pop(key, None)
             env.update(data)
-        elif agent == "mcode":
+        elif agent == "mcode" and not api_provider:
             explicit = mcode_explicit_env(config, options)
             data = mcode.account_environment(env, workspace.cwd, explicit)
             if data:
