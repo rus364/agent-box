@@ -66,6 +66,15 @@ class ExternalTomlRenderingTests(unittest.TestCase):
 
 
 class ExternalConfigTests(unittest.TestCase):
+    def test_a_named_key_must_fit_the_environment_before_any_role_runs(self):
+        """A JSON escape must neither break process creation nor expose the key in the error."""
+        for provider in ("mcode", "codex", "claude"):
+            api = {"enabled": True, "api_key": "synthetic\0key", provider: {"url": "https://example.org"}}
+            with self.subTest(provider=provider):
+                with self.assertRaisesRegex(AgentBoxError, r"fixture\.api_key") as caught:
+                    Config.from_dict({"agents": {"external_apis": {"fixture": api}}})
+                self.assertNotIn("synthetic", str(caught.exception))
+
     def test_unified_picker_pins_api_with_duplicate_model_ids_and_resets_both(self):
         """A project model must not silently move to another API after global changes."""
         import curses

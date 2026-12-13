@@ -84,9 +84,18 @@ _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});
 
 
 def finding_markers(line):
-    """Reserve severity labels anywhere. Only FINDING accepts their original syntax."""
+    """Only FINDING accepts a label. Detect malformed labels before they can lower the ceiling."""
     if "&" in line:
         line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
+    # A bare severity before a source location also signals a finding.
+    # Exclude the path itself and the explanation of a valid finding.
+    if not FINDING.match(line) and (coordinate := re.search(r"(?::|#L)[0-9]", line)):
+        parts = line[:coordinate.start()].rsplit(None, 1)
+        if len(parts) == 2:
+            for word in re.findall(r"[^\W_]+", parts[0].upper()):
+                if word in SEVERITIES:
+                    yield word
+                    return
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
@@ -824,6 +833,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     try:
                         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout,
                                                    stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
+                    except ValueError:
+                        raise ProviderFailure("Invalid managed CLI arguments or environment", "configuration",
+                                              stage="launch") from None
+                    except OSError:
+                        raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
+                    try:
                         try:
                             process.communicate(prompt, timeout=timeout)
                         except subprocess.TimeoutExpired:
@@ -831,8 +846,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             process.wait()
                             raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
-                        raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable",
-                                              stage="launch" if process is None else "execution") from None
+                        raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
                 except (Interrupted, KeyboardInterrupt):
                     if process is not None:
                         with contextlib.suppress(ProcessLookupError):

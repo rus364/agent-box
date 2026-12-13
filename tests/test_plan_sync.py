@@ -667,6 +667,19 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(failed.exception.failures[0]["stage"], "preflight")
         self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
 
+    def test_invalid_child_environment_leaves_sync_required_without_dispatch(self):
+        """A process creation error precedes tracker writes and needs no reconciliation."""
+        with patch.object(provider_runner, "managed_environment", return_value={"KEY": "synthetic\0value"}), \
+                patch.object(provider_runner, "build_command", return_value=["/bin/true"]), \
+                self.assertRaises(workflow.NoSyncProvider) as caught:
+            self.run_workflow("sync", "1", "--managed")
+        self.assertEqual(caught.exception.failures[0]["stage"], "launch")
+        saved = plan_sync.last_result(self.root, self.task)
+        self.assertEqual(saved["status"], "REQUIRED")
+        self.assertNotIn("synthetic", json.dumps(saved))
+        with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
+            self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
+
     def test_provider_failure_after_dispatch_does_not_repeat_possible_tracker_writes(self):
         selected = {**candidate("codex", "one", "high"), "fallbacks": [candidate("claude", "two", "high")]}
         with patch.object(workflow, "run", side_effect=ProviderFailure("quota after edit", "quota")) as run:

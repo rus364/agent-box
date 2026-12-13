@@ -400,6 +400,8 @@ def parse_connections(data):
             if type(value) is not kind:
                 invalid(f"{path}.{key}")
             setattr(spec, key, value)
+        if "\0" in spec.api_key:
+            invalid(f"{path}.api_key cannot contain a NUL byte")
         fallback = raw.get('model_defaults', {})
         validate_shared(fallback, f'{path}.model_defaults')
         if 'display_name' in fallback:

@@ -219,6 +219,18 @@ class ProviderRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report("Verdict: PASS\n- <strong>[HIGH]</strong> b:2 — bug", set(), {"HIGH"}, set())
 
+    def test_unbracketed_severity_with_a_location_cannot_hide_a_finding(self):
+        """A second finding with a bare severity can change the incremental decision."""
+        from agent_box import provider_runner as runner
+        for label in ("- **HIGH**", "High:", "1. Critical", "> * _medium_", "Severity: low", "<b>HIGH</b>"):
+            for verdict in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
+                report = f"Verdict: {verdict}\n{label} service.py:51 — wrong account selected"
+                with self.subTest(label=label, verdict=verdict), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(report)
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report("Verdict: PASS\n- **HIGH** b:2 — bug", set(), {"HIGH"}, set())
+        runner.review_report("Verdict: PASS\n- High confidence after checking service.py.\nRead src/high.py:2")
+
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner
