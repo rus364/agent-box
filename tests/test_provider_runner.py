@@ -365,7 +365,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 patch.object(workflow_state, "checkout_key", return_value=key), \
                 patch.object(config, "effective_config", return_value=config.Config()), \
                 patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"):
-            def prepare(command, name, cli, config, directory, env, *, model):
+            def prepare(command, name, cli, config, directory, env, *, model, private_names):
                 self.assertEqual(directory.parent, Path(private))
                 return command, env
             with patch.object(external_launch, "prepare", side_effect=prepare):
@@ -574,6 +574,37 @@ class FailureDiagnosticsTests(unittest.TestCase):
             result = self.run_response(json.dumps({"result": self.text + "synthetic-secret"}).encode(),
                                        route=dict(spec, provider="claude"))
             self.assertNotIn("synthetic-secret", result["text"])
+
+    def test_gateway_headers_and_custom_environment_are_private_before_completion(self):
+        """A successful report can copy request headers into a durable review receipt."""
+        import io
+        from agent_box import config
+        options = config.Config()
+        options.agents.external_apis = config.parse_connections({"fixture": {
+            "enabled": True, "api_key": "primary-key", "models": {"example": {}},
+            "codex": {"url": "https://example.invalid/v1", "provider_options": {
+                "http_headers": {"X-Tenant": "literal-secret", "X-Version": "1"},
+                "env_http_headers": {"X-Gateway": "GATEWAY_VALUE"}}},
+            "claude": {"url": "https://example.invalid"}}})
+        with patch.object(config, "effective_config", return_value=options), \
+                patch.dict(os.environ, {"GATEWAY_VALUE": "inherited-secret"}):
+            for provider in ("codex", "claude"):
+                endpoint = getattr(options.agents.external_apis["fixture"], provider)
+                endpoint.env["CUSTOM"] = "endpoint-secret"
+                endpoint.models["example"]["env"] = {"EXTRA": "model-secret"}
+                trial = self.text + "line 112 endpoint-secret model-secret"
+                if provider == "codex":
+                    stream = io.StringIO()
+                    codex_reply(stream, trial + " literal-secret inherited-secret")
+                    payload = stream.getvalue()
+                else:
+                    payload = json.dumps({"result": trial})
+                completed = []
+                route = dict(provider=provider, api_provider="fixture", model="example", effort="default")
+                result = self.run_response(payload.encode(), route=route, on_completed=completed.append)
+                self.assertEqual(completed, [result])
+                self.assertNotIn("-secret", result["text"])
+                self.assertIn("line 112", result["text"])
 
     def test_inherited_proxy_credentials_never_enter_managed_archives(self):
         """Ordinary host transport and forwarded box proxies also reach built-in agents."""

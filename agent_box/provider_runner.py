@@ -547,6 +547,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     secret_names = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
                     "OPENAI_API_KEY", "CODEX_API_KEY", API_ENV}
     secrets = set()
+    private_names = set()
     confidential = bool(authenticated_urls or route.get("api_provider") or route["provider"] == "mcode"
                         or any(env.get(name) for name in secret_names))
     if confidential:
@@ -649,7 +650,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     route, role, api_config, private, env, root, read_paths, redactions=secrets)
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
-                                       private, env, model=route["model"])
+                                       private, env, model=route["model"], private_names=private_names)
         except ProviderFailure as exc:
             # A refusal before launch has no output, but it still gets an artifact
             # naming the refused settings, like every other provider failure.
@@ -766,11 +767,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 for url in authenticated_urls | proxy_credentials(env):
                     report = report.replace(url, "<redacted proxy URL>")
                 if confidential:
-                    # Non-authentication headers can be ordinary text or single digits.
-                    # Only redact credentials actually delivered to this process.
                     secrets.update(env[name] for name in secret_names if env.get(name))
-                    for secret in sorted(secrets, key=len, reverse=True):
-                        report = report.replace(secret, "<redacted credential>")
+                    custom = {env[name] for name in private_names if env.get(name)}
+                    for secret in sorted(secrets | custom, key=len, reverse=True):
+                        # Short custom settings like X-Version: 1 must not rewrite line numbers.
+                        if secret not in secrets and len(secret) < 4:
+                            report = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
+                                            "<redacted credential>", report)
+                        else:
+                            report = report.replace(secret, "<redacted credential>")
                 if reviewer:
                     report = {**review_report(report), "text": report}
                 if route["provider"] == "codex":

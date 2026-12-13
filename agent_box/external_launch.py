@@ -276,7 +276,7 @@ def catalog(models):
     } for i, (model, spec) in enumerate(models.items())]}
 
 
-def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False):
+def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False, private_names=None):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
     wrapper = []
@@ -298,6 +298,9 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     if original.get(AGENT_PROXY_ACTIVE) == "1":
         for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
             custom_env.pop(key, None)
+    if private_names is not None:
+        # Only explicit endpoint/model settings can carry custom credentials.
+        private_names.update(custom_env)
     if cli == 'claude':
         # Native env overrides are deliberate. Discovery supplies defaults only;
         # neither context nor output capacity implies a compaction threshold.
@@ -367,6 +370,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
             headers[header] = variable
         if headers:
             table['env_http_headers'] = headers
+            if private_names is not None:
+                private_names.update(headers.values())
         options = {'web_search': 'disabled', **endpoint.config,
                    'model': model, 'model_provider': 'agent_box_external',
                    'model_providers': {'agent_box_external': table},
