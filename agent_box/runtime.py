@@ -4235,9 +4235,9 @@ def _runtime_main(
         elif agent == "mcode":
             browsers = {name: browser_mcp_args(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
+            off = notify_module.NOTIFY_OFF_ENV
             mcode_notify = (session_tools and config.host.notifications.usable
-                            and not settings.get(notify_module.NOTIFY_OFF_ENV)
-                            and not os.environ.get(notify_module.NOTIFY_OFF_ENV))
+                            and not settings.get(off, os.environ.get(off)))
             command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
                                             desktop=bool(herdr_key) and apply_integrations,
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,

@@ -22,6 +22,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.workspace = Workspace(Path.cwd(), Path.cwd())
         self.config = Config.from_dict({"agents": {"default": "mcode"}})
         self.assertEqual(self.config.agents.default, "mcode")
+        self.real_launch_config = runtime.launch_config
         for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
                             ("ensure_workspace_image", "sha256:test-image")):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
@@ -973,6 +974,34 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertFalse(self.launch.call_args.kwargs.get("pane_env"))
                 if args[0].startswith("--"):
                     self.assertNotIn("_mcode-start", command)
+
+    def test_session_can_clear_inherited_notification_opt_out_but_not_override_no_notify(self):
+        """The same session flags must select the same observer and credentials on host and in a box."""
+        bot = self.config.host.notifications
+        bot.enabled = True
+        bot.telegram_token, bot.telegram_chat_id = "configured-token", "configured-chat"
+        off = runtime.notify_module.NOTIFY_OFF_ENV
+        clear = ["--env", f"{off}="]
+        for inherited, flags, expected in (("1", [], False), ("1", clear, True),
+                                            ("1", ["--no-notify", *clear], False),
+                                            ("", ["--env", f"{off}=1"], False)):
+            options, args = launch_options.parse([*flags, "mcode", "exec", "prompt"])
+            with (self.subTest(inherited=inherited, flags=flags), mock.patch.dict(os.environ, {off: inherited}),
+                  mock.patch.object(runtime, "launch_config", self.real_launch_config),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=self.config),
+                  mock.patch("agent_box.project_config.load", return_value={}),
+                  mock.patch.object(runtime, "tmux_enabled", return_value=False)):
+                with (mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+                      mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                    runtime.host_main(args[0], args[1:], options)
+                with self.assertRaises(SystemExit):
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                _, _, command, _, env = self.launch.call_args.args
+                for argv, environment in ((call.call_args.args[0], call.call_args.kwargs["env"]), (command, env)):
+                    observer = json.loads(argv[argv.index("_mcode-start") + 1])
+                    self.assertEqual(observer["notifications"], expected)
+                    for key, value in runtime.mcode_bridge.bot_environment(bot).items():
+                        self.assertEqual(environment.get(key), value if expected else None)
 
     def test_notification_secrets_are_scoped_to_the_observer_launch(self):
         """Never send bot keys in public argv, to login commands or to the tmux server."""
