@@ -27,6 +27,11 @@ def server(route, role, private, original, root, read_paths):
     from . import runtime
     from .atomicio import atomic_write_json
     git = {}
+    protected = []
+    if role == "worker" and (os.path.lexists(Path(root) / ".git") or os.environ.get("GIT_DIR")
+                              or os.environ.get("GIT_COMMON_DIR") or os.environ.get("GIT_WORK_TREE")):
+        from .repo_binding import git_dir
+        protected = [str(git_dir(root, common=common).resolve()) for common in (False, True)]
     if role in ("sync", "reviewer") and (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
         from .repo_binding import git_dir, repository_root
         from .errors import AgentBoxError
@@ -39,7 +44,7 @@ def server(route, role, private, original, root, read_paths):
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=original, git=git,
-                                  assignment=route.get("assignment", {})), 0o600)
+                                  protected=protected, assignment=route.get("assignment", {})), 0o600)
     server = dict(type="stdio", command=sys.executable,
                   args=["-I", "-S", str(Path(__file__).resolve()), str(scope)])
     return server, failed
@@ -179,6 +184,7 @@ def tracker(root, config, args):
                     if hashlib.sha256(found["description"].encode()).digest() != expected:
                         raise ValueError
                     journal.write_bytes(b"")
+                    failed.with_name("tracker-verified").touch()
                 if canonical == source:
                     failed.with_name("tracker-read").touch()
             if args.get("comments"):
@@ -191,12 +197,11 @@ def tracker(root, config, args):
             obligation(canonical).write_bytes(hashlib.sha256(data.encode()).digest())
         elif action == "comment":
             journal.unlink(missing_ok=True)
-        failed.with_name("tracker-written").touch()
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
 
 
-def file_tool(root, paths, name, args, writes=()):
+def file_tool(root, paths, name, args, writes=(), protected=()):
     path = Path(args["path"])
     target = root / path
     write = name != "inspect_path"
@@ -205,6 +210,8 @@ def file_tool(root, paths, name, args, writes=()):
         raise ValueError
     parts = target.relative_to(base).parts
     if ".." in parts or ".git" in parts or write and not parts:
+        raise ValueError
+    if any(target.is_relative_to(metadata) for metadata in protected):
         raise ValueError
     if write and (".agent-box.json" in parts or not any(target.is_relative_to(root / p) for p in writes)):
         raise ValueError
@@ -232,7 +239,7 @@ def file_tool(root, paths, name, args, writes=()):
             os.unlink(leaf, dir_fd=fd)
             return "Removed"
         if name == "move_file":
-            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, leaf)), writes)
+            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, leaf)), writes, protected)
             return "Moved"
         if name == "destination":
             # Keep both parent descriptors pinned through one no-replace rename.
@@ -321,7 +328,7 @@ def serve(config):
                     text = history(root, args, config.get("git"))
                 else:
                     text = file_tool(root, list(map(Path, config["paths"])), name, args,
-                                     config["assignment"].get("writes", ()))
+                                     config["assignment"].get("writes", ()), config["protected"])
                 result = {"content": [{"type": "text", "text": text}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 if params.get("name") != "inspect_path":

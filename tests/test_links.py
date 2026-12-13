@@ -1,5 +1,6 @@
 """CLI links preserve stdout; host access and callback relays need explicit consent."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -115,6 +116,27 @@ class LinkRequestTests(unittest.TestCase):
             self.assertFalse(context["desktop"])
 
 
+@contextlib.contextmanager
+def ipv6_with_free_ipv4_port():
+    """IPv6 ephemeral allocation can select an already occupied IPv4 port."""
+    for _ in range(20):
+        with socket.socket(socket.AF_INET6) as listener:
+            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            listener.bind(("::1", 0))
+            port = listener.getsockname()[1]
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+            listener.listen(1)
+            yield port
+            return
+    raise RuntimeError("No shared IPv4 and IPv6 loopback port available")
+
+
 class BrokerTests(unittest.TestCase):
     def test_host_network_callback_uses_the_existing_listener_without_a_relay(self):
         """The callback listener already occupies the host port in a shared namespace."""
@@ -147,9 +169,8 @@ class BrokerTests(unittest.TestCase):
 
     def test_ssh_coder_transition_rebinds_the_existing_ipv6_callback_route(self):
         """Coder reaches server IPv4 even when the callback URL uses IPv6."""
-        with socket.socket(socket.AF_INET6) as probe:
-            probe.bind(("::1", 0))
-            port = probe.getsockname()[1]
+        with ipv6_with_free_ipv4_port() as port:
+            pass
         broker = links.Broker("box", {"ssh": "server"}, False)
         try:
             broker.handle({"url": oauth("::1", port)})
@@ -176,11 +197,7 @@ class BrokerTests(unittest.TestCase):
 
     def test_localhost_ipv6_conflict_refuses_opening_and_rolls_back_ipv4(self):
         """A browser choosing ::1 must not deliver its login to a different host service."""
-        with socket.socket(socket.AF_INET6) as occupied:
-            occupied.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            occupied.bind(("::1", 0))
-            occupied.listen(1)
-            port = occupied.getsockname()[1]
+        with ipv6_with_free_ipv4_port() as port:
             broker = links.Broker("box", {"desktop": True}, True)
             try:
                 with mock.patch.object(links.subprocess, "Popen") as opened, \

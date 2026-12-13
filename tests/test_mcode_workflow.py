@@ -172,9 +172,13 @@ class MiniMaxTests(unittest.TestCase):
                 role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
 
             call("get", "1")
+            call("comment", "1")
+            self.assertFalse((root / "tracker-verified").exists())
             for task in ("1", "2"):
                 call("update", task)
+            self.assertFalse((root / "tracker-verified").exists())
             call("get", "1")
+            self.assertTrue((root / "tracker-verified").exists())
             call("comment", "1")
             with self.assertRaises(ValueError):
                 call("get", "2", "different")
@@ -508,6 +512,35 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
+
+    def test_worker_cannot_replace_relocated_worktree_or_common_metadata(self):
+        """A project-wide grant excludes both Git roots even without a .git component."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            common = root / "metadata"
+            subprocess.run(["git", "init", "-q", "--separate-git-dir", common, root], check=True)
+            local = root / "local"
+            local.mkdir()
+            (local / "commondir").write_text("../metadata\n")
+            (local / "HEAD").write_text("ref: refs/heads/main\n")
+            (root / ".git").write_text("gitdir: local\n")
+            role_tools.server({}, "worker", base, {}, root, [])
+            protected = json.loads((base / "scope.json").read_bytes())["protected"]
+            self.assertEqual(set(protected), {str(local), str(common)})
+            def apply(tool, path, **extra):
+                role_tools.file_tool(root, [], tool, dict(path=path, **extra), ["."], protected)
+            apply("save_file", "ordinary", text="safe")
+            for path in ("local/HEAD", "metadata/config"):
+                with self.assertRaises(ValueError):
+                    apply("save_file", path, text="overwrite")
+                with self.assertRaises(ValueError):
+                    apply("remove_file", path)
+                with self.assertRaises(ValueError):
+                    apply("move_file", "ordinary", destination=path + ".new")
+            self.assertEqual((root / "ordinary").read_text(), "safe")
 
     def test_scoped_history_and_tracker_share_the_selected_external_git_directory(self):
         """A worktree need not contain .git when the coordinator has selected it explicitly."""

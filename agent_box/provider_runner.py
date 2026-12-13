@@ -83,14 +83,23 @@ def redact_report(report, urls, secrets, custom):
         report = report.replace(url, "<redacted proxy URL>")
         with contextlib.suppress(ValueError):
             proxy = urlsplit(url if "://" in url else "//" + url)
-            if proxy.password:
-                password = unquote(proxy.password)
-                basic = unquote(proxy.username or "") + ":" + password
-                secrets.update((proxy.password, password, base64.b64encode(basic.encode()).decode()))
+            if proxy.username is not None:
+                password = unquote(proxy.password or "")
+                basic = unquote(proxy.username) + ":" + password
+                secrets.add(base64.b64encode(basic.encode()).decode())
+                if proxy.password:
+                    secrets.update((proxy.password, password))
     for secret in sorted(secrets | custom, key=len, reverse=True):
         # A short custom value like X-Version: 1 can also be a source coordinate.
-        if secret not in secrets and (secret.isdecimal() or len(secret) < 4):
-            report = re.sub(r"(?<![\w:])" + re.escape(secret) + r"(?!\w)",
+        if secret not in secrets and secret.isdecimal():
+            def clean_line(line):
+                finding = FINDING.match(line)
+                coordinate = finding.end(2) - len(secret) if finding and finding[2].endswith(":" + secret) else -1
+                return re.sub(r"(?<!\d)" + secret + r"(?!\d)",
+                              lambda m: secret if m.start() == coordinate else "<redacted credential>", line)
+            report = "".join(clean_line(line) for line in report.splitlines(keepends=True))
+        elif secret not in secrets and len(secret) < 4:
+            report = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
                             "<redacted credential>", report)
         else:
             report = report.replace(secret, "<redacted credential>")
@@ -783,7 +792,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         status = outcome(report)
                     if status in ("UPDATED", "UNCHANGED") and (
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
-                            or (status == "UPDATED") != (private / "tracker-written").exists()):
+                            or (status == "UPDATED") != (private / "tracker-verified").exists()
+                            or (status == "UNCHANGED" and (private / "tracker-attempted").exists())):
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 if confidential:
                     secrets.update(env[name] for name in secret_names if env.get(name))

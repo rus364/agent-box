@@ -590,7 +590,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
         options.agents.external_apis = config.parse_connections({"fixture": {
             "enabled": True, "api_key": "primary-key", "models": {"example": {}},
             "codex": {"url": "https://example.invalid/v1", "provider_options": {
-                "http_headers": {"X-Tenant": "literal-secret", "X-Version": "1"},
+                "http_headers": {"X-Tenant": "literal-secret", "X-Version": "1", "X-Gateway-Token": "123456"},
                 "env_http_headers": {"X-Gateway": "GATEWAY_VALUE"}}},
             "claude": {"url": "https://example.invalid"}}})
         with patch.object(config, "effective_config", return_value=options), \
@@ -602,7 +602,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 trial = ("Verdict: NEEDS_WORK\n- [HIGH] README.md:1 — line 112 endpoint-secret model-secret")
                 if provider == "codex":
                     stream = io.StringIO()
-                    codex_reply(stream, trial + " literal-secret inherited-secret")
+                    codex_reply(stream, trial + " literal-secret inherited-secret X-Gateway-Token:123456")
                     payload = stream.getvalue()
                 else:
                     payload = json.dumps({"result": trial})
@@ -611,6 +611,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 result = self.run_response(payload.encode(), route=route, on_completed=completed.append)
                 self.assertEqual(completed, [result])
                 self.assertNotIn("-secret", result["text"])
+                self.assertNotIn("123456", result["text"])
                 self.assertIn("line 112", result["text"])
                 self.assertEqual(result["findings"][0]["location"], "README.md:1")
 
@@ -638,6 +639,16 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 self.assertNotIn("synthetic-password", result["text"])
                 self.assertNotIn(basic, result["text"])
                 streams.assert_not_called()
+
+    def test_username_only_proxy_basic_echo_is_redacted(self):
+        """An empty password still produces a reusable Basic authorization value."""
+        import base64
+        from agent_box import config
+        basic = base64.b64encode(b"synthetic-user:").decode()
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://synthetic-user:@proxy.test"}, clear=True), \
+                patch.object(config, "effective_config", return_value=config.Config()):
+            result = self.run_response(json.dumps({"result": self.text + "Basic " + basic}).encode())
+            self.assertNotIn(basic, result["text"])
 
     def test_proxy_credentials_disable_persistent_raw_diagnostics(self):
         """A client may dump its proxy URL or authentication header on failure."""
