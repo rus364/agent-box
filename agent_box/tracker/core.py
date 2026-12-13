@@ -267,30 +267,40 @@ def checkboxes(body: str):
     columns = [0]
     offset = 0
     for line in body.splitlines(keepends=True):
-        stripped = line.lstrip()
-        # Four spaces beyond the enclosing list's content column are code.
-        # Remember plain list items too, since they can contain task lists.
-        if fence is None and not comment and stripped:
-            expanded = line.expandtabs(4)
-            indent = len(expanded) - len(expanded.lstrip())
-            while indent < columns[-1]:
-                columns.pop()
+        expanded = line.expandtabs(4)
+        stripped = expanded.lstrip()
+        indent = len(expanded) - len(stripped)
+        # A dedent ends the enclosing list, including any unclosed block in it.
+        while stripped and indent < columns[-1]:
+            columns.pop()
+            fence = None
+            comment = False
+        if fence is not None:
+            if (indent < columns[-1] + 4 and stripped.startswith(fence)
+                    and not stripped.rstrip().strip(fence[0])):
+                fence = None
+            offset += len(line)
+            continue
+        if not comment and stripped:
+            # List markers may be stacked on the same line as an opening
+            # fence. Code indentation is relative to the innermost list.
+            while indent < columns[-1] + 4:
+                bullet = re.match(r"(?:[-+*]|\d{1,9}[.)])( +)", stripped)
+                if not bullet:
+                    break
+                columns.append(indent + bullet.start(1) + (len(bullet[1]) if len(bullet[1]) <= 4 else 1))
+                indent += bullet.end()
+                stripped = stripped[bullet.end():]
             if indent >= columns[-1] + 4:
                 offset += len(line)
                 continue
-            if bullet := re.match(r"\s*(?:[-+*]|\d+[.)])([ \t]+)", expanded):
-                columns.append(bullet.end() if len(bullet[1]) <= 4 else bullet.start(1) + 1)
         match = re.match(r"(`{3,}|~{3,})", stripped)
-        if fence is None and (comment or stripped.startswith("<!--")):
+        if comment or stripped.startswith("<!--"):
             # Markdown comment blocks can contain blank lines and example fences.
             comment = "-->" not in stripped
-        elif match:
-            marker = match.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence) and not stripped[match.end():].strip():
-                fence = None
-        elif fence is None:
+        elif match and (match[1][0] == "~" or "`" not in stripped[match.end():]):
+            fence = match[1]
+        else:
             match = re.match(r"^(\s*(?:[-+*]|\d+[.)])\s+\[)([ xX])(\]\s+)(.*?)(\r?\n)?$", line)
             if match:
                 result.append({"index": len(result) + 1, "checked": match[2].lower() == "x",

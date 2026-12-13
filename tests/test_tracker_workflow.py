@@ -108,6 +108,21 @@ class TrackerWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(c.TrackerError, "no item 3"):
             c.set_checkboxes(body, [1, 3], True)
 
+    def test_fenced_list_examples_never_substitute_for_real_checklist_progress(self):
+        """A closing fence in a list must not hide the next actual checkbox from sync or check."""
+        from agent_box.tracker.cli import sync_progress
+        c = self.core()
+        for marker in ("- ", "1. ", "- * ", "  + "):
+            for fence in ("~~~", "```"):
+                prefix = " " * len(marker)
+                body = f"{marker}{fence}md\n{prefix}- [ ] example\n{prefix}{fence}\n\n- [ ] real"
+                with self.subTest(marker=marker, fence=fence):
+                    self.assertEqual([item["text"] for item in c.checkboxes(body)], ["real"])
+                    edited = body.replace("[ ] real", "[x] real")
+                    self.assertEqual(c.set_checkboxes(body, [1], True), edited)
+                    self.assertNotEqual(sync_progress(edited), sync_progress(body))
+        self.assertEqual(c.checkboxes("- ~~~\n  unclosed\n- [ ] real")[0]["text"], "real")
+
     def test_indented_examples_are_code_relative_to_the_list_content_column(self):
         """A nested task can have four leading spaces while a top-level example cannot."""
         c = self.core()
