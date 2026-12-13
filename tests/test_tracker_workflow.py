@@ -97,6 +97,7 @@ class TrackerWorkflowTests(unittest.TestCase):
     def test_checkbox_edits_change_only_named_items_and_ignore_code_fences(self):
         """One write records several decisions; an example inside a fence is not an item."""
         c = self.core()
+        self.assertEqual(c.checkboxes("~~~\n~~~text\n- [ ] hidden\n~~~~  \n"), [])
         body = "## Steps\n- [ ] API\n```md\n- [ ] example\n```\n- [x] UI\n"
         self.assertEqual(len(c.checkboxes(body)), 2)
         self.assertEqual(c.set_checkboxes(body, [1], True), body.replace("- [ ] API", "- [x] API"))

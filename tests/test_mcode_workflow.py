@@ -282,6 +282,14 @@ class MiniMaxTests(unittest.TestCase):
                 cli.dispatch(args)
             adapter.update.assert_called_once_with(task, {"description": corrected})
 
+    def test_nested_pending_text_does_not_own_checked_ancestors_or_descendants(self):
+        """A nested clarification cannot silently modify evidence above or below it."""
+        from agent_box.tracker.cli import sync_progress
+        body = "- [x] parent\n  - [ ] pending\n    details\n    - [x] child\n\n  parent evidence"
+        self.assertEqual(sync_progress(body), sync_progress(body.replace("pending", "clarified").replace("details", "more")))
+        for part in ("parent", "child", "parent evidence"):
+            self.assertNotEqual(sync_progress(body), sync_progress(body.replace(part, "changed")))
+
     def test_sync_accepts_unmapped_status_only_with_live_native_open_evidence(self):
         """An empty GitHub Status must not hide that a bound issue is open."""
         from agent_box.tracker import cli
@@ -435,6 +443,24 @@ class MiniMaxTests(unittest.TestCase):
         last = role_tools.page(lines, dict(start=2, offset=131065))
         self.assertTrue(last.endswith("3\ttail\n"))
         self.assertEqual((first + middle + last).count("é"), 140000)
+
+    def test_unconfigured_node_shim_does_not_veto_a_standalone_minimax(self):
+        """Only a successful isolated version probe proves the optional runtime is unnecessary."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mise = base / "mise"
+            mise.write_text("#!/bin/sh\nexit 1\n")
+            mise.chmod(0o700)
+            (base / "node").symlink_to(mise)
+            standalone = base / "mcode"
+            standalone.write_text("#!/bin/sh\necho 0.8.8\n")
+            standalone.chmod(0o700)
+            self.assertEqual(mcode_launch.role_environment(base, dict(PATH=tmp))[0], str(standalone))
+            standalone.write_text("#!/usr/bin/env node\n")
+            private = base / "second"
+            private.mkdir()
+            with self.assertRaisesRegex(provider_runner.ProviderFailure, "MiniMax Code"):
+                mcode_launch.role_environment(private, dict(PATH=tmp))
 
     def test_custom_mise_data_root_reaches_only_the_shim_resolver(self):
         """A private HOME must not silently switch the configured MiniMax or Node installation."""

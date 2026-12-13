@@ -146,7 +146,11 @@ def host_binary(private, env, original):
         binary = resolve("mcode")
         if not binary:
             raise OSError
-        node = resolve("node")
+        # Standalone distributions can run even with an unconfigured Node shim.
+        try:
+            node = resolve("node")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            node = None
         if node:
             env["PATH"] = probe["PATH"] = str(node.parent) + os.pathsep + search
         result = subprocess.run([str(binary), "--version"], env=probe, cwd=private, stdin=subprocess.DEVNULL,
