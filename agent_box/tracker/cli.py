@@ -15,7 +15,7 @@ from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, repository_root, server_identity, write_setup
 from .audit import audit_project
-from .core import (NORMALIZED_LABEL, STATES, ContextLinks, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
                    root_task, set_checkboxes, task_context)
 from .registry import make_adapter
 
@@ -77,6 +77,8 @@ def parser():
                          else "Canonical task ID returned by resolve/get/search")
         if name == "get":
             pages = cmd.add_mutually_exclusive_group()
+            pages.add_argument("--canonical-id", action="store_true",
+                               help="Read the exact ID from a tracker result without visible-number lookup")
             pages.add_argument("--context", dest="context_page", action="store_const", const=1,
                                help="Read task evidence and the first page of directly linked descriptions")
             pages.add_argument("--context-page", type=int, metavar="N",
@@ -349,11 +351,22 @@ def dispatch(args):
     if sync and not binding:
         raise TrackerError("Plan sync requires a repository binding", "conflict")
     if sync and args.command in {"get", "comments"}:
-        # A visible number may identify another Vikunja task. The writer,
-        # verification read and journal must all address the canonical ID.
-        reference = adapter.task_url_id(args.task) if args.task.startswith(("https://", "http://")) else args.task
+        # Resolve user references before checking scope. A failed or ambiguous
+        # lookup must never fall through to a different linked task by ID.
+        if args.command == "comments" or args.canonical_id:
+            reference = args.task
+            task = None
+        elif args.task.startswith(("https://", "http://")):
+            reference = adapter.task_url_id(args.task)
+            task = None
+        else:
+            task = adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)
+            reference = task.id
         try:
-            task = adapter.get(reference)
+            if task is None:
+                task = adapter.get(reference)
+                if task.id != reference:
+                    raise TrackerError("Use the exact canonical task ID", "conflict")
             readable = sync_readable(set(adapter.subtree(binding.project, binding.recursive)), task, adapter.get)
         except TrackerError:
             # A directly linked description remains evidence without a usable
@@ -468,7 +481,7 @@ def dispatch(args):
             except TrackerError as exc:
                 result["comments_error"] = error_detail(exc)
         return result
-    elif args.command == "get" and binding is not None:
+    elif args.command == "get" and binding is not None and not args.canonical_id:
         tasks = [adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)]
     else:
         tasks = [adapter.get(reference) for reference in
@@ -497,6 +510,8 @@ def dispatch(args):
                 or parent and root_task(task, adapter.get).id != parent):
             raise TrackerError("Plan sync requires an open task in the assigned scope", "conflict")
     if args.command == "get":
+        if args.canonical_id and task.id != args.task:
+            raise TrackerError("Use the exact canonical task ID", "conflict")
         result = task.to_dict()
         if args.comments:
             result["comments"] = adapter.comments(task.id)
@@ -597,5 +612,8 @@ def main(argv):
         print(json.dumps({"error": str(exc), "category": "input"}), file=sys.stderr)
         return 2
     except TrackerError as exc:
-        print(json.dumps(error_detail(exc)), file=sys.stderr)
+        detail = error_detail(exc)
+        if isinstance(exc, AmbiguousReference) and "AGENT_BOX_SYNC_PARENT" in os.environ:
+            detail = {"error": "Use an explicit task reference", "ambiguous_ids": exc.ids}
+        print(json.dumps(detail), file=sys.stderr)
         return 2

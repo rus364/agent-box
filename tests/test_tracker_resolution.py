@@ -1,9 +1,15 @@
 """Visible numbers must never select a global ID or a text-search accident."""
+import io
+import json
 import os
+import subprocess
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from agent_box import workflow
+from agent_box import role_tools, workflow
 from agent_box.config import Config
 from agent_box.repo_binding import Binding
 from agent_box.tracker import cli
@@ -114,7 +120,7 @@ class ResolutionTests(unittest.TestCase):
         with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="319", AGENT_BOX_SYNC_SOURCE="319"), \
                 patch.object(self.adapter, "lifecycle", side_effect=TrackerError("board unavailable")), \
                 patch.object(cli, "context", return_value=(self.adapter, self.binding, None)):
-            result = self.get("21", "--no-comments")
+            result = self.get("21", "--canonical-id", "--no-comments")
             self.assertEqual((result["state"], result["description"]), ("Unknown", "21:01 Reviewer problem"))
             with self.assertRaises(TrackerError):
                 self.get("400", "--no-comments")
@@ -226,8 +232,12 @@ class ResolutionTests(unittest.TestCase):
               patch.object(cli, "context", return_value=(self.adapter, self.binding, None)),
               patch.object(self.adapter, "comments", return_value=["note"]) as comments,
               patch.object(self.adapter, "context_relations") as relations):
-            self.assertEqual(read("get", "21", "--no-comments")["id"], "21")
+            self.assertEqual(read("get", "21", "--canonical-id", "--no-comments")["id"], "21")
             self.assertEqual(read("get", self.client.url + "/tasks/21", "--no-comments")["id"], "21")
+            for ref, expected in (("#21", "319"), ("Resolution", "322"), ("24", "322")):
+                self.assertEqual(read("get", ref, "--no-comments")["id"], expected)
+            with self.assertRaisesRegex(TrackerError, "Ambiguous"):
+                read("get", "21", "--no-comments")
             for argv in (("get", "400"), ("comments", "400"), ("get", "21", "--context"),
                          ("search", "--project", "3"), ("search", "--recursive")):
                 with self.subTest(argv=argv), self.assertRaises(TrackerError):
@@ -243,6 +253,37 @@ class ResolutionTests(unittest.TestCase):
                 with self.assertRaisesRegex(TrackerError, "scope"):
                     read("get", "319")
                 self.assertNotIn("319", [t["id"] for t in read("search", "Reviewer")])
+
+    def test_sync_retries_an_ambiguous_reference_only_with_matching_evidence(self):
+        """A scoped URL or explicit ID must recover the read without dropping journal requirements."""
+        def launch(cmd, **kwargs):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, kwargs["env"]), redirect_stdout(out), redirect_stderr(err):
+                status = cli.main(cmd[2:])
+            return subprocess.CompletedProcess(cmd, status, out.getvalue(), err.getvalue())
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(cli, "context", return_value=(self.adapter, self.binding, None)),
+              patch.object(self.adapter, "comments", return_value=["note"]),
+              patch.object(role_tools.subprocess, "run", side_effect=launch)):
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "21"},
+                            failed=str(root / "failed"))
+
+            def read(task, **options):
+                return role_tools.tracker(root, settings, dict(action="get", task=task, **options))
+
+            self.assertIn("Ambiguous", read("21", comments=True))
+            self.assertEqual(json.loads(read("Resolution", comments=True))["id"], "322")
+            self.assertEqual(json.loads(read("#21"))["id"], "319")
+            self.assertTrue(list(root.glob("pending-read-*")))
+            self.assertFalse((root / "tracker-read").exists())
+            self.assertEqual(json.loads(read(self.client.url + "/tasks/21", comments=True))["id"], "21")
+            self.assertFalse(list(root.glob("pending-read-*")))
+            self.assertTrue((root / "tracker-read").exists())
+            self.assertIn("Ambiguous", read("21"))
+            self.assertEqual(json.loads(read("21", canonical_id=True))["id"], "21")
+            self.assertFalse(list(root.glob("pending-read-*")))
 
     def test_uncertain_write_recovery_reads_the_journal_of_the_original_task(self):
         """ID 21 collides with a visible number; the verified task URL still identifies its journal."""

@@ -20,6 +20,14 @@ class TrackerError(AgentBoxError):
         self.retryable = retryable
 
 
+class AmbiguousReference(TrackerError):
+    """A scoped reader may retry with either explicit identity without exposing task text."""
+
+    def __init__(self, message, *ids):
+        super().__init__(message, "conflict")
+        self.ids = ids
+
+
 def error_detail(exc: TrackerError) -> dict:
     return {"error": str(exc), "category": exc.category, "retryable": exc.retryable}
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .core import NORMALIZED_LABEL, Task, TrackerError, STATES, neighbor_lifecycle, root_task
+from .core import NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES, neighbor_lifecycle, root_task
 from . import vikunja_api as api
 
 
@@ -330,10 +330,10 @@ class VikunjaAdapter:
                 return by_id
             if by_id is None or by_id.id == by_number.id or by_id.project not in set(self.subtree(project, recursive)):
                 return by_number
-            raise TrackerError(
+            raise AmbiguousReference(
                 f"Ambiguous task reference {text}: canonical ID {by_id.id} is #{by_id.number} {by_id.title} "
                 f"({by_id.url}); visible #{text} is ID {by_number.id} {by_number.title} ({by_number.url}). "
-                f"Pass \"#{text}\" for the visible number or a task URL", "conflict")
+                f"Pass \"#{text}\" for the visible number or a task URL", by_id.id, by_number.id)
         if not text:
             raise TrackerError("Pass a visible task number, exact title or task URL")
         scope = set(self.subtree(project, recursive))

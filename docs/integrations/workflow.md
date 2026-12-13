@@ -462,8 +462,10 @@ its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned scope,
 open state and description revision. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
-read-only evidence access. Use canonical IDs for verification reads so a
-visible task number cannot select another card. This guards against accidental edits.
+read-only evidence access. Resolve evidence with `get REF`. For verification
+use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.
+If a visible number collides with another ID, retry with the intended
+explicit reference and include comments when the failed read requested them. This guards against accidental edits.
 Codex has a shell and can change its own environment.
 Native Claude sync still uses its own session permissions. If its shell
 cannot pass a long description, reconcile any partial changes before

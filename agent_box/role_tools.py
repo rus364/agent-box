@@ -100,8 +100,8 @@ def tools(role):
                            [], base="string", head="string", commit="string", skip="integer", start="integer", offset="integer"))
     if role == "sync":
         result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision). "
-                           "Use canonical IDs for writes. After each update get the task, verify text, then comment.",
-                           ["action", "task"], action="string", task="string", text="string", revision="string", include_done="boolean", comments="boolean"))
+                           "Use get with #number, title or URL. Use IDs for writes and comments. After update get the ID with canonical_id=true, verify text, then comment.",
+                           ["action", "task"], action="string", task="string", text="string", revision="string", include_done="boolean", comments="boolean", canonical_id="boolean"))
     return result
 
 
@@ -146,6 +146,8 @@ def tracker(root, config, args):
         raise ValueError
     cmd = [*config["launcher"], "tracker", action, task]
     if action == "get":
+        if args.get("canonical_id"):
+            cmd.append("--canonical-id")
         cmd.append("--comments" if args.get("comments") else "--no-comments")
     elif action == "search":
         if args.get("include_done"):
@@ -189,13 +191,21 @@ def tracker(root, config, args):
     try:
         result = subprocess.run(cmd, cwd=root, env=env, input=data, text=True, capture_output=True, timeout=90)
         if result.returncode:
+            if action == "get" and isinstance(result.stderr, str):
+                try:
+                    detail = json.loads(result.stderr)
+                except ValueError:
+                    detail = None
+                if isinstance(detail, dict) and detail.get("ambiguous_ids"):
+                    pending.write_text(json.dumps([detail["ambiguous_ids"], bool(args.get("comments"))]))
+                    return "Ambiguous task. Retry with #number, verified URL or known ID with canonical_id=true."
             raise ValueError
     except (OSError, ValueError, subprocess.SubprocessError):
         if pending is None:
             raise
         # MiniMax permanently fails a turn on an MCP tool error. Return a
         # diagnostic as data, and require this read to succeed before acceptance.
-        pending.touch()
+        pending.write_bytes(b"")
         return "Tracker read failed. Retry the same read before proceeding."
     if pending is not None:
         pending.unlink(missing_ok=True)
@@ -203,6 +213,11 @@ def tracker(root, config, args):
             if source:
                 found = json.loads(result.stdout)
                 canonical = str(found["id"])
+                for retry in failed.parent.glob("pending-read-*"):
+                    if record := retry.read_text():
+                        choices, comments = json.loads(record)
+                        if canonical in choices and (not comments or args.get("comments")):
+                            retry.unlink()
                 journal = obligation(canonical)
                 if journal.exists() and (expected := journal.read_bytes()):
                     if hashlib.sha256(found["description"].encode()).digest() != expected:
