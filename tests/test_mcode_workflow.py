@@ -235,7 +235,7 @@ class MiniMaxTests(unittest.TestCase):
                 adapter = Mock()
                 adapter.get.return_value = task
                 adapter.subtree.return_value = ["p"]
-                adapter.comment.return_value = {}
+                adapter.comment.return_value = {"id": 7}
 
                 def launch(cmd, *, env, input, **kwargs):
                     stdout, stderr = io.StringIO(), io.StringIO()
@@ -268,6 +268,23 @@ class MiniMaxTests(unittest.TestCase):
                     else:
                         adapter.comment.assert_called_once_with("1", "note", expected=task)
                         self.assertEqual(role_tools.outstanding_updates(root, str), [])
+
+    def test_zero_exit_without_a_comment_id_retains_the_journal_and_blocks_replay(self):
+        """A missing receipt cannot clear a verified update, even if the tracker exits successfully."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
+                            failed=str(root / "failed"))
+            run.return_value = Mock(returncode=0, stdout='{"id":"1","description":"saved"}')
+            for action in ("get", "update", "get"):
+                role_tools.tracker(root, settings, dict(action=action, task="1", text="saved", revision="r"))
+            run.return_value = Mock(returncode=0, stdout="null")
+            for failure in (ValueError, FileExistsError):
+                with self.assertRaises(failure):
+                    role_tools.tracker(root, settings, dict(action="comment", task="1", text="journal"))
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "verified"}])
+            self.assertEqual(json.loads((root / "tracker-pending").read_text()), {"action": "comment", "task": "1"})
 
     def test_final_role_prompt_is_bounded_before_any_launch(self):
         """A fitting brief does not entitle the provider to an over-budget assignment."""

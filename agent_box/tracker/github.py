@@ -7,7 +7,8 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, check_journal_task, neighbor_lifecycle
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError,
+                   check_journal_task, confirmed_comment, neighbor_lifecycle)
 from . import github_api as api
 
 #: Priority options, highest first, as the board lists them: the board sorts and
@@ -703,7 +704,10 @@ class GitHubAdapter:
         raw, _, bound = self.writable(task_id)
         if expected is not None:
             check_journal_task(self.normalize(raw, bound), expected)
-        node = api.mutate(self.client, "AddComment", subjectId=raw["id"], body=text)["addComment"]["commentEdge"]["node"]
+        node = api.mutate(self.client, "AddComment", subjectId=raw["id"], body=text)
+        for key in ("addComment", "commentEdge", "node"):
+            node = node.get(key) if isinstance(node, dict) else None
+        confirmed_comment(node)
         return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text)}
 
     def related_to(self, task_id, kind, other):

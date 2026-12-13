@@ -17,6 +17,20 @@ from agent_box.tracker.vikunja_api import APIError, VikunjaClient
 
 
 class TransportTests(unittest.TestCase):
+    def test_vikunja_empty_success_cannot_confirm_a_comment_or_authorize_a_retry(self):
+        """An accepted POST can have no usable receipt, even with a successful HTTP status."""
+        for status, body in ((204, b""), (201, b"{}"), (200, b'{"id":null}'), (200, b'{"id":true}'),
+                             (200, b'{"id":0}'), (200, b'{"id":" "}')):
+            with self.subTest(status=status, body=body):
+                reply = io.BytesIO(body)
+                reply.status = status
+                opener = Mock(return_value=reply)
+                client = VikunjaClient("https://tracker.example", "synthetic", opener=opener)
+                tracker = VikunjaAdapter(client.url, client.token, client=client)
+                error = self.diagnostic(cli, lambda: tracker.comment("21", "verified"))
+                self.assertEqual((error["category"], error["retryable"]), ("unknown-outcome", False))
+                opener.assert_called_once()
+
     def diagnostic(self, command, operation):
         output = io.StringIO()
         redirect = contextlib.redirect_stderr if command is cli else contextlib.redirect_stdout

@@ -396,12 +396,13 @@ def direct_notice(agent, host, api_provider="", workspace="", args=(), *, enviro
 
 def codex_args(command, *, env=None, cwd=None, probe_prefix=()):
     """Probe the actual executable; a running box may have different tools from the host."""
+    from .host_k3s import probe_environment
     from .remote_control import options
     flags, _ = options(command)
     if "--no-daemon" in flags or any(arg.partition("=")[0] == "--remote" for arg in flags):
         return command
     try:
-        result = subprocess.run([*probe_prefix, command[0], "--help"], env=env, cwd=cwd,
+        result = subprocess.run([*probe_prefix, command[0], "--help"], env=probe_environment(env), cwd=cwd,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.TimeoutExpired):

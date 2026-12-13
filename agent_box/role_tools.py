@@ -272,6 +272,11 @@ def tracker(root, config, args):
             digest = hashlib.sha256(data.encode()).hexdigest()
             atomic_write_json(obligation(canonical), {"task": canonical, "digest": digest, "verified": False}, 0o600)
         elif action == "comment":
+            from agent_box.tracker.core import TrackerError, confirmed_comment
+            try:
+                confirmed_comment(json.loads(result.stdout))
+            except TrackerError:
+                raise ValueError from None
             journal.unlink(missing_ok=True)
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout

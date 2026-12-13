@@ -161,7 +161,7 @@ def record(path, command):
 def exec_provider(command):
     # Preserve the PID across the Codex probe without a shell startup file
     # changing the environment or directory agent-box already admitted.
-    from . import herdr, runtime
+    from . import herdr, host_k3s, runtime
     if marker := os.environ.pop(herdr.HOST_ADMISSION_ENV, ""):
         herdr.prepare_host_provider(marker)
     os.environ.pop(herdr.BOX_HOOK_ENV, None)
@@ -172,6 +172,7 @@ def exec_provider(command):
         elif run.partition("/")[0] in herdr.IDENTITY_HOOK_AGENTS and shutil.which("agent-box") is None:
             del os.environ[herdr.RUN_ENV]
     os.environ[herdr.ROOT_PID_ENV] = str(os.getpid())
+    host_k3s.register_provider(command)
     os.execvp(command[0], command)
 
 
@@ -184,7 +185,9 @@ def run(agent, command):
     pane = os.environ.get("TMUX_PANE", "")
     if not re.fullmatch(r"%\d+", pane):
         raise AgentBoxError("Herdr pane needs an agent-box tmux pane")
-    from . import herdr, paths, runtime
+    from . import herdr, host_k3s, paths, runtime
+    # Only the provider bootstrap may claim this reservation, never a tmux helper.
+    reservation = os.environ.pop(host_k3s.CHILD_ENV, None)
     if status_only:
         env = dict(os.environ)
         launcher = paths.CONTAINER_LAUNCHER if runtime.inside_box() else paths.HOST_LAUNCHER
@@ -213,6 +216,8 @@ def run(agent, command):
             raise AgentBoxError("Herdr host pane lost its tmux client before startup. Relaunch from the original workspace.")
         subprocess.run([tmux, "set-hook", "-u", "-t", "=" + agent + "-" + key + ":", "client-attached"])
     command = [sys.executable, "-I", "-S", str(launcher), "_herdr-provider", *command]
+    if reservation is not None:
+        env[host_k3s.CHILD_ENV] = reservation
     option = [tmux, "set-option", "-p", "-t", pane]
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
     if passthrough.returncode:

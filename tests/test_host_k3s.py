@@ -1313,15 +1313,16 @@ class RealOwnerTests(K3sRuntimeTest):
         marker = self.workspace.host_root / "agent.json"
         executable.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, pathlib, time\n"
+            "import json, os, pathlib, signal, time\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
             f"assert {host_k3s.CHILD_ENV!r} not in os.environ\n"
             f"assert {host_k3s.ENV!r} not in os.environ\n"
             f"pathlib.Path({str(marker.with_suffix('.tmp'))!r}).write_text(json.dumps("
-            f"{{'pid':os.getpid(), 'baseline':os.environ.get({BASELINE_ENV!r})}}))\n"
+            f"{{'pid':os.getpid(), 'parent':os.getppid(), 'baseline':os.environ.get({BASELINE_ENV!r})}}))\n"
             f"pathlib.Path({str(marker.with_suffix('.tmp'))!r}).replace({str(marker)!r})\n"
             "time.sleep(60)\n")
         executable.chmod(0o700)
-        for mode in ("external", "remote"):
+        for mode in ("external", "remote", "herdr-local", "herdr-external", "herdr-remote", "herdr-status"):
             with self.subTest(mode=mode):
                 marker.unlink(missing_ok=True)
                 with mock.patch.object(host_k3s, "box_policy", return_value=None):
@@ -1329,10 +1330,30 @@ class RealOwnerTests(K3sRuntimeTest):
                 env = dict(os.environ)
                 env[host_k3s.ENV] = json.dumps([str(root), reservation[1]])
                 env["AGENT_BOX_RUNTIME_CONFIG"] = str(runtime.session_runtime(external_config(), container=False))
-                args = (["_external", "deepseek", "codex", str(executable), "--model", "external-small"]
-                        if mode == "external" else ["_session", "claude", str(executable), "--remote-control"])
-                runner = self.start_host_session(sys.executable, str(runtime.HOST_LAUNCHER), *args,
-                                                 env=env, stderr=subprocess.PIPE, text=True)
+                if mode.endswith("external"):
+                    agent = "codex"
+                    args = runtime.external_command([str(executable), "--model", "external-small"],
+                                                    agent, "deepseek", container=False)
+                elif mode.endswith("remote"):
+                    agent = "claude"
+                    config = Config()
+                    config.agents.claude.remote_control = True
+                    args = runtime.remote_control_command([str(executable), "--remote-control"],
+                                                         agent, config, container=False)
+                else:
+                    from agent_box import mcode_bridge
+                    agent, args = "mcode", mcode_bridge.command([str(executable)], {})
+                master = slave = None
+                if mode.startswith("herdr"):
+                    master, slave = os.openpty()
+                    env.update(TMUX_PANE="%7")
+                    env[runtime.herdr.HELPERS_ENV] = "/bin/true"
+                    if mode == "herdr-status":
+                        args = ["--status-only", *args]
+                    else:
+                        env[runtime.herdr.RUN_ENV] = f"{agent}/" + "a" * 32
+                    args = [*runtime.helper(False), "_herdr-pane", agent, *args]
+                runner = self.start_host_session(*args, env=env, stdin=slave, stdout=slave, stderr=subprocess.DEVNULL)
                 payload = None
                 owner = None
                 try:
@@ -1343,8 +1364,13 @@ class RealOwnerTests(K3sRuntimeTest):
                     payload = json.loads(marker.read_text())
                     with runtime.workspace_transition_lock(self.workspace):
                         owner = host_k3s.load(root)["owners"][reservation[1]]
-                    self.assertIn(payload["pid"], [p["pid"] for p in owner["descendants"]])
-                    os.kill(owner["child"]["pid"], signal.SIGKILL)
+                    self.assertIn(payload["pid"], [p["pid"] for p in owner.get("descendants", [])])
+                    # Kill the immediate supervisor first. Closing a PTY can
+                    # otherwise let it shut down the provider normally.
+                    self.assertIn(payload["parent"], [p["pid"] for p in host_k3s.children(owner)])
+                    os.kill(payload["parent"], signal.SIGKILL)
+                    if payload["parent"] != owner["child"]["pid"] and host_k3s.alive(owner["child"]):
+                        os.kill(owner["child"]["pid"], signal.SIGKILL)
                     runner.wait(timeout=5)
                     self.assertTrue(host_k3s.has_owners(root))
                     with self.assertRaisesRegex(AgentBoxError, "host sessions"):
@@ -1360,7 +1386,16 @@ class RealOwnerTests(K3sRuntimeTest):
                             if host_k3s.alive(child):
                                 os.kill(child["pid"], signal.SIGTERM)
                     runner.communicate(timeout=5)
-                    if payload and payload["baseline"]:
+                    if master is not None:
+                        os.close(master)
+                        os.close(slave)
+                    if payload and owner and payload["pid"] not in [p["pid"] for p in host_k3s.children(owner)]:
+                        # A regression can leave the fixture process outside the ownership record.
+                        try:
+                            os.kill(payload["pid"], signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    if payload and payload["baseline"] and Path(payload["baseline"]).exists():
                         shutil.rmtree(Path(payload["baseline"]).parent)
 
     def test_sigkill_before_child_registration_never_executes_the_agent(self):

@@ -84,11 +84,13 @@ class RemoteControlTests(unittest.TestCase):
                     {'loggedIn': True, 'authMethod': 'api_key', 'apiProvider': 'firstParty'},
                     {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty'})
         for account in accounts:
-            with self.subTest(account=account), mock.patch.dict(os.environ, {}, clear=True), \
-                 mock.patch.object(rc.subprocess, 'run', side_effect=[help_result, subprocess.CompletedProcess([], 0, json.dumps(account).encode())]), \
+            with self.subTest(account=account), mock.patch.dict(os.environ, {rc.host_k3s.CHILD_ENV: "owner"}, clear=True), \
+                 mock.patch.object(rc.subprocess, 'run', side_effect=[help_result, subprocess.CompletedProcess([], 0, json.dumps(account).encode())]) as probe, \
                  mock.patch.object(rc, 'wait_for_client', return_value=23) as launch, \
                  contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(rc.main(['claude', 'claude', 'prompt']), 23)
+                for call in probe.call_args_list:
+                    self.assertNotIn(rc.host_k3s.CHILD_ENV, call.kwargs["env"])
                 expected = ['claude', 'prompt']
                 if account.get('authMethod') == 'claude.ai':
                     expected.append('--remote-control')

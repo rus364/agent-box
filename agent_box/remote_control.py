@@ -66,12 +66,13 @@ def claude_command(command: list[str]) -> list[str]:
 
 
 def claude_preflight(executable: str) -> None:
+    env = host_k3s.probe_environment()
     help_result = subprocess.run([executable, "--help"], stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, timeout=5)
+                                 stderr=subprocess.DEVNULL, timeout=5, env=env)
     if help_result.returncode or b"--remote-control" not in help_result.stdout:
         raise Unavailable("installed Claude does not advertise --remote-control")
     result = subprocess.run([executable, "auth", "status", "--json"], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=5)
+                            stderr=subprocess.DEVNULL, timeout=5, env=env)
     account = json.loads(result.stdout)
     if (result.returncode or not isinstance(account, dict) or not account.get("loggedIn")
             or account.get("authMethod") != "claude.ai" or account.get("apiProvider") != "firstParty"):

@@ -1127,7 +1127,10 @@ class HerdrTests(unittest.TestCase):
         """A box can run another CLI version and Remote Control has its own private server."""
         command = ["codex", "--", "two words"]
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"  --no-daemon\n")) as probe:
-            isolated = herdr.codex_args(command)
+            env = {runtime.host_k3s.CHILD_ENV: "internal", "PATH": "/provider"}
+            isolated = herdr.codex_args(command, env=env)
+            self.assertEqual(probe.call_args.kwargs["env"], {"PATH": "/provider"})
+            self.assertIn(runtime.host_k3s.CHILD_ENV, env)
             self.assertEqual(probe.call_args.args[0], ["codex", "--help"])
             self.assertEqual(isolated, ["codex", "--no-daemon", "--", "two words"])
             self.assertEqual(herdr.codex_args(isolated), isolated)

@@ -400,20 +400,52 @@ def _spawn(root, token, data, command, environment, *, descendant=False, **kwarg
         os.close(write_fd)
 
 
-def popen(command, *, env=None, **kwargs):
-    """Internal supervisors register their actual agents before starting them."""
+@contextmanager
+def _active_reservation(reservation):
     from . import runtime
-    environment = dict(os.environ if env is None else env)
-    reservation = environment.pop(CHILD_ENV, None)
-    if reservation is None:
-        return subprocess.Popen(command, **({"env": env} if env is not None else {}), **kwargs)
     root_text, token = json.loads(reservation)
     root = Path(root_text)
     with runtime.transition_lock_at(root / runtime.WORKSPACE_LOCK_FILE):
         data = load(root)
         if not data or token not in data["owners"] or data.get("stopping"):
             raise AgentBoxError("host session reservation expired; relaunch")
+        yield root, token, data
+
+
+def probe_environment(env=None):
+    """Capability checks run the provider before its supervised launch."""
+    return {k: v for k, v in (os.environ if env is None else env).items() if k != CHILD_ENV}
+
+
+def popen(command, *, env=None, **kwargs):
+    """Internal supervisors register their actual agents before starting them."""
+    environment = dict(os.environ if env is None else env)
+    reservation = environment.pop(CHILD_ENV, None)
+    if reservation is None:
+        return subprocess.Popen(command, **({"env": env} if env is not None else {}), **kwargs)
+    with _active_reservation(reservation) as (root, token, data):
         return _spawn(root, token, data, command, environment, descendant=True, **kwargs)
+
+
+def supervisor(command):
+    from . import runtime
+    args = runtime.helper_arguments(command, container=False)
+    return bool(args) and args[0] in {"_herdr-pane", "_external", "_session"}
+
+
+def register_provider(command):
+    """Herdr can fork a PTY child or exec in place. Register the PID that will survive exec."""
+    reservation = os.environ.pop(CHILD_ENV, None)
+    if reservation is None:
+        return
+    with _active_reservation(reservation) as (root, token, data):
+        owner = data["owners"][token]
+        current = identity()
+        if current not in children(owner):
+            owner.setdefault("descendants", []).append(current)
+            save(root, data)
+    if supervisor(command):
+        os.environ[CHILD_ENV] = reservation
 
 
 def run(command, environment):
@@ -425,14 +457,7 @@ def run(command, environment):
     # Only agent-box's own supervisors receive the child-registration token.
     # Ordinary agents and their tools must not adopt that internal capability.
     environment.pop(CHILD_ENV, None)
-    supervisor = command
-    if (len(command) > 4 and command[1:3] == [str(runtime.HOST_LAUNCHER), "_herdr-pane"]
-            and command[3] in {"claude", "codex"}):
-        supervisor = command[4:]
-        if supervisor[:1] == ["--status-only"]:
-            supervisor = supervisor[1:]
-    if (len(supervisor) > 2 and supervisor[1] == str(runtime.HOST_LAUNCHER)
-            and supervisor[2] in {"_external", "_session"}):
+    if supervisor(command):
         environment[CHILD_ENV] = json.dumps([root_text, token])
 
     def forward(signum, frame):

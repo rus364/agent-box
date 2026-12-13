@@ -186,8 +186,9 @@ class NativeClient(FakeClient):
             return body
         if parts[-1] == 'comments':
             self.writes.append((path, body))
-            self.journal.setdefault(int(parts[1]), []).append(dict(body))
-            return body
+            journal = self.journal.setdefault(int(parts[1]), [])
+            journal.append(dict(body, id=len(journal) + 1))
+            return journal[-1]
         return super().post(path, body)
 
     def delete(self, path):

@@ -2185,6 +2185,12 @@ def helper(container=None):
     return [sys.executable, "-B", "-I", "-S", str(HOST_LAUNCHER)]
 
 
+def helper_arguments(command, *, container):
+    """Recognize only the exact launcher prefix used to build this command."""
+    prefix = helper(container)
+    return command[len(prefix):] if command[:len(prefix)] == prefix else []
+
+
 def inside_box() -> bool:
     """Podman marks every container it starts; agent-box runs in one only as a nested launch."""
     return Path("/run/.containerenv").is_file()

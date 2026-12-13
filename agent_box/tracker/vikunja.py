@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .core import NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES, check_journal_task, neighbor_lifecycle, root_task
+from .core import (NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES,
+                   check_journal_task, confirmed_comment, neighbor_lifecycle, root_task)
 from . import vikunja_api as api
 
 
@@ -551,7 +552,8 @@ class VikunjaAdapter:
             raise TrackerError("Comment must not be empty")
         if expected is not None:
             check_journal_task(self.get(task_id), expected)
-        return self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
+        result = self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
+        return confirmed_comment(result)
 
     def relate(self, task_id, kind, other, remove=False):
         mapping = api.TASK_RELATION_KINDS

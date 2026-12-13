@@ -24,6 +24,15 @@ class DescriptionConflict(TrackerError):
     """The comment was refused before dispatch because its verified text changed."""
 
 
+def confirmed_comment(result):
+    """A successful transport alone does not establish which comment was saved."""
+    key = result.get("id") if isinstance(result, dict) else None
+    if type(key) is int and key > 0 or isinstance(key, str) and key.strip() and key.strip() != "0":
+        return result
+    raise TrackerError("Comment reply contains no valid ID; write outcome unknown. "
+                       "Reread comments before repeating it", "unknown-outcome")
+
+
 def check_journal_task(current, expected):
     """Any later adapter read must still agree with the task authorized by Plan sync."""
     if expected is not None and current != expected:

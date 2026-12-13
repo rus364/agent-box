@@ -287,9 +287,13 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
     wrapper = []
-    if cli == 'mcode' and '_mcode-start' in command and command[1:3] in (['-B', '-I'], ['-I', '-S']):
-        pos = command.index('_mcode-start') + 2
-        wrapper, command = command[:pos], command[pos:]
+    if cli == 'mcode':
+        from .runtime import helper_arguments
+        for container in (False, True):
+            args = helper_arguments(command, container=container)
+            if len(args) >= 3 and args[0] == '_mcode-start':
+                wrapper, command = command[:len(command) - len(args) + 2], args[2:]
+                break
     managed = model is not None
     explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
     model = choose_model(endpoint, cli, model or explicit_model)
