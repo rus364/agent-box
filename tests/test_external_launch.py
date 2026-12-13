@@ -388,6 +388,40 @@ class ExternalProcessTests(unittest.TestCase):
 
 
 class ExternalRuntimeTests(IsolatedRuntimeTest):
+    def test_nested_host_uses_the_parent_search_path_for_programs_and_tmux(self):
+        """A named endpoint must not select the executable receiving the next session's credentials."""
+        config = external_config()
+        config.agents.external_apis["deepseek"].mcode.url = "https://model.example/v1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent, outer = root / "parent", root / "outer"
+            for directory in (parent, outer):
+                directory.mkdir()
+                for name in ("codex", "claude", "mcode", "tmux", "bash"):
+                    executable = directory / name
+                    executable.write_text("#!/bin/sh\nexit 1\n")
+                    executable.chmod(0o700)
+            config.agents.external_apis["deepseek"].claude.env["PATH"] = str(outer)
+            _, inherited = ext.prepare(["claude"], "deepseek", "claude", config, root, {"PATH": str(parent)})
+            with (patch.dict(os.environ, inherited, clear=True),
+                  patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)),
+                  patch.object(runtime, "launch_config", return_value=config),
+                  patch.object(runtime, "prepare_repository_guidance"),
+                  patch.object(runtime, "inside_box", return_value=False),
+                  patch.object(runtime, "desktop_launch", return_value=False),
+                  patch.object(runtime.host_k3s, "reserve", return_value=None),
+                  patch.object(runtime, "tmux_enabled", return_value=True),
+                  patch.object(runtime, "host_interactive_invocation", return_value=True),
+                  patch.object(runtime, "host_tmux_launch", return_value=0) as launch):
+                for agent in ("mcode", "codex", "claude"):
+                    with self.subTest(agent=agent):
+                        runtime.host_main(agent, [], api_provider="deepseek")
+                        _, _, command, env, tmux = launch.call_args.args
+                        self.assertIn(str(parent / agent), command)
+                        self.assertEqual(tmux, str(parent / "tmux"))
+                        self.assertEqual(env["PATH"], str(parent))
+                        self.assertEqual(os.environ["PATH"], str(outer))
+
     def test_ext_host_and_container_bypass_rc_while_builtin_launch_keeps_it(self):
         """An occupied RC slot must never be inspected by the external launcher."""
         config = external_config()

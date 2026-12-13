@@ -319,9 +319,43 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 call("comment", "1")
             self.assertEqual(run.call_count, 5)
 
+    @staticmethod
+    def tracker_cli(adapter):
+        from agent_box.tracker import cli
+
+        def launch(cmd, *, env, input, **kwargs):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")), \
+                    patch.multiple(cli.sys, stdin=io.StringIO(input), stdout=stdout, stderr=stderr):
+                code = cli.main(cmd[2:])
+            return Mock(returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+
+        return launch
+
+    def test_sync_distinguishes_local_update_refusals_from_lost_adapter_replies(self):
+        """Only a possible write requires a readback, even when the error messages are identical."""
+        from agent_box.tracker.core import Task, TrackerError
+        for text, revision, dispatched in (("same", "r", False), ("new", "old", False),
+                                           ("- [x] extra", "r", False), ("new", "r", True)):
+            with self.subTest(text=text, revision=revision), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
+                                failed=str(root / "failed"))
+                adapter = Mock()
+                adapter.get.return_value = Task("1", "p", "title", state="Ready", revision="r", description="same")
+                adapter.subtree.return_value = ["p"]
+                adapter.update.side_effect = TrackerError("No changes requested")
+                with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                    role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
+                    with self.assertRaises(ValueError):
+                        role_tools.tracker(root, settings, dict(action="update", task="1", revision=revision, text=text))
+                self.assertEqual(adapter.update.called, dispatched)
+                self.assertEqual((root / "tracker-pending").exists(), dispatched)
+                self.assertEqual(role_tools.outstanding_updates(root, str), [])
+
     def test_comment_checks_the_description_on_its_own_read_before_posting(self):
         """A concurrent edit after successful verification must remain visible for reconciliation."""
-        from agent_box.tracker import cli
         from agent_box.tracker.core import Task
         for edited in (True, False):
             with self.subTest(edited=edited), tempfile.TemporaryDirectory() as tmp:
@@ -334,14 +368,6 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 adapter.subtree.return_value = ["p"]
                 adapter.comment.return_value = {"id": 7}
 
-                def launch(cmd, *, env, input, **kwargs):
-                    stdout, stderr = io.StringIO(), io.StringIO()
-                    with patch.dict(os.environ, env, clear=True), \
-                            patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")), \
-                            patch.multiple(cli.sys, stdin=io.StringIO(input), stdout=stdout, stderr=stderr):
-                        code = cli.main(cmd[2:])
-                    return Mock(returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
-
                 def call(action):
                     return role_tools.tracker(root, settings, dict(action=action, task="1", text="note"))
 
@@ -352,7 +378,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                     call("get")
                     if edited:
                         task.description = "concurrent edit"
-                    run.side_effect = launch
+                    run.side_effect = self.tracker_cli(adapter)
                     result = call("comment")
                     adapter.get.assert_called_once_with("1")
                     self.assertFalse((root / "tracker-pending").exists())

@@ -267,7 +267,7 @@ def tracker(root, config, args):
     try:
         result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True, timeout=90)
         if result.returncode:
-            if action in ("get", "comment") and isinstance(result.stderr, str):
+            if action in ("get", "comment", "update") and isinstance(result.stderr, str):
                 try:
                     detail = json.loads(result.stderr)
                 except ValueError:
@@ -277,6 +277,11 @@ def tracker(root, config, args):
                     failed.with_name("pending-read-conflict-" + journal.name).touch()
                     failed.with_name("tracker-pending").unlink()
                     return f"Verification conflict for task {task}. Stop and report Sync: ERROR."
+                # A local refusal still fails the tool. Only positive evidence
+                # that no mutation was sent removes the reconciliation target.
+                if (action in ("comment", "update") and isinstance(detail, dict)
+                        and detail.get("write_dispatched") is False):
+                    failed.with_name("tracker-pending").unlink()
                 if action == "get" and isinstance(detail, dict) and detail.get("ambiguous_ids"):
                     pending.write_text(json.dumps([detail["ambiguous_ids"], bool(args.get("comments"))]))
                     return "Ambiguous task. Retry with #number, verified URL or known ID with canonical_id=true."

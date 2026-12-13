@@ -82,6 +82,8 @@ FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
 _BREAK = re.compile(r"<br" + OPEN_TAG_END, re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
+_LINK_TARGET = re.compile(r"""\]\([ \t]*(?:<[^<>]*>|(?:\\.|[^\\()\s]|\([^()\s]*\))*)
+                              (?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*\)""", re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?:severity[\W_]+)?(" + "|".join(SEVERITIES)
                          + r")[*_~:)\x60]*\s+", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
@@ -112,7 +114,8 @@ def severity_labels(line):
     # effort and a source location without reporting a problem.
     if not finding and (":" in line or "#L" in line):
         plain = re.sub(r"<[^<>]*>", "", line)
-        if label := _BARE_LABEL.match(plain):
+        if ((label := _BARE_LABEL.match(plain))
+                and plain.rfind("[", 0, label.start(1)) <= plain.rfind("]", 0, label.start(1))):
             rest = plain[label.end():]
             if re.match(r"\S+(?::|#L)[0-9]", rest) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest):
                 yield label[1].upper()
@@ -121,6 +124,12 @@ def severity_labels(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
         if words and words[0] in SEVERITIES:
+            # Multiword link captions can describe effort or risk. Keep
+            # single severity labels and links introducing a source finding.
+            if (len(words) > 1 and not escaped(line, match.start())
+                    and (target := _LINK_TARGET.match(line, match.end()))
+                    and not re.match(r"\s+\S+(?::|#L)[0-9]", line[target.end():])):
+                continue
             yield words[0]
         elif (joined := "".join(words)) in SEVERITIES:
             yield joined

@@ -5047,15 +5047,37 @@ def mcode_explicit_env(config, options):
     return {key: priority for priority, layer in enumerate(layers, start=1) for key in layer}
 
 
+@contextmanager
+def host_launch_environment():
+    """Restore lookup for the CLI and its helpers before any nested launch probes."""
+    from .external_launch import BASELINE_ENV, builtin_environment
+    env = builtin_environment(os.environ)
+    if not os.environ.get(BASELINE_ENV):
+        yield env
+        return
+    # tmux, its shell and repository probes also search the launcher's PATH.
+    # Bind relative entries before the child changes to the chosen workspace.
+    from .provider_runner import coordinator_path
+    previous = os.environ.get("PATH")
+    try:
+        os.environ["PATH"] = coordinator_path(env)
+        yield env
+    finally:
+        if previous is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = previous
+
+
 def host_main(agent: str | None, rest: list[str], options: LaunchOptions | None = None,
               *, api_provider: str = "") -> int:
-    with separate_agent_proxy() as inherited_proxy:
-        return _host_main(agent, rest, options, api_provider=api_provider, inherited_proxy=inherited_proxy)
+    with separate_agent_proxy() as inherited_proxy, host_launch_environment() as env:
+        return _host_main(agent, rest, options, api_provider=api_provider, inherited_proxy=inherited_proxy, env=env)
 
 
 def _host_main(
     agent: str | None, rest: list[str], options: LaunchOptions | None = None,
-    *, api_provider: str, inherited_proxy: dict[str, str],
+    *, api_provider: str, inherited_proxy: dict[str, str], env: dict[str, str],
 ) -> int:
     """``agent-box --host [AGENT]``: run the installed host executable
     directly. The optional browser integrations use Podman.
@@ -5070,7 +5092,7 @@ def _host_main(
     for problem in model_warnings(config):
         warn(problem)
     agent = agent or config.agents.default
-    from .external_launch import builtin_environment, selected_model
+    from .external_launch import selected_model
     if api_provider:
         selected_model(config, api_provider, agent, rest)
     nested = inside_box()
@@ -5101,7 +5123,6 @@ def _host_main(
         reservation = host_k3s.reserve(config, options, workspace)
     try:
         # Global integrations were applied by the package hook; only launch state follows.
-        env = builtin_environment(os.environ)
         env[PRESSURE_REAP_OPT_OUT] = "1"
         proxy = agent_proxy_environment(config, inherited_proxy)
         # ``box.env.set`` states what a session should have; a host session is still a

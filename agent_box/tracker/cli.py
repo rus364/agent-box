@@ -570,6 +570,7 @@ def dispatch(args):
                 del fields["description"]
         if not fields:
             raise TrackerError("No changes requested")
+        args.write_dispatched = True
         return adapter.update(task, fields)
     if args.command == "state":
         if args.reason is not None and (not args.reason.strip() or args.state != "Done"):
@@ -621,6 +622,7 @@ def dispatch(args):
         return adapter.update(task, {"description": set_checkboxes(task.description, args.index, not args.undo)})
     if args.command == "comment":
         text = text_file(args.file)
+        args.write_dispatched = True
         return adapter.comment(task.id, text, expected=task) if sync else adapter.comment(task.id, text)
     if args.command == "normalized":
         return [adapter.set_normalized(found.id, not args.undo).to_dict(full=False) for found in tasks]
@@ -635,6 +637,7 @@ def dispatch(args):
 
 
 def main(argv):
+    args = None
     try:
         # Codex sync runs the tracker through its shell. Restore transport
         # without importing model credentials from the external API baseline.
@@ -645,7 +648,8 @@ def main(argv):
                 if tracker_transport(key):
                     del os.environ[key]
             os.environ.update({k: v for k, v in original.items() if tracker_transport(k)})
-        result = dispatch(parser().parse_args(argv))
+        args = parser().parse_args(argv)
+        result = dispatch(args)
         emit(result)
         if isinstance(result, dict) and result.get("ok") is False and "errors" in result:
             return 3
@@ -655,6 +659,9 @@ def main(argv):
         return 2
     except TrackerError as exc:
         detail = error_detail(exc)
+        if (args and args.command in {"update", "comment"} and "AGENT_BOX_SYNC_PARENT" in os.environ
+                and not getattr(args, "write_dispatched", False)):
+            detail["write_dispatched"] = False
         if isinstance(exc, DescriptionConflict):
             detail["description_conflict"] = True
         if isinstance(exc, AmbiguousReference) and "AGENT_BOX_SYNC_PARENT" in os.environ:

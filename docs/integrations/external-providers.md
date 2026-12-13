@@ -218,7 +218,9 @@ secrets in the API-key field, endpoint `env`, or header settings.
 
 Managed roles resolve executables and helpers on the coordinator's search
 path, restored to its original value inside an external session. Endpoint
-and model `PATH` overrides apply only to interactive launches.
+and model `PATH` overrides apply only to interactive launches. A nested
+`--host` launch looks up its CLI, tmux and shell on the original path,
+including when switching to another named connection.
 
 Managed Codex roles use `provider_options`. From `config` they accept only
 `model_context_window`, `model_auto_compact_token_limit`, `model_reasoning_effort`,

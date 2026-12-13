@@ -482,8 +482,10 @@ inspect `outstanding_updates` in the saved
 result. Each entry identifies an update awaiting readback (`updated`), a
 matching readback awaiting a journal comment (`verified`), or a mismatched
 description (`conflict`). A write with no confirmed result appears as
-`unconfirmed_write` in the failure diagnostics. Reread affected tasks and
-comments before reconciliation. Codex sync retains
+`unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
+such as submitting an unchanged description, fails the tool without adding
+an uncertain write. Reread affected tasks and comments before reconciliation.
+Codex sync retains
 its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned checkout,
 tracker binding and, for GitHub, the repository owning local issue numbers.
