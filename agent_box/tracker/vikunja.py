@@ -324,6 +324,10 @@ class VikunjaAdapter:
                 by_id = None
             try:
                 by_number = self.resolve(text, project, recursive, evidence=evidence)
+            except AmbiguousReference as exc:
+                if by_id and by_id.project in set(self.subtree(project, recursive)) and by_id.id not in exc.ids:
+                    raise AmbiguousReference(f"{exc}. Canonical ID {text} also exists", *exc.ids, by_id.id) from exc
+                raise
             except TrackerError as exc:
                 if exc.category != "not-found" or by_id is None:
                     raise
@@ -371,7 +375,8 @@ class VikunjaAdapter:
             choices = "; ".join(
                 f"{projects.get(task.project, task.project)} (project {task.project}): "
                 f"#{task.number} {task.title} (ID {task.id}, {task.url})" for task in matches)
-            raise TrackerError(f"Ambiguous task reference: {choices}. Use --project or a task URL", "conflict")
+            raise AmbiguousReference(f"Ambiguous task reference: {choices}. Use --project or a task URL",
+                                     *(task.id for task in matches))
         return read(matches[0].id)
 
     def search(self, project, query="", recursive=False, *, open_only=False):

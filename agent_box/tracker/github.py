@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import NORMALIZED_LABEL, STATES, Task, TrackerError, neighbor_lifecycle
+from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, neighbor_lifecycle
 from . import github_api as api
 
 #: Priority options, highest first, as the board lists them: the board sorts and
@@ -496,8 +496,9 @@ class GitHubAdapter:
         if not matches:
             raise TrackerError("No exact task match; specify an exact title, issue number or URL", "not-found")
         if len(matches) > 1:
-            raise TrackerError("Ambiguous task reference: " + "; ".join(
-                f"#{task.number} {task.title} ({task.url})" for task in matches) + ". Use the issue number", "conflict")
+            raise AmbiguousReference("Ambiguous task reference: " + "; ".join(
+                f"#{task.number} {task.title} ({task.url})" for task in matches) + ". Use the issue number",
+                *(task.id for task in matches))
         if evidence:
             task = self.context_root(matches[0].id, scoped=True)
             if task.project not in scope or task.title != text:

@@ -353,7 +353,8 @@ def dispatch(args):
     if sync and args.command in {"get", "comments"}:
         # Resolve user references before checking scope. A failed or ambiguous
         # lookup must never fall through to a different linked task by ID.
-        if args.command == "comments" or args.canonical_id:
+        exact = args.command == "comments" or args.canonical_id
+        if exact:
             reference = args.task
             task = None
         elif args.task.startswith(("https://", "http://")):
@@ -365,16 +366,16 @@ def dispatch(args):
         try:
             if task is None:
                 task = adapter.get(reference)
-                if task.id != reference:
-                    raise TrackerError("Use the exact canonical task ID", "conflict")
             readable = sync_readable(set(adapter.subtree(binding.project, binding.recursive)), task, adapter.get)
         except TrackerError:
             # A directly linked description remains evidence without a usable
             # board. Never use this reduced representation to authorize writes.
-            if not sync_linked(adapter, reference):
-                raise
             task = adapter.context_neighbor(reference)
-            readable = task.id == reference
+            readable = False
+        # URLs can differ in repository casing. Only the returned identity
+        # can authorize a linked read, including after a board failure.
+        if exact and task.id != reference:
+            raise TrackerError("Use the exact canonical task ID", "conflict")
         if not readable and not sync_linked(adapter, task.id):
             raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
         if args.command == "comments":

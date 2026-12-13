@@ -6,7 +6,7 @@ import json
 import re
 from urllib.parse import quote, urlsplit
 
-from .core import NORMALIZED_LABEL, STATES, Task, TrackerError, neighbor_lifecycle
+from .core import NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError, neighbor_lifecycle
 from .jira_api import JiraClient
 
 KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
@@ -207,10 +207,11 @@ class JiraAdapter:
                        if row["fields"]["summary"] == text and row["fields"]["project"]["key"] in scope]
         else:
             matches = [task for task in self.search(scope[0], text) if task.title == text]
-        if len(matches) != 1:
-            raise TrackerError("No exact task match" if not matches else
-                               "Ambiguous title; use an issue key: " + ", ".join(t.id for t in matches),
-                               "not-found" if not matches else "conflict")
+        if not matches:
+            raise TrackerError("No exact task match", "not-found")
+        if len(matches) > 1:
+            ids = [task.id for task in matches]
+            raise AmbiguousReference("Ambiguous title; use an issue key: " + ", ".join(ids), *ids)
         if evidence:
             task = read(matches[0].id)
             if task.title != text or task.project not in scope:

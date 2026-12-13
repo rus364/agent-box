@@ -281,6 +281,12 @@ class ResolutionTests(unittest.TestCase):
             self.assertEqual(json.loads(read(self.client.url + "/tasks/21", comments=True))["id"], "21")
             self.assertFalse(list(root.glob("pending-read-*")))
             self.assertTrue((root / "tracker-read").exists())
+            self.client.tasks[322]["index"] = 21
+            self.assertIn("Ambiguous", read("#21"))
+            read("21", canonical_id=True)
+            self.assertTrue(list(root.glob("pending-read-*")))
+            read("322", canonical_id=True)
+            self.assertFalse(list(root.glob("pending-read-*")))
             self.assertIn("Ambiguous", read("21"))
             self.assertEqual(json.loads(read("21", canonical_id=True))["id"], "21")
             self.assertFalse(list(root.glob("pending-read-*")))

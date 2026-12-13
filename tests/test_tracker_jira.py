@@ -235,8 +235,9 @@ class JiraContractTests(unittest.TestCase):
             tracker.get("1")
         with self.assertRaises(TrackerError):
             tracker.resolve("https://other.example/browse/TEST-1", "TEST")
-        with self.assertRaisesRegex(TrackerError, "Ambiguous"):
+        with self.assertRaisesRegex(TrackerError, "Ambiguous") as error:
             tracker.resolve("A task", "TEST")
+        self.assertCountEqual(error.exception.ids, ["TEST-1", "TEST-2"])
 
     def test_subtasks_are_created_natively_and_reparenting_is_explicitly_unsupported(self):
         """A label or issue link pretending to be a parent would break workflow integration."""

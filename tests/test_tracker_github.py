@@ -288,13 +288,17 @@ class ReferenceTests(unittest.TestCase):
 
     def test_managed_sync_can_follow_a_blocker_url_in_another_repository(self):
         """An unrelated issue in the same foreign repository still needs its own link."""
-        tracker, _ = adapter([issue(7, status="Ready", blocked_by=[("other/lib", 3)]),
-                              issue(3, repo="other/lib"), issue(4, repo="other/lib")])
+        tracker, client = adapter([issue(7, status="Ready", blocked_by=[("Other/Lib", 3)]),
+                                   issue(3, repo="Other/Lib"), issue(4, repo="other/lib")])
+        # GitHub accepts either spelling and responds with the canonical repository.
+        client.issues["other/lib", 3] = client.issues["Other/Lib", 3]
         with (patch.object(cli, "context", return_value=(tracker, tracker.binding, None)),
               patch.dict(os.environ, AGENT_BOX_SYNC_SOURCE="7", AGENT_BOX_SYNC_PARENT="7")):
             base = "https://github.com/other/lib/issues/"
             self.assertEqual(cli.dispatch(cli.parser().parse_args(["get", base + "3", "--no-comments"]))["id"],
-                             "other/lib#3")
+                             "Other/Lib#3")
+            with self.assertRaisesRegex(TrackerError, "exact canonical"):
+                cli.dispatch(cli.parser().parse_args(["get", "other/lib#3", "--canonical-id"]))
             with self.assertRaisesRegex(TrackerError, "read scope"):
                 cli.dispatch(cli.parser().parse_args(["get", base + "4", "--no-comments"]))
 
@@ -310,8 +314,9 @@ class ReferenceTests(unittest.TestCase):
             self.assertEqual(raised.exception.category, "not-found")
 
     def test_duplicate_title_and_foreign_host_are_refused(self):
-        with self.assertRaisesRegex(TrackerError, "Ambiguous"):
+        with self.assertRaisesRegex(TrackerError, "Ambiguous") as error:
             self.resolve("Twin")
+        self.assertCountEqual(error.exception.ids, ["9", "10"])
         with self.assertRaisesRegex(TrackerError, "issue URL from github.com"):
             self.resolve("https://example.com/octo/app/issues/7")
 
