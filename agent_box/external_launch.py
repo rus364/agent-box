@@ -276,7 +276,8 @@ def catalog(models):
     } for i, (model, spec) in enumerate(models.items())]}
 
 
-def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False, private_names=None):
+def prepare(command, name, cli, config, directory, environment, *, model=None, terminal=False,
+            private_names=None, pages_only=False):
     """Shared by the interactive wrapper and managed exec/-p; secrets stay in env/files."""
     spec, endpoint = connection(config, name, cli)
     wrapper = []
@@ -372,7 +373,9 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
             table['env_http_headers'] = headers
             if private_names is not None:
                 private_names.update(headers.values())
-        options = {'web_search': 'disabled', **endpoint.config,
+        # A summary grants only the supplied reader. Native config can register
+        # arbitrary MCP commands, plugins and tool overrides alongside it.
+        options = {'web_search': 'disabled', **({} if pages_only else endpoint.config),
                    'model': model, 'model_provider': 'agent_box_external',
                    'model_providers': {'agent_box_external': table},
                    # An external API must never read/delete the subscription login.

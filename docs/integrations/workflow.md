@@ -440,7 +440,9 @@ unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
 Automatic summary scouts on all three CLIs use a private reader rooted at the
-supplied pages. They receive no shell or checkout tool.
+supplied pages. They receive no shell or checkout tool. Named Codex summaries
+keep provider connection settings but omit the endpoint's native `config`
+because it can register additional tools and MCP servers.
 
 Managed Claude Code and MiniMax sync use a private stdio MCP server for
 project reads, Git history and bound tracker operations. The tracker tool

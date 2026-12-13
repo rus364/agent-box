@@ -30,7 +30,11 @@ class ProviderRunnerTests(unittest.TestCase):
                 self.assertTrue({"shell_tool", "view_image", "multi_agent"} <= disabled)
                 setting = next(item for item in command if item.startswith("mcp_servers.scope.args="))
                 args = tomllib.loads(setting)["mcp_servers"]["scope"]["args"]
-                Path(command[command.index("-o") + 1]).write_text("summary")
+                self.assertNotIn("unrelated", " ".join(command))
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("summary")
+                else:
+                    codex_reply(kwargs["stdout"], "summary")
             else:
                 self.assertEqual(command[command.index("--tools") + 1], "")
                 self.assertEqual(command[command.index("--allowedTools") + 1], "mcp__scope__inspect_path")
@@ -43,6 +47,9 @@ class ProviderRunnerTests(unittest.TestCase):
             return unittest.mock.Mock(returncode=0)
 
         settings = config.Config()
+        settings.agents.external_apis = config.parse_connections({"fixture": {
+            "enabled": True, "api_key": "example-key", "codex": {"url": "https://example.invalid",
+            "config": {"mcp_servers": {"unrelated": {"command": "example"}}}}}})
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(config, "effective_config", return_value=settings),
               patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"),
@@ -50,9 +57,9 @@ class ProviderRunnerTests(unittest.TestCase):
             root, pages = Path(tmp) / "repo", Path(tmp) / "pages"
             root.mkdir()
             pages.mkdir()
-            for provider in ("claude", "codex"):
-                with self.subTest(provider=provider):
-                    route = dict(provider=provider, model="fixture", effort="high", fallbacks=[])
+            for provider, api in (("claude", ""), ("codex", ""), ("codex", "fixture")):
+                with self.subTest(provider=provider, api=api):
+                    route = dict(provider=provider, api_provider=api, model="fixture", effort="high", fallbacks=[])
                     result = workflow.execute(settings.workflow, route, "scout", root, "brief",
                                               read_paths=[pages], assignment={"pages_only": True})
                     self.assertEqual(result["report"], "summary")
@@ -365,7 +372,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 patch.object(workflow_state, "checkout_key", return_value=key), \
                 patch.object(config, "effective_config", return_value=config.Config()), \
                 patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"):
-            def prepare(command, name, cli, config, directory, env, *, model, private_names):
+            def prepare(command, name, cli, config, directory, env, *, model, **kwargs):
                 self.assertEqual(directory.parent, Path(private))
                 return command, env
             with patch.object(external_launch, "prepare", side_effect=prepare):
@@ -592,7 +599,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 endpoint = getattr(options.agents.external_apis["fixture"], provider)
                 endpoint.env["CUSTOM"] = "endpoint-secret"
                 endpoint.models["example"]["env"] = {"EXTRA": "model-secret"}
-                trial = self.text + "line 112 endpoint-secret model-secret"
+                trial = ("Verdict: NEEDS_WORK\n- [HIGH] README.md:1 — line 112 endpoint-secret model-secret")
                 if provider == "codex":
                     stream = io.StringIO()
                     codex_reply(stream, trial + " literal-secret inherited-secret")
@@ -605,11 +612,12 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(completed, [result])
                 self.assertNotIn("-secret", result["text"])
                 self.assertIn("line 112", result["text"])
+                self.assertEqual(result["findings"][0]["location"], "README.md:1")
 
     def test_inherited_proxy_credentials_never_enter_managed_archives(self):
         """Ordinary host transport and forwarded box proxies also reach built-in agents."""
         from agent_box import config
-        url = "socks5://fixture:synthetic-password@proxy.example:1080"
+        url = "socks5://fixture:synthetic-password%40xyz@proxy.example:1080"
         for name in ("all_proxy", "ALL_PROXY", "HTTPS_PROXY", "http_proxy"):
             with (self.subTest(name=name), patch.dict(os.environ, {name: url}, clear=True),
                   patch.object(config, "effective_config", return_value=config.Config())):
@@ -620,8 +628,15 @@ class FailureDiagnosticsTests(unittest.TestCase):
                     data = (self.state / failure.diagnostic["artifact"]).read_bytes()
                     self.assertEqual(json.loads(data)["streams"], {})
                     self.assertNotIn(b"synthetic-password", data)
-                result = self.run_response(json.dumps({"result": self.text + url}).encode(), streams=streams)
+                import base64
+                basic = base64.b64encode(b"fixture:synthetic-password@xyz").decode()
+                echoed = self.text + url + " synthetic-password@xyz synthetic-password%40xyz Basic " + basic
+                completed = []
+                result = self.run_response(json.dumps({"result": echoed}).encode(), streams=streams,
+                                           on_completed=completed.append)
+                self.assertEqual(completed, [result])
                 self.assertNotIn("synthetic-password", result["text"])
+                self.assertNotIn(basic, result["text"])
                 streams.assert_not_called()
 
     def test_proxy_credentials_disable_persistent_raw_diagnostics(self):

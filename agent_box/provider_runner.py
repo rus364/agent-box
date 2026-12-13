@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
@@ -74,6 +75,26 @@ VERDICT_LINE = re.compile(r"^[ \t>#*_]*Verdict[*_]*:")
 VERDICT = re.compile(r"^[ \t>#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
 FINDING = re.compile(r"^[ \t]*[-*][ \t]+\[(LOW|MEDIUM|HIGH|CRITICAL)\][ \t]+(\S+)")
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+
+
+def redact_report(report, urls, secrets, custom):
+    """Clean the final text before parsing findings or handing off a receipt."""
+    for url in sorted(urls, key=len, reverse=True):
+        report = report.replace(url, "<redacted proxy URL>")
+        with contextlib.suppress(ValueError):
+            proxy = urlsplit(url if "://" in url else "//" + url)
+            if proxy.password:
+                password = unquote(proxy.password)
+                basic = unquote(proxy.username or "") + ":" + password
+                secrets.update((proxy.password, password, base64.b64encode(basic.encode()).decode()))
+    for secret in sorted(secrets | custom, key=len, reverse=True):
+        # A short custom value like X-Version: 1 can also be a source coordinate.
+        if secret not in secrets and (secret.isdecimal() or len(secret) < 4):
+            report = re.sub(r"(?<![\w:])" + re.escape(secret) + r"(?!\w)",
+                            "<redacted credential>", report)
+        else:
+            report = report.replace(secret, "<redacted credential>")
+    return report
 
 
 def review_report(text):
@@ -650,7 +671,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     route, role, api_config, private, env, root, read_paths, redactions=secrets)
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
-                                       private, env, model=route["model"], private_names=private_names)
+                                       private, env, model=route["model"], private_names=private_names,
+                                       pages_only=scoped and role == "scout")
         except ProviderFailure as exc:
             # A refusal before launch has no output, but it still gets an artifact
             # naming the refused settings, like every other provider failure.
@@ -763,19 +785,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
                             or (status == "UPDATED") != (private / "tracker-written").exists()):
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
-                # Named endpoints may add a proxy after the capture decision.
-                for url in authenticated_urls | proxy_credentials(env):
-                    report = report.replace(url, "<redacted proxy URL>")
                 if confidential:
                     secrets.update(env[name] for name in secret_names if env.get(name))
                     custom = {env[name] for name in private_names if env.get(name)}
-                    for secret in sorted(secrets | custom, key=len, reverse=True):
-                        # Short custom settings like X-Version: 1 must not rewrite line numbers.
-                        if secret not in secrets and len(secret) < 4:
-                            report = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
-                                            "<redacted credential>", report)
-                        else:
-                            report = report.replace(secret, "<redacted credential>")
+                    report = redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
                 if reviewer:
                     report = {**review_report(report), "text": report}
                 if route["provider"] == "codex":
