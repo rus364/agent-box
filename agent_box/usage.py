@@ -540,7 +540,7 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         except OSError:
             pass  # A read-only cache does not invalidate a successful live observation.
         return {"provider": provider, "fresh": True, "source": "live", "observed_at": now, "windows": windows}
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AgentBoxError) as exc:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError, AgentBoxError) as exc:
         if isinstance(exc, AgentBoxError):
             error = str(exc)
         elif isinstance(exc, urllib.error.HTTPError):

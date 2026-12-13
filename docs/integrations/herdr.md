@@ -19,9 +19,16 @@ including when agent-box uses default settings.
 
 MiniMax Code reports terminal status directly. Leave `tui.programStatus`
 enabled in MiniMax settings to see it in Desktop. A kept terminal can
-reattach to the live pane. For automatic recovery after a crash, use a
-native subscription with a valid file login and leave MiniMax hooks enabled.
-In `config.yaml`, omit `minimaxModelSource` or set it to `token_plan`.
+reattach to the live pane. For automatic recovery after a crash, leave
+MiniMax hooks enabled and select a native billing source in `config.yaml`.
+
+- For a subscription, keep a valid file login and omit `minimaxModelSource`
+  or set it to `token_plan`.
+- For API billing, set `minimaxModelSource` to `minimax_api_key` and
+  configure `minimax_api.apiKey`. A reference such as `${TEAM_KEY}`
+  requires the same value in the provider environment at recovery.
+  Herdr stores a fingerprint. Changing the key requires manual selection.
+
 Use a single-line value in a block mapping or a JSON object. Ambiguous
 settings such as aliases for the source require manual selection. Even a
 comment edit after confirmation invalidates the original settings snapshot.

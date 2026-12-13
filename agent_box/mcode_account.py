@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -205,8 +206,8 @@ def user_settings(directory, filename):
     return doc
 
 
-def token_plan(raw):
-    """The CLI defaults to Token Plan even when an inactive API key is saved.
+def billing_key(raw, environment):
+    """Return the active native API key, or None for Token Plan.
 
     Both sources share the same SQLite model ID. Inspect the settings snapshot
     being hashed without starting a second CLI in a live profile.
@@ -221,32 +222,56 @@ def token_plan(raw):
     if lines and lines[-1].split("#", 1)[0].strip() == "...":
         lines.pop()
     if not lines:
-        return True
+        return None
     key = "minimaxModelSource"
     if lines[0].lstrip().startswith("{"):
         doc = parse_shared_json("\n".join(lines))
-        return "<<" not in doc and doc.get(key, "token_plan") == "token_plan"
-    indent = len(lines[0]) - len(lines[0].lstrip())
-    mapping = fields(lines, 0, len(lines), indent)
-    if any(item.key.startswith(("---", "...")) for item in mapping):
-        return False
-    for item in mapping:
-        if item.key == key:
-            return scalar_value(lines, item) == "token_plan"
-    return True
+        if not isinstance(doc, dict) or "<<" in doc:
+            raise ValueError
+        source = doc.get(key, "token_plan")
+        if source == "token_plan":
+            return None
+        api = doc.get("minimax_api")
+        if not isinstance(api, dict) or "<<" in api:
+            raise ValueError
+        value = api.get("apiKey")
+    else:
+        indent = len(lines[0]) - len(lines[0].lstrip())
+        mapping = {item.key: item for item in fields(lines, 0, len(lines), indent)}
+        if any(name.startswith(("---", "...")) for name in mapping):
+            raise ValueError
+        source = scalar_value(lines, mapping[key]) if key in mapping else "token_plan"
+        if source == "token_plan":
+            return None
+        api = mapping.get("minimax_api")
+        if not api or api.value.strip() or api.start + 1 >= api.end:
+            raise ValueError
+        first = lines[api.start + 1]
+        nested = fields(lines, api.start + 1, api.end, len(first) - len(first.lstrip()))
+        value = next((scalar_value(lines, item) for item in nested if item.key == "apiKey"), None)
+    if source != "minimax_api_key" or not isinstance(value, str):
+        raise ValueError
+    reference = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}", value)
+    if reference:
+        value = environment.get(reference[1], "")
+    if not value.strip() or "$" in value:
+        raise ValueError
+    return value
 
 
 def recovery_policy(cwd, environment, session=None, *, report_contention=False):
-    """Bind a native subscription login before launch and confirm its model at the root hook."""
+    """Bind the native billing source before launch and confirm its model at the root hook."""
     from . import herdr
     try:
         directory = profile_directory(environment)
         if any(environment.get(k) for k in ("MCODE_PROVIDER_API_KEY", "MINIMAX_API_KEY", "MAVIS_ACCESS_TOKEN",
                                              "MCODE_AUTH_PROVIDER", "MCODE_AUTH_BASE_URL")):
             return None
-        account = login(directory, environment)
+        raw, _ = read_shared_file(directory / "config.yaml")
+        api_key = billing_key(raw or b"", environment)
+        account = (["api", api_key] if api_key else ["subscription", login(directory, environment).identity])
         selected = {k: v for k, v in environment.items() if k.startswith(("MCODE_", "MINIMAX_", "MAVIS_"))}
-        selection = [account.identity, selected]
+        selection = [account, selected]
         if session is not None:
             if not herdr.conversation(session, "mcode"):
                 return None
@@ -255,7 +280,9 @@ def recovery_policy(cwd, environment, session=None, *, report_contention=False):
                 return None
             selection.extend([session, model, user_settings(directory, "hooks.json"),
                               user_settings(directory, "mcp.json")])
-            files = [directory / "config.yaml", directory / "permission.json",
+            if raw is not None:
+                selection.append(hashlib.sha256(raw).hexdigest())
+            files = [directory / "permission.json",
                      directory / "sessions" / session / "permission.json"]
             for parent in [cwd, *cwd.parents]:
                 files.extend([parent / ".mcp.json", parent / ".minimax/hooks.json",
@@ -264,8 +291,6 @@ def recovery_policy(cwd, environment, session=None, *, report_contention=False):
                 raw, _ = read_shared_file(path)
                 if raw is None:
                     continue
-                if path.name == "config.yaml" and not token_plan(raw):
-                    return None
                 selection.append([str(path), hashlib.sha256(raw).hexdigest()])
         return hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()
     except (SharedFileConflict, BlockingIOError):

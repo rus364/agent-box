@@ -90,7 +90,7 @@ class MiniMaxUsageTests(unittest.TestCase):
                 self.assertEqual(usage.usage_snapshot("mcode")["source"], "cache")
                 self.http.assert_called_once()
                 clock.return_value = (self.now + 10000) / 1000
-                for failure in (OSError("offline"), None):
+                for failure in (OSError("offline"), RecursionError(), None):
                     self.http.side_effect = failure
                     stale = usage.usage_snapshot("mcode")
                     self.assertFalse(stale["fresh"])
@@ -106,7 +106,7 @@ class MiniMaxUsageTests(unittest.TestCase):
                 self.assertEqual(renewed["source"], "live")
                 self.assertTrue(usage.format_snapshot(renewed).startswith("100/98"))
                 self.assertEqual(usage.usage_snapshot("mcode")["source"], "cache")
-                self.assertEqual(self.http.call_count, 4)
+                self.assertEqual(self.http.call_count, 5)
 
     def test_region_directory_and_relogin_separate_cached_evidence(self):
         """A failed fetch can retain stale evidence only for the same login."""
@@ -235,6 +235,34 @@ class MiniMaxUsageTests(unittest.TestCase):
                          "defaults: &default\n  minimaxModelSource: minimax_api_key\n<<: *default"):
                 config.write_text(text)
                 self.assertIsNone(mcode_account.recovery_policy(self.root, os.environ, session), text)
+
+    def test_api_billing_recovery_binds_the_key_without_a_subscription(self):
+        """A shared model ID cannot prove which key will pay for a resumed conversation."""
+        config = self.root / ".minimax-work/config.yaml"
+        session = "mvs_" + "b" * 32
+        (config.parent / "auth").rename(self.root / "unused")
+        env = dict(os.environ, TEST_KEY="fixture")
+        with mock.patch.object(mcode_account, "session_model", return_value="minimax/model"):
+            for text in ('minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: "${TEST_KEY}"',
+                         '{"minimaxModelSource":"minimax_api_key","minimax_api":{"apiKey":"${TEST_KEY}"}}'):
+                config.write_text(text)
+                for identity in (None, session):
+                    with self.subTest(config=text, identity=identity):
+                        def policy(environment):
+                            return mcode_account.recovery_policy(self.root, environment, identity)
+                        binding = policy(env)
+                        self.assertIsNotNone(binding)
+                        self.assertEqual(binding, policy(env))
+                        self.assertIsNone(policy(os.environ))
+                        self.assertNotEqual(binding, policy(dict(env, TEST_KEY="changed")))
+                        self.assertNotIn("fixture", binding)
+
+    def test_live_quota_decoder_failure_keeps_the_json_contract(self):
+        """A malformed response must not stop automation on a cold cache."""
+        self.http.side_effect = RecursionError()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.usage_command(["mcode", "--json"])
+        self.assertEqual(json.loads(output.getvalue())["source"], "unavailable")
 
     def test_replacement_checks_the_original_binding_in_the_new_pane(self):
         """A replacement can reach its pane after another account takes over the profile."""
