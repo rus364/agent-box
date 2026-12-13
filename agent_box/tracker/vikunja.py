@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlsplit
 
 from .core import (NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES,
-                   check_journal_task, confirmed_comment, neighbor_lifecycle, root_task)
+                   check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, write_preflight)
 from . import vikunja_api as api
 
 
@@ -387,14 +387,15 @@ class VikunjaAdapter:
         return [task for task in tasks if not open_only or task.state != "Done"]
 
     def update(self, task, fields):
-        current = self.get(task.id)
-        if current != task:
-            raise TrackerError("Task changed; reread before updating", "conflict")
-        fields = dict(fields)
-        assignments = fields.pop("assignees", None)
-        allowed = {"title", "description", "priority", "done", "due_date", "start_date", "end_date", "percent_done"}
-        if fields.keys() - allowed:
-            raise TrackerError(f"Unsupported task fields: {sorted(fields.keys() - allowed)}")
+        with write_preflight():
+            current = self.get(task.id)
+            if current != task:
+                raise TrackerError("Task changed; reread before updating", "conflict")
+            fields = dict(fields)
+            assignments = fields.pop("assignees", None)
+            allowed = {"title", "description", "priority", "done", "due_date", "start_date", "end_date", "percent_done"}
+            if fields.keys() - allowed:
+                raise TrackerError(f"Unsupported task fields: {sorted(fields.keys() - allowed)}")
         if fields:
             self.client.revisions[f"/tasks/{task.id}"] = task.revision
             self.client.patch(f"/tasks/{task.id}", fields, markdown="description" in fields)
@@ -548,10 +549,11 @@ class VikunjaAdapter:
         return self.client.paginate(f"/tasks/{int(task_id)}/comments", {"format": "markdown"})
 
     def comment(self, task_id, text, *, expected=None):
-        if not text.strip():
-            raise TrackerError("Comment must not be empty")
-        if expected is not None:
-            check_journal_task(self.get(task_id), expected)
+        with write_preflight():
+            if not text.strip():
+                raise TrackerError("Comment must not be empty")
+            if expected is not None:
+                check_journal_task(self.get(task_id), expected)
         result = self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
         return confirmed_comment(result)
 

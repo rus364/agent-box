@@ -354,6 +354,37 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 self.assertEqual((root / "tracker-pending").exists(), dispatched)
                 self.assertEqual(role_tools.outstanding_updates(root, str), [])
 
+    def test_adapter_reread_can_refuse_a_sync_write_without_an_uncertain_receipt(self):
+        """The adapter can observe a concurrent edit after the CLI accepted the revision."""
+        from dataclasses import replace
+        from agent_box.tracker.core import Task
+        from agent_box.tracker.github import GitHubAdapter
+        from agent_box.tracker.jira import JiraAdapter
+        from agent_box.tracker.vikunja import VikunjaAdapter
+
+        task = Task("1", "p", "title", state="Ready", revision="r", description="same")
+        changed = replace(task, revision="edited")
+        for kind in (GitHubAdapter, JiraAdapter, VikunjaAdapter):
+            with self.subTest(adapter=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
+                                failed=str(root / "failed"))
+                client = Mock(url="https://tracker.invalid")
+                adapter = kind(client.url, "", client=client)
+                adapter.get = Mock(side_effect=[task, task, changed])
+                adapter.subtree = Mock(return_value=["p"])
+                if kind is GitHubAdapter:
+                    adapter.writable = Mock(return_value=({}, {}, {}))
+                    adapter.normalize = Mock(return_value=changed)
+                elif kind is JiraAdapter:
+                    adapter.writable = Mock(return_value=changed)
+                with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                    role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
+                    with self.assertRaises(ValueError):
+                        role_tools.tracker(root, settings, dict(action="update", task="1", revision="r", text="new"))
+                self.assertEqual(client.mock_calls, [])
+                self.assertFalse((root / "tracker-pending").exists())
+
     def test_comment_checks_the_description_on_its_own_read_before_posting(self):
         """A concurrent edit after successful verification must remain visible for reconciliation."""
         from agent_box.tracker.core import Task

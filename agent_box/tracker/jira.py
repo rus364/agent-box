@@ -7,7 +7,7 @@ import re
 from urllib.parse import quote, urlsplit
 
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError,
-                   check_journal_task, confirmed_comment, neighbor_lifecycle)
+                   check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from .jira_api import JiraClient
 
 KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
@@ -257,19 +257,20 @@ class JiraAdapter:
         return {"id": str(found[0]["id"])}
 
     def update(self, task, fields):
-        self.fresh(task)
-        if fields.keys() - {"title", "description", "priority", "assignees"}:
-            raise TrackerError("Unsupported Jira task fields", "unsupported")
-        mapped = {}
-        for key, value in fields.items():
-            if key == "assignees":
-                if len(value) > 1:
-                    raise TrackerError("Jira supports one assignee", "unsupported")
-                mapped["assignee"] = ({"accountId" if self.client.cloud else "name": str(value[0])} if value else None)
-            elif key == "priority":
-                mapped[key] = self.priority(value)
-            else:
-                mapped[{"title": "summary", "description": "description"}[key]] = value
+        with write_preflight():
+            self.fresh(task)
+            if fields.keys() - {"title", "description", "priority", "assignees"}:
+                raise TrackerError("Unsupported Jira task fields", "unsupported")
+            mapped = {}
+            for key, value in fields.items():
+                if key == "assignees":
+                    if len(value) > 1:
+                        raise TrackerError("Jira supports one assignee", "unsupported")
+                    mapped["assignee"] = ({"accountId" if self.client.cloud else "name": str(value[0])} if value else None)
+                elif key == "priority":
+                    mapped[key] = self.priority(value)
+                else:
+                    mapped[{"title": "summary", "description": "description"}[key]] = value
         self.client.request("PUT", f"/issue/{task.id}", {"fields": mapped})
         result = self.get(task.id)
         if any(getattr(result, key) != value for key, value in fields.items()):
@@ -330,9 +331,10 @@ class JiraAdapter:
                  "updated": row.get("updated"), "author": (row.get("author") or {}).get("displayName")} for row in rows]
 
     def comment(self, task_id, text, *, expected=None):
-        check_journal_task(self.writable(task_id), expected)
-        if not text.strip():
-            raise TrackerError("Comment must not be empty")
+        with write_preflight():
+            check_journal_task(self.writable(task_id), expected)
+            if not text.strip():
+                raise TrackerError("Comment must not be empty")
         result = self.client.request("POST", f"/issue/{task_id}/comment", {"body": text})
         return confirmed_comment(result)
 

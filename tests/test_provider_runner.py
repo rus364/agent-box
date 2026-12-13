@@ -278,6 +278,11 @@ class ProviderRunnerTests(unittest.TestCase):
         """A link caption can start with a severity word, but linking the severity cannot hide a finding."""
         from agent_box import provider_runner as runner
         for verdict in ("PASS", "NEEDS_WORK\n- [LOW] report.py:2 — typo"):
+            for level in ("High", "LOW", "medium", "Critical"):
+                report = f"Verdict: {verdict}\nThe [{level}](guide.md) setting was exercised."
+                with self.subTest(level=level):
+                    cleaned = runner.redact_report(report, set(), {"guide.md"}, set())
+                    self.assertEqual(runner.review_report(report), runner.review_report(cleaned))
             for link in ("[high effort](docs/integrations/workflow.md)", "[Low latency](a#L32)",
                          "[critical paths](<docs/path with spaces.md>)", "[medium effort](guide 'title')"):
                 report = "Verdict: " + verdict + "\n- " + link
@@ -287,6 +292,11 @@ class ProviderRunnerTests(unittest.TestCase):
             for marker in ("[HIGH](docs)", "[High severity](docs)", "[high effort](unclosed", "[HIGH issue]"):
                 with self.subTest(marker=marker), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(f"Verdict: {verdict}\n- {marker} b:2 — wrong account")
+            for finding in ("**[HIGH](docs)** b:2 — unsafe", "[High](docs): b:2 — unsafe",
+                            "[High](docs) [file name:2](src) — unsafe", "[HIGH](b:2) — unsafe", "[High](docs) file with spaces:2 — unsafe",
+                            "[HIGH](docs) [file.py:2](src) — unsafe", "[HIGH](docs) `b:2` — unsafe"):
+                with self.subTest(finding=finding), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(f"Verdict: {verdict}\n- {finding}")
 
     def test_a_finding_can_quote_severity_labels_in_its_explanation(self):
         """Evidence in the problem text must not become another severity during parsing or redaction."""

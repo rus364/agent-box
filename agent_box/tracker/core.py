@@ -16,10 +16,22 @@ STATES = ("Backlog", "Ready", "In progress", "In review", "Done")
 
 
 class TrackerError(AgentBoxError):
+    write_refused = False
+
     def __init__(self, message, category="invalid", retryable=False):
         super().__init__(message)
         self.category = category
         self.retryable = retryable
+
+
+@contextmanager
+def write_preflight():
+    """Only failures before the first mutation rule out a lost write reply."""
+    try:
+        yield
+    except TrackerError as exc:
+        exc.write_refused = True
+        raise
 
 
 class DescriptionConflict(TrackerError):

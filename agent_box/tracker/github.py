@@ -8,7 +8,7 @@ import time
 from urllib.parse import urlsplit
 
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError,
-                   check_journal_task, confirmed_comment, neighbor_lifecycle)
+                   check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from . import github_api as api
 
 #: Priority options, highest first, as the board lists them: the board sorts and
@@ -641,15 +641,16 @@ class GitHubAdapter:
                     raise
 
     def update(self, task, fields):
-        raw, item, bound = self.writable(task.id)
-        if self.normalize(raw, bound) != task:
-            raise TrackerError("Task changed; reread before updating", "conflict")
-        fields = dict(fields)
-        unsupported = fields.keys() - {"title", "description", "priority", "assignees"}
-        if unsupported:
-            raise TrackerError(f"Unsupported task fields: {sorted(unsupported)}")
-        priority = self.priority_choice(bound, fields["priority"]) if "priority" in fields else None
-        text = {name: fields[key] for key, name in (("title", "title"), ("description", "body")) if key in fields}
+        with write_preflight():
+            raw, item, bound = self.writable(task.id)
+            if self.normalize(raw, bound) != task:
+                raise TrackerError("Task changed; reread before updating", "conflict")
+            fields = dict(fields)
+            unsupported = fields.keys() - {"title", "description", "priority", "assignees"}
+            if unsupported:
+                raise TrackerError(f"Unsupported task fields: {sorted(unsupported)}")
+            priority = self.priority_choice(bound, fields["priority"]) if "priority" in fields else None
+            text = {name: fields[key] for key, name in (("title", "title"), ("description", "body")) if key in fields}
         if text:
             api.mutate(self.client, "UpdateIssue", id=raw["id"], **text)
         if priority:
@@ -699,11 +700,12 @@ class GitHubAdapter:
         return next(option["name"] for option in resolved["options"] if option["id"] == resolved["states"][state])
 
     def comment(self, task_id, text, *, expected=None):
-        if not text.strip():
-            raise TrackerError("Comment must not be empty")
-        raw, _, bound = self.writable(task_id)
-        if expected is not None:
-            check_journal_task(self.normalize(raw, bound), expected)
+        with write_preflight():
+            if not text.strip():
+                raise TrackerError("Comment must not be empty")
+            raw, _, bound = self.writable(task_id)
+            if expected is not None:
+                check_journal_task(self.normalize(raw, bound), expected)
         node = api.mutate(self.client, "AddComment", subjectId=raw["id"], body=text)
         for key in ("addComment", "commentEdge", "node"):
             node = node.get(key) if isinstance(node, dict) else None
