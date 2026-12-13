@@ -112,7 +112,7 @@ def tools(role):
     result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. For agent-box pages supply only entry to read the complete page. Start at line 1. Resume with start and character offset.",
                    ["entry"], entry="string", start="integer", limit="integer", offset="integer")]
     if role == "worker":
-        result.append(tool("save_file", "Create or replace a project text file. Parent directories may be new.",
+        result.append(tool("save_file", "Create or replace a project text file. Preserve original line endings when editing. Parent directories may be new.",
                            ["entry", "text"], entry="string", text="string", executable="boolean"))
         result.append(tool("remove_file", "Remove a regular project file.", ["entry"], entry="string"))
         result.append(tool("move_file", "Move a regular project file to a new path.",
@@ -369,7 +369,7 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         if write:
             tmp, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{fd}")
             try:
-                with os.fdopen(tmp, "w", encoding="utf-8") as out:
+                with os.fdopen(tmp, "w", encoding="utf-8", newline="") as out:
                     out.write(args["text"])
                     mode = info.st_mode & 0o777 if info else 0o600
                     if "executable" in args:
@@ -398,7 +398,7 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
                     if raw.startswith(b"agent-box text ") and len(raw) == info.st_size:
                         return raw.decode("utf-8")
                     os.lseek(src, 0, os.SEEK_SET)
-            lines = stack.enter_context(os.fdopen(src, encoding="utf-8", closefd=False))
+            lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline="", closefd=False))
         return page(lines, args)
 
 
@@ -421,13 +421,19 @@ def _read_page(lines, args):
         # A single source line can be much larger than the role's memory.
         # Beyond the requested range one character proves there is another page.
         number = 1
+        pending_cr = False
         while True:
             limit = 1 if number >= start + count else 65537 - size
             chunk = lines.readline(limit)
             if not chunk:
                 return
+            if pending_cr and chunk != "\n":
+                number += 1
             yield number, chunk
-            if chunk.endswith("\n"):
+            # A bounded readline can split CRLF. Wait for the next chunk
+            # before treating a trailing CR at the boundary as a lone CR.
+            pending_cr = len(chunk) == limit and chunk.endswith("\r")
+            if not pending_cr and chunk.endswith(("\r", "\n")):
                 number += 1
 
     previous = None

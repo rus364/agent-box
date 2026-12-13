@@ -390,8 +390,8 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
-  preserve severity. Reserve bracketed severity labels for findings, one
-  per line. Extra labels or markup around a label invalidate the report.
+  preserve severity. Use one finding per line with a plain bracketed
+  severity. Its explanation may quote other labels.
   The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
   the task.

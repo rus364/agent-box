@@ -599,6 +599,31 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual((root / path).read_text(), "change")
             self.assertEqual(outside.read_text(), "keep")
 
+    def test_worker_edit_preserves_original_line_separators(self):
+        """Reading and replacing a UTF-8 file must not change the unedited lines or append a newline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input"
+            before = "é\r\nchange\r\nmixed\nbare\rend"
+            path.write_bytes(before.encode())
+            page = role_tools.file_tool(root, [], "inspect_path", {"path": "input"})
+            self.assertEqual(page, "1\té\r\n2\tchange\r\n3\tmixed\n4\tbare\r5\tend")
+            text = "".join(line.split("\t", 1)[1] for line in page.splitlines(keepends=True))
+            role_tools.file_tool(root, [], "save_file", dict(path="input", text=text.replace("change", "new")), ["input"])
+            self.assertEqual(path.read_bytes(), before.replace("change", "new").encode())
+
+    def test_split_crlf_keeps_the_same_line_number_across_worker_pages(self):
+        """A CR at the page or underlying read boundary must neither erase LF nor count it twice."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for length in (65535, 65536):
+                (root / "input").write_bytes(("é" * length + "\r\nnext\r\n").encode())
+                def read(**args):
+                    return role_tools.file_tool(root, [], "inspect_path", dict(path="input", **args))
+                self.assertTrue(read().endswith("[more at line 1, offset 65536]"))
+                self.assertEqual(read(offset=65536), "1\t" + ("\n" if length == 65535 else "\r\n") + "2\tnext\r\n")
+                self.assertEqual(read(start=2), "2\tnext\r\n")
+
     def test_long_line_can_resume_at_unicode_character_boundaries(self):
         """A cursor must eventually reach the end of even a single minified input line."""
         lines = ["header\n", "é" * 140000 + "\n", "tail\n"]

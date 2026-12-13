@@ -231,6 +231,19 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.redact_report("Verdict: PASS\n- **HIGH** b:2 — bug", set(), {"HIGH"}, set())
         runner.review_report("Verdict: PASS\n- High confidence after checking service.py.\nRead src/high.py:2")
 
+    def test_a_finding_can_quote_severity_labels_in_its_explanation(self):
+        """Evidence in the problem text must not become another severity during parsing or redaction."""
+        from agent_box import provider_runner as runner
+        text = "Verdict: NEEDS_WORK\n- [MEDIUM] f:2 — drops a literal [HIGH] marker and [LOW] in examples"
+        expected = [{"severity": "MEDIUM", "location": "f:2"}]
+        self.assertEqual(runner.review_report(text)["findings"], expected)
+        clean = runner.redact_report(text, set(), {"HIGH"}, set())
+        self.assertNotIn("HIGH", clean)
+        self.assertEqual(runner.review_report(clean)["findings"], expected)
+        for invalid in (text + "<BR />- **HIGH** other:3 — separate issue", text.replace("f:2", "[HIGH] f:2")):
+            with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report(invalid)
+
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner

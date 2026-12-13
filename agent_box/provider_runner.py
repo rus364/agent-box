@@ -85,11 +85,21 @@ _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});
 
 def finding_markers(line):
     """Only FINDING accepts a label. Detect malformed labels before they can lower the ceiling."""
+    for part in re.split(r"<br\s*/?>", line, flags=re.I):
+        # An explanation can quote labels verbatim. A rendered line break
+        # starts fresh evidence even on the same physical Markdown line.
+        yield from severity_labels(part)
+
+
+def severity_labels(line):
+    finding = FINDING.match(line)
+    if finding:
+        line = line[:finding.end(2)]
     if "&" in line:
         line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
     # A bare severity before a source location also signals a finding.
     # Exclude the path itself and the explanation of a valid finding.
-    if not FINDING.match(line) and (coordinate := re.search(r"(?::|#L)[0-9]", line)):
+    if not finding and (coordinate := re.search(r"(?::|#L)[0-9]", line)):
         parts = line[:coordinate.start()].rsplit(None, 1)
         if len(parts) == 2:
             for word in re.findall(r"[^\W_]+", parts[0].upper()):
