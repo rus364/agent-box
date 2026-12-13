@@ -201,6 +201,27 @@ class MiniMaxTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     call(action, task)
 
+    def test_verified_update_stays_subject_to_readback_until_the_journal_lands(self):
+        """A subsequent edit observed through another reference must stop the journal and acceptance."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
+                            failed=str(root / "failed"))
+            def call(action, task, body="saved"):
+                run.return_value = Mock(returncode=0, stdout=json.dumps(dict(id="1", description=body)))
+                return role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
+
+            call("get", "#1")
+            call("update", "1")
+            call("get", "#1")
+            call("get", "#1")
+            self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "verified"}])
+            self.assertIn("Sync: ERROR", call("get", "https://tracker/1", "edited"))
+            self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "conflict"}])
+            with self.assertRaises(ValueError):
+                call("comment", "1")
+            self.assertEqual(run.call_count, 5)
+
     def test_final_role_prompt_is_bounded_before_any_launch(self):
         """A fitting brief does not entitle the provider to an over-budget assignment."""
         policy = config.Config().workflow

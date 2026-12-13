@@ -804,12 +804,12 @@ class PlanSyncTests(WorkflowCase):
                 "if sys.argv[2] == 'update':\n"
                 "    assert sys.argv[1:] == ['tracker','update','1','--revision','rev','--description-file','-']\n"
                 "    assert os.environ['AGENT_BOX_SYNC_PARENT'] == '42'\n"
-                "    with out.open('xb') as f: f.write(sys.stdin.buffer.read())\n"
-                "print(json.dumps({'id':'1','description':out.read_text() if out.exists() else ''}))\n")
+                "    with out.open('xb') as f: f.write(sys.stdin.read().encode())\n"
+                "print(json.dumps({'id':'1','description':out.read_bytes().decode() if out.exists() else ''}))\n")
             with patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(stub)]):
                 server, failed = role_tools.server({"assignment": {"parent": "42", "source": "1"}},
                                                    "sync", private, {}, self.root, [])
-            body = "## Пример 🦊\n\n$(exit 1)\nEOF\n" + "ü" * 12000 + "\n"
+            body = "## Пример 🦊\r\n\r\n$(exit 1)\nEOF\r" + "ü" * 12000 + "\r\n"
             operations = [dict(action="get", task="https://tracker/1"),
                           dict(action="update", task="1", revision="rev", text=body),
                           dict(action="get", task="1"), dict(action="comment", task="1", text="verified")]
