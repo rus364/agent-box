@@ -850,6 +850,39 @@ class PlanSyncTests(WorkflowCase):
                 cli.dispatch(cli.parser().parse_args(argv))
             context.assert_not_called()
 
+    def test_failed_verification_keeps_redacted_partial_writes_pending_without_replay(self):
+        """An unresolved scope read must leave the coordinator enough evidence to reconcile."""
+        from agent_box import config, role_tools
+        secret = "synthetic-key-for-sync"
+        report = f"Task 2 updated. Readback failed with {secret}.\nSync: ERROR\n"
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            read = dict(action="get", task="2")
+            with patch.object(role_tools.subprocess, "run", side_effect=[
+                    Mock(returncode=0, stdout='{"id":"1"}'), Mock(returncode=0, stdout='{"id":"2"}'),
+                    OSError(), OSError()]):
+                role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                role_tools.tracker(self.root, scope, dict(action="update", task="2", revision="r", text="new"))
+                for _ in range(2):
+                    self.assertIn("Retry", role_tools.tracker(self.root, scope, read))
+            kwargs["stdout"].write(json.dumps({"result": report}))
+            return Mock(returncode=0)
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        with patch.dict(os.environ, ANTHROPIC_API_KEY=secret), \
+                patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
+            runner.Popen.side_effect = launch
+            result = self.run_workflow("sync", "1", "--managed")
+            self.assertEqual(result["status"], "ERROR")
+            self.assertEqual(result["report"], report.replace(secret, "<redacted credential>"))
+            self.assertEqual(plan_sync.last_result(self.root, self.task), result)
+            with self.assertRaisesRegex(AgentBoxError, "reconcile"):
+                self.run_workflow("sync", "1", "--managed")
+            runner.Popen.assert_called_once()
+
     def test_claude_sync_checks_tool_activity_before_acceptance_or_retry(self):
         """A denied write, missing MCP server or late error must not conceal tracker effects."""
         from agent_box import config
@@ -866,14 +899,22 @@ class PlanSyncTests(WorkflowCase):
                 (["read"], {"result": "Sync: UNCHANGED", "permission_denials": [{"tool_name": "Bash"}]}, False),
                 (["read", "attempted", "verified", "unverified"], {"result": "Sync: UPDATED"}, False),
                 (["read", "attempted", "verified", "pending"], {"result": "Sync: UPDATED"}, False),
+                (["read", "pending-read"], {"result": "Sync: UNCHANGED"}, False),
+                (["read", "attempted", "verified", "pending-read"], {"result": "Sync: UPDATED"}, False),
+                (["read", "pending-read"], {"result": "Sync: ERROR\nSync: UPDATED"}, False),
+                (["read", "pending-read"], {"result": "Sync: BLOCKED"}, False),
+                (["read", "pending-read", "pending"], {"result": "Sync: ERROR"}, False),
+                (["pending-read"], json.loads(quota), False),
+                (["read"], json.loads(quota), False),
                 (["read", "attempted"], json.loads(quota), False)):
             def launch(argv, **kwargs):
                 self.assertFalse(Path(kwargs["cwd"]).is_relative_to(self.root))
                 cfg = json.loads(argv[argv.index("--mcp-config") + 1])
                 path = Path(cfg["mcpServers"]["scope"]["args"][-1])
                 self.assertEqual(json.loads(path.read_text())["assignment"], spec["assignment"])
+                markers = {"unverified": "journal-task", "pending-read": "pending-read-task"}
                 for event in events:
-                    (path.parent / ("journal-task" if event == "unverified" else "tracker-" + event)).touch()
+                    (path.parent / markers.get(event, "tracker-" + event)).touch()
                 kwargs["stdout"].write(json.dumps(response))
                 return Mock(returncode=0)
 

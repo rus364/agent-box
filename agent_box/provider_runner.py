@@ -816,8 +816,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
                     output = stdout.buffer.read(RESPONSE_LIMIT + 1)
-                if scoped and (failed.exists() or (private / "tracker-pending").exists()
-                               or any(private.glob("pending-read-*"))):
+                if scoped and (failed.exists() or (private / "tracker-pending").exists()):
                     raise ProviderFailure("Managed role tool failed; inspect effects", "denied")
                 if len(output) > RESPONSE_LIMIT:
                     if not process.returncode:
@@ -835,13 +834,17 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         invalid("response", "response is not valid UTF-8")
                 report = parse_result(route["provider"], process.returncode, output,
                                       error.decode("utf-8", errors="replace"), metadata=metadata)
-                if scoped and role == "sync" and route.get("assignment", {}).get("source"):
+                if scoped and role == "sync":
                     from .plan_sync import outcome
                     status = None
                     # Plan sync retains malformed reports with their format diagnostic.
                     with contextlib.suppress(AgentBoxError):
                         status = outcome(report)
-                    if status in ("UPDATED", "UNCHANGED") and (
+                    # Failed reads are returned as tool data so the agent can
+                    # identify partial writes in a recoverable error report.
+                    if status != "ERROR" and any(private.glob("pending-read-*")):
+                        raise ProviderFailure("Unresolved tracker read; inspect effects", "denied")
+                    if route.get("assignment", {}).get("source") and status in ("UPDATED", "UNCHANGED") and (
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
                             or (status == "UPDATED") != (private / "tracker-verified").exists()
                             or (status == "UNCHANGED" and (private / "tracker-attempted").exists())):
@@ -870,7 +873,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     on_completed(report)
                 return report
             except ProviderFailure as exc:
-                if scoped and role == "sync" and (private / "tracker-attempted").exists():
+                # Actual tracker activity contradicts a claimed initial rejection.
+                if scoped and role == "sync" and ((private / "tracker-attempted").exists()
+                        or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
                     exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()

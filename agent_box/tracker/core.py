@@ -286,6 +286,10 @@ def checkboxes(body: str):
             # List markers may be stacked on the same line as an opening
             # fence. Code indentation is relative to the innermost list.
             while indent < columns[-1] + 4:
+                # A thematic break takes precedence over list markers at
+                # every depth, so it cannot indent the following block.
+                if re.fullmatch(r"([-*_])(?: *\1){2,}", stripped.rstrip()):
+                    break
                 bullet = re.match(r"(?:[-+*]|\d{1,9}[.)])( +)", stripped)
                 if not bullet:
                     break

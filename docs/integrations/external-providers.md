@@ -24,7 +24,7 @@ request header; a failure shows a short diagnostic and leaves manual entry.
 response. It adds new IDs, refreshes published metadata, removes absent IDs
 (including manual entries), and clears any endpoint default naming a removed
 model. If a new ID sorts ahead of a surviving implicit default, sync makes the
-previous selection explicit so both clients keep it after save. A successful
+previous selection explicit so all clients keep it after save. A successful
 empty list clears the catalog. An incomplete or invalid
 response leaves the draft intact. An incompatible workflow effort also stops
 the sync and identifies the affected candidate. A failed request leaves the
@@ -32,7 +32,7 @@ last successful list available for individual selection.
 Sync checks the total count when supplied. Cursor pages must declare
 `has_more`. A link-based response must supply its next URL, explicitly end
 the list with `"next": null`, or account for the advertised total.
-It tries the other protocol only if the first listing endpoint answers 404, 405
+It tries the next listing endpoint only if the current one answers 404, 405
 or 501 on its initial request. Any later page failure stops the sync.
 The menu reports the change counts.
 Use **Save and apply** to persist the result or **Cancel** to discard it.
@@ -240,8 +240,8 @@ are specific to Codex.
 
 ## Model settings
 
-A provider's `models` is an object keyed by the model ID and shared by both
-CLIs. Each entry accepts `display_name`, `effort` (default: `default`),
+A provider's `models` is an object keyed by the model ID and shared by all
+configured CLIs. Each entry accepts `display_name`, `effort` (default: `default`),
 `supported_efforts` (default: empty/unknown), `context_window` (default: `0`,
 CLI default), `max_output_tokens` (default: `0`, unknown) and `input_modalities` (`text`, `image`; default: `text`). A
 declared effort list constrains launch requests. Explicit CLI/workflow effort

@@ -108,6 +108,20 @@ class TrackerWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(c.TrackerError, "no item 3"):
             c.set_checkboxes(body, [1, 3], True)
 
+    def test_thematic_breaks_do_not_turn_indented_code_into_requirements(self):
+        """A separator creates no list columns, even inside a numbered item."""
+        c = self.core()
+        for separator in ("- - -", "*  *\t* * ", "_ _ _", "-- -", "- --"):
+            for prefix in ("", "1. ", "1.   "):
+                with self.subTest(separator=separator, prefix=prefix):
+                    indent = " " * len(prefix)
+                    example = f"{prefix}{separator}\r\n\r\n{indent}    - - [ ] Example\r\n\r\n"
+                    body = example + indent + "- - [ ] real"
+                    checked = c.set_checkboxes(body, [1], True)
+                    self.assertEqual(checked, example + indent + "- - [x] real")
+                    task = c.Task("1", "p", "Work", description=checked, state="In progress", assignees=["7"])
+                    self.assertEqual(c.completion_reasons(task, [task], "7"), [])
+
     def test_stacked_markers_use_the_innermost_checkbox_without_rewriting_the_prefix(self):
         """Landing, reviewer input and sync must all see the same item and preserve literal examples."""
         from agent_box import workflow
