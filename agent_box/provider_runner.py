@@ -5,6 +5,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import html
 import json
 import math
 import os
@@ -78,19 +79,21 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
-_LABEL = re.compile(r"^[\W\d_]*\[([^\]\r\n]*)")
+_LABEL = re.compile(r"\[([^\[\]\r\n]*)")
+_ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
 
-def finding_marker(line):
-    """Detect a severity even when Markdown obscures the label. Only FINDING accepts it."""
-    match = _LABEL.match(line)
-    if match:
-        words = re.findall(r"[^\W\d_]+", match[1].upper())
+def finding_markers(line):
+    """Reserve severity labels anywhere. Only FINDING accepts their original syntax."""
+    if "&" in line:
+        line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
+    for match in _LABEL.finditer(line):
+        label = re.sub(r"<[^<>]*>", "", match[1])
+        words = re.findall(r"[^\W\d_]+", label.upper())
         if words and words[0] in SEVERITIES:
-            return words[0]
-        joined = "".join(words)
-        if joined in SEVERITIES:
-            return joined
+            yield words[0]
+        elif (joined := "".join(words)) in SEVERITIES:
+            yield joined
 
 
 def redact_report(report, urls, secrets, custom):
@@ -149,8 +152,8 @@ def redact_report(report, urls, secrets, custom):
         for line in text.splitlines():
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
-            elif severity := finding_marker(line):
-                yield severity
+            else:
+                yield from finding_markers(line)
 
     cleaned = "".join(clean_line(line) for line in report.splitlines(keepends=True))
     if list(controls(original)) != list(controls(cleaned)):
@@ -175,10 +178,11 @@ def review_report(text):
         invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
     findings = []
     for line in text.splitlines():
-        if match := FINDING.match(line):
-            findings.append({"severity": match[1], "location": match[2]})
-        elif finding_marker(line):
+        match = FINDING.match(line)
+        if list(finding_markers(line)) != ([match[1]] if match else []):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
+        if match:
+            findings.append({"severity": match[1], "location": match[2]})
     if verdict[1] == "PASS" and findings:
         invalid("verdict", "PASS must not list findings")
     if verdict[1] == "NEEDS_WORK" and not findings:

@@ -4,6 +4,7 @@ import unittest
 from agent_box import git_workflow as gw
 from agent_box import workflow
 from agent_box.config import Config
+from agent_box.errors import AgentBoxError
 from workflow_fixtures import BINDING, WorkflowCase
 
 
@@ -68,6 +69,16 @@ class DeltaReviewTests(WorkflowCase):
         self.commit("change.py", 1, "fix typo")
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["delta"]), (True, None))
+
+    def test_a_hidden_high_finding_cannot_authorize_a_small_followup(self):
+        """A malformed native answer must leave no receipt for the incremental gate."""
+        self.native_round()
+        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
+            self.native_result("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo\n"
+                               "- <strong>[HIGH]</strong> change.py:2 — wrong result")
+        self.commit("change.py", 1, "fix typo")
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual((inspected["required"], inspected["delta"], self.budget_used()), (True, None, 0))
 
     def test_a_finding_above_the_level_requires_a_round_whatever_the_delta(self):
         """The setting bounds what may stay unreviewed; a HIGH finding's fix is exactly what review must see."""
