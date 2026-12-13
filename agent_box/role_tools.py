@@ -23,24 +23,38 @@ def role_prompt(role, root, prompt):
             + ", ".join(sorted(names(role))) + ". Paths are relative to the project.\n" + prompt)
 
 
+def git_environment():
+    return dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
+
+
 def server(route, role, private, original, root, read_paths):
     from . import runtime
     from .atomicio import atomic_write_json
     git = {}
     protected = []
-    selected = any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"))
-    if role == "worker" and (os.path.lexists(Path(root) / ".git") or selected):
-        from .repo_binding import git_dir
-        protected = [str(git_dir(root, common=common).resolve()) for common in (False, True)]
+    selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
+    probe = git_environment() | selected
+    if role == "worker":
+        if os.path.lexists(Path(root) / ".git") or selected:
+            from .repo_binding import git_dir
+            protected = [str(git_dir(root, common=common, environ=probe).resolve()) for common in (False, True)]
+        # Git allows both to live outside either metadata directory.
+        for key in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
+            if value := os.environ.get(key):
+                path = Path(root) / value
+                protected.append(str(path.resolve()))
+                if key == "GIT_INDEX_FILE":
+                    protected.append(str(path.resolve()) + ".lock")
     if role in ("sync", "reviewer") and selected:
         from .repo_binding import git_dir, repository_root
         from .errors import AgentBoxError
         # Resolve the coordinator's selection before the role changes cwd.
         # Never forward arbitrary Git configuration or a different checkout.
-        if repository_root(root) != Path(root).resolve():
+        if repository_root(root, environ=probe) != Path(root).resolve():
             raise AgentBoxError("Selected Git worktree does not match the role assignment")
-        git = dict(GIT_DIR=str(git_dir(root)), GIT_WORK_TREE=str(Path(root).resolve()),
-                   GIT_COMMON_DIR=str(git_dir(root, common=True)))
+        git = dict(GIT_DIR=str(git_dir(root, environ=probe)), GIT_WORK_TREE=str(Path(root).resolve()),
+                   GIT_COMMON_DIR=str(git_dir(root, common=True, environ=probe)))
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
@@ -104,8 +118,7 @@ def history(root, args, git=None):
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out:
         # Resolve only system tools. Ambient Git settings could redirect even a
         # read-only query to a different checkout or trigger an external helper.
-        env = dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                   GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
+        env = git_environment()
         env.update(git or {"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
         subprocess.run(["git", "--no-pager", "--no-replace-objects",
                         "-c", "core.fsmonitor=false", "log", "--no-ext-diff", "--no-textconv", "--no-show-signature",

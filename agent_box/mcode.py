@@ -253,6 +253,9 @@ def check_image(container=None, cwd=None):
             [*prefix, "/bin/sh", "-c",
              f'version=$({version_command()}) && [ "$version" = "$1" ] && exec /usr/bin/env -0',
              "agent-box", VERSION],
+            # Local probes start inside the box. Only the host-side Podman
+            # invocation needs its normal environment and returns a pane baseline.
+            **({} if container else {"env": {"PATH": os.defpath}}),
             stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

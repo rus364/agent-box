@@ -1246,6 +1246,13 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(report.split()[:2], ["mcode:", version or "missing"])
                 self.assertEqual("agent-box build" in report, version != mcode.VERSION)
 
+    def test_local_image_probe_is_clean_from_the_first_process(self):
+        """A clean inner version command cannot undo a preload in the outer shell."""
+        with mock.patch.dict(os.environ, LD_PRELOAD="/untrusted", NODE_OPTIONS="--require=untrusted"), \
+                mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"PATH=/bin\0")) as run:
+            mcode.check_image()
+            self.assertEqual(run.call_args.kwargs["env"], {"PATH": os.defpath})
+
     def test_admitted_image_requires_the_pinned_binary(self):
         """Probe the actual launch target before a disappearing pane can hide a version error."""
         execute = subprocess.run

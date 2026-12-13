@@ -684,7 +684,22 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names)
-        except ProviderFailure as exc:
+            if not mini:
+                env = managed_environment(env)
+            for name in PRIVATE_ENV:
+                env.pop(name, None)
+            if role == "sync":
+                env[SYNC_EXECUTOR_ENV] = "1"
+                if "parent" in route.get("assignment", {}):
+                    env["AGENT_BOX_SYNC_PARENT"] = route["assignment"]["parent"]
+                    env["AGENT_BOX_SYNC_SOURCE"] = route["assignment"].get("source", "")
+                # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
+                sync_temp = private / "tmp"
+                sync_temp.mkdir(mode=0o700)
+                env["TMPDIR"] = str(sync_temp)
+        except (AgentBoxError, OSError) as error:
+            exc = error if isinstance(error, ProviderFailure) else ProviderFailure(
+                "Cannot prepare private managed role configuration", "configuration", stage="preflight")
             # A refusal before launch has no output, but it still gets an artifact
             # naming the refused settings, like every other provider failure.
             exc.stage, exc.reason = "preflight", str(exc)
@@ -692,24 +707,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if streams is not None:
                 with contextlib.suppress(OSError):
                     output_directory.rmdir()
-            raise
-        if not mini:
-            env = managed_environment(env)
-        for name in PRIVATE_ENV:
-            env.pop(name, None)
-        if role == "sync":
-            env[SYNC_EXECUTOR_ENV] = "1"
-            if "parent" in route.get("assignment", {}):
-                env["AGENT_BOX_SYNC_PARENT"] = route["assignment"]["parent"]
-                env["AGENT_BOX_SYNC_SOURCE"] = route["assignment"].get("source", "")
-            # The sandbox grants write to $TMPDIR, so it must not be a shared /tmp.
-            sync_temp = private / "tmp"
-            sync_temp.mkdir(mode=0o700)
-            env["TMPDIR"] = str(sync_temp)
+            raise exc from None
         def capture(name):
-            if anonymous:
-                return tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=output_directory)
-            return (output_directory / name).open("w+", encoding="utf-8")
+            try:
+                if anonymous:
+                    return tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=output_directory)
+                return (output_directory / name).open("w+", encoding="utf-8")
+            except OSError:
+                raise ProviderFailure("Cannot prepare managed output storage", "unavailable",
+                                      stage="preflight") from None
 
         with capture("stdout") as stdout, capture("stderr") as stderr:
             try:

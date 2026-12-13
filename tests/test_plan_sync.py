@@ -635,6 +635,18 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual([(f["model"], f["stage"]) for f in result["failures"]],
                          [("one", "initial-rejection"), ("two", "initial-rejection")])
 
+    def test_unwritable_role_setup_leaves_sync_required_without_dispatch(self):
+        """Only a launched provider can leave uncertain writes requiring reconciliation."""
+        from agent_box import role_tools
+        self.config.workflow.sync.models = [candidate("claude", "one", "high")]
+        with patch.object(role_tools, "server", side_effect=OSError(28, "private-path")) as server, \
+                self.assertRaises(workflow.NoSyncProvider) as failed:
+            self.run_workflow("sync", "1", "--managed")
+        server.assert_called_once()
+        self.assertNotIn("private-path", str(failed.exception))
+        self.assertEqual(failed.exception.failures[0]["stage"], "preflight")
+        self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
+
     def test_provider_failure_after_dispatch_does_not_repeat_possible_tracker_writes(self):
         selected = {**candidate("codex", "one", "high"), "fallbacks": [candidate("claude", "two", "high")]}
         with patch.object(workflow, "run", side_effect=ProviderFailure("quota after edit", "quota")) as run:

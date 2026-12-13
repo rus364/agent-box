@@ -569,6 +569,21 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
+    def test_worker_grants_exclude_the_active_in_tree_git_index_and_objects(self):
+        """A custom index stores staged work even when it looks like a regular project file."""
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_INDEX_FILE="staged",
+                                                             GIT_OBJECT_DIRECTORY="objects"):
+            root = Path(tmp)
+            (root / "staged").write_bytes(b"keep")
+            role_tools.server({}, "worker", root, {}, root, [])
+            protected = json.loads((root / "scope.json").read_bytes())["protected"]
+            for entry in ("staged", "staged.lock", "objects/pack/index"):
+                with self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], "save_file", dict(path=entry, text="lost"), ["."], protected)
+            with self.assertRaises(ValueError):
+                role_tools.file_tool(root, [], "remove_file", dict(path="staged"), ["."], protected)
+            self.assertEqual((root / "staged").read_bytes(), b"keep")
+
     def test_worker_cannot_replace_relocated_worktree_or_common_metadata(self):
         """A project-wide grant excludes both Git roots even without a .git component."""
         import subprocess
@@ -583,7 +598,8 @@ class MixedWorkflowTests(WorkflowCase):
             (local / "commondir").write_text("../metadata\n")
             (local / "HEAD").write_text("ref: refs/heads/main\n")
             (root / ".git").write_text("gitdir: local\n")
-            role_tools.server({}, "worker", base, {}, root, [])
+            with patch.dict(os.environ, PATH="/missing", GIT_CONFIG_COUNT="invalid"):
+                role_tools.server({}, "worker", base, {}, root, [])
             protected = json.loads((base / "scope.json").read_bytes())["protected"]
             self.assertEqual(set(protected), {str(local), str(common)})
             def apply(tool, path, **extra):
