@@ -172,7 +172,9 @@ class MiniMaxTests(unittest.TestCase):
                 role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
 
             call("get", "1")
-            call("comment", "1")
+            with self.assertRaises(ValueError):
+                call("comment", "1")
+            run.assert_called_once()
             self.assertFalse((root / "tracker-verified").exists())
             for task in ("1", "2"):
                 call("update", task)
@@ -180,6 +182,11 @@ class MiniMaxTests(unittest.TestCase):
             call("get", "1")
             self.assertTrue((root / "tracker-verified").exists())
             call("comment", "1")
+            count = run.call_count
+            for task in ("1", "3"):
+                with self.assertRaises(ValueError):
+                    call("comment", task)
+            self.assertEqual(run.call_count, count)
             with self.assertRaises(ValueError):
                 call("get", "2", "different")
             with self.assertRaises(ValueError):
@@ -632,6 +639,33 @@ class MixedWorkflowTests(WorkflowCase):
             self.assertIn("+original patch", role_tools.history(self.root, dict(commit=head)))
         with self.assertRaises(ValueError):
             role_tools.history(self.root, dict(commit="--output=bad"))
+
+    def test_managed_summary_budget_fits_the_actual_scoped_delivery(self):
+        """A maximal summary must fit even when only the fallback uses scoped tools."""
+        self.config.agents.external_apis = connection()
+        self.config.workflow.text_max_bytes = 65536
+        self.review_brief.write_text("é" * 40000)
+        mini = parse_spec("--model", "mcode@fixture:org/model:high")[0]
+        def compact(text, *args, label, budget=None, **kwargs):
+            return ("x" * budget, {}) if budget is not None else (text, None)
+        with patch("agent_box.text_summary.compact", side_effect=compact), routing_session("codex"), \
+                patch.object(config, "effective_config", return_value=self.config):
+            for role in ("worker", "scout"):
+                settings = getattr(self.config.workflow, role)
+                settings.models = [candidate("codex", "first", "high"), mini]
+                args = ["delegate", "1", "--role", role, "--brief", str(self.review_brief), "--managed"]
+                if role == "worker":
+                    args.extend(["--write-path", "docs"])
+                with patch.object(workflow, "run", return_value="done") as run:
+                    self.run_workflow(*args)
+                    scoped = role_tools.role_prompt(role, self.root, run.call_args.args[3])
+                    self.assertEqual(len(scoped.encode()), 65536)
+            self.config.workflow.review.models = [mini]
+            self.config.workflow.review.policy = "always"
+            with patch.object(workflow, "run", return_value={"text": "Verdict: PASS", "verdict": "PASS",
+                                                           "findings": []}) as run:
+                self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
+                self.assertEqual(len(run.call_args.args[3].encode()), 65536)
 
     def test_mixed_worker_and_independent_review_reconcile_the_selected_model(self):
         """A real task branch and receipt must reflect the process that answered each role."""

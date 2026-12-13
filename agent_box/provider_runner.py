@@ -89,7 +89,7 @@ def redact_report(report, urls, secrets, custom):
                 secrets.add(base64.b64encode(basic.encode()).decode())
                 if proxy.password:
                     secrets.update((proxy.password, password))
-                elif proxy.username:
+                if proxy.username:
                     secrets.update((proxy.username, unquote(proxy.username)))
     for secret in sorted(secrets | custom, key=len, reverse=True):
         # A short custom value like X-Version: 1 can also be a source coordinate.

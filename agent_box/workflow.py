@@ -1704,7 +1704,7 @@ def check_required_reading(directory, manifest, recorded_directory):
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     text_settings, text_config=None):
+                     text_settings, text_config=None, selected=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -1786,12 +1786,12 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         cleanup_review_evidence(evidence_path)
         raise AgentBoxError(
             f"Compact reviewer handoff exceeds {REVIEW_HANDOFF_MAX_BYTES} bytes; shorten repository path metadata")
-    prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root)
+    prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root, selected=selected)
     atomic_write_text(evidence_path / "handoff.txt", prompt, 0o400)
     return prompt
 
 
-def review_delivery(directory, prompt, settings, *, config=None, root=None):
+def review_delivery(directory, prompt, settings, *, config=None, root=None, selected=None):
     """The reviewed task and notes travel with the assignment; related requirements are paged
     required reading, and path and diff evidence is inspected on demand."""
     from .text_delivery import check_size
@@ -1805,7 +1805,8 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
                *((name, manifest["artifacts"][name]["path"], manifest["artifacts"][name]["sha256"])
                  for name in ("task.md", "author-report.md") if name in manifest["artifacts"])]
     parts = [prompt]
-    size = len(prompt.encode("utf-8"))
+    scoped = managed_prompt(settings, selected, "reviewer", root, prompt) if selected else None
+    size = len((scoped or prompt).encode("utf-8"))
     check_size(size, settings, "reviewer assignment")
     for name, source, digest in sources:
         path = Path(source)
@@ -2489,6 +2490,8 @@ def delegate(args, root, binding, adapter, config):
     if not route and args.role == "worker" and not writes and any(
             item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]]):
         raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
+    if not route:
+        fixed = managed_prompt(config.workflow, selected, args.role, root, fixed) or fixed
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
@@ -2693,7 +2696,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             prepare(config)
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
                                       config.workflow.languages().engineering,
-                                      text_settings=config.workflow, text_config=config)
+                                      text_settings=config.workflow, text_config=config, selected=selected)
             managed_prompt(config.workflow, selected, "reviewer", root, prompt)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)

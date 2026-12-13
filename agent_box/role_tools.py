@@ -156,7 +156,9 @@ def tracker(root, config, args):
         # Writes use canonical task IDs. Require both a matching reread and
         # a separate journal entry before another update of the same task.
         journal = obligation(task)
-        if journal.exists() and (action == "update" or journal.read_bytes()):
+        if source and action == "comment" and (not journal.exists() or journal.read_bytes()):
+            raise ValueError
+        if action == "update" and journal.exists():
             raise ValueError
         # A lost reply cannot prove a mutation did not reach the tracker.
         failed.with_name("tracker-attempted").touch()

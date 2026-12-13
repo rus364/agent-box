@@ -618,7 +618,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
     def test_inherited_proxy_credentials_never_enter_managed_archives(self):
         """Ordinary host transport and forwarded box proxies also reach built-in agents."""
         from agent_box import config
-        url = "socks5://fixture:synthetic-password%40xyz@proxy.example:1080"
+        url = "socks5://private%40fixture:synthetic-password%40xyz@proxy.example:1080"
         for name in ("all_proxy", "ALL_PROXY", "HTTPS_PROXY", "http_proxy"):
             with (self.subTest(name=name), patch.dict(os.environ, {name: url}, clear=True),
                   patch.object(config, "effective_config", return_value=config.Config())):
@@ -630,13 +630,15 @@ class FailureDiagnosticsTests(unittest.TestCase):
                     self.assertEqual(json.loads(data)["streams"], {})
                     self.assertNotIn(b"synthetic-password", data)
                 import base64
-                basic = base64.b64encode(b"fixture:synthetic-password@xyz").decode()
+                basic = base64.b64encode(b"private@fixture:synthetic-password@xyz").decode()
                 echoed = self.text + url + " synthetic-password@xyz synthetic-password%40xyz Basic " + basic
+                echoed += " private%40fixture private@fixture"
                 completed = []
                 result = self.run_response(json.dumps({"result": echoed}).encode(), streams=streams,
                                            on_completed=completed.append)
                 self.assertEqual(completed, [result])
                 self.assertNotIn("synthetic-password", result["text"])
+                self.assertNotIn("private", result["text"])
                 self.assertNotIn(basic, result["text"])
                 streams.assert_not_called()
 
