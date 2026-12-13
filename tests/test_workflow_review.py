@@ -981,6 +981,21 @@ class ReviewWorkflowTests(WorkflowCase):
             self.run_workflow("review", "1", "--managed")
         self.assertTrue(all(not path.exists() for path in view_paths))
 
+    def test_review_handoff_under_a_linked_storage_parent_matches_the_reader_grant(self):
+        """An aliased data directory must not make the first mandatory review page unreadable."""
+        from agent_box import role_tools
+        parent = Path(self.directory.name)
+        alias = parent / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        with patch.object(workflow, "WORKFLOW_STATE", alias / "state"):
+            payload = payload_of(self.delegation_input(self.native_round()).read_text())
+            manifest, paths = package(payload)
+            page = Path(manifest["required_reading"]["path"])
+            grant = paths[0].parent.resolve()
+            self.assertTrue(all(path.parent == grant for path in paths))
+            self.assertIn("agent-box text", role_tools.file_tool(
+                self.root, [grant], "inspect_path", {"path": str(page)}))
+
     def test_minified_patch_line_can_be_read_in_bounded_fragments_at_its_original_number(self):
         """A 180 kB source line still needs byte-bounded navigation in a text-only reviewer."""
         content = b"value = '" + ("é字\\n" * 26_000).encode() + b"\xff';\n"
@@ -992,6 +1007,7 @@ class ReviewWorkflowTests(WorkflowCase):
         manifest, _ = package(payload_of(prompt))
         artifacts = manifest["artifacts"]
         self.assertIn("Locate the line's offset-zero row with Grep", prompt)
+        self.assertIn("inspect_path with entry set to the fragment file, limit=3", prompt)
         raw = Path(artifacts["full.diff"]["path"]).read_bytes()
         index = Path(artifacts["diff-index.txt"]["path"]).read_text()
         row = next(row for row in index.splitlines() if "\tminified.js\t" in row)

@@ -1428,10 +1428,15 @@ def file_identity(value):
     return {"device": value.st_dev, "inode": value.st_ino}
 
 
+def review_storage_root():
+    """Match scoped reader paths without following a link at the protected state root."""
+    return WORKFLOW_STATE.parent.resolve() / WORKFLOW_STATE.name
+
+
 def review_evidence_path(root, task_id, delegation):
     task_key = hashlib.sha256(task_id.encode()).hexdigest()[:24]
     round_key = hashlib.sha256(delegation.encode()).hexdigest()[:24]
-    return WORKFLOW_STATE.absolute() / "review-inputs" / repository_key(root) / task_key / round_key
+    return review_storage_root() / "review-inputs" / repository_key(root) / task_key / round_key
 
 
 def cleanup_review_evidence(path, written=()):
@@ -1445,7 +1450,7 @@ def check_input_directory(path, identity=None, written=()):
     for parent in (path, *path.parents):
         if parent.is_symlink():
             raise AgentBoxError(f"Delegation input directory is a symlink: {parent}")
-        if parent == WORKFLOW_STATE.absolute():
+        if parent == review_storage_root():
             break
     if path.exists():
         names = review_input_names(path, written)
@@ -1510,7 +1515,7 @@ def read_delegation_input(root, descriptor):
     path = delegation_input_path(root, descriptor)
     artifact = descriptor.get("input")
     recorded = Path(artifact["path"]) if isinstance(artifact, dict) and isinstance(artifact.get("path"), str) else None
-    suffix = path.relative_to(WORKFLOW_STATE.absolute()) / "handoff.txt"
+    suffix = path.relative_to(review_storage_root()) / "handoff.txt"
     if (recorded is None or recorded.parts[-len(suffix.parts):] != suffix.parts
             or recorded.parents[len(suffix.parts) - 1].resolve() != WORKFLOW_STATE.resolve()):
         raise AgentBoxError("Delegation input path differs from the prepared package")
@@ -1751,8 +1756,9 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "The companion diff-index-lines.txt, changed-paths-lines.txt and diff-lines.txt files contain "
         "only overlong lines from the respective index, inventory and patch text. Use the numbered fragments "
         "for those lines. Each fragment starts with the original line number and display byte offset, separated "
-        "by a colon and followed by a tab. Locate the line's offset-zero row with Grep and read up to three "
-        "rows at a time. Read short lines at their original numbers in the corresponding evidence file. "
+        "by a colon and followed by a tab. Locate the line's offset-zero row with Grep if available, or "
+        "use inspect_path with entry set to the fragment file, limit=3 and start=1, advancing start by "
+        "the rows read until the desired line number and offset zero. Read up to three rows at a time. Read short lines at their original numbers in the corresponding evidence file. "
         "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
         "patch section to see deleted code. When locations are absent, use git diff for selected paths "
         "and the recorded range, or locate diff --git or Submodule headers in the patch view and read "

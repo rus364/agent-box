@@ -49,7 +49,7 @@ def compact(text, config, root, *, label, budget=None, protected=()):
     selected = workflow.candidates(config, "scout", None)
     # Temporary pages disappear after the synchronous run; original evidence has its existing retention.
     with tempfile.TemporaryDirectory(prefix="summary-", dir=store) as directory:
-        path = Path(directory)
+        path = Path(directory).resolve()
         pages = list(text_delivery.page_files(path, raw, text_delivery.PAGE_BYTES))
         for name, content in pages:
             atomic_write_bytes(path / name, content, 0o400)

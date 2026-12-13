@@ -108,6 +108,13 @@ class TrackerWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(c.TrackerError, "no item 3"):
             c.set_checkboxes(body, [1, 3], True)
 
+    def test_indented_examples_are_code_relative_to_the_list_content_column(self):
+        """A nested task can have four leading spaces while a top-level example cannot."""
+        c = self.core()
+        body = ("Intro\n\n    - [ ] hidden\n\n- Parent\n    - [ ] nested\n\n"
+                "          - [x] hidden example\n  - [x] sibling\n")
+        self.assertEqual([item["text"] for item in c.checkboxes(body)], ["nested", "sibling"])
+
     def test_commented_checkboxes_do_not_count_or_receive_progress(self):
         """An example fence in a hidden block cannot mask a later real requirement."""
         c = self.core()

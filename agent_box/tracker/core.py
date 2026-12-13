@@ -264,9 +264,22 @@ def checkboxes(body: str):
     result = []
     fence = None
     comment = False
+    columns = [0]
     offset = 0
     for line in body.splitlines(keepends=True):
         stripped = line.lstrip()
+        # Four spaces beyond the enclosing list's content column are code.
+        # Remember plain list items too, since they can contain task lists.
+        if fence is None and not comment and stripped:
+            expanded = line.expandtabs(4)
+            indent = len(expanded) - len(expanded.lstrip())
+            while indent < columns[-1]:
+                columns.pop()
+            if indent >= columns[-1] + 4:
+                offset += len(line)
+                continue
+            if bullet := re.match(r"\s*(?:[-+*]|\d+[.)])([ \t]+)", expanded):
+                columns.append(bullet.end() if len(bullet[1]) <= 4 else bullet.start(1) + 1)
         match = re.match(r"(`{3,}|~{3,})", stripped)
         if fence is None and (comment or stripped.startswith("<!--")):
             # Markdown comment blocks can contain blank lines and example fences.
