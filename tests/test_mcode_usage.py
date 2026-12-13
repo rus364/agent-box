@@ -155,6 +155,27 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
         self.http.assert_not_called()
 
+    def test_refresh_between_account_reads_can_confirm_the_next_root_event(self):
+        """Two stable reads may span a refresh even when neither file changed while open."""
+        directory = self.root / ".minimax-work"
+        session = "mvs_" + "a" * 32
+        read = mcode_account._document
+
+        def refresh(path):
+            doc = read(path)
+            if path.name == "auth-state.json" and doc["generation"] == 1:
+                self.now += 1000
+                self.login(directory)
+            return doc
+
+        with (mock.patch.object(mcode_account, "_document", side_effect=refresh),
+              mock.patch.object(mcode_account, "session_model", return_value="minimax/model")):
+            self.assertIsNone(herdr.confirmed_identity("mcode", session, self.root))
+        with mock.patch.object(mcode_account, "session_model", return_value="minimax/model"):
+            self.assertTrue(herdr.confirmed_identity("mcode", session, self.root).startswith(session.encode()))
+            self.login(directory, generation=2)
+            self.assertEqual(herdr.confirmed_identity("mcode", session, self.root), b"!")
+
     def test_unverified_native_home_cannot_select_a_login(self):
         """A redirected home must not cause a request using the passwd account's credentials."""
         os.environ["HOME"] = "/wrong"

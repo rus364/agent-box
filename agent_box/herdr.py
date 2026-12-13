@@ -277,7 +277,29 @@ def launcher_hint(host, workspace, *args):
 RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
 
 
-def mcode_picker(environment, mounts=()):
+def mcode_picker(environment, mounts=(), options=None):
+    """Manual recovery carries the account and explicit restrictions, never new grants."""
+    from . import notify
+    record = mcode_selection(environment, mounts)
+    if options:
+        withdrawn = [name for name, value in options.overrides.items() if value is False]
+        if not options.kvm:
+            withdrawn.append("kvm")
+        if options.publish == []:
+            withdrawn.append("publish")
+        if options.host_ports == []:
+            withdrawn.append("host-ports")
+        if options.network == "default":
+            record["mcode_default_network"] = True
+        off = notify.NOTIFY_OFF_ENV
+        if environment.get(off, os.environ.get(off)) and "notify" not in withdrawn:
+            withdrawn.append("notify")
+        if withdrawn:
+            record["mcode_withdrawals"] = withdrawn
+    return record
+
+
+def mcode_selection(environment, mounts):
     """Keep only the selected account path and its explicit bind for manual instructions."""
     directory = environment.get(mcode.DATA_ENV)
     private = environment.get(mcode.PROFILE_DIR_ENV)
@@ -301,6 +323,17 @@ def mcode_picker(environment, mounts=()):
 def resume_hint(host, workspace, agent, record):
     flags, selection = [], []
     if agent == "mcode":
+        from .launch_options import FLAGS
+        if not host and record.get("mcode_default_network"):
+            flags.extend(["--network", "default"])
+        withdrawals = record.get("mcode_withdrawals", [])
+        if not isinstance(withdrawals, list):
+            raise AgentBoxError("Invalid MiniMax access restrictions")
+        for name in withdrawals:
+            flag = f"--no-{name}"
+            if flag not in FLAGS or (host and FLAGS[flag][0].container):
+                raise AgentBoxError("Invalid MiniMax access restriction")
+            flags.append(flag)
         profile = record.get("mcode_profile") or record.get("mcode_picker_profile")
         if profile:
             mcode.check_profile(profile)
@@ -326,7 +359,7 @@ def manual_recovery_action(host, workspace, agent, api_provider="", *, record=No
     try:
         hint = resume_hint(host, workspace, agent, record or {})
     except AgentBoxError:
-        return "repeat the original MiniMax account and mount options with mcode --session"
+        return "repeat the original MiniMax account, mount and access restrictions with mcode --session"
     return f"use {hint} and select the original conversation"
 
 
@@ -336,10 +369,10 @@ def manual_recovery_error(host, workspace, agent, reason, *, record=None):
                          f"{action}.")
 
 
-def direct_notice(agent, host, api_provider="", workspace="", args=(), *, environment=None, mounts=()):
+def direct_notice(agent, host, api_provider="", workspace="", args=(), *, environment=None, mounts=(), options=None):
     record = {}
     if agent == "mcode":
-        record = mcode_picker(environment or {}, mounts)
+        record = mcode_picker(environment or {}, mounts, options)
         record["mcode_profile"] = mcode.invocation(args).profile
     action = manual_recovery_action(host, workspace, agent, api_provider, record=record)
     if api_provider:
@@ -1582,9 +1615,11 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
     profile = None
     if agent == "mcode":
         args, profile = mcode.recovery_arguments(args)
+        picker = mcode_picker(route_env or {}, spec.browser_mounts if spec else (), options)
 
     def manual(reason):
-        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, record={"mcode_profile": profile})
+        record = dict(picker, mcode_profile=profile) if agent == "mcode" else {}
+        return manual_recovery_error(options.host, str(workspace.host_root), agent, reason, record=record)
 
     check_recovery_admission()
     check_admitted_access(config)
@@ -1699,7 +1734,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
                       "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
             if agent == "mcode":
-                record.update(mcode_picker(route_env or {}, spec.browser_mounts if spec else ()))
+                record.update(picker)
             if profile is not None:
                 record["mcode_profile"] = profile
             scope = recovery_scope(record, key)

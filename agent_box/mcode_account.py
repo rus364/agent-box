@@ -90,6 +90,9 @@ def login(directory, environment):
         store = auth / "prod" / region / "mcode-public"
         state = _document(store / "auth-state.json")
         credentials = _document(store / "auth.json")
+        # An OAuth refresh can replace the pair between two individually stable reads.
+        if state != _document(store / "auth-state.json"):
+            raise SharedFileConflict("MiniMax login changed while reading credentials")
         digest = hashlib.sha256(f"{auth}\0mcode-public".encode()).digest()
         account = base64.urlsafe_b64encode(digest).decode().rstrip("=")
         key = f"com.minimax.mcode.oauth.prod.{region}\0{account}"

@@ -2165,6 +2165,22 @@ class HerdrTests(unittest.TestCase):
             self.assertFalse(record["cold"])
             self.assertEqual(record["mcode_profile"], "work")
 
+    def test_minimax_picker_preserves_withdrawals_without_replaying_grants(self):
+        """A picker must not silently resume sending project names to a saved bot."""
+        from agent_box import launch_options
+        options, _ = launch_options.parse(["--no-notify", "--no-personal-browser", "--no-browser",
+                                           "--no-kvm", "--no-publish", "--gh-token", "--env", "KEY=private",
+                                           "--network", "default"])
+        self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
+        record = herdr.mcode_picker({}, options=options)
+        for message in (herdr.direct_notice("mcode", False, options=options),
+                        herdr.resume_hint(False, "", "mcode", record)):
+            for flag in ("--no-notify", "--no-personal-browser", "--no-browser", "--no-kvm", "--no-publish"):
+                self.assertIn(flag, message)
+            self.assertIn("--network default", message)
+            self.assertNotIn("--gh-token", message)
+            self.assertNotIn("private", message)
+
     def test_minimax_picker_reuses_only_the_account_bind_and_selected_directory(self):
         """A custom-only box has no native profile mount to fall back to after process loss."""
         import contextlib
