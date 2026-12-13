@@ -57,6 +57,9 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
         options["replacement"] = replacement
     if skills:
         options["skills"] = skills
+        if container:
+            info = os.stat(skills)
+            options["skills_identity"] = [info.st_dev, info.st_ino]
     return [*launcher, "_mcode-start", json.dumps(options), *argv]
 
 
@@ -68,11 +71,14 @@ SKILLS_VIEW = Path(f"/proc/self/fd/{SKILLS_FD}")
 
 
 @contextlib.contextmanager
-def skill_view(source, inherit):
+def skill_view(source, inherit, expected=None):
     warning = None
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     if limit != resource.RLIM_INFINITY and limit <= SKILLS_FD:
-        yield f"MiniMax: shared skills need a file descriptor limit above {SKILLS_FD}" if source else None
+        message = f"MiniMax: shared skills need a file descriptor limit above {SKILLS_FD}"
+        if expected:
+            raise AgentBoxError(message)
+        yield message if source else None
         return
     try:
         fd = os.open(source or os.devnull, os.O_PATH | (os.O_DIRECTORY if source else 0))
@@ -80,6 +86,14 @@ def skill_view(source, inherit):
         warning = f"MiniMax: cannot open shared skills: {exc}"
         fd = os.open(os.devnull, os.O_PATH)
     try:
+        if expected:
+            # A running box retains its original binds even after a host directory replacement.
+            info = os.fstat(fd)
+            if warning or [info.st_dev, info.st_ino] != expected:
+                raise AgentBoxError(
+                    f"MiniMax skills directory {source} is unavailable or different in the box. "
+                    "Finish active sessions, run agent-box stop, then start with "
+                    "--mount for each additional AGENT_BOX_AGENTS_DIR.")
         if fd != SKILLS_FD:
             slot = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, SKILLS_FD)
             if slot != SKILLS_FD:
@@ -563,7 +577,8 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             fcntl.flock(folder, fcntl.LOCK_UN)
             yield []
             return
-        warning = stack.enter_context(skill_view(skills, launch is not None))
+        expected = launch.get("skills_identity") if launch else None
+        warning = stack.enter_context(skill_view(skills, launch is not None, expected))
         claim_skills(lock, None if warning else skills)
         if launch and launch.get("setup"):
             # Guided setup shares the database and skill view, but never

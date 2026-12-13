@@ -14,6 +14,11 @@ resolves those temporary links through its own open skills directory
 under `/proc/self/fd`. Concurrent sessions sharing a profile must use
 the same skills directory. Multiple paths to it work. For different
 skill trees, select separate MiniMax profiles with distinct data directories.
+When creating a box, include each additional external tree with
+`--mount /path/to/other-agents:ro`. MiniMax checks the opened skills
+directory against the host selection before it starts. If a running box
+has a missing or stale mount, finish its sessions and run `agent-box stop`
+before relaunching with the required mounts.
 The links can look broken in another process and are removed after the
 last session exits.
 An existing skill of the same directory name or a symlinked profile skills

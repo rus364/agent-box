@@ -233,6 +233,24 @@ print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/
         with bridge.registrations(self.root, {}, skills=str(alias)):
             self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["second"])
 
+    def test_box_requires_the_selected_skill_tree_even_when_the_path_exists(self):
+        """A reused box can have no mount or a stale mount at the same path."""
+        source = self.root / "external"
+        source.mkdir()
+        command = bridge.command(["mcode"], {}, container=True, skills=str(source))
+        settings = json.loads(command[command.index("_mcode-start") + 1])
+        source.rename(self.root / "original")
+        for replaced in (False, True):
+            if replaced:
+                source.mkdir()
+            with (self.subTest(replaced=replaced), self.assertRaisesRegex(bridge.AgentBoxError, "--mount"),
+                  bridge.registrations(self.root, {}, skills=str(source), launch=settings)):
+                self.fail("provider admitted without its selected skills")
+        alias = self.root / "alias"
+        alias.symlink_to(self.root / "original")
+        with bridge.registrations(self.root, {}, skills=str(alias), launch=settings) as report:
+            self.assertFalse(report)
+
     def test_unavailable_skill_directory_does_not_disable_an_ordinary_session(self):
         """Deleting the custom tree or limiting open files cannot block account access."""
         with bridge.registrations(self.root, {}, skills=str(self.root / "missing")) as report:
