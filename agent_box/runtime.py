@@ -4273,7 +4273,9 @@ def _runtime_main(
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
             prefix = []
             if api_provider:
-                prefix = external_command([], agent, api_provider, container=True, herdr_desktop=herdr_terminal)
+                # Restore pane or direct settings before resolving the named
+                # connection so a user overlay cannot replace its account.
+                command = external_command(command, agent, api_provider, container=True, herdr_desktop=herdr_terminal)
             elif remote:
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
                                                 herdr_desktop=herdr_terminal)
@@ -5294,6 +5296,8 @@ def _host_main(
 
 def external_command(command: list[str], agent: str, name: str, *, container: bool, herdr_desktop=False) -> list[str]:
     launcher = ["python3", str(CONTAINER_LAUNCHER)] if container else [sys.executable, str(HOST_LAUNCHER)]
+    if container and agent == "mcode":
+        launcher = mcode_bridge.BOX_HELPER
     probe = ["--herdr-desktop"] if herdr_desktop and agent == "codex" else []
     return [*launcher, "_external", *probe, name, agent, *command]
 

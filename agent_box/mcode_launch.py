@@ -13,7 +13,7 @@ def arguments(args):
     for arg in it:
         if arg == "--":
             tail = list(it)
-            if tail and tail[0] in mcode.COMMANDS:
+            if tail and (tail[0] == "review" if rest[:1] == ["exec"] else tail[0] in mcode.COMMANDS):
                 raise AgentBoxError("ext mcode cannot dispatch commands after --")
             rest.extend([arg, *tail])
             break
@@ -33,11 +33,14 @@ def arguments(args):
                 effort = value
             else:
                 rest.extend([key, value])
-        elif arg in mcode.COMMANDS and arg != "exec" or arg.startswith("-") and not arg.startswith("--") and arg not in mcode.INFO_OPTIONS:
+        elif arg.startswith("-") and not arg.startswith("--") and arg not in mcode.INFO_OPTIONS:
             raise AgentBoxError("ext mcode supports the TUI and exec only")
         else:
             rest.append(arg)
-    if mcode.invocation(rest).command == "exec" and (rest[:1] != ["exec"] or rest[1:2] == ["review"]):
+    call = mcode.invocation(rest)
+    if call.command and call.command != "exec":
+        raise AgentBoxError("ext mcode supports the TUI and exec only")
+    if call.command == "exec" and (rest[:1] != ["exec"] or call.subcommand == "review"):
         raise AgentBoxError("For ext mcode use exec before options, without the review subcommand")
     if effort is not None and effort not in API_EFFORTS["mcode"]:
         raise AgentBoxError("Unsupported MiniMax effort")

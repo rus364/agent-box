@@ -424,6 +424,51 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertNotIn("HC_TERMINAL_SOCKET", env)
         self.assertIn("AGENT_BOX_RUNTIME_CONFIG", env)
 
+    def test_named_connection_owns_account_after_box_environment_restore(self):
+        """A direct overlay, tmux or Desktop must never overwrite the prepared endpoint."""
+        from agent_box import external_launch
+        from agent_box.external_config import parse_connections
+        self.config.agents.external_apis = parse_connections({"lab": {
+            "enabled": True, "api_key": "named-key", "models": {"model": {}},
+            "mcode": {"url": "https://example.invalid/v1", "default_model": "model"}}})
+        self.config.box.env.set = {mcode.DATA_ENV: "/native", "PATH": "/custom"}
+        for mode in ("direct", "tmux", "desktop"):
+            captured = []
+            def launch(spec, workspace, *args, **kwargs):
+                if args:
+                    captured.append((args[0], kwargs.get("pane_env")))
+                else:
+                    command, _, _, pane = kwargs["prepare_invocation"]()
+                    captured.append((command, pane))
+                return 0
+
+            self.launch.side_effect = launch
+            with (self.subTest(mode=mode), mock.patch.object(runtime, "tmux_enabled", return_value=mode != "direct"),
+                  mock.patch.object(runtime, "desktop_launch", return_value=123 if mode == "desktop" else None),
+                  mock.patch.object(runtime, "announce_existing_sessions"),
+                  mock.patch.object(runtime.herdr, "start_record") as record,
+                  mock.patch.object(runtime.herdr, "recorded_exit", return_value=0),
+                  mock.patch.object(runtime.herdr, "clear_status"),
+                  mock.patch.object(runtime.TmuxSession, "finish", return_value=0), self.assertRaises(SystemExit)):
+                runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT, api_provider="lab")
+            command, pane = captured[0]
+            if mode == "desktop":
+                before = command.index("_herdr-start")
+                env = record.call_args.kwargs["route_env"]
+            else:
+                before = command.index(str(runtime.CONTAINER_LAUNCHER_ROOT / "agent_box/host_session.py"))
+                env = pane[2]
+            wrapper = command.index("_external")
+            self.assertLess(before, wrapper)
+            self.assertEqual(command[wrapper - 4:wrapper], runtime.mcode_bridge.BOX_HELPER)
+            self.assertEqual(env[mcode.DATA_ENV], "/native")
+            self.assertNotIn("named-key", str(command))
+            with tempfile.TemporaryDirectory() as tmp:
+                argv, child = external_launch.prepare(command[wrapper + 3:], "lab", "mcode", self.config, tmp, env)
+                self.assertEqual(child[mcode.DATA_ENV], str(Path(tmp) / "profile"))
+                self.assertEqual(child[external_launch.API_ENV], "named-key")
+                self.assertIn("_mcode-start", argv)
+
     def test_interactive_credentials_belong_to_one_pane(self):
         """A later client must not inherit the first MiniMax account from the shared tmux server."""
         self.config.agents.default = "codex"

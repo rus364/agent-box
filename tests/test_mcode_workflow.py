@@ -204,6 +204,16 @@ class MiniMaxTests(unittest.TestCase):
                             with self.assertRaisesRegex(AgentBoxError, "open task"):
                                 cli.dispatch(args)
 
+    def test_exec_prompts_can_be_management_words_but_not_review_dispatch(self):
+        """Only the top-level command position selects account management."""
+        for word in ("update", "login", "app-server", "provider"):
+            for args in (["exec", word], ["exec", "--", word], ["exec", "--input-format", "text", word]):
+                self.assertEqual(mcode_launch.arguments(args)[2], args)
+        for args in (["exec", "review"], ["exec", "--", "review"], ["exec", "--timeout", "3", "review"],
+                     ["--", "app-server"], ["--model", "model", "login"]):
+            with self.assertRaises(AgentBoxError):
+                mcode_launch.arguments(args)
+
     def test_management_commands_and_alternate_billing_are_refused(self):
         """A named endpoint must own the destination and model of every supported invocation."""
         conf = config.Config()
