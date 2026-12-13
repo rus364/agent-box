@@ -453,11 +453,16 @@ project reads, Git history and bound tracker operations. The tracker tool
 delivers the entire description or journal entry through stdin. No shell
 command contains that text. Claude Code uses a private working directory,
 an empty built-in tool list, disabled setting sources and only this MCP
-server. Named Claude endpoints also use `--bare`. An unsuccessful tracker
+server. Named Claude endpoints also use `--bare`. The tracker runs with
+the coordinator's transport settings. Endpoint proxy overrides stay with
+the model process, including when Codex starts the tracker from its shell.
+An unsuccessful tracker
 read needs a successful retry before further writes. Use the canonical task
 ID for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
-completion. After an interruption, inspect `outstanding_updates` in the saved
+completion. The comment command checks the description again on its own
+task read. A conflicting edit stops the write and requires reconciliation.
+After an interruption, inspect `outstanding_updates` in the saved
 result. Each entry identifies an update awaiting readback (`updated`), a
 matching readback awaiting a journal comment (`verified`), or a mismatched
 description (`conflict`). A write with no confirmed result appears as

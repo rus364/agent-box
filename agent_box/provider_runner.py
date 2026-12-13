@@ -577,7 +577,7 @@ def managed_environment(env):
     from .notify import BOT_KEYS
     return {k: v for k, v in env.items()
             if k not in {*BOT_KEYS, "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
-                         "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
+                         "SSLKEYLOGFILE", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
             and not k.startswith(("LD_", "DYLD_", "BASH_FUNC_"))
             and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
 
@@ -733,7 +733,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if scoped and not mini:
                 cwd = private / "work"
                 cwd.mkdir(mode=0o700)
-                server, failed = role_tools.server(route, role, private, {}, root, read_paths)
+                server, failed = role_tools.server(route, role, private, root, read_paths)
                 if route["provider"] == "codex":
                     # Summaries are supplied data, not repository investigations.
                     # A read-only shell or image viewer could still read unrelated files.

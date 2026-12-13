@@ -799,6 +799,9 @@ class PlanSyncTests(WorkflowCase):
                 "import json, os, sys\nfrom pathlib import Path\n"
                 "assert os.environ['AGENT_BOX_RUNTIME_CONFIG'] == 'fixture'\n"
                 "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
+                "assert os.environ['https_proxy'] == 'http://coordinator'\n"
+                "assert os.environ['NO_PROXY'] == 'tracker.test'\n"
+                "assert 'Http_Proxy' not in os.environ and 'SSL_CERT_FILE' not in os.environ\n"
                 "out=Path(__file__).with_suffix('.out')\n"
                 "if sys.argv[2] == 'comment': assert sys.stdin.read() == 'verified'\n"
                 "if sys.argv[2] == 'update':\n"
@@ -806,9 +809,13 @@ class PlanSyncTests(WorkflowCase):
                 "    assert os.environ['AGENT_BOX_SYNC_PARENT'] == '42'\n"
                 "    with out.open('xb') as f: f.write(sys.stdin.read().encode())\n"
                 "print(json.dumps({'id':'1','description':out.read_bytes().decode() if out.exists() else ''}))\n")
-            with patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(stub)]):
+            baseline = private / "baseline"
+            baseline.write_text(json.dumps({"https_proxy": "http://coordinator", "Http_Proxy": None}))
+            with patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(stub)]), \
+                    patch.dict(os.environ, clear=True, AGENT_BOX_RUNTIME_CONFIG="fixture", NO_PROXY="tracker.test",
+                               https_proxy="http://outer", Http_Proxy="http://outer", AGENT_BOX_API_BASELINE=str(baseline)):
                 server, failed = role_tools.server({"assignment": {"parent": "42", "source": "1"}},
-                                                   "sync", private, {}, self.root, [])
+                                                   "sync", private, self.root, [])
             body = "## Пример 🦊\r\n\r\n$(exit 1)\nEOF\r" + "ü" * 12000 + "\r\n"
             operations = [dict(action="get", task="https://tracker/1"),
                           dict(action="update", task="1", revision="rev", text=body),
@@ -816,13 +823,30 @@ class PlanSyncTests(WorkflowCase):
             request = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(name="tracker", arguments=op)))
                               + "\n" for i, op in enumerate(operations))
             replies = subprocess.check_output([server["command"], *server["args"]], input=request, text=True,
-                                              env=dict(os.environ, AGENT_BOX_RUNTIME_CONFIG="fixture",
-                                                       ANTHROPIC_API_KEY="synthetic"), timeout=10)
+                                              env=dict(AGENT_BOX_RUNTIME_CONFIG="wrong",
+                                                       ANTHROPIC_API_KEY="synthetic", Http_Proxy="http://model",
+                                                       https_proxy="http://model", NO_PROXY="", SSL_CERT_FILE="model"), timeout=10)
             self.assertEqual(len(replies.splitlines()), 4)
             self.assertFalse(list(private.glob("journal-*")))
             self.assertNotIn("isError", replies)
             self.assertFalse(failed.exists())
             self.assertEqual(stub.with_suffix(".out").read_bytes(), body.encode())
+
+    def test_named_codex_sync_shell_does_not_route_tracker_requests_through_the_endpoint(self):
+        """Tracker commands from the shell must restore both missing and overridden transport variables."""
+        from agent_box.tracker import cli
+        baseline = self.root / "baseline"
+        baseline.write_text(json.dumps({"HTTP_PROXY": None, "https_proxy": "http://coordinator",
+                                        "SSL_CERT_DIR": "/coordinator", "NO_PROXY": "tracker.test"}))
+        def check(args):
+            self.assertIsNone(os.environ.get("HTTP_PROXY"))
+            self.assertEqual(os.environ["https_proxy"], "http://coordinator")
+            self.assertEqual(os.environ["SSL_CERT_DIR"], "/coordinator")
+            self.assertEqual(os.environ["NO_PROXY"], "tracker.test")
+        with patch.dict(os.environ, clear=True, AGENT_BOX_SYNC_PARENT="", AGENT_BOX_API_BASELINE=str(baseline),
+                        HTTP_PROXY="http://model", https_proxy="http://model", SSL_CERT_DIR="/other", NO_PROXY=""), \
+                patch.object(cli, "dispatch", side_effect=check), patch.object(cli, "emit"):
+            self.assertEqual(cli.main(["get", "1"]), 0)
 
     def test_codex_sync_carries_the_same_parent_through_fallback(self):
         """A replacement sync must not gain permission to edit another task tree."""

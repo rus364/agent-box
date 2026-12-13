@@ -222,6 +222,53 @@ class MiniMaxTests(unittest.TestCase):
                 call("comment", "1")
             self.assertEqual(run.call_count, 5)
 
+    def test_comment_checks_the_description_on_its_own_read_before_posting(self):
+        """A concurrent edit after successful verification must remain visible for reconciliation."""
+        from agent_box.tracker import cli
+        from agent_box.tracker.core import Task
+        for edited in (True, False):
+            with self.subTest(edited=edited), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
+                                failed=str(root / "failed"))
+                task = Task("1", "p", "title", state="Ready", revision="r", description="saved")
+                adapter = Mock()
+                adapter.get.return_value = task
+                adapter.subtree.return_value = ["p"]
+                adapter.comment.return_value = {}
+
+                def launch(cmd, *, env, input, **kwargs):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with patch.dict(os.environ, env, clear=True), \
+                            patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")), \
+                            patch.multiple(cli.sys, stdin=io.StringIO(input), stdout=stdout, stderr=stderr):
+                        code = cli.main(cmd[2:])
+                    return Mock(returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
+
+                def call(action):
+                    return role_tools.tracker(root, settings, dict(action=action, task="1", text="note"))
+
+                saved = Mock(returncode=0, stdout=json.dumps(dict(id="1", description="saved")))
+                with patch.object(role_tools.subprocess, "run", return_value=saved) as run:
+                    call("get")
+                    role_tools.tracker(root, settings, dict(action="update", task="1", text="saved", revision="r"))
+                    call("get")
+                    if edited:
+                        task.description = "concurrent edit"
+                    run.side_effect = launch
+                    result = call("comment")
+                    adapter.get.assert_called_once_with("1")
+                    self.assertFalse((root / "tracker-pending").exists())
+                    if edited:
+                        adapter.comment.assert_not_called()
+                        self.assertIn("Sync: ERROR", result)
+                        self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "conflict"}])
+                        with self.assertRaises(ValueError):
+                            call("comment")
+                    else:
+                        adapter.comment.assert_called_once_with("1", "note")
+                        self.assertEqual(role_tools.outstanding_updates(root, str), [])
+
     def test_final_role_prompt_is_bounded_before_any_launch(self):
         """A fitting brief does not entitle the provider to an over-budget assignment."""
         policy = config.Config().workflow
@@ -413,7 +460,7 @@ class MiniMaxTests(unittest.TestCase):
             base = Path(tmp)
             root = base / "repo"
             root.mkdir()
-            server, failed = role_tools.server({"assignment": {"writes": ["nested"]}}, "worker", base, {}, root, [])
+            server, failed = role_tools.server({"assignment": {"writes": ["nested"]}}, "worker", base, root, [])
             def request(name, entry, **args):
                 params = dict(name=name, arguments=dict(entry=entry, **args))
                 return json.dumps(dict(id=1, method="tools/call", params=params)) + "\n"
@@ -449,7 +496,7 @@ class MiniMaxTests(unittest.TestCase):
             root = package.parent
             (root / "before").write_text("keep")
             with patch.object(role_tools, "__file__", str(package / "role_tools.py")):
-                server, _ = role_tools.server({"assignment": {"writes": ["."]}}, "worker", private, {}, root, [])
+                server, _ = role_tools.server({"assignment": {"writes": ["."]}}, "worker", private, root, [])
             def request(name, **args):
                 params = dict(name=name, arguments=args)
                 return json.dumps(dict(id=1, method="tools/call", params=params)) + "\n"
@@ -523,11 +570,10 @@ class MiniMaxTests(unittest.TestCase):
                 executable = tools / name
                 executable.write_text('#!/bin/sh\n[ -z "$MISE_DATA_DIR" ] || exit 1\necho 0.8.8\n')
                 executable.chmod(0o700)
-            binary, _, env, helper = mcode_launch.role_environment(private, dict(PATH=tmp, MISE_DATA_DIR=str(tools)))
+            binary, _, env = mcode_launch.role_environment(private, dict(PATH=tmp, MISE_DATA_DIR=str(tools)))
             self.assertEqual(binary, str(tools / "mcode"))
             self.assertEqual(env["PATH"].split(os.pathsep)[0], str(tools))
             self.assertNotIn("MISE_DATA_DIR", env)
-            self.assertNotIn("MISE_DATA_DIR", helper)
 
     def test_host_role_checks_the_resolved_version_before_account_access(self):
         """An unsupported executable gets neither role instructions nor credentials."""
@@ -753,7 +799,7 @@ class MixedWorkflowTests(WorkflowCase):
                                                              GIT_OBJECT_DIRECTORY="objects"):
             root = Path(tmp)
             (root / "staged").write_bytes(b"keep")
-            role_tools.server({}, "worker", root, {}, root, [])
+            role_tools.server({}, "worker", root, root, [])
             protected = json.loads((root / "scope.json").read_bytes())["protected"]
             for entry in ("staged", "staged.lock", "objects/pack/index"):
                 with self.assertRaises(ValueError):
@@ -777,7 +823,7 @@ class MixedWorkflowTests(WorkflowCase):
             (local / "HEAD").write_text("ref: refs/heads/main\n")
             (root / ".git").write_text("gitdir: local\n")
             with patch.dict(os.environ, PATH="/missing", GIT_CONFIG_COUNT="invalid"):
-                role_tools.server({}, "worker", base, {}, root, [])
+                role_tools.server({}, "worker", base, root, [])
             protected = json.loads((base / "scope.json").read_bytes())["protected"]
             self.assertEqual(set(protected), {str(local), str(common)})
             def apply(tool, path, **extra):
@@ -802,7 +848,7 @@ class MixedWorkflowTests(WorkflowCase):
             with patch.dict(os.environ, GIT_DIR=str(local), GIT_WORK_TREE=str(self.root),
                             GIT_COMMON_DIR=str(common)):
                 self.assertEqual(workflow.gw.head_sha(self.root), head)
-                role_tools.server({"assignment": {"parent": ""}}, "sync", local, {}, self.root, [])
+                role_tools.server({"assignment": {"parent": ""}}, "sync", local, self.root, [])
             scope = json.loads((local / "scope.json").read_bytes())
             self.assertIn(head, role_tools.history(self.root, {}, scope["git"]))
             with patch.object(role_tools.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")) as run:
@@ -817,7 +863,7 @@ class MixedWorkflowTests(WorkflowCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_DIR=str(git), GIT_WORK_TREE=str(self.root)):
             private = Path(tmp)
             head = workflow.gw.head_sha(self.root)
-            role_tools.server({"assignment": {"parent": ""}}, "sync", private, {}, self.root, [])
+            role_tools.server({"assignment": {"parent": ""}}, "sync", private, self.root, [])
             scope = json.loads((private / "scope.json").read_bytes())
             with patch.dict(os.environ, GIT_DIR="/wrong", GIT_WORK_TREE="/wrong"):
                 self.assertIn(head, role_tools.history(self.root, {}, scope["git"]))

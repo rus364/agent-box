@@ -189,7 +189,7 @@ def role_environment(private, env):
         if data := env.pop("MISE_DATA_DIR", None):
             resolver["MISE_DATA_DIR"] = data
         binary = host_binary(private, env, resolver)
-    return binary, profile, env, original
+    return binary, profile, env
 
 
 def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
@@ -197,7 +197,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, connection
 
-    binary, profile, env, original = role_environment(private, env)
+    binary, profile, env = role_environment(private, env)
     model = route["model"]
     effort = route["effort"]
     if route.get("api_provider"):
@@ -216,7 +216,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
               "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke").split()
     atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
         dict(tool_name=name, matcher=dict(kind="tool")) for name in denied]), 0o600)
-    server, failed = role_tools.server(route, role, private, original, root, read_paths)
+    server, failed = role_tools.server(route, role, private, root, read_paths)
     server["enabled"] = True
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
     allowed = role_tools.names(role)

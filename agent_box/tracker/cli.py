@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -18,6 +19,10 @@ from .audit import audit_project
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
                    root_task, set_checkboxes, sync_progress, task_context)
 from .registry import make_adapter
+
+
+class DescriptionConflict(TrackerError):
+    """The comment was refused before dispatch because its verified text changed."""
 
 
 def text_file(path):
@@ -513,6 +518,9 @@ def dispatch(args):
         if (not binding or not is_open
                 or parent and root_task(task, adapter.get).id != parent):
             raise TrackerError("Plan sync requires an open task in the assigned scope", "conflict")
+        if args.command == "comment" and "AGENT_BOX_SYNC_DIGEST" in os.environ:
+            if hashlib.sha256(task.description.encode()).hexdigest() != os.environ["AGENT_BOX_SYNC_DIGEST"]:
+                raise DescriptionConflict("Task description changed before journaling", "conflict")
     if args.command == "get":
         if args.canonical_id and task.id != args.task:
             raise TrackerError("Use the exact canonical task ID", "conflict")
@@ -609,6 +617,15 @@ def dispatch(args):
 
 def main(argv):
     try:
+        # Codex sync runs the tracker through its shell. Restore transport
+        # without importing model credentials from the external API baseline.
+        if "AGENT_BOX_SYNC_PARENT" in os.environ and "AGENT_BOX_API_BASELINE" in os.environ:
+            from ..external_launch import builtin_environment, tracker_transport
+            original = builtin_environment(os.environ)
+            for key in tuple(os.environ):
+                if tracker_transport(key):
+                    del os.environ[key]
+            os.environ.update({k: v for k, v in original.items() if tracker_transport(k)})
         result = dispatch(parser().parse_args(argv))
         emit(result)
         if isinstance(result, dict) and result.get("ok") is False and "errors" in result:
@@ -619,6 +636,8 @@ def main(argv):
         return 2
     except TrackerError as exc:
         detail = error_detail(exc)
+        if isinstance(exc, DescriptionConflict):
+            detail["description_conflict"] = True
         if isinstance(exc, AmbiguousReference) and "AGENT_BOX_SYNC_PARENT" in os.environ:
             detail = {"error": "Use an explicit task reference", "ambiguous_ids": exc.ids}
         print(json.dumps(detail), file=sys.stderr)

@@ -92,6 +92,12 @@ def builtin_environment(environment):
     return env
 
 
+def tracker_transport(name):
+    """urllib accepts mixed-case proxy names and gives lowercase names precedence."""
+    return (name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+            or name in {"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUEST_METHOD"})
+
+
 def connection(config, name, cli):
     if not valid_name(name):
         raise AgentBoxError("External launch requires a valid provider name")

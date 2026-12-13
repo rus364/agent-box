@@ -98,6 +98,7 @@ class ProviderRunnerTests(unittest.TestCase):
                         self.assertNotIn("AGENT_BOX_NOTIFY_CHAT_ID", kwargs["env"])
                         self.assertEqual(kwargs["env"]["AGENT_BOX_NOTIFY_OFF"], "1")
                         self.assertNotIn("BASH_ENV", kwargs["env"])
+                        self.assertNotIn("SSLKEYLOGFILE", kwargs["env"])
                         self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], "/fixture/ca")
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
                         self.assertNotIn(marker, os.environ)
@@ -112,12 +113,13 @@ class ProviderRunnerTests(unittest.TestCase):
                         return unittest.mock.Mock(returncode=0)
                     def prepare(command, name, cli, cfg, directory, env, **kwargs):
                         return command, {**{key: value for key, value in env.items() if key != marker},
-                                         "AGENT_BOX_HERDR_RUN": "coordinator", "BASH_ENV": "injected"}
+                                         "AGENT_BOX_HERDR_RUN": "coordinator", "BASH_ENV": "injected",
+                                         "SSLKEYLOGFILE": "model.log"}
                     with self.subTest(provider=provider, api=api, role=role), tempfile.TemporaryDirectory() as directory, \
                             patch.dict(os.environ, {**{key: value for key, value in os.environ.items() if key != marker},
                                                     "AGENT_BOX_HERDR_RUN": "coordinator", "NODE_OPTIONS": "--require=project",
                                                     "AGENT_BOX_NOTIFY_TOKEN": "bot", "AGENT_BOX_NOTIFY_CHAT_ID": "id",
-                                                    "NODE_EXTRA_CA_CERTS": "/fixture/ca"}, clear=True), \
+                                                    "NODE_EXTRA_CA_CERTS": "/fixture/ca", "SSLKEYLOGFILE": "session.log"}, clear=True), \
                             patch.object(r.subprocess, "Popen", side_effect=popen), \
                             patch.object(config, "effective_config", return_value=config.Config()), \
                             patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"), \

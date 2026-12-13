@@ -11,12 +11,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def isolated_environment(directory):
-    # A workspace session exports its runtime config, notification credentials
-    # and flags; the suite must see only its own fixtures, never the caller's.
-    env = {name: value for name, value in os.environ.items() if not name.startswith("AGENT_BOX_")}
-    # Workflow routing reads the calling agent and Claude's native overrides.
-    for name in ("CLAUDECODE", "CODEX_THREAD_ID", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
-        env.pop(name, None)
+    # Assertion failures may render the entire child environment. Provider
+    # credentials have arbitrary names, so only pass fixture settings.
+    env = {"LC_ALL": "C.UTF-8", "HOME": str(directory)}
     for name, child in {
         "XDG_CONFIG_HOME": "xdg-config", "XDG_DATA_HOME": "xdg-data",
         "XDG_CACHE_HOME": "cache", "XDG_STATE_HOME": "xdg-state",

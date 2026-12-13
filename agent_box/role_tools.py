@@ -28,9 +28,18 @@ def git_environment():
                 GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
 
 
-def server(route, role, private, original, root, read_paths):
+def server(route, role, private, root, read_paths):
     from . import runtime
     from .atomicio import atomic_write_json
+    from .external_launch import builtin_environment, tracker_transport
+    # The CLI can reapply endpoint settings before it starts this server.
+    # Capture the tracker's own settings before crossing that boundary.
+    environment = {}
+    if role == "sync":
+        keys = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                "XDG_DATA_HOME", "AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR",
+                "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"}
+        environment = {k: v for k, v in builtin_environment(os.environ).items() if k in keys or tracker_transport(k)}
     git = {}
     protected = []
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
@@ -58,7 +67,7 @@ def server(route, role, private, original, root, read_paths):
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
-                                  launcher=runtime.helper(), failed=str(failed), environment=original, git=git,
+                                  launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
                                   protected=protected, assignment=route.get("assignment", {})), 0o600)
     script = Path(__file__).resolve()
     if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
@@ -161,11 +170,7 @@ def tracker(root, config, args):
     elif action != "comments":
         raise ValueError
     data = args["text"] if action in ("comment", "update") else ""
-    env = dict(os.environ, **config["environment"])
-    for key in list(env):
-        if key.startswith(("ANTHROPIC_", "CLAUDE_", "AGENT_BOX_EXTERNAL_", "GIT_")):
-            del env[key]
-    env.pop("AGENT_BOX_API_BASELINE", None)
+    env = dict(config["environment"])
     env.update(config.get("git", {}))
     env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
@@ -179,8 +184,13 @@ def tracker(root, config, args):
         # Writes use canonical task IDs. Require both a matching reread and
         # a separate journal entry before another update of the same task.
         journal = obligation(task)
-        if source and action == "comment" and (not journal.exists() or not json.loads(journal.read_text())["verified"]):
-            raise ValueError
+        if source and action == "comment":
+            if not journal.exists():
+                raise ValueError
+            receipt = json.loads(journal.read_text())
+            if not receipt["verified"]:
+                raise ValueError
+            env["AGENT_BOX_SYNC_DIGEST"] = receipt["digest"]
         if action == "update" and journal.exists():
             raise ValueError
         # A lost reply cannot prove a mutation did not reach the tracker.
@@ -196,12 +206,17 @@ def tracker(root, config, args):
     try:
         result = subprocess.run(cmd, cwd=root, env=env, input=data, text=True, capture_output=True, timeout=90)
         if result.returncode:
-            if action == "get" and isinstance(result.stderr, str):
+            if action in ("get", "comment") and isinstance(result.stderr, str):
                 try:
                     detail = json.loads(result.stderr)
                 except ValueError:
                     detail = None
-                if isinstance(detail, dict) and detail.get("ambiguous_ids"):
+                if (action == "comment" and source and isinstance(detail, dict)
+                        and detail.get("description_conflict") is True):
+                    failed.with_name("pending-read-conflict-" + journal.name).touch()
+                    failed.with_name("tracker-pending").unlink()
+                    return f"Verification conflict for task {task}. Stop and report Sync: ERROR."
+                if action == "get" and isinstance(detail, dict) and detail.get("ambiguous_ids"):
                     pending.write_text(json.dumps([detail["ambiguous_ids"], bool(args.get("comments"))]))
                     return "Ambiguous task. Retry with #number, verified URL or known ID with canonical_id=true."
             raise ValueError
