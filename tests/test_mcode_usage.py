@@ -106,6 +106,28 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.assertFalse(report["fresh"])
         self.assertEqual(report["observed_at"], 1)
 
+    def test_one_expired_window_cannot_hide_the_other_reserve_from_routing(self):
+        """Routing must retain a low active window even if a subsequent refresh fails."""
+        from agent_box import routing
+        from agent_box.config import WorkflowConfig, model_entry
+        policy = WorkflowConfig()
+        policy.scout.models = [model_entry(dict(provider="mcode", model="minimax/MiniMax-M4")),
+                               model_entry(dict(provider="codex", model="fallback"))]
+        for expired, display in (("end_time", "—/1"), ("weekly_end_time", "1/—")):
+            with self.subTest(expired=expired):
+                self.http.return_value = {"model_remains": [{**self.row, expired: self.now - 1,
+                    "current_weekly_remaining_percent": 1, "current_interval_remaining_percent": 1}]}
+                live = usage.usage_snapshot("mcode", no_cache=True)
+                self.assertEqual([w["remaining"] for w in live["windows"]], [1])
+                with mock.patch.object(usage, "http_json", side_effect=OSError("offline")) as request:
+                    cached = usage.usage_snapshot("mcode")
+                    request.assert_called_once()
+                self.assertFalse(cached["fresh"])
+                for snapshot in (live, cached):
+                    selected = routing.select(policy, "scout", None, {"mcode": snapshot})
+                    self.assertEqual(selected["provider"], "codex")
+                    self.assertTrue(usage.format_snapshot(snapshot).startswith(display))
+
     def test_either_reset_invalidates_a_recent_cache_and_failed_refresh_stays_stale(self):
         """The five-hour and weekly windows can reset independently before the cache TTL."""
         for field, stale_display in (("end_time", "—/72"), ("weekly_end_time", "20/—")):
@@ -120,6 +142,9 @@ class MiniMaxUsageTests(unittest.TestCase):
                 clock.return_value = (self.now + 10000) / 1000
                 for failure in (OSError("offline"), RecursionError(), None):
                     self.http.side_effect = failure
+                    if failure is None:
+                        self.http.return_value = {"model_remains": [{**self.row, "end_time": self.now,
+                                                                     "weekly_end_time": self.now}]}
                     stale = usage.usage_snapshot("mcode")
                     self.assertFalse(stale["fresh"])
                     self.assertEqual(stale["source"], "cache")

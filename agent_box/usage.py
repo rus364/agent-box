@@ -539,8 +539,12 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         windows = usage_windows(provider, data, now)
         if not windows:
             raise AgentBoxError("No recognizable usage windows")
-        if provider == "mcode" and not all(current_window(window, now) for window in windows):
-            raise AgentBoxError("MiniMax returned an expired quota window")
+        if provider == "mcode":
+            # The two limits reset independently. Keep the expired field in
+            # the cache to force a refresh, but only report live observations.
+            windows = [window for window in windows if current_window(window, now)]
+            if not windows:
+                raise AgentBoxError("MiniMax returned only expired quota windows")
         try:
             atomic_write_json(cache, data, 0o600)
         except OSError:

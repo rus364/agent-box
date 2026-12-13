@@ -184,6 +184,15 @@ class TrackerWorkflowTests(unittest.TestCase):
         self.assertEqual(c.checkboxes("- <pre>\n  - [ ] hidden\n- [x] real")[0]["text"], "real")
         self.assertEqual(c.checkboxes("<div>\n</div>\n- [ ] hidden\n\n- [ ] real")[0]["text"], "real")
 
+    def test_angle_bracket_placeholders_do_not_hide_the_next_requirement(self):
+        """Markdown permits underscores in attributes but not in element names."""
+        c = self.core()
+        for placeholder in ("<deployment_target>", "</deployment_target>", "<déploiement>", "<x data_ä='1'>"):
+            body = placeholder + "\n- [ ] Confirm staging"
+            self.assertNotEqual(c.sync_progress(body), c.sync_progress(placeholder))
+            self.assertEqual(c.set_checkboxes(body, [1], True), body.replace("[ ]", "[x]"))
+        self.assertEqual(c.checkboxes("<deployment-target data_x='1'>\n- [ ] literal"), [])
+
     def test_ordered_continuations_do_not_split_completed_paragraphs(self):
         """Only an ordered list starting at one can interrupt an open paragraph."""
         c = self.core()

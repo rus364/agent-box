@@ -365,7 +365,8 @@ profile or `MINIMAX_DATA_DIR` for a custom directory. No extra mount is
 added. The command requests five-hour and weekly plan limits from the
 login region. An unlimited window shows ∞. The cache is separate for each
 login. The next lookup after either quota reset requests new limits even
-when the cache is recent. If the request fails, JSON marks cached limits
+when the cache is recent. If only one returned window has reset, the other
+still counts toward the workflow reserve. If the request fails, JSON marks cached limits
 as stale and the display hides expired windows.
 An expired login, unsupported credential store or rejected request
 can leave limits unavailable. Check `fresh` and `error` in JSON. MiniMax
