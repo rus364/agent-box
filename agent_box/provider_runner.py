@@ -79,6 +79,7 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 
 def redact_report(report, urls, secrets, custom):
     """Clean the final text before parsing findings or handing off a receipt."""
+    original = report
     for url in sorted(urls, key=len, reverse=True):
         report = report.replace(url, "<redacted proxy URL>")
         with contextlib.suppress(ValueError):
@@ -95,8 +96,12 @@ def redact_report(report, urls, secrets, custom):
     # an unresolved high finding into an eligible incremental acceptance.
     from .plan_sync import SYNC_LINE, outcome
     values = sorted((value for value in secrets | custom if value and value in report), key=len, reverse=True)
-    if not values:
+    if not values and original == report:
         return report
+    # Match complete values before splitting at line or location boundaries.
+    for value in values:
+        if any(char.isspace() for char in value):
+            report = report.replace(value, "<redacted credential>")
 
     def clean(text, *, location=False):
         for value in values:
@@ -125,7 +130,17 @@ def redact_report(report, urls, secrets, custom):
             return line[:start] + clean(finding[2], location=True) + clean(line[end:])
         return clean(line)
 
-    return "".join(clean_line(line) for line in report.splitlines(keepends=True))
+    def controls(text):
+        for line in text.splitlines():
+            if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
+                yield line
+            elif finding := FINDING.match(line):
+                yield finding[1]
+
+    cleaned = "".join(clean_line(line) for line in report.splitlines(keepends=True))
+    if list(controls(original)) != list(controls(cleaned)):
+        invalid("response", "credential overlaps report control syntax")
+    return cleaned
 
 
 def review_report(text):

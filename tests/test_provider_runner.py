@@ -599,8 +599,9 @@ class FailureDiagnosticsTests(unittest.TestCase):
             for provider in ("codex", "claude"):
                 endpoint = getattr(options.agents.external_apis["fixture"], provider)
                 endpoint.env["CUSTOM"] = "endpoint-secret"
+                endpoint.env["MULTILINE"] = "first-private\nsecond-private"
                 endpoint.models["example"]["env"] = {"EXTRA": "model-secret"}
-                trial = ("Verdict: NEEDS_WORK\n- [HIGH] README.md:1 — line 112 endpoint-secret model-secret")
+                trial = ("Verdict: NEEDS_WORK\n- [HIGH] README.md:1 — line 112 endpoint-secret model-secret first-private\nsecond-private")
                 if provider == "codex":
                     stream = io.StringIO()
                     codex_reply(stream, trial + " literal-secret inherited-secret X-Gateway-Token:123456 HIGH PASS")
@@ -612,6 +613,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 result = self.run_response(payload.encode(), route=route, on_completed=completed.append)
                 self.assertEqual(completed, [result])
                 self.assertNotIn("-secret", result["text"])
+                self.assertNotIn("-private", result["text"])
                 self.assertNotIn("123456", result["text"])
                 self.assertIn("line 112", result["text"])
                 self.assertEqual(result["findings"], [{"severity": "HIGH", "location": "README.md:1"}])
@@ -623,6 +625,12 @@ class FailureDiagnosticsTests(unittest.TestCase):
                     passed = self.run_response(stream.getvalue().encode(), route=route)
                     self.assertEqual(passed["verdict"], "PASS")
                     self.assertEqual(passed["text"].count("PASS"), 1)
+
+    def test_multiline_redaction_cannot_hide_a_finding(self):
+        """An ambiguous echo spanning control syntax cannot turn into an acceptable report."""
+        with self.assertRaisesRegex(self.r.ProviderFailure, "control syntax"):
+            self.r.redact_report("Verdict: NEEDS_WORK\nEcho\n- [HIGH] path:1 issue", set(),
+                                 {"Echo\n- [HIGH]"}, set())
 
     def test_sync_status_survives_a_custom_setting_collision(self):
         """The same setting must be private in prose and preserved as a verified status."""

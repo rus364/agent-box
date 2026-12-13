@@ -181,7 +181,10 @@ def role_environment(private, env):
                MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
                MCODE_OFFLINE="1")
     if binary != mcode.BINARY:
-        binary = host_binary(private, env, original)
+        resolver = original.copy()
+        if data := env.pop("MISE_DATA_DIR", None):
+            resolver["MISE_DATA_DIR"] = data
+        binary = host_binary(private, env, resolver)
     return binary, profile, env, original
 
 

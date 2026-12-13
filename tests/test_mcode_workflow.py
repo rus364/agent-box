@@ -403,6 +403,29 @@ class MiniMaxTests(unittest.TestCase):
         self.assertTrue(last.endswith("3\ttail\n"))
         self.assertEqual((first + middle + last).count("é"), 140000)
 
+    def test_custom_mise_data_root_reaches_only_the_shim_resolver(self):
+        """A private HOME must not silently switch the configured MiniMax or Node installation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tools = base / "custom root"
+            tools.mkdir()
+            private = base / "role"
+            private.mkdir()
+            mise = base / "mise"
+            mise.write_text('#!/bin/sh\n[ "$1" = which ] && [ -n "$MISE_DATA_DIR" ] || exit 1\n'
+                            'echo "$MISE_DATA_DIR/$2"\n')
+            mise.chmod(0o700)
+            for name in ("node", "mcode"):
+                (base / name).symlink_to(mise)
+                executable = tools / name
+                executable.write_text('#!/bin/sh\n[ -z "$MISE_DATA_DIR" ] || exit 1\necho 0.8.8\n')
+                executable.chmod(0o700)
+            binary, _, env, helper = mcode_launch.role_environment(private, dict(PATH=tmp, MISE_DATA_DIR=str(tools)))
+            self.assertEqual(binary, str(tools / "mcode"))
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(tools))
+            self.assertNotIn("MISE_DATA_DIR", env)
+            self.assertNotIn("MISE_DATA_DIR", helper)
+
     def test_host_role_checks_the_resolved_version_before_account_access(self):
         """An unsupported executable gets neither role instructions nor credentials."""
         route = parse_spec("--scout", "mcode@fixture:org/model:high")[0]
