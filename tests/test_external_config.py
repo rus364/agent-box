@@ -66,6 +66,14 @@ class ExternalTomlRenderingTests(unittest.TestCase):
 
 
 class ExternalConfigTests(unittest.TestCase):
+    def test_model_picker_help_explains_minimax_only_discovery(self):
+        """The shared catalog is also available without a Codex or Claude URL."""
+        prefix = ("agents", "external_apis", "fixture")
+        help_text = config_menu.help_for((*prefix, "models"))
+        self.assertLess(help_text.index("Codex"), help_text.index("Claude"))
+        self.assertLess(help_text.index("Claude"), help_text.index("MiniMax"))
+        self.assertIn("API format", config_menu.help_for((*prefix, "mcode", "url")))
+
     def test_a_named_key_must_fit_the_environment_before_any_role_runs(self):
         """A JSON escape must neither break process creation nor expose the key in the error."""
         for provider in ("mcode", "codex", "claude"):

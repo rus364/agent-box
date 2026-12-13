@@ -82,6 +82,8 @@ FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
 _BREAK = re.compile(r"<br" + OPEN_TAG_END, re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
+_BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?:severity[\W_]+)?(" + "|".join(SEVERITIES)
+                         + r")[*_~:)\x60]*\s+", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
 
@@ -106,15 +108,15 @@ def severity_labels(line):
         line = line[:finding.end(2)]
     if "&" in line:
         line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
-    # A bare severity before a source location also signals a finding.
-    # Exclude the path itself and the explanation of a valid finding.
-    if not finding and (coordinate := re.search(r"(?::|#L)[0-9]", line)):
-        parts = line[:coordinate.start()].rsplit(None, 1)
-        if len(parts) == 2:
-            for word in re.findall(r"[^\W_]+", parts[0].upper()):
-                if word in SEVERITIES:
-                    yield word
-                    return
+    # A bare label occupies the finding prefix. Evidence can mention high
+    # effort and a source location without reporting a problem.
+    if not finding and (":" in line or "#L" in line):
+        plain = re.sub(r"<[^<>]*>", "", line)
+        if label := _BARE_LABEL.match(plain):
+            rest = plain[label.end():]
+            if re.match(r"\S+(?::|#L)[0-9]", rest) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest):
+                yield label[1].upper()
+                return
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())

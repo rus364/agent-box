@@ -501,7 +501,11 @@ def help_for(path):
         if len(rel) == 1:
             return HELP["agents.external_apis"]
         if len(rel) == 2 and path[-1] in EXTERNAL_AGENTS:
+            if path[-1] == "mcode":
+                return "MiniMax Code endpoint, API format and default model for this connection."
             return f"{path[-1].title()} endpoint of this API: its own URL, default model and environment, used only when {path[-1]} runs against it."
+        if len(rel) == 3 and rel[1:] == ("mcode", "url"):
+            return "HTTP(S) base URL for the selected MiniMax API format, without credentials, query or fragment."
         if len(rel) == 3 and rel[1] == "models":
             return ("Settings for this model ID, shared by every CLI with a URL here. Workflow candidates select it through the "
                     "model picker; the ID sent to the API is the key itself.")
@@ -514,9 +518,9 @@ def help_for(path):
                         "for example https://api.deepseek.com or https://openrouter.ai/api/v1; Claude requires the Anthropic "
                         "Messages API, for example https://api.deepseek.com/anthropic or https://openrouter.ai/api."),
                 "model_defaults": "Fallback settings for models on this connection, including custom IDs. Model overrides and published values take precedence.",
-                "models": ("Models of this API for all configured CLIs, keyed by ID. Opening this list loads the provider's model list "
-                           "(GET {Codex URL}/models, else {Claude URL}/v1/models): add a model from it with its settings filled in, "
-                           "or enter an ID by hand. A listed model is a suggestion, not proof of account access."),
+                "models": ("Shared model IDs. Discovery tries configured URLs in order, starting with Codex /models, "
+                           "then Claude /v1/models, then MiniMax using its selected API format. "
+                           "Choose a suggested model or enter an ID. A listing does not guarantee account access."),
                 "default_model": "Configured model used without --model. Empty uses the first ID accepted by this CLI. Explicit selection is stable across file ordering.",
                 "display_name": "Optional model picker label; the model ID sent to the API stays unchanged.",
                 "effort": "Model reasoning default; default leaves the CLI/provider choice. Explicit CLI/workflow effort takes priority. Claude launches a level it lacks with its own default.",

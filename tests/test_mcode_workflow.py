@@ -1127,6 +1127,30 @@ open('consumed', 'w').close()
                     apply("move_file", "ordinary", destination=path + ".new")
             self.assertEqual((root / "ordinary").read_text(), "safe")
 
+    def test_scoped_roles_use_coordinator_git_without_inheriting_other_binaries(self):
+        """A custom Git installation must work before and after the provider changes PATH."""
+        import subprocess
+        head = workflow.gw.head_sha(self.root)
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            tools = private / "custom"
+            tools.mkdir()
+            (tools / "git").symlink_to(which("git"))
+            (tools / "unrelated").symlink_to(which("git"))
+            with patch.object(role_tools.shutil, "which", which), patch.dict(os.environ, PATH=str(tools)), \
+                    patch.object(os, "defpath", str(private / "absent")):
+                role_tools.server({}, "worker", private, self.root, [])
+                role_tools.server({"assignment": {"parent": ""}}, "sync", private, self.root, [])
+                scope = json.loads((private / "scope.json").read_bytes())
+                with patch.dict(os.environ, PATH="/wrong"):
+                    self.assertIn(head, role_tools.history(self.root, {}, scope["git"]))
+                    with patch.object(role_tools.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")) as run:
+                        role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                    env = run.call_args.kwargs["env"]
+                    self.assertIsNone(which("unrelated", path=env["PATH"]))
+                    self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root,
+                                                             text=True, env=env).strip(), head)
+
     def test_scoped_git_uses_explicit_common_objects_without_inheriting_caller_overrides(self):
         """A worktree HEAD alone cannot resolve the assignment's history."""
         common = self.root / ".git"

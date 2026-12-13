@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,23 +30,43 @@ def git_environment():
                 GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
 
 
+def git_path(private, environment):
+    """Expose only the coordinator's Git to probes, scoped history and the tracker CLI."""
+    from .provider_runner import coordinator_path
+    from .errors import AgentBoxError
+    binary = shutil.which("git", path=coordinator_path(environment))
+    system = shutil.which("git", path=os.defpath)
+    if not binary or binary == system or system and os.path.samefile(binary, system):
+        return os.defpath
+    # The tracker's own repository probes also invoke Git by name. Adding
+    # the installation directory would expose unrelated executable overrides.
+    directory = Path(tempfile.mkdtemp(dir=private, prefix="git-bin-")).absolute()
+    if os.pathsep in str(directory):
+        raise AgentBoxError("Cannot represent the private Git directory on PATH")
+    (directory / "git").symlink_to(binary)
+    return str(directory) + os.pathsep + os.defpath
+
+
 def server(route, role, private, root, read_paths):
     from . import runtime
     from .atomicio import atomic_write_json
     from .external_launch import builtin_environment, tracker_transport
     # The CLI can reapply endpoint settings before it starts this server.
     # Capture the tracker's own settings before crossing that boundary.
+    original = builtin_environment(os.environ)
     environment = {}
     if role == "sync":
         keys = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
                 "XDG_DATA_HOME", "AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR",
                 "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"}
-        environment = {k: v for k, v in builtin_environment(os.environ).items() if k in keys or tracker_transport(k)}
+        environment = {k: v for k, v in original.items() if k in keys or tracker_transport(k)}
     git = {}
     protected = []
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
     stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
     probe = git_environment() | selected | stores
+    if role in ("worker", "sync", "reviewer"):
+        probe["PATH"] = git_path(private, original)
     if role == "worker":
         if os.path.lexists(Path(root) / ".git") or selected:
             from .repo_binding import alternate_object_dirs, git_dir
@@ -77,6 +98,8 @@ def server(route, role, private, root, read_paths):
         # Git decodes quoted alternate lists relative to the assigned root.
         git = dict(stores, GIT_DIR=str(git_dir(root, environ=probe)), GIT_WORK_TREE=str(Path(root).resolve()),
                    GIT_COMMON_DIR=str(git_dir(root, common=True, environ=probe)))
+    if role in ("sync", "reviewer"):
+        git["PATH"] = probe["PATH"]
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
@@ -143,10 +166,11 @@ def history(root, args, git=None):
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
             options.append(oid("base") + ".." + oid("head"))
-    # Resolve only system tools. Ambient Git settings could redirect even a
+    # Use the coordinator's Git. Ambient Git settings could redirect even a
     # read-only query to a different checkout or trigger an external helper.
     env = git_environment()
-    env.update(git or {"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
+    env.update({"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
+    env.update(git or {})
     command = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "log",
                "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s", *options, "--"]
     with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -205,8 +229,8 @@ def tracker(root, config, args):
         raise ValueError
     data = args["text"] if action in ("comment", "update") else ""
     env = dict(config["environment"])
-    env.update(config.get("git", {}))
     env["PATH"] = os.defpath
+    env.update(config.get("git", {}))
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     env.update(sync_environment(config["assignment"]))
     if action in ("comment", "update"):

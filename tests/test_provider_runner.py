@@ -231,6 +231,19 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.redact_report("Verdict: PASS\n- **HIGH** b:2 — bug", set(), {"HIGH"}, set())
         runner.review_report("Verdict: PASS\n- High confidence after checking service.py.\nRead src/high.py:2")
 
+    def test_review_prose_can_describe_effort_and_cite_a_location(self):
+        """Words such as high and low in evidence are not severity labels."""
+        from agent_box import provider_runner as runner
+        for evidence in ("The high effort route was checked at agent_box/mcode_launch.py:226",
+                         "- Checked critical paths at service.py:12 — verified",
+                         "High effort is covered by test_routes.py:5",
+                         "Read src/low/model.py:7 and medium.py:3"):
+            for verdict in ("PASS", "NEEDS_WORK\n- [LOW] report.py:2 — typo"):
+                with self.subTest(evidence=evidence, verdict=verdict):
+                    text = "Verdict: " + verdict + "\n" + evidence
+                    clean = runner.redact_report(text, set(), {"high"}, set())
+                    self.assertEqual(runner.review_report(text), runner.review_report(clean))
+
     def test_a_finding_can_quote_severity_labels_in_its_explanation(self):
         """Evidence in the problem text must not become another severity during parsing or redaction."""
         from agent_box import provider_runner as runner
