@@ -161,6 +161,31 @@ class MiniMaxTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 role_tools.tracker(".", settings, dict(args, action="comment", text="note"))
 
+    def test_sync_needs_matching_reread_then_journal_for_each_task(self):
+        """A comment on the source cannot confirm a different task or an unsaved description."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "1", "source": "1"},
+                            failed=str(root / "failed"))
+            def call(action, task, body="saved"):
+                run.return_value = Mock(returncode=0, stdout=json.dumps(dict(id=task, description=body)))
+                role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
+
+            call("get", "1")
+            for task in ("1", "2"):
+                call("update", task)
+            call("get", "1")
+            call("comment", "1")
+            with self.assertRaises(ValueError):
+                call("get", "2", "different")
+            with self.assertRaises(ValueError):
+                call("comment", "2")
+            self.assertEqual(len(list(root.glob("journal-*"))), 1)
+            call("get", "2")
+            self.assertEqual(len(list(root.glob("journal-*"))), 1)
+            call("comment", "2")
+            self.assertFalse(list(root.glob("journal-*")))
+
     def test_final_role_prompt_is_bounded_before_any_launch(self):
         """A fitting brief does not entitle the provider to an over-budget assignment."""
         policy = config.Config().workflow
@@ -197,6 +222,9 @@ class MiniMaxTests(unittest.TestCase):
         adapter.subtree.return_value = ["p"]
         adapter.get.side_effect = lambda ref: task if ref == "1" else Task(ref, "p", "parent")
         with patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")):
+            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), \
+                    patch.object(adapter, "get", return_value=task), self.assertRaisesRegex(AgentBoxError, "canonical"):
+                cli.dispatch(cli.parser().parse_args(["comment", "#1", "--file", "-"]))
             for scope, state, allowed in (("42", "Ready", True), ("", "Ready", True), ("2", "Ready", False),
                                           ("42", "Done", False), ("", "Unknown", False)):
                 task.state = state
@@ -480,6 +508,23 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
+
+    def test_scoped_history_and_tracker_share_the_selected_external_git_directory(self):
+        """A worktree need not contain .git when the coordinator has selected it explicitly."""
+        git = self.root.parent / "metadata"
+        (self.root / ".git").rename(git)
+        self.addCleanup(git.rename, self.root / ".git")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GIT_DIR=str(git), GIT_WORK_TREE=str(self.root)):
+            private = Path(tmp)
+            head = workflow.gw.head_sha(self.root)
+            role_tools.server({}, "sync", private, {}, self.root, [])
+            scope = json.loads((private / "scope.json").read_bytes())
+            with patch.dict(os.environ, GIT_DIR="/wrong", GIT_WORK_TREE="/wrong"):
+                self.assertIn(head, role_tools.history(self.root, {}, scope["git"]))
+                with patch.object(role_tools.subprocess, "run", return_value=Mock(returncode=0, stdout="{}")) as run:
+                    role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                    env = run.call_args.kwargs["env"]
+                    self.assertEqual((env["GIT_DIR"], env["GIT_WORK_TREE"]), (str(git), str(self.root)))
 
     def test_delegate_requires_worker_grants_and_history_survives_integration(self):
         """The managed candidate receives concrete paths and a reviewer can see an earlier patch."""

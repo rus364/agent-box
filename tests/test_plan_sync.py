@@ -270,7 +270,7 @@ class PlanSyncTests(WorkflowCase):
         """A sync agent can report a failed readback without disguising it as a decision conflict or retrying."""
         report = "Task 2 saved; task 3 write outcome unknown after timeout.\nSync: ERROR\n"
         for native in (True, False):
-            with self.subTest(native=native), patch.object(workflow, "candidates", return_value={}), \
+            with self.subTest(native=native), patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}), \
                     patch.object(workflow, "execute", return_value={"report": report, "route": {"model": "sync"},
                                                                    "diagnostics": {"usage": None}}) as execute:
                 if native:
@@ -297,7 +297,7 @@ class PlanSyncTests(WorkflowCase):
         with patch.object(workflow, "execute") as execute:
             self.assertEqual(self.run_workflow("sync", "1", "--event", "after")["status"], "SKIPPED")
             execute.assert_not_called()
-        with patch.object(workflow, "candidates", return_value={"provider": "codex"}) as choose, \
+        with patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}) as choose, \
                 patch.object(workflow, "execute", return_value={
                     "report": "No drift.\nSync: UNCHANGED\n", "route": {"model": "gpt-sync"},
                     "diagnostics": {"usage": None}}) as execute:
@@ -308,7 +308,7 @@ class PlanSyncTests(WorkflowCase):
         self.assertIn("Source: 1", execute.call_args.args[4])
 
     def sync_assignment(self, task_id):
-        with patch.object(workflow, "resolve", REAL_RESOLVE), patch.object(workflow, "candidates", return_value={}), \
+        with patch.object(workflow, "resolve", REAL_RESOLVE), patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}), \
                 patch.object(workflow, "execute", return_value={
                     "report": "Sync: UNCHANGED\n", "route": {}, "diagnostics": {"usage": None}}) as execute:
             self.run_workflow("sync", task_id, "--managed")
@@ -708,7 +708,7 @@ class PlanSyncTests(WorkflowCase):
         report = "Task 2 correction saved; the report omitted its outcome.\n"
         recovery = "**Sync: UPDATED**\nTask 2 reread: correction saved, scope complete.\n"
         for native in (True, False):
-            with self.subTest(native=native), patch.object(workflow, "candidates", return_value={}), \
+            with self.subTest(native=native), patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}), \
                     patch.object(workflow, "execute", return_value={"report": report, "route": {},
                                                                    "diagnostics": {"usage": None}}) as execute:
                 if native:
@@ -739,7 +739,7 @@ class PlanSyncTests(WorkflowCase):
             execute.assert_not_called()
 
     def test_failed_run_is_visible_and_never_reinterpreted_as_no_drift(self):
-        with patch.object(workflow, "candidates", return_value={}), \
+        with patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}), \
                 patch.object(workflow, "execute", side_effect=AgentBoxError("lost response")):
             with self.assertRaisesRegex(AgentBoxError, "writes may have completed"):
                 self.run_workflow("sync", "1", "--managed")
@@ -787,24 +787,27 @@ class PlanSyncTests(WorkflowCase):
                 "import json, os, sys\nfrom pathlib import Path\n"
                 "assert os.environ['AGENT_BOX_RUNTIME_CONFIG'] == 'fixture'\n"
                 "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
-                "if sys.argv[2] == 'get': print(json.dumps({'id':'1'}))\n"
-                "else:\n"
+                "out=Path(__file__).with_suffix('.out')\n"
+                "if sys.argv[2] == 'comment': assert sys.stdin.read() == 'verified'\n"
+                "if sys.argv[2] == 'update':\n"
                 "    assert sys.argv[1:] == ['tracker','update','1','--revision','rev','--description-file','-']\n"
                 "    assert os.environ['AGENT_BOX_SYNC_PARENT'] == '42'\n"
-                "    with Path(__file__).with_suffix('.out').open('xb') as f: f.write(sys.stdin.buffer.read())\n")
+                "    with out.open('xb') as f: f.write(sys.stdin.buffer.read())\n"
+                "print(json.dumps({'id':'1','description':out.read_text() if out.exists() else ''}))\n")
             with patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(stub)]):
                 server, failed = role_tools.server({"assignment": {"parent": "42", "source": "1"}},
                                                    "sync", private, {}, self.root, [])
             body = "## Пример 🦊\n\n$(exit 1)\nEOF\n" + "ü" * 12000 + "\n"
             operations = [dict(action="get", task="https://tracker/1"),
                           dict(action="update", task="1", revision="rev", text=body),
-                          dict(action="get", task="1")]
+                          dict(action="get", task="1"), dict(action="comment", task="1", text="verified")]
             request = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(name="tracker", arguments=op)))
                               + "\n" for i, op in enumerate(operations))
             replies = subprocess.check_output([server["command"], *server["args"]], input=request, text=True,
                                               env=dict(os.environ, AGENT_BOX_RUNTIME_CONFIG="fixture",
                                                        ANTHROPIC_API_KEY="synthetic"), timeout=10)
-            self.assertEqual(len(replies.splitlines()), 3)
+            self.assertEqual(len(replies.splitlines()), 4)
+            self.assertFalse(list(private.glob("journal-*")))
             self.assertNotIn("isError", replies)
             self.assertFalse(failed.exists())
             self.assertEqual(stub.with_suffix(".out").read_bytes(), body.encode())
@@ -847,6 +850,7 @@ class PlanSyncTests(WorkflowCase):
                 (["read", "attempted", "written"], {"result": "Sync: UPDATED"}, True),
                 (["read", "attempted", "written"], {"result": "Sync: UNCHANGED"}, False),
                 (["read"], {"result": "Sync: UNCHANGED", "permission_denials": [{"tool_name": "Bash"}]}, False),
+                (["read", "attempted", "written", "unverified"], {"result": "Sync: UPDATED"}, False),
                 (["read", "attempted", "written", "pending"], {"result": "Sync: UPDATED"}, False),
                 (["read", "attempted"], json.loads(quota), False)):
             def launch(argv, **kwargs):
@@ -855,7 +859,7 @@ class PlanSyncTests(WorkflowCase):
                 path = Path(cfg["mcpServers"]["scope"]["args"][-1])
                 self.assertEqual(json.loads(path.read_text())["assignment"], spec["assignment"])
                 for event in events:
-                    (path.parent / ("tracker-" + event)).touch()
+                    (path.parent / ("journal-task" if event == "unverified" else "tracker-" + event)).touch()
                 kwargs["stdout"].write(json.dumps(response))
                 return Mock(returncode=0)
 

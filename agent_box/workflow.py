@@ -1340,9 +1340,21 @@ class NoSyncProvider(ProviderFailures):
     """Every attempted candidate failed before it could write tracker tasks."""
 
 
-def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None):
+def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignment=None):
+    """Check every possible delivery before reserving a round or recording possible writes."""
+    from .role_tools import role_prompt, uses_scope
     from .text_delivery import check_size
     check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
+    for candidate in [selected, *selected["fallbacks"]]:
+        if uses_scope(candidate["provider"], role, assignment):
+            scoped = role_prompt(role, read_paths[0] if (assignment or {}).get("pages_only") else root, prompt)
+            check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
+            return scoped
+
+
+def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None):
+    from .role_tools import uses_scope
+    scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
     for candidate in [selected, *selected["fallbacks"]]:
         try:
@@ -1350,14 +1362,10 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             def completed(report):
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
-            delivery = prompt
-            from .role_tools import role_prompt, uses_scope
             scoped = uses_scope(candidate["provider"], role, assignment)
             if scoped or role == "sync" and assignment:
                 candidate = dict(candidate, assignment=assignment or {})
-            if scoped:
-                delivery = role_prompt(role, read_paths[0] if candidate["assignment"].get("pages_only") else root, prompt)
-                check_size(len(delivery.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
+            delivery = scoped_prompt if scoped else prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
                          **({"on_completed": lambda report: on_completed(completed(report))} if on_completed else {}))
@@ -2686,6 +2694,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
                                       config.workflow.languages().engineering,
                                       text_settings=config.workflow, text_config=config)
+            managed_prompt(config.workflow, selected, "reviewer", root, prompt)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)
             delivered = read_delegation_input(root, descriptor)

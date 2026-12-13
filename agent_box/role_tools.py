@@ -26,10 +26,19 @@ def role_prompt(role, root, prompt):
 def server(route, role, private, original, root, read_paths):
     from . import runtime
     from .atomicio import atomic_write_json
+    git = {}
+    if role in ("sync", "reviewer") and (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
+        from .repo_binding import git_dir, repository_root
+        from .errors import AgentBoxError
+        # Resolve the coordinator's selection before the role changes cwd.
+        # Never forward arbitrary Git configuration or a different checkout.
+        if repository_root(root) != Path(root).resolve():
+            raise AgentBoxError("Selected Git worktree does not match the role assignment")
+        git = dict(GIT_DIR=str(git_dir(root)), GIT_WORK_TREE=str(Path(root).resolve()))
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
-                                  launcher=runtime.helper(), failed=str(failed), environment=original,
+                                  launcher=runtime.helper(), failed=str(failed), environment=original, git=git,
                                   assignment=route.get("assignment", {})), 0o600)
     server = dict(type="stdio", command=sys.executable,
                   args=["-I", "-S", str(Path(__file__).resolve()), str(scope)])
@@ -62,12 +71,13 @@ def tools(role):
                            "Skip commits with skip. Page with start (line 1) and character offset.",
                            [], base="string", head="string", commit="string", skip="integer", start="integer", offset="integer"))
     if role == "sync":
-        result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision).",
+        result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision). "
+                           "Use canonical IDs for writes. After each update get the task, verify text, then comment.",
                            ["action", "task"], action="string", task="string", text="string", revision="string", include_done="boolean", comments="boolean"))
     return result
 
 
-def history(root, args):
+def history(root, args, git=None):
     def oid(key):
         value = args[key]
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
@@ -88,7 +98,8 @@ def history(root, args):
         # read-only query to a different checkout or trigger an external helper.
         env = dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_ALLOW_PROTOCOL="")
-        subprocess.run(["git", "--git-dir=.git", "--work-tree=.", "--no-pager", "--no-replace-objects",
+        env.update(git or {"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
+        subprocess.run(["git", "--no-pager", "--no-replace-objects",
                         "-c", "core.fsmonitor=false", "log", "--no-ext-diff", "--no-textconv", "--no-show-signature",
                         "--no-color", "--format=%H %s", *options, "--"], cwd=root,
                        stdout=out, stderr=subprocess.DEVNULL, env=env, timeout=20, check=True)
@@ -97,6 +108,12 @@ def history(root, args):
 
 
 def tracker(root, config, args):
+    failed = Path(config["failed"])
+    source = config["assignment"].get("source")
+
+    def obligation(task_id):
+        return failed.with_name("journal-" + hashlib.sha256(task_id.encode()).hexdigest())
+
     action, task = args["action"], args["task"]
     if not isinstance(task, str) or not task or task.startswith("-"):
         raise ValueError
@@ -118,13 +135,18 @@ def tracker(root, config, args):
         if key.startswith(("ANTHROPIC_", "CLAUDE_", "AGENT_BOX_EXTERNAL_", "GIT_")):
             del env[key]
     env.pop("AGENT_BOX_API_BASELINE", None)
+    env.update(config.get("git", {}))
     env["PATH"] = os.defpath
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     if action in ("comment", "update"):
-        failed = Path(config["failed"])
-        if not data.strip() or failed.exists() or any(failed.parent.glob("pending-read-*")):
+        if not isinstance(data, str) or not data.strip() or failed.exists() or any(failed.parent.glob("pending-read-*")):
             raise ValueError
-        if config["assignment"].get("source") and not failed.with_name("tracker-read").exists():
+        if source and not failed.with_name("tracker-read").exists():
+            raise ValueError
+        # Writes use canonical task IDs. Require both a matching reread and
+        # a separate journal entry before another update of the same task.
+        journal = obligation(task)
+        if journal.exists() and (action == "update" or journal.read_bytes()):
             raise ValueError
         env["AGENT_BOX_SYNC_PARENT"] = config["assignment"]["parent"]
         # A lost reply cannot prove a mutation did not reach the tracker.
@@ -148,14 +170,26 @@ def tracker(root, config, args):
     if pending is not None:
         pending.unlink(missing_ok=True)
         if action == "get":
-            source = config["assignment"].get("source")
-            if not source or task == source or str(json.loads(result.stdout)["id"]) == source:
-                Path(config["failed"]).with_name("tracker-read").touch()
+            if source:
+                found = json.loads(result.stdout)
+                canonical = str(found["id"])
+                journal = obligation(canonical)
+                if journal.exists() and (expected := journal.read_bytes()):
+                    if hashlib.sha256(found["description"].encode()).digest() != expected:
+                        raise ValueError
+                    journal.write_bytes(b"")
+                if canonical == source:
+                    failed.with_name("tracker-read").touch()
             if args.get("comments"):
                 plain = [*cmd[:-1], "--no-comments"]
                 key = hashlib.sha256(json.dumps(plain).encode()).hexdigest()
                 pending.with_name("pending-read-" + key).unlink(missing_ok=True)
     else:
+        if source and action == "update":
+            canonical = str(json.loads(result.stdout)["id"])
+            obligation(canonical).write_bytes(hashlib.sha256(data.encode()).digest())
+        elif action == "comment":
+            journal.unlink(missing_ok=True)
         failed.with_name("tracker-written").touch()
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
@@ -283,7 +317,7 @@ def serve(config):
                 if name == "tracker":
                     text = tracker(root, config, args)
                 elif name == "history":
-                    text = history(root, args)
+                    text = history(root, args, config.get("git"))
                 else:
                     text = file_tool(root, list(map(Path, config["paths"])), name, args,
                                      config["assignment"].get("writes", ()))

@@ -748,7 +748,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     with contextlib.suppress(AgentBoxError):
                         status = outcome(report)
                     if status in ("UPDATED", "UNCHANGED") and (
-                            not (private / "tracker-read").exists()
+                            any(private.glob("journal-*")) or not (private / "tracker-read").exists()
                             or (status == "UPDATED") != (private / "tracker-written").exists()):
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 for url in authenticated_urls:

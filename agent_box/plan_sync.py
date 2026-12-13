@@ -344,10 +344,11 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
                     "message": bootstrap("sync", artifact), "input": artifact,
                     "result_command": f"agent-box workflow sync {task.id} --result FILE"}
+        assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id}
+        workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
         save(root, task, result)
         try:
-            output = workflow.execute(config.workflow, selected, "sync", root, prompt,
-                                      assignment={"parent": parent.id if settings.scope == "parent" else "", "source": task.id})
+            output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment)
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
             if output.get("failures"):

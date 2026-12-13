@@ -443,6 +443,8 @@ def dispatch(args):
     # resolve a different reference or miss a state or parent change.
     if "AGENT_BOX_SYNC_PARENT" in os.environ and args.command in {"comment", "update"}:
         parent = os.environ["AGENT_BOX_SYNC_PARENT"]
+        if task.id != args.task:
+            raise TrackerError("Plan sync writes require the canonical task ID from get", "conflict")
         is_open = task.state in STATES and task.state != "Done" or task.state == "Unknown" and task.open_confirmed
         if (not binding or not is_open
                 or parent and root_task(task, adapter.get).id != parent):

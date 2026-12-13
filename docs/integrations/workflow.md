@@ -448,8 +448,10 @@ delivers the entire description or journal entry through stdin. No shell
 command contains that text. Claude Code uses a private working directory,
 an empty built-in tool list, disabled setting sources and only this MCP
 server. Named Claude endpoints also use `--bare`. An unsuccessful tracker
-read needs a successful retry before further writes. After an uncertain
-write, inspect the affected task before reconciliation. Codex sync retains
+read needs a successful retry before further writes. Use the canonical task
+ID for writes. For each updated description the scoped tool requires a
+matching reread followed by a journal comment on that task before accepting
+completion. After an uncertain write, inspect the task before reconciliation. Codex sync retains
 its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned scope,
 open state and description revision. This guards against accidental edits.
