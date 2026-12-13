@@ -644,11 +644,13 @@ class FailureDiagnosticsTests(unittest.TestCase):
         """An empty password still produces a reusable Basic authorization value."""
         import base64
         from agent_box import config
-        basic = base64.b64encode(b"synthetic-user:").decode()
-        with patch.dict(os.environ, {"HTTP_PROXY": "http://synthetic-user:@proxy.test"}, clear=True), \
+        basic = base64.b64encode(b"synthetic-user@tenant:").decode()
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://synthetic-user%40tenant:@proxy.test"}, clear=True), \
                 patch.object(config, "effective_config", return_value=config.Config()):
-            result = self.run_response(json.dumps({"result": self.text + "Basic " + basic}).encode())
+            echoed = self.text + "Basic " + basic + " synthetic-user%40tenant synthetic-user@tenant"
+            result = self.run_response(json.dumps({"result": echoed}).encode())
             self.assertNotIn(basic, result["text"])
+            self.assertNotIn("synthetic-user", result["text"])
 
     def test_proxy_credentials_disable_persistent_raw_diagnostics(self):
         """A client may dump its proxy URL or authentication header on failure."""

@@ -2483,6 +2483,12 @@ def delegate(args, root, binding, adapter, config):
         route = execution(config, args.role, tier, task.id)
         native_provider(route, args.provider)
         require_native_reserve(config.workflow, route, models[0])
+    elif args.model is None:
+        selected = candidates(config, args.role, tier)
+        route = None if args.managed else launch_native_route(config, args.role, tier, task.id, selected)
+    if not route and args.role == "worker" and not writes and any(
+            item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]]):
+        raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
@@ -2490,18 +2496,12 @@ def delegate(args, root, binding, adapter, config):
     prompt += grants
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
-    if args.model is None and not args.native:
-        selected = candidates(config, args.role, tier)
-        route = None if args.managed else launch_native_route(config, args.role, tier, task.id, selected)
     if route:
         artifact = text_delivery.publish(prompt, config)
         return {"task": task.id, "role": args.role, "route": route, "input": artifact,
                 "launch": "native", "profile": next(iter(route["native"].values())),
                 "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result",
                 **({"summary": brief_summary} if brief_summary else {})}
-    if args.role == "worker" and not writes and any(
-            item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]]):
-        raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
     # A worker shares the working tree with validation; scouts only read, up to their limit.
     slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     try:

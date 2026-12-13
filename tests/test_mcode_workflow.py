@@ -608,9 +608,14 @@ class MixedWorkflowTests(WorkflowCase):
         args = ["delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed",
                 "--model", "mcode@fixture:org/model:high"]
         with routing_session("codex"), patch.object(workflow, "run", return_value="done") as run:
-            for suffix in ([], ["--write-path", "../other"], ["--write-path", ".agent-box.json"]):
+            with patch("agent_box.text_summary.compact", side_effect=AssertionError("summary reached")):
+                for suffix in ([], ["--write-path", "../other"], ["--write-path", ".agent-box.json"]):
+                    with self.assertRaisesRegex(AgentBoxError, "write-path"):
+                        self.run_workflow(*args, *suffix)
+                self.config.workflow.worker.models = [candidate("codex", "first", "high"),
+                                                      parse_spec("--model", args[-1])[0]]
                 with self.assertRaisesRegex(AgentBoxError, "write-path"):
-                    self.run_workflow(*args, *suffix)
+                    self.run_workflow(*args[:-2])
             run.assert_not_called()
             self.run_workflow(*args, "--write-path", "docs", "--write-path", "README.md")
             self.assertEqual(run.call_args.args[0]["assignment"]["writes"], ["docs", "README.md"])
