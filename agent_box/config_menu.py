@@ -152,7 +152,7 @@ HELP = {
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
     "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. The launch command returns a native handoff when the pick matches the session CLI's own profile and built-in API; otherwise it runs managed.",
-    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode or configured external API names; values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
+    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode or configured external API names (prefix CLI names and unknown with @ for external APIs); values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
     "workflow.merge_mode": "Finish parent work through a GitHub pull request or a local fast-forward into origin's default branch.",
     "workflow.scout": "Read-only scouts the coordinator dispatches for bounded questions, and the models they run.",
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
@@ -183,7 +183,7 @@ HELP = {
     "workflow.review.final_reviewer.effort": "Reasoning effort of the selected final reviewer.",
     "workflow.review.final_reviewer.speed": "Speed of the selected final reviewer.",
     "workflow.review.tiers": "Optional reviewer candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
-    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode). The coordinator names the authors with --author on workflow inspect and review. It orders configured candidates only: with an empty list the session's own native reviewer runs. A --reviewer pin and a GitHub cloud provider are unaffected.",
+    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode). Prefix external API names matching CLI names or unknown with @. The coordinator names the authors with --author on workflow inspect and review. It orders configured candidates only: with an empty list the session's own native reviewer runs. A --reviewer pin and a GitHub cloud provider are unaffected.",
     "workflow.review.policy": "Off skips workflow review. Auto triggers on file/line thresholds, sensitive paths, or the review label. Always requires review for every task and the complete parent diff. GitHub merge may still require independent approval.",
     "workflow.review.max_files": "Automatic-review threshold for changed file count. The Review preset action can set this together with max lines.",
     "workflow.review.max_lines": "Automatic-review threshold for changed line count. The Review preset action can set this together with max files.",
@@ -1550,7 +1550,7 @@ def edit(config, *, project=None):
                         if action == 'default_model':
                             for cli in EXTERNAL_AGENTS:
                                 provider[cli]['default_model'] = path[4]
-                            notice = 'Default model updated in draft for Codex and Claude'
+                            notice = 'Draft default for ' + ', '.join(AGENT_LABELS[cli] for cli in EXTERNAL_AGENTS)
                         elif choose(screen, ['Keep model', 'Delete model'], 'Delete ' + path[4], 0) == 1:
                             del provider['models'][path[4]]
                             for cli in EXTERNAL_AGENTS:

@@ -27,6 +27,25 @@ def configure(policy, role, tier, models):
 
 
 class ExternalRoutingTests(unittest.TestCase):
+    def test_reserved_external_vendor_names_keep_distinct_review_and_balance_identities(self):
+        """A gateway named like the author CLI is still a different reviewer vendor."""
+        config = external_config()
+        policy = config.workflow
+        policy.review.other_vendor_first = True
+        for name in ("codex", "claude", "mcode", "unknown"):
+            config.agents.external_apis[name] = config.agents.external_apis["deepseek"]
+            builtin = dict(candidate("mcode" if name == "unknown" else name), api_provider="")
+            gateway = dict(candidate(), api_provider=name)
+            policy.review.models = [builtin, gateway]
+            authors = workflow.author_vendors(config, [builtin["provider"]])
+            self.assertEqual(policy.models_for("reviewer", None, authors)[1], [gateway, builtin])
+            external = workflow.author_vendors(config, ["@" + name])
+            self.assertEqual(policy.models_for("reviewer", None, external)[1], [builtin, gateway])
+            policy.balance = BalanceConfig(mode="weighted", weights={authors[0]: 1, external[0]: 2})
+            self.assertFalse(policy.balance.validate(config.agents.external_apis))
+            self.assertEqual(routing.eligible_weights(policy, [builtin, gateway]), policy.balance.weights)
+        self.assertEqual(workflow.author_vendors(config, ["unknown"]), ())
+
     def test_claude_account_hold_without_http_status_advances_managed_review(self):
         """An account hold makes Claude unavailable even when its error envelope omits the HTTP status."""
         config = external_config()

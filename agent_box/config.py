@@ -848,6 +848,15 @@ def model_entry(data):
             "api_provider": data.get("api_provider", "")}
 
 
+def external_vendor(name):
+    # Connection names cannot contain @. Reserve bare CLI and author sentinel names.
+    return "@" + name if name in (*AGENT_PROVIDERS, "unknown") else name
+
+
+def vendor_names(external_apis):
+    return (*AGENT_PROVIDERS, *map(external_vendor, external_apis))
+
+
 def vendor(spec):
     """Whose model a candidate runs: its external API by name, else its CLI's own subscription.
 
@@ -855,7 +864,7 @@ def vendor(spec):
     convention would have to be guessed per provider, and the configured API
     name is what the user chose.
     """
-    return spec.get("api_provider") or spec.get("provider")
+    return external_vendor(spec["api_provider"]) if spec.get("api_provider") else spec.get("provider")
 
 
 def candidate_label(spec):
@@ -1027,8 +1036,8 @@ class BalanceConfig:
         if not isinstance(self.weights, dict):
             return [*errors, "workflow.balance.weights must be an object keyed by vendor"]
         for name, weight in self.weights.items():
-            if external_apis is not None and name not in (*AGENT_PROVIDERS, *external_apis):
-                errors.append(f"workflow.balance.weights.{name}: unknown vendor; use codex, claude, mcode or an agents.external_apis name")
+            if external_apis is not None and name not in vendor_names(external_apis):
+                errors.append(f"workflow.balance.weights.{name}: unknown vendor; choose from {', '.join(vendor_names(external_apis))}")
             if type(weight) is not int or weight < 0:
                 errors.append(f"workflow.balance.weights.{name} must be a nonnegative whole number")
         if not errors and self.mode == "weighted" and not any(weight > 0 for weight in self.weights.values()):

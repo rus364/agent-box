@@ -35,7 +35,7 @@ from types import SimpleNamespace
 from .agent_profiles import PROJECT_REVIEWER_PROFILE, PROJECT_REVIEWER_TIER
 from .atomicio import atomic_write_bytes, atomic_write_chunks, atomic_write_file, atomic_write_text
 from . import migrations
-from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor
+from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor, vendor_names
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
@@ -1275,7 +1275,7 @@ def review_descriptor(identity, task, fingerprint, round_id, final_review=None):
 
 
 AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode or an "
-               "agents.external_apis name), or --author unknown")
+               "agents.external_apis name, prefix CLI names and unknown with @ for external APIs), or --author unknown")
 
 
 def author_vendors(config, values):
@@ -1292,7 +1292,7 @@ def author_vendors(config, values):
         if len(values) > 1:
             raise AgentBoxError("--author unknown cannot be combined with vendors")
         return ()
-    known = (*AGENT_PROVIDERS, *config.agents.external_apis)
+    known = vendor_names(config.agents.external_apis)
     unknown = [value for value in values if value not in known]
     if unknown:
         raise AgentBoxError(f"Unknown --author vendor {', '.join(unknown)}; expected {', '.join(known)} or unknown")
@@ -2013,7 +2013,7 @@ def parser():
         if name in ("inspect", "review"):
             cmd.add_argument("--author", nargs="+", metavar="VENDOR", help=(
                 "Vendors that wrote the reviewed code: codex, claude, mcode, an agents.external_apis name, or unknown. "
-                "Required with workflow.review.other_vendor_first to order reviewer candidates"))
+                "Prefix external API names matching CLI names or unknown with @. Required with workflow.review.other_vendor_first to order reviewer candidates"))
         if name == "review":
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument("--native", action="store_true",

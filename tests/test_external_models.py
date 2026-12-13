@@ -571,7 +571,9 @@ class ExternalModelTests(unittest.TestCase):
         save = ['\x1b'] * 5 + [curses.KEY_END, curses.KEY_UP, '\n']
         edited, screen = menu_tests.ConfigMenuTests().edit(config, [*add, *save])
         provider = edited.config.agents.external_apis['deepseek']
-        self.assertEqual((provider.codex.default_model, provider.claude.default_model), ('metadata', 'metadata'))
+        self.assertEqual((provider.codex.default_model, provider.claude.default_model, provider.mcode.default_model),
+                         ('metadata', 'metadata', 'metadata'))
+        self.assertIn('MiniMax Code', next(line for line in screen.drawn if 'Draft default' in line))
         self.assertEqual(provider.models['metadata']['display_name'], 'Nice model')
         self.assertEqual(provider.claude.models['metadata']['display_name'], 'Nice model')
         self.assertNotIn('metadata', config.agents.external_apis['deepseek'].models)

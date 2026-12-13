@@ -200,8 +200,11 @@ A MiniMax coordinator needs configured managed candidates for delegated work.
 - **Vendor balancing.** Global `workflow.balance.mode` is `off` by default.
   Set it to `weighted` and set `workflow.balance.weights`, for example
   `{"claude": 3, "codex": 1}`, to spread launches in that proportion.
-  Keys are `codex`, `claude`, `mcode` or configured external API names; values must be
-  nonnegative whole numbers, with at least one positive weight in weighted
+  Keys are `codex`, `claude`, `mcode` or configured external API names.
+  For weights and `--author`, prefix an external name matching a built-in CLI
+  or `unknown` with `@`. For example, `codex@mcode` and `claude@mcode` share
+  the vendor `@mcode`. Built-in MiniMax uses `mcode`.
+  Values must be nonnegative whole numbers, with at least one positive weight in weighted
   mode. Smooth weighted round-robin chooses among usable vendors, then runs
   the winner's first usable model. All other usable models remain fallbacks in
   list order, including vendors with zero or missing weights. A sole eligible
