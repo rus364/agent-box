@@ -276,7 +276,7 @@ class MiniMaxTests(unittest.TestCase):
                     cli.dispatch(args)
             task.description = "- [x] shipped\n1. [ ] pending"
             adapter.update.assert_not_called()
-            corrected = "References\n- [x] shipped\n1. [ ] clarified\n~~~\n- [x] example\n~~~"
+            corrected = "References\n- [x] shipped\n 1. [ ] clarified\n~~~\n- [x] example\n~~~"
             with patch.object(cli.sys, "stdin", io.StringIO(corrected)):
                 cli.dispatch(args)
             adapter.update.assert_called_once_with(task, {"description": corrected})

@@ -620,7 +620,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     authenticated_urls = proxy_credentials(env)
     # A provider can echo credentials in either stream, including on failure.
     # Never publish raw captures for a route with a launcher-supplied secret.
-    secret_names = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    secret_names = {"ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
                     "OPENAI_API_KEY", "CODEX_API_KEY", API_ENV}
     secrets = set()
     private_names = set()
@@ -848,6 +848,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 if confidential:
                     secrets.update(env[name] for name in secret_names if env.get(name))
+                    # Gateways may echo only one header or strip the authentication scheme.
+                    for line in env.get("ANTHROPIC_CUSTOM_HEADERS", "").splitlines():
+                        _, separator, value = line.partition(":")
+                        value = (value if separator else line).strip()
+                        if value:
+                            secrets.add(value)
+                            parts = value.split(None, 1)
+                            if len(parts) == 2:
+                                secrets.add(parts[1])
                     custom = {env[name] for name in private_names if env.get(name)}
                     report = redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
                 if reviewer:

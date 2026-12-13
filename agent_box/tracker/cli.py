@@ -268,14 +268,16 @@ def sync_progress(body):
     blank = False
     for raw in body.splitlines(keepends=True):
         line = raw.rstrip("\r\n")
-        indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip())
         # Markdown allows lazy paragraph continuations and indented blocks
         # after blank lines. Keep nested lists inside the completed claim.
-        if active is not None and line.strip() and indent <= active:
+        if active is not None and line.strip() and indent < active:
             if blank or re.match(r"\s*(?:#{1,6}|[-*+]|\d+[.)])(?:\s|$)", line):
                 active = None
         if active is None and items.get(offset):
-            active = indent
+            # A sibling may start anywhere before the marker's content column.
+            active = expanded.index("[")
             claims.append([])
         if active is not None:
             claims[-1].append(line)

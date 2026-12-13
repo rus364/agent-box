@@ -637,6 +637,25 @@ class FailureDiagnosticsTests(unittest.TestCase):
         text = self.r.redact_report("**Sync: UPDATED**\nEcho UPDATED", set(), set(), {"UPDATED"})
         self.assertEqual(text, "**Sync: UPDATED**\nEcho <redacted credential>")
 
+    def test_gateway_headers_are_private_even_without_a_standard_api_key(self):
+        """Partial header echoes in receipts and raw failures can disclose a usable token."""
+        from agent_box import config
+        headers = "Authorization: Bearer gateway-credential\r\nX-Secret: tenant:secret"
+        echoed = self.text + "\n" + headers + "\nBearer gateway-credential tenant:secret gateway-credential"
+        with (patch.dict(os.environ, {"ANTHROPIC_CUSTOM_HEADERS": headers}, clear=True),
+              patch.object(config, "effective_config", return_value=config.Config())):
+            streams = unittest.mock.Mock()
+            completed = []
+            result = self.run_response(json.dumps({"result": echoed}).encode(), streams=streams,
+                                       on_completed=completed.append)
+            self.assertEqual(completed, [result])
+            with self.assertRaises(self.r.ProviderFailure) as error:
+                self.run_response(b"", stderr=headers.encode(), code=1, streams=streams)
+            streams.assert_not_called()
+            for value in ("gateway-credential", "tenant:secret"):
+                self.assertNotIn(value, result["text"])
+                self.assertNotIn(value, str(error.exception.diagnostic))
+
     def test_inherited_proxy_credentials_never_enter_managed_archives(self):
         """Ordinary host transport and forwarded box proxies also reach built-in agents."""
         from agent_box import config
