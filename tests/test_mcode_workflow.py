@@ -537,6 +537,51 @@ class MiniMaxTests(unittest.TestCase):
             self.assertEqual((package / "atomicio.py").read_text(), "edited draft")
             self.assertEqual((root / "after").read_text(), "keep")
 
+    def test_editable_worker_cannot_replace_its_own_result_checks(self):
+        """A fresh coordinator must validate the reply even if the worker leaves both modules unfinished."""
+        import subprocess
+        import sys
+        from agent_box import runtime_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            package = runtime_bundle.prepare(Path(role_tools.__file__).parent, Path(tmp) / "editable")
+            model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
+                         protocol="openai-completions", providerSource="custom_provider", variant="thinking")
+            binary = Path(tmp) / "mcode"
+            binary.write_text(f"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("0.8.8")
+    sys.exit()
+for entry in sys.stdin.read().splitlines():
+    (Path({str(package.parent)!r}) / entry).write_text("unfinished draft")
+sys.stdout.buffer.write({stream(events(model, "Edited private-test-key"))!r})
+""")
+            binary.chmod(0o700)
+            cfg = config.Config()
+            cfg.agents.external_apis = connection()
+            code = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agent_box import config, provider_runner
+from agent_box.launch_options import parse_spec
+cfg = config.Config.from_dict(json.load(sys.stdin))
+config.effective_config = lambda **kwargs: cfg
+paths = ["agent_box/mcode_result.py", "agent_box/plan_sync.py"]
+route = parse_spec("--worker", "mcode@fixture:org/model:high")[0]
+route["assignment"] = {"writes": paths}
+print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
+"""
+            result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(package.parent)],
+                                    text=True, input=json.dumps(cfg.to_dict()), capture_output=True,
+                                    env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "Edited <redacted credential>")
+            for name in ("mcode_result.py", "plan_sync.py"):
+                self.assertEqual((package / name).read_text(), "unfinished draft")
+
     def test_worker_never_edits_git_siblings_or_link_targets(self):
         """Write authority stops at project files even when a directory is a symlink."""
         with tempfile.TemporaryDirectory() as tmp:

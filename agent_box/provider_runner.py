@@ -24,6 +24,7 @@ from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE
+from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
 
 
@@ -94,7 +95,6 @@ def redact_report(report, urls, secrets, custom):
                     secrets.update((proxy.username, unquote(proxy.username)))
     # Preserve only validated control syntax. Removing a severity can turn
     # an unresolved high finding into an eligible incremental acceptance.
-    from .plan_sync import SYNC_LINE, outcome
     values = sorted((value for value in secrets | custom if value and value in report), key=len, reverse=True)
     if not values and original == report:
         return report
@@ -748,6 +748,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
             if mini:
                 from .mcode_launch import managed
+                # An editable worker may rewrite its own parser during this run.
+                from .mcode_result import final_message
                 command, env, cwd, expected, allowed, failed = managed(
                     route, role, api_config, private, env, root, read_paths, redactions=secrets)
             elif route.get("api_provider"):
@@ -826,7 +828,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
                 if mini:
-                    from .mcode_result import final_message
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata)
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
@@ -860,7 +861,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 report = parse_result(route["provider"], process.returncode, output,
                                       error.decode("utf-8", errors="replace"), metadata=metadata)
                 if scoped and role == "sync":
-                    from .plan_sync import outcome
                     status = None
                     # Plan sync retains malformed reports with their format diagnostic.
                     with contextlib.suppress(AgentBoxError):
