@@ -257,6 +257,11 @@ def unintegrated(root, adapter, task):
     return None
 
 
+def sync_progress(body):
+    """Pending requirements may be clarified. Completed work keeps its original claim."""
+    return [item["text"] if item["checked"] else None for item in checkboxes(body)]
+
+
 def sync_readable(projects, task, get):
     parent = os.environ["AGENT_BOX_SYNC_PARENT"]
     return task.project in projects and (not parent or root_task(task, get).id == parent)
@@ -535,6 +540,8 @@ def dispatch(args):
             # Empty input is a failed heredoc or pipe far more often than an intent to erase.
             if not fields["description"].strip():
                 raise TrackerError("Refusing to replace the description with empty text; nothing was written")
+            if sync and sync_progress(fields["description"]) != sync_progress(task.description):
+                raise TrackerError("Plan sync must preserve checklist progress and completed requirements", "conflict")
             if fields["description"] == task.description:
                 del fields["description"]
         if not fields:

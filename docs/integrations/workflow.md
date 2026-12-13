@@ -460,7 +460,9 @@ matching reread followed by a journal comment on that task before accepting
 completion. After an uncertain write, inspect the task before reconciliation. Codex sync retains
 its read-only workspace and private temporary directory for heredocs.
 For every managed sync route the tracker CLI checks the assigned scope,
-open state and description revision. Search stays in the assigned project
+open state and description revision. Description edits must preserve checklist
+length, checkbox states in order and the text of completed items. Pending
+requirements may be clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
 read-only evidence access. Resolve evidence with `get REF`. For verification
 use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.

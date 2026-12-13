@@ -249,6 +249,30 @@ class MiniMaxTests(unittest.TestCase):
                             with self.assertRaisesRegex(AgentBoxError, "open task"):
                                 cli.dispatch(args)
 
+    def test_sync_cannot_transfer_or_erase_progress_through_description_updates(self):
+        """Only the coordinator may attest to a requirement, even inside a full Markdown replacement."""
+        from agent_box.tracker import cli
+        from agent_box.tracker.core import Task
+        task = Task("1", "p", "title", state="Ready", revision="r", description="- [x] shipped\n1. [ ] pending")
+        adapter = Mock()
+        adapter.get.return_value = task
+        adapter.subtree.return_value = ["p"]
+        args = cli.parser().parse_args(["update", "1", "--revision", "r", "--description-file", "-"])
+        with (patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")),
+              patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="1")):
+            for text in ("- [x] shipped\n1. [X] pending", "- [ ] shipped\n1. [ ] pending",
+                         "- [ ] shipped\n1. [x] pending", "- [x] pending\n1. [ ] shipped",
+                         "- [x] shipped", "~~~\n" + task.description + "\n~~~",
+                         task.description + "\n* [x] extra"):
+                with self.subTest(text=text), patch.object(cli.sys, "stdin", io.StringIO(text)), \
+                        self.assertRaisesRegex(AgentBoxError, "checklist progress"):
+                    cli.dispatch(args)
+            adapter.update.assert_not_called()
+            corrected = "References\n- [x] shipped\n1. [ ] clarified\n~~~\n- [x] example\n~~~"
+            with patch.object(cli.sys, "stdin", io.StringIO(corrected)):
+                cli.dispatch(args)
+            adapter.update.assert_called_once_with(task, {"description": corrected})
+
     def test_sync_accepts_unmapped_status_only_with_live_native_open_evidence(self):
         """An empty GitHub Status must not hide that a bound issue is open."""
         from agent_box.tracker import cli
