@@ -171,6 +171,13 @@ class JiraAdapter:
                     if side in link:
                         add(kind, link[side])
 
+    def task_url_id(self, text):
+        link, server = urlsplit(text), urlsplit(self.server)
+        path = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/browse/([A-Z][A-Z0-9_]*-[1-9][0-9]*)/?", link.path)
+        if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not path or link.query or link.fragment:
+            raise TrackerError("Use an issue URL from the configured Jira site")
+        return path[1]
+
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False):
         text = str(reference).strip()
         read = self.context_neighbor if evidence else self.get
@@ -179,11 +186,7 @@ class JiraAdapter:
         scope = self.subtree(project, recursive)
         key = None
         if not title and text.startswith(("http://", "https://")):
-            link, server = urlsplit(text), urlsplit(self.server)
-            path = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/browse/([A-Z][A-Z0-9_]*-[1-9][0-9]*)/?", link.path)
-            if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not path or link.query or link.fragment:
-                raise TrackerError("Use an issue URL from the configured Jira site")
-            key = path[1]
+            key = self.task_url_id(text)
         elif not title and KEY.fullmatch(text):
             if canonical:
                 return read(text)

@@ -2,6 +2,7 @@
 import copy
 import io
 import json
+import os
 import unittest
 import urllib.error
 from pathlib import Path
@@ -209,6 +210,21 @@ class JiraContractTests(unittest.TestCase):
             with self.assertRaises(TrackerError):
                 action()
         self.assertFalse(fixture.writes)
+
+    def test_managed_sync_follows_only_linked_external_issue_urls(self):
+        """The canonical key and a validated browser link should carry identical evidence."""
+        tracker, fixture = adapter()
+        url = "https://jira.example/browse/OTHER-1"
+        with (patch.object(cli, "context", return_value=(tracker, tracker.binding, None)),
+              patch.dict(os.environ, AGENT_BOX_SYNC_SOURCE="TEST-1", AGENT_BOX_SYNC_PARENT="")):
+            args = cli.parser().parse_args(["get", url, "--no-comments"])
+            with self.assertRaisesRegex(TrackerError, "read scope"):
+                cli.dispatch(args)
+            fixture.issues["TEST-1"]["fields"]["issuelinks"] = [
+                {"type": {"outward": "blocks"}, "outwardIssue": {"key": "OTHER-1"}}]
+            self.assertEqual(cli.dispatch(args)["id"], "OTHER-1")
+        with self.assertRaisesRegex(TrackerError, "outside"):
+            tracker.resolve(url, "TEST")
 
     def test_references_never_confuse_numeric_ids_keys_and_other_servers(self):
         """Only project-local visible numbers expand; canonical keys retain their identity."""

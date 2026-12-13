@@ -1,6 +1,7 @@
 """GitHub Projects read as the portable contract: lifecycle, relations, references and errors."""
 import io
 import json
+import os
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -284,6 +285,18 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(self.resolve("8", canonical=True).project, "")
         with self.assertRaises(TrackerError):
             self.resolve("#8", canonical=True)
+
+    def test_managed_sync_can_follow_a_blocker_url_in_another_repository(self):
+        """An unrelated issue in the same foreign repository still needs its own link."""
+        tracker, _ = adapter([issue(7, status="Ready", blocked_by=[("other/lib", 3)]),
+                              issue(3, repo="other/lib"), issue(4, repo="other/lib")])
+        with (patch.object(cli, "context", return_value=(tracker, tracker.binding, None)),
+              patch.dict(os.environ, AGENT_BOX_SYNC_SOURCE="7", AGENT_BOX_SYNC_PARENT="7")):
+            base = "https://github.com/other/lib/issues/"
+            self.assertEqual(cli.dispatch(cli.parser().parse_args(["get", base + "3", "--no-comments"]))["id"],
+                             "other/lib#3")
+            with self.assertRaisesRegex(TrackerError, "read scope"):
+                cli.dispatch(cli.parser().parse_args(["get", base + "4", "--no-comments"]))
 
     def test_other_repository_reads_by_canonical_id_but_not_by_url(self):
         self.assertEqual(self.resolve("other/lib#3").id, "other/lib#3")

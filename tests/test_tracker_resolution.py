@@ -207,6 +207,9 @@ class ResolutionTests(unittest.TestCase):
             relations.side_effect = lambda ref, links: links.add("related", "400")
             self.assertEqual(read("get", "400")["comments"], ["note"])
             comments.assert_called_once_with("400")
+            self.assertEqual(read("get", self.client.url + "/tasks/400", "--no-comments")["id"], "400")
+            with self.assertRaises(TrackerError):
+                read("get", "https://elsewhere.example/tasks/400")
             with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="21"):
                 with self.assertRaisesRegex(TrackerError, "scope"):
                     read("get", "319")

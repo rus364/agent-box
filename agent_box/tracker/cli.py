@@ -351,8 +351,8 @@ def dispatch(args):
     if sync and args.command in {"get", "comments"}:
         # A visible number may identify another Vikunja task. The writer,
         # verification read and journal must all address the canonical ID.
-        task = (adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)
-                if args.task.startswith(("https://", "http://")) else adapter.get(args.task))
+        reference = adapter.task_url_id(args.task) if args.task.startswith(("https://", "http://")) else args.task
+        task = adapter.get(reference)
         if not sync_readable(adapter, set(adapter.subtree(binding.project, binding.recursive)), task):
             raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
         if args.command == "comments":

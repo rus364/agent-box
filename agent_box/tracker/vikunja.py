@@ -298,6 +298,13 @@ class VikunjaAdapter:
             for row in related.get(native) or []:
                 links.add(kind, str(row["id"]))
 
+    def task_url_id(self, text):
+        link, server = urlsplit(text), urlsplit(self.server)
+        match = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/tasks/([0-9]+)/?", link.path)
+        if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not match:
+            raise TrackerError("Use a task URL from the configured tracker")
+        return match[1]
+
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False):
         """User references resolve once; internal reads keep their canonical IDs.
 
@@ -331,11 +338,7 @@ class VikunjaAdapter:
             raise TrackerError("Pass a visible task number, exact title or task URL")
         scope = set(self.subtree(project, recursive))
         if not title and text.startswith(("http://", "https://")):
-            link, server = urlsplit(text), urlsplit(self.server)
-            match = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/tasks/([0-9]+)/?", link.path)
-            if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not match:
-                raise TrackerError("Use a task URL from the configured tracker")
-            task = read(match[1])
+            task = read(self.task_url_id(text))
             if task.project not in scope:
                 raise TrackerError("Task URL is outside the selected project scope")
             return task

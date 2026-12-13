@@ -440,6 +440,13 @@ class GitHubAdapter:
                     for node in api.all_nodes(self.client, raw, field, partial_error=partial(links.report, field)):
                         add(kind, node)
 
+    def task_url_id(self, text):
+        parts = urlsplit(text)
+        match = re.fullmatch(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([0-9]+)/?", parts.path)
+        if (parts.hostname or "").casefold() != self.client.web_host.casefold() or not match:
+            raise TrackerError(f"Use an issue URL from {self.client.web_host}")
+        return self.task_id((match[1], int(match[2])))
+
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False):
         """Visible numbers are canonical IDs here, so a bare number has one reading.
 
@@ -460,11 +467,7 @@ class GitHubAdapter:
             return self.context_root(text)
         scope = set(self.subtree(project, recursive))
         if not title and text.startswith(("http://", "https://")):
-            parts = urlsplit(text)
-            match = re.fullmatch(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([0-9]+)/?", parts.path)
-            if (parts.hostname or "").casefold() != self.client.web_host.casefold() or not match:
-                raise TrackerError(f"Use an issue URL from {self.client.web_host}")
-            task = read(match[1], int(match[2]))
+            task = read(*self.issue_ref(self.task_url_id(text)))
             if task.project not in scope:
                 raise TrackerError("Task URL is outside the selected project scope")
             return task

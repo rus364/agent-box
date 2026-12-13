@@ -165,7 +165,8 @@ class ExternalRoutingTests(unittest.TestCase):
                 self.assertEqual(kwargs['env']['OPENAI_API_KEY'], 'original-key')
                 self.assertNotIn(external_launch.API_ENV, kwargs['env'])
                 self.assertNotIn(external_launch.BASELINE_ENV, kwargs['env'])
-                Path(command[command.index('-o') + 1]).write_text(report)
+                self.assertNotIn("-o", command)
+                workflow_fixtures.codex_reply(kwargs["stdout"], report)
                 return Mock(returncode=0)
             with patch.dict(os.environ, env, clear=True), patch.object(provider_runner.subprocess, 'Popen', side_effect=popen):
                 self.assertEqual(provider_runner.run({'provider': 'codex', 'model': 'native-model', 'effort': 'high'},

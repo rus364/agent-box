@@ -537,8 +537,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             env.pop(name, None)
     env.pop(AGENT_PROXY_FILE, None)
     env.update(proxy)
-    authenticated_urls = {value for name, value in proxy.items() if name in AGENT_PROXY_VARIABLES
-                          and name.upper() != "NO_PROXY" and "@" in value}
+    def proxy_credentials(environment):
+        return {value for name, value in environment.items()
+                if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} and "@" in value}
+
+    authenticated_urls = proxy_credentials(env)
     # A provider can echo credentials in either stream, including on failure.
     # Never publish raw captures for a route with a launcher-supplied secret.
     secret_names = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
@@ -759,7 +762,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
                             or (status == "UPDATED") != (private / "tracker-written").exists()):
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
-                for url in authenticated_urls:
+                # Named endpoints may add a proxy after the capture decision.
+                for url in authenticated_urls | proxy_credentials(env):
                     report = report.replace(url, "<redacted proxy URL>")
                 if confidential:
                     # Non-authentication headers can be ordinary text or single digits.

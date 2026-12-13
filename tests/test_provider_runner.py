@@ -575,6 +575,24 @@ class FailureDiagnosticsTests(unittest.TestCase):
                                        route=dict(spec, provider="claude"))
             self.assertNotIn("synthetic-secret", result["text"])
 
+    def test_inherited_proxy_credentials_never_enter_managed_archives(self):
+        """Ordinary host transport and forwarded box proxies also reach built-in agents."""
+        from agent_box import config
+        url = "socks5://fixture:synthetic-password@proxy.example:1080"
+        for name in ("all_proxy", "ALL_PROXY", "HTTPS_PROXY", "http_proxy"):
+            with (self.subTest(name=name), patch.dict(os.environ, {name: url}, clear=True),
+                  patch.object(config, "effective_config", return_value=config.Config())):
+                streams = unittest.mock.Mock()
+                for provider in ("codex", "claude"):
+                    failure = self.fail_response(url.encode(), stderr=url.encode(), code=1, streams=streams,
+                                                 route=dict(self.route, provider=provider))
+                    data = (self.state / failure.diagnostic["artifact"]).read_bytes()
+                    self.assertEqual(json.loads(data)["streams"], {})
+                    self.assertNotIn(b"synthetic-password", data)
+                result = self.run_response(json.dumps({"result": self.text + url}).encode(), streams=streams)
+                self.assertNotIn("synthetic-password", result["text"])
+                streams.assert_not_called()
+
     def test_proxy_credentials_disable_persistent_raw_diagnostics(self):
         """A client may dump its proxy URL or authentication header on failure."""
         from agent_box import config
