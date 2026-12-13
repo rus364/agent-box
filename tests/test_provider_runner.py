@@ -590,7 +590,8 @@ class FailureDiagnosticsTests(unittest.TestCase):
         options.agents.external_apis = config.parse_connections({"fixture": {
             "enabled": True, "api_key": "primary-key", "models": {"example": {}},
             "codex": {"url": "https://example.invalid/v1", "provider_options": {
-                "http_headers": {"X-Tenant": "literal-secret", "X-Version": "1", "X-Gateway-Token": "123456"},
+                "http_headers": {"X-Tenant": "literal-secret", "X-Version": "1", "X-Gateway-Token": "123456",
+                                 "X-Priority": "HIGH", "X-Mode": "PASS"},
                 "env_http_headers": {"X-Gateway": "GATEWAY_VALUE"}}},
             "claude": {"url": "https://example.invalid"}}})
         with patch.object(config, "effective_config", return_value=options), \
@@ -602,7 +603,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 trial = ("Verdict: NEEDS_WORK\n- [HIGH] README.md:1 — line 112 endpoint-secret model-secret")
                 if provider == "codex":
                     stream = io.StringIO()
-                    codex_reply(stream, trial + " literal-secret inherited-secret X-Gateway-Token:123456")
+                    codex_reply(stream, trial + " literal-secret inherited-secret X-Gateway-Token:123456 HIGH PASS")
                     payload = stream.getvalue()
                 else:
                     payload = json.dumps({"result": trial})
@@ -613,7 +614,20 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 self.assertNotIn("-secret", result["text"])
                 self.assertNotIn("123456", result["text"])
                 self.assertIn("line 112", result["text"])
-                self.assertEqual(result["findings"][0]["location"], "README.md:1")
+                self.assertEqual(result["findings"], [{"severity": "HIGH", "location": "README.md:1"}])
+                if provider == "codex":
+                    self.assertEqual(result["text"].count("HIGH"), 1)
+                    self.assertNotIn("PASS", result["text"])
+                    stream = io.StringIO()
+                    codex_reply(stream, "Verdict: PASS\nEcho PASS")
+                    passed = self.run_response(stream.getvalue().encode(), route=route)
+                    self.assertEqual(passed["verdict"], "PASS")
+                    self.assertEqual(passed["text"].count("PASS"), 1)
+
+    def test_sync_status_survives_a_custom_setting_collision(self):
+        """The same setting must be private in prose and preserved as a verified status."""
+        text = self.r.redact_report("**Sync: UPDATED**\nEcho UPDATED", set(), set(), {"UPDATED"})
+        self.assertEqual(text, "**Sync: UPDATED**\nEcho <redacted credential>")
 
     def test_inherited_proxy_credentials_never_enter_managed_archives(self):
         """Ordinary host transport and forwarded box proxies also reach built-in agents."""

@@ -159,10 +159,9 @@ def host_binary(private, env, original):
                           "unavailable", stage="preflight")
 
 
-def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
-    from . import role_tools
-    from .external_config import model_default_effort, model_settings
-    from .external_launch import API_ENV, auth_name, connection
+def role_environment(private, env):
+    """Use the same isolated binary check at admission and again immediately before dispatch."""
+    from .external_launch import auth_name
     from .provider_runner import ProviderFailure, managed_environment
 
     binary = mcode.managed_binary("mcode")
@@ -183,6 +182,15 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
                MCODE_OFFLINE="1")
     if binary != mcode.BINARY:
         binary = host_binary(private, env, original)
+    return binary, profile, env, original
+
+
+def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
+    from . import role_tools
+    from .external_config import model_default_effort, model_settings
+    from .external_launch import API_ENV, connection
+
+    binary, profile, env, original = role_environment(private, env)
     model = route["model"]
     effort = route["effort"]
     if route.get("api_provider"):

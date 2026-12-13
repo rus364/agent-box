@@ -469,8 +469,10 @@ def validate_connections(config):
         api, cli = candidate.get('api_provider'), candidate.get('provider')
         # A malformed name is WorkflowConfig.validate's error to report, not a lookup to crash on.
         connection = config.agents.external_apis.get(api) if isinstance(api, str) else None
-        if connection and cli in CLI_MODEL_DEFAULTS and candidate.get('model'):
-            error = model_effort_error(getattr(connection, cli), candidate['model'], cli, candidate['effort'])
+        model = candidate.get("model")
+        if (connection and isinstance(cli, str) and cli in CLI_MODEL_DEFAULTS
+                and isinstance(model, str) and model.strip()):
+            error = model_effort_error(getattr(connection, cli), model, cli, candidate.get("effort"))
             if error:
                 errors.append(f'{path}: {error}')
     return errors
@@ -482,7 +484,8 @@ def model_warnings(config):
     for path, candidate in config.workflow.candidates():
         api, model = candidate.get('api_provider'), candidate.get('model', '')
         connection = config.agents.external_apis.get(api) if isinstance(api, str) else None
-        if connection and connection.enabled and model and model.partition('#')[0].removesuffix('[1m]') not in connection.models:
+        if (connection and connection.enabled and isinstance(model, str) and model.strip()
+                and model.partition('#')[0].removesuffix('[1m]') not in connection.models):
             warnings.append(f'{path}: {candidate["provider"]}@{api}:{model} has no configured model settings; '
                             'shared settings follow the connection defaults; CLI-specific settings use generic defaults. '
                             f'Match the model ID or add it under agents.external_apis.{api}.models.')

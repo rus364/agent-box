@@ -91,21 +91,41 @@ def redact_report(report, urls, secrets, custom):
                     secrets.update((proxy.password, password))
                 if proxy.username:
                     secrets.update((proxy.username, unquote(proxy.username)))
-    for secret in sorted(secrets | custom, key=len, reverse=True):
-        # A short custom value like X-Version: 1 can also be a source coordinate.
-        if secret not in secrets and secret.isdecimal():
-            def clean_line(line):
-                finding = FINDING.match(line)
-                coordinate = finding.end(2) - len(secret) if finding and finding[2].endswith(":" + secret) else -1
-                return re.sub(r"(?<!\d)" + secret + r"(?!\d)",
-                              lambda m: secret if m.start() == coordinate else "<redacted credential>", line)
-            report = "".join(clean_line(line) for line in report.splitlines(keepends=True))
-        elif secret not in secrets and len(secret) < 4:
-            report = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)",
-                            "<redacted credential>", report)
-        else:
-            report = report.replace(secret, "<redacted credential>")
-    return report
+    # Preserve only validated control syntax. Removing a severity can turn
+    # an unresolved high finding into an eligible incremental acceptance.
+    from .plan_sync import SYNC_LINE, outcome
+    values = sorted((value for value in secrets | custom if value and value in report), key=len, reverse=True)
+    if not values:
+        return report
+
+    def clean(text, *, location=False):
+        for value in values:
+            if value not in text:
+                continue
+            marker = "<redacted>" if location else "<redacted credential>"
+            if value not in secrets and value.isdecimal():
+                coordinate = len(text) - len(value) if location and text.endswith(":" + value) else -1
+                text = re.sub(r"(?<!\d)" + value + r"(?!\d)",
+                              lambda m: value if m.start() == coordinate else marker, text)
+            elif value not in secrets and len(value) < 4:
+                text = re.sub(r"(?<!\w)" + re.escape(value) + r"(?!\w)", marker, text)
+            else:
+                text = text.replace(value, marker)
+        return text
+
+    def clean_line(line):
+        if VERDICT.match(line.rstrip("\r\n")):
+            return line
+        if SYNC_LINE.match(line):
+            with contextlib.suppress(AgentBoxError):
+                outcome(line)
+                return line
+        if finding := FINDING.match(line):
+            start, end = finding.span(2)
+            return line[:start] + clean(finding[2], location=True) + clean(line[end:])
+        return clean(line)
+
+    return "".join(clean_line(line) for line in report.splitlines(keepends=True))
 
 
 def review_report(text):
@@ -380,6 +400,14 @@ def preflight(route):
     from .mcode import managed_binary
     if not shutil.which(managed_binary(route["provider"])):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
+    if route["provider"] == "mcode":
+        from .external_launch import builtin_environment
+        from .mcode_launch import role_environment
+        try:
+            with private_api_temp({}, Path.cwd()) as directory:
+                role_environment(Path(directory), builtin_environment(os.environ))
+        except OSError:
+            raise ProviderFailure("Cannot prepare MiniMax version probe", "configuration", stage="preflight") from None
 
 
 def build_command(route, role, root, result_path, read_paths=()):

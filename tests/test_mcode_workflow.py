@@ -299,6 +299,19 @@ class MiniMaxTests(unittest.TestCase):
             self.assertNotIn("private-test-key", url)
             self.assertEqual(headers["x-goog-api-key"], "private-test-key")
 
+    def test_external_model_type_errors_remain_path_specific_for_all_clients(self):
+        """An invalid draft must reach workflow validation without a model lookup or warning crash."""
+        from agent_box.external_config import model_warnings, validate_connections
+        conf = config.Config()
+        conf.agents.external_apis = connection()
+        for provider in ("mcode", "codex", "claude"):
+            for value in (123, [], "  "):
+                conf.workflow.worker.models = [dict(candidate(provider, value, "default"), api_provider="fixture")]
+                self.assertEqual(validate_connections(conf), [])
+                self.assertEqual(model_warnings(conf), [])
+                self.assertIn("workflow.worker.models.0: model must be a nonempty string",
+                              conf.workflow.validate(conf.agents.external_apis))
+
     def test_malformed_google_draft_survives_discovery(self):
         """The endpoint is editable before the user finishes an IPv6 address."""
         provider = connection("google-generative-ai")["fixture"].to_dict()
@@ -727,6 +740,7 @@ class MixedWorkflowTests(WorkflowCase):
         def compact(text, *args, label, budget=None, **kwargs):
             return ("x" * budget, {}) if budget is not None else (text, None)
         with patch("agent_box.text_summary.compact", side_effect=compact), routing_session("codex"), \
+                patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
                 patch.object(config, "effective_config", return_value=self.config):
             for role in ("worker", "scout"):
                 settings = getattr(self.config.workflow, role)
@@ -744,6 +758,21 @@ class MixedWorkflowTests(WorkflowCase):
                                                            "findings": []}) as run:
                 self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
                 self.assertEqual(len(run.call_args.args[3].encode()), 65536)
+
+    def test_wrong_minimax_version_cannot_reserve_a_managed_review(self):
+        """A deterministic installation mismatch must not consume either failed-launch allowance."""
+        self.config.workflow.review.models = [candidate("mcode", "minimax/MiniMax-M3", "default")]
+        self.config.workflow.review.policy = "always"
+        binary = Path(self.directory.name) / "mcode"
+        binary.write_text("#!/bin/sh\necho 0.0.1\n")
+        binary.chmod(0o700)
+        with routing_session("codex"), patch.object(provider_runner.shutil, "which", which), \
+                patch.dict(os.environ, PATH=str(binary.parent) + ":" + os.environ["PATH"]), \
+                patch.object(workflow, "start_review") as start:
+            for _ in range(2):
+                with self.assertRaisesRegex(AgentBoxError, "MiniMax Code"):
+                    self.run_workflow("review", "1", "--managed")
+            start.assert_not_called()
 
     def test_mixed_worker_and_independent_review_reconcile_the_selected_model(self):
         """A real task branch and receipt must reflect the process that answered each role."""
