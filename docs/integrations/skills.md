@@ -19,6 +19,9 @@ When creating a box, include each additional external tree with
 directory against the host selection before it starts. If a running box
 has a missing or stale mount, finish its sessions and run `agent-box stop`
 before relaunching with the required mounts.
+The MiniMax process receives the current launch's `AGENT_BOX_AGENTS_DIR`.
+MiniMax 0.8.8 filters the environment of command hooks. A `Stop` hook
+cannot rely on inheriting this variable or `MINIMAX_DATA_DIR`.
 The links can look broken in another process and are removed after the
 last session exits.
 An existing skill of the same directory name or a symlinked profile skills

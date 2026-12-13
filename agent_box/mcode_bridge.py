@@ -51,6 +51,10 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
         return argv
     launcher = BOX_HELPER if container else helper()
     options = {"browsers": browsers, "notifications": notifications, "desktop": desktop}
+    if container:
+        # Nested launches must inherit this client's selection, including a return to the default.
+        root = paths.AGENT_SKILLS_DIR.parent
+        options["agents_dir"] = str(root.absolute()) if root != paths.DEFAULT_AGENTS_DIR else None
     if setup:
         options["setup"] = True
     if desktop and (replacement := herdr.mcode_replacement()):
@@ -719,6 +723,11 @@ def start(options, argv):
     try:
         directory = selected_directory(argv[1:])
         settings = json.loads(options)
+        if "agents_dir" in settings:
+            if settings["agents_dir"] is None:
+                os.environ.pop("AGENT_BOX_AGENTS_DIR", None)
+            else:
+                os.environ["AGENT_BOX_AGENTS_DIR"] = settings["agents_dir"]
         session = mcode.interactive(argv[1:], batch=True)
         skills = settings.get("skills")
         events = session_events(settings, os.getpid())

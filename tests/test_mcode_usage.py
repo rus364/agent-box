@@ -126,6 +126,17 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
         self.assertEqual(self.http.call_count, 4)
 
+    def test_excessive_login_nesting_preserves_machine_readable_usage(self):
+        """A damaged account must leave automation with an unavailable report and no HTTP request."""
+        root = self.root / ".minimax-work"
+        for relative in ("auth/prod/en/mcode-public/auth.json", "preferences/mcode-region.json"):
+            self.login(root)
+            (root / relative).write_text("[" * 100000 + "]" * 100000)
+            with self.subTest(path=relative), contextlib.redirect_stdout(io.StringIO()) as output:
+                cli.usage_command(["mcode", "--json"])
+                self.assertFalse(json.loads(output.getvalue())["fresh"])
+        self.http.assert_not_called()
+
     def test_unsupported_or_inconsistent_login_never_sends_a_token(self):
         """A refresh race, logout or moved account must not fall through to a different record."""
         for changes in (dict(generation=2), dict(status="signed_out"), dict(storeKind="keychain"),

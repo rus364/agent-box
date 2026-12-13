@@ -119,7 +119,7 @@ def login(directory, environment):
         return Login(identity, region, token)
     except SharedFileConflict:
         raise
-    except (OSError, KeyError, TypeError, ValueError, AgentBoxError):
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, AgentBoxError):
         raise AgentBoxError("MiniMax file login missing, expired or inconsistent. Sign in with mcode login.") from None
 
 
@@ -172,7 +172,7 @@ def session_model(directory, cwd, session):
     except sqlite3.OperationalError as exc:
         if getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             raise BlockingIOError("MiniMax session database busy") from exc
-    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+    except (sqlite3.Error, ValueError, TypeError, AttributeError, RecursionError):
         pass
     return None
 

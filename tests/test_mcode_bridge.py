@@ -233,6 +233,20 @@ print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/
         with bridge.registrations(self.root, {}, skills=str(alias)):
             self.assertEqual([p.read_text() for p in self.root.glob("skills/*/SKILL.md")], ["second"])
 
+    def test_nested_launch_inherits_this_profiles_skill_root(self):
+        """The box creator's tree must not replace the current profile's selection."""
+        custom = self.root / "custom"
+        (custom / "skills").mkdir(parents=True)
+        probe = "import os;print(os.getenv('AGENT_BOX_AGENTS_DIR', 'default'))"
+        env = {"MINIMAX_DATA_DIR": str(self.root), "AGENT_BOX_AGENTS_DIR": str(self.root / "old")}
+        for root in (custom, bridge.paths.DEFAULT_AGENTS_DIR):
+            with (self.subTest(root=root), mock.patch.object(bridge, "BOX_HELPER", bridge.helper()),
+                  mock.patch.object(bridge.paths, "AGENT_SKILLS_DIR", root / "skills")):
+                command = bridge.command([sys.executable, "-c", probe], {}, container=True, skills=bridge.shared_skills())
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(custom) if root == custom else "default")
+
     def test_box_requires_the_selected_skill_tree_even_when_the_path_exists(self):
         """A reused box can have no mount or a stale mount at the same path."""
         source = self.root / "external"
