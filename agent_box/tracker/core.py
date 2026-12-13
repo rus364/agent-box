@@ -323,9 +323,9 @@ def _fence(text):
         return match[1]
 
 
-def _interrupts(text):
+def _interrupts(text, *, paragraph=True):
     return (_LIST_MARKER.match(text) or _fence(text) or _thematic_break(text)
-            or re.match(r"#{1,6}(?: |$)|>", text) or _html_end(text, True))
+            or re.match(r"#{1,6}(?: |$)|>", text) or _html_end(text, paragraph))
 
 
 def _quoted_paragraph(text):
@@ -340,7 +340,18 @@ def _quoted_paragraph(text):
             if len(bullet["space"]) > 4:
                 return False
             text = text[bullet.end():]
-    return bool(text and not _interrupts(text) and not _html_end(text, False))
+    return bool(text and not _interrupts(text, paragraph=False))
+
+
+def _table_delimiter(header, text):
+    """GFM requires one alignment cell per column of the preceding line."""
+    if text[0] not in "|:-" or _LIST_MARKER.match(text):
+        return False
+    cells = text.rstrip(" ").removeprefix("|").removesuffix("|").split("|")
+    if not all(re.fullmatch(r" *:?-+:? *", cell) for cell in cells):
+        return False
+    columns = header.replace("\\|", "x").rstrip(" ").removeprefix("|").removesuffix("|")
+    return len(cells) == columns.count("|") + 1
 
 
 def _checkbox(line, offset, index):
@@ -359,7 +370,8 @@ def _checklist(body):
     # a nested checkbox establishes its own (possibly pending) requirement.
     containers = [(0, None)]
     fence = html_end = None
-    paragraph = quoted = empty_item = False
+    paragraph = quoted = empty_item = table = False
+    previous = ""
     offset = 0
     # Markdown uses LF, CR or CRLF. Preserve the terminators for exact edits.
     for line in io.StringIO(body, newline=""):
@@ -372,15 +384,25 @@ def _checklist(body):
         empty_item = False
         # Only ordinary paragraph text can continue at a lesser indentation.
         # A block opener belongs to the enclosing item even without a blank.
-        if stripped and indent < containers[-1][0] and (not paragraph or _interrupts(stripped)):
+        if stripped and indent < containers[-1][0] and (not paragraph or _interrupts(stripped, paragraph=False)):
             while indent < containers[-1][0]:
                 containers.pop()
             fence = html_end = None
+            table = False
             paragraph = False
         # A quoted paragraph accepts lazy text, but cannot prevent a new
         # list or HTML block outside the quote from starting.
         continuing, paragraph = paragraph, False
         quoted = quoted and continuing
+        block_indent = containers[-1][0] <= indent < containers[-1][0] + 4
+        if table and (not stripped or not block_indent or _interrupts(stripped, paragraph=False)):
+            table = False
+        if continuing and not quoted and block_indent and stripped:
+            # Setext takes precedence over a single empty dash marker.
+            if re.fullmatch(r"(?:=+|-+) *", stripped):
+                stripped = ""
+            elif _table_delimiter(previous, stripped):
+                table = True
         if fence is not None:
             if (indent < containers[-1][0] + 4 and stripped.startswith(fence)
                     and not stripped.rstrip(" ").strip(fence[0])):
@@ -388,7 +410,7 @@ def _checklist(body):
         elif html_end is not None:
             if html_end.search(stripped):
                 html_end = None
-        elif stripped:
+        elif stripped and not table:
             list_item = False
             while indent < containers[-1][0] + 4:
                 # A thematic break takes precedence over stacked markers.
@@ -426,6 +448,7 @@ def _checklist(body):
                     if claim is not None:
                         claims.append(claim)
                     containers[-1] = (indent, claim)
+        previous = stripped
         if (owner := containers[-1][1]) is not None:
             owner.append(line.rstrip("\r\n"))
         offset += len(line)

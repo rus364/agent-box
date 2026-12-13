@@ -209,6 +209,27 @@ class TrackerWorkflowTests(unittest.TestCase):
             self.assertNotEqual(c.sync_progress(body), c.sync_progress(placeholder))
             self.assertEqual(c.set_checkboxes(body, [1], True), body.replace("[ ]", "[x]"))
         self.assertEqual(c.checkboxes("<deployment-target data_x='1'>\n- [ ] literal"), [])
+        self.assertEqual(c.checkboxes("- Parent\n<custom>\n2. [ ] literal"), [])
+        self.assertEqual(c.checkboxes("- Parent\n  <custom>\n2. [ ] real")[0]["text"], "real")
+
+    def test_ordered_requirements_after_headings_and_tables_reach_landing_and_sync(self):
+        """An underline ends the preceding paragraph, so a list can start at two."""
+        c = self.core()
+        for block in ("Release checks\n==============", "Checks\n-", "Checks\n  --  ", "Checks\n---",
+                      "A | B\n-- | --", "| A | B |\n| :- | -: |\n| x | y |", "A\n:-:\nrow",
+                      "A\\|B | C\n--|--\nrow\nmore", "- Parent\n  Heading\n  ==="):
+            with self.subTest(block=block):
+                indent = "  " if block.startswith("- Parent") else ""
+                body = block + "\n" + indent + "2. [ ] Verify rollback"
+                task = c.Task("1", "p", "Work", description=body, state="In progress", assignees=["7"])
+                self.assertEqual(c.completion_reasons(task, [task], "7"),
+                                 ["Acceptance or validation checklist remains incomplete"])
+                done = c.set_checkboxes(body, [1], True)
+                self.assertNotEqual(c.sync_progress(done), c.sync_progress(done.replace("rollback", "other")))
+        for paragraph in ("===", "Title\n    ===", "Title\n= =", "A | B\n---|---|---",
+                          "A | B\n---|---\n\nParagraph", "A | B\n---|---\n~~~"):
+            self.assertEqual(c.checkboxes(paragraph + "\n2. [ ] example"), [])
+        self.assertEqual(len(c.checkboxes("- [x] claim\n===\n  2. [ ] continuation")), 1)
 
     def test_ordered_continuations_do_not_split_completed_paragraphs(self):
         """Only an ordered list starting at one can interrupt an open paragraph."""
