@@ -692,7 +692,9 @@ reserved and the user decides how to reduce the scope.
 The complete Git inventory in `changed-paths.txt` and the saved `full.diff`
 remain hashed evidence. Review refuses changes touching known private
 integration paths, including deletions and either side of a rename.
-Repository instructions cannot import private inputs. Submodule patches
+This includes removed MiniMax profiles in a home-directory checkout.
+Repository instructions cannot import private inputs, Git metadata,
+workflow state or hard-linked files. Submodule patches
 show the commit change without including another repository's files.
 For a large patch, an optional bounded `diff-index.txt`
 adds file sections and a preview of hunk locations in

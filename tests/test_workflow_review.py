@@ -79,6 +79,64 @@ class ReviewWorkflowTests(WorkflowCase):
                     self.assertEqual(self.budget()["used"], 0)
                     self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
 
+    def test_removed_profile_is_private_in_review_evidence_and_history_without_a_live_directory(self):
+        """A removed native login must not become readable through the patch or the old tree."""
+        from agent_box import paths, role_tools
+        home = self.root / "home[1]"
+        account = home / ".minimax-inactive"
+        (account / "auth").mkdir(parents=True)
+        login = account / "auth/auth.json"
+        login.write_text("synthetic-only")
+        gw.git(self.root, "add", ".")
+        gw.git(self.root, "commit", "-m", "Initial account")
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        initial = gw.head_sha(self.root)
+        gw.git(self.root, "rm", "-r", "--", str(account))
+        self.assertFalse(account.exists())
+        project = home / "repo/.minimax"
+        project.mkdir(parents=True)
+        (project / "hooks.json").write_text("project-settings")
+        gw.git(self.root, "add", ".")
+        gw.git(self.root, "commit", "-m", "Remove profile")
+        with patch.object(paths, "MCODE_PROFILES_HOME", home):
+            with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                self.native_round()
+            self.assertEqual(self.budget()["used"], 0)
+            with self.assertRaises(ValueError):
+                role_tools.history(self.root, dict(entry=str(login.relative_to(self.root))), review_head=initial)
+            for commit in (initial, gw.head_sha(self.root)):
+                diff = role_tools.history(self.root, dict(commit=commit))
+                self.assertNotIn("synthetic-only", diff)
+                self.assertIn(commit, diff)
+            self.assertIn("project-settings", diff)
+            login.parent.mkdir(parents=True)
+            login.write_text("new login")
+            with self.assertRaises(ValueError):
+                role_tools.file_tool(self.root, [], "inspect_path", dict(path=login))
+            with self.assertRaises(ValueError):
+                role_tools.file_tool(self.root, [], "move_file",
+                                     dict(path=project / "hooks.json", destination=account / "new"), ["."])
+
+    def test_instruction_imports_cannot_copy_git_metadata_or_past_workflow_pages(self):
+        """Inline roles and paged reviewers must apply the same exclusions as scoped tools."""
+        state = workflow.WORKFLOW_STATE / "review-inputs/earlier"
+        state.parent.mkdir(parents=True)
+        state.write_text("previous report")
+        separate = self.root / "relocated"
+        gw.git(self.root, "init", "-q", "--separate-git-dir", str(separate), "nested")
+        imported = self.root / "instructions"
+        (self.root / "AGENTS.md").write_text("@instructions\n")
+        for entry in (".git/config", "nested/.git", "relocated/config", str(state)):
+            imported.write_text("@" + entry + "\n")
+            for reading in (True, False):
+                with self.subTest(entry=entry, reading=reading), self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                    workflow.repository_instruction_evidence(self.root, reading=reading)
+        alias = self.root / "alias"
+        alias.hardlink_to(self.root / ".git/config")
+        imported.write_text("@alias\n")
+        with self.assertRaisesRegex(AgentBoxError, "hard link"):
+            workflow.repository_instructions(self.root)
+
     def test_private_instructions_cannot_reintroduce_an_unchanged_credential(self):
         """The required instruction pages and inline roles share the same exclusion."""
         login = self.root / "account"

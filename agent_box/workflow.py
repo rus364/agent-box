@@ -134,11 +134,20 @@ def instruction_imports(text):
 
 def private_inputs(root, config):
     from .external_launch import builtin_environment
-    from .role_tools import private_locations
-    locations = private_locations(builtin_environment(os.environ), config)
+    from .paths import coordinator_path
+    from .role_tools import project_scope
+    original = builtin_environment(os.environ)
+    protected, state, _ = project_scope(root, original, config, coordinator_path(original))
+    locations = {Path(p) for p in (*protected, *state, WORKFLOW_STATE)}
     # The project itself may double as a CLI home. Its sensitive entries
     # are listed individually alongside the home directory.
     return locations.difference({root, *root.parents})
+
+
+def private_input(path, private):
+    from .paths import native_profile_entry
+    return (".git" in path.parts or path in private or not private.isdisjoint(path.parents)
+            or native_profile_entry(path))
 
 
 def repository_instruction_evidence(root, settings=None, *, reading=False, config=None, private=None):
@@ -163,7 +172,7 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
             continue
         seen.add(path)
         name = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
-        if path in private or not private.isdisjoint(path.parents):
+        if private_input(path, private):
             raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
         try:
             if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
@@ -171,6 +180,8 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
             if depth > 4:
                 raise AgentBoxError(f"Repository instruction import {name} exceeds four hops; shorten the import chain")
             with path.open("rb") as stream:
+                if os.fstat(stream.fileno()).st_nlink != 1:
+                    raise AgentBoxError("A repository instruction has another hard link. Use a standalone file before delegation.")
                 raw = stream.read(bound - size + 1)
             size += len(raw)
             if not reading:
@@ -1618,14 +1629,15 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     diff = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
             "--submodule=short", "--ignore-submodules=none", "--find-renames")
     span = boundaries["diff_range"]
-    if any(project in location.parents for location in private):
+    from .paths import MCODE_PROFILES_HOME
+    if MCODE_PROFILES_HOME.is_relative_to(project) or any(project in location.parents for location in private):
         # Capture both sides of renames, including removed credentials.
         # Filtering a patch would falsely present it as a complete review.
         names = gw.git(root, *diff, "--no-renames", "--name-only", "-z", span, "--", raw=True)
         for raw in names.split(b"\0"):
             if raw:
                 item = project / os.fsdecode(raw)
-                if item in private or not private.isdisjoint(item.parents):
+                if private_input(item, private):
                     raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
     try:
         path.mkdir(mode=0o700, parents=True)

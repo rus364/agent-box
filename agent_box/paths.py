@@ -304,6 +304,15 @@ def mcode_profile_home(profile: str) -> Path:
     return MCODE_PROFILES_HOME / (".minimax" if profile == "default" else f".minimax-{profile}")
 
 
+def native_profile_entry(path, home=None):
+    """Recognize a profile's contents even after Git removes the entire directory."""
+    home = MCODE_PROFILES_HOME if home is None else Path(home)
+    if not path.is_relative_to(home):
+        return False
+    parts = path.relative_to(home).parts
+    return len(parts) > 1 and (parts[0] == ".minimax" or parts[0].startswith(".minimax-"))
+
+
 def mcode_profile_names():
     for path in MCODE_PROFILES_HOME.iterdir():
         if path.name == ".minimax":

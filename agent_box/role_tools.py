@@ -151,32 +151,18 @@ def nested_git_paths(root, search, excluded):
             yield from alternate_object_dirs(directory, env | {"GIT_DIR": str(common)})
 
 
-def server(route, role, private, root, read_paths, *, config=None):
-    from . import runtime
-    from .atomicio import atomic_write_json
-    from .external_launch import builtin_environment, tracker_transport
-    from .paths import anchor_ca_paths, state_roots
+def project_scope(root, original, config, search, *, roots=None, history=False, pages_only=False):
+    """Share exclusions with instruction imports, which may point outside the checkout."""
+    from .paths import state_roots
     from .workflow_state import WORKFLOW_STATE
-    # The CLI can reapply endpoint settings before it starts this server.
-    # Capture the tracker's own settings before crossing that boundary.
-    original = builtin_environment(os.environ)
-    environment = {}
-    if role == "sync":
-        keys = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-                "XDG_DATA_HOME", "AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR",
-                "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"}
-        environment = {k: v for k, v in original.items() if k in keys or tracker_transport(k)}
-        environment = anchor_ca_paths(environment)
     git = {}
     protected = []
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
     stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
     probe = git_environment() | selected | stores
-    explicit_history = role in ("sync", "reviewer") and (selected or stores)
-    # A summary scout receives only supplied pages, never a checkout.
-    pages_only = role == "scout" and route.get("assignment", {}).get("pages_only")
+    explicit_history = history and (selected or stores)
     if not pages_only:
-        probe["PATH"] = git_path(private, original)
+        probe["PATH"] = search
         dotgit = Path(root) / ".git"
         if os.path.lexists(dotgit) or selected or explicit_history:
             from .repo_binding import alternate_object_dirs, git_dir
@@ -205,19 +191,19 @@ def server(route, role, private, root, read_paths, *, config=None):
     # Workflow inputs can be stored inside the checkout. Only the current
     # assignment's explicit page grant crosses that boundary.
     workflow_roots = {Path(os.path.realpath(path)) for path in (WORKFLOW_STATE, state_roots(original)[2])}
-    workflow_paths = sorted(str(path) for path in workflow_roots if path.is_relative_to(Path(root).resolve()))
+    workflow_paths = sorted(str(path) for path in workflow_roots
+                            if roots is None or path.is_relative_to(Path(root).resolve()))
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
-    roots = {Path(p).resolve() for p in (root, *read_paths)}
     for location in sorted(private_locations(original, config)):
-        if any(base in location.parents for base in roots) and str(location) not in protected:
+        if (roots is None or any(base in location.parents for base in roots)) and str(location) not in protected:
             protected.append(str(location))
     if not pages_only:
         project = Path(root).resolve()
         excluded = set(protected + workflow_paths)
         for path in nested_git_paths(project, probe["PATH"], excluded):
-            if path.is_relative_to(project) and str(path) not in excluded:
+            if (roots is None or path.is_relative_to(project)) and str(path) not in excluded:
                 protected.append(str(path))
                 excluded.add(str(path))
     if explicit_history:
@@ -229,13 +215,37 @@ def server(route, role, private, root, read_paths, *, config=None):
             raise AgentBoxError("Selected Git worktree does not match the role assignment")
         # Git decodes quoted alternate lists relative to the assigned root.
         git = dict(stores, GIT_DIR=str(local), GIT_WORK_TREE=str(Path(root).resolve()), GIT_COMMON_DIR=str(common))
-    if role in ("sync", "reviewer"):
+    if history:
         git["PATH"] = probe["PATH"]
+    return protected, workflow_paths, git
+
+
+def server(route, role, private, root, read_paths, *, config=None):
+    from . import runtime
+    from .atomicio import atomic_write_json
+    from .external_launch import builtin_environment, tracker_transport
+    from .paths import MCODE_PROFILES_HOME, anchor_ca_paths
+    # The CLI can reapply endpoint settings before it starts this server.
+    # Capture the tracker's own settings before crossing that boundary.
+    original = builtin_environment(os.environ)
+    environment = {}
+    if role == "sync":
+        keys = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                "XDG_DATA_HOME", "AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR",
+                "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"}
+        environment = {k: v for k, v in original.items() if k in keys or tracker_transport(k)}
+        environment = anchor_ca_paths(environment)
+    pages_only = role == "scout" and route.get("assignment", {}).get("pages_only")
+    roots = {Path(p).resolve() for p in (root, *read_paths)}
+    protected, workflow_paths, git = project_scope(
+        root, original, config, None if pages_only else git_path(private, original),
+        roots=roots, history=role in ("sync", "reviewer"), pages_only=pages_only)
     failed = private / "tool-failed"
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
                                   protected=protected + workflow_paths, evidence_protected=protected,
+                                  profiles=str(MCODE_PROFILES_HOME),
                                   assignment=route.get("assignment", {})), 0o600)
     script = _worker_script.get() or Path(__file__).resolve()
     if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
@@ -287,7 +297,9 @@ def tools(role):
     return result
 
 
-def history(root, args, git=None, *, review_head=None, protected=()):
+def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
+    from agent_box.paths import MCODE_PROFILES_HOME, native_profile_entry
+    home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     def oid(value):
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
             raise ValueError
@@ -302,6 +314,7 @@ def history(root, args, git=None, *, review_head=None, protected=()):
         path = Path(args["entry"])
         if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
                 or path.is_absolute() or not path.parts or ".." in path.parts or ".git" in path.parts
+                or home.is_relative_to(root) and native_profile_entry(root / path, home)
                 or any((root / path).is_relative_to(p) for p in protected)):
             raise ValueError
         options = ["cat-file", "blob", f"{oid(review_head)}:{path}"]
@@ -330,6 +343,10 @@ def history(root, args, git=None, *, review_head=None, protected=()):
         # rename. Keep empty commits and the original graph for pagination.
         exclusions = [":(top,exclude,literal)" + str(Path(p).relative_to(root))
                       for p in protected if Path(p).is_relative_to(root)]
+        if home.is_relative_to(root):
+            # The live inventory cannot enumerate deleted, inactive accounts.
+            profile_prefix = re.sub(r"([\\*?\[])", r"\\\1", (home / ".minimax").relative_to(root).as_posix())
+            exclusions.extend(":(top,exclude,glob)" + profile_prefix + suffix for suffix in ("/**", "-*/**"))
         options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--submodule=short",
                    "--ignore-submodules=none", "--format=%H %s",
                    *(["--no-renames", "--full-history", "--sparse"] if exclusions else []), *options, "--", *exclusions]
@@ -679,9 +696,13 @@ def move_file(source, destination, original, parents):
         raise
 
 
-def file_tool(root, paths, name, args, writes=(), protected=()):
+def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None):
+    from agent_box.paths import MCODE_PROFILES_HOME, native_profile_entry
     path = Path(args["path"])
     target = root / path
+    home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
+    if home.is_relative_to(root) and native_profile_entry(target, home):
+        raise ValueError
     write = name != "inspect_path"
     base = next((base for base in ([root] if write else [root, *paths]) if target.is_relative_to(base)), None)
     if base is None:
@@ -746,7 +767,8 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             checked_rename(entry, retired, info, parents, retire=True, displaced=file_revision(entry, info))
             return "Removed"
         if name == "move_file":
-            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)), writes, protected)
+            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)),
+                      writes, protected, profiles)
             return "Moved"
         if name == "destination":
             if info is not None:
@@ -902,14 +924,15 @@ def serve(config):
                     text = tracker(root, config, args)
                 elif name == "history":
                     head = config["assignment"].get("review_head") if role == "reviewer" else None
-                    text = history(root, args, config.get("git"), review_head=head, protected=config["protected"])
+                    text = history(root, args, config.get("git"), review_head=head, protected=config["protected"],
+                                   profiles=config.get("profiles"))
                 else:
                     try:
                         paths = list(map(Path, config["paths"]))
                         evidence = name == "inspect_path" and any((root / args["entry"]).is_relative_to(p) for p in paths)
                         protected = config["evidence_protected"] if evidence else config["protected"]
                         text = file_tool(root, paths, name, dict(args, path=args["entry"]),
-                                         config["assignment"].get("writes", ()), protected)
+                                         config["assignment"].get("writes", ()), protected, config.get("profiles"))
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise
