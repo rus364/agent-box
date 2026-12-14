@@ -100,8 +100,31 @@ _JOINED_START = re.compile(_BULLET + r"[\W\d_]*|(?<![^\W\d_])(?=severity[\W_])",
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
 
+def marker_lines(text):
+    """Check a wrapped source against the preceding finding without joining valid bullets."""
+    previous = ""
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped:
+            continue
+        if previous:
+            # Keep the continuation's own validation too. It may contain
+            # malformed syntax even when the first line is unambiguous.
+            if FINDING.match(previous) and not FINDING.match(line) and _COORDINATE.search(line):
+                yield previous + "\n" + line
+            else:
+                yield previous
+        previous = line
+    if previous:
+        yield previous
+
+
 def finding_markers(line):
     """Only FINDING accepts a label. Detect malformed labels before they can lower the ceiling."""
+    if finding := FINDING.match(line):
+        # A rendered line break can come between a second label and its
+        # source. Check the full explanation before splitting it into blocks.
+        yield from joined_severities(line[finding.end():])
     start = 0
     spans = code_spans(line)
     span = next(spans, None)
@@ -155,7 +178,7 @@ def decode_entities(line):
 
 def joined_level(text):
     """A list marker or explicit field can introduce the same label as at line start."""
-    plain = re.sub(r"<[^<>]*>", "", text)
+    plain = re.sub(r"<[^<>]*>", "", _BREAK.sub(" ", text))
     for start in _JOINED_START.finditer(plain):
         if label := _BARE_LABEL.match(plain, start.start()):
             return label["level"].upper()
@@ -207,7 +230,6 @@ def severity_labels(line):
     finding = FINDING.match(line)
     if finding:
         yield finding[1]
-        yield from joined_severities(line[finding.end():])
         # A second leading label is ambiguous. Once the filename starts,
         # even a space-delimited [HIGH] is part of the location.
         line = re.sub(r"<[^<>]*>", "", decode_entities(finding[2]))
@@ -298,7 +320,7 @@ def redact_report(report, urls, secrets, custom):
         return clean(line)
 
     def controls(text):
-        for line in text.splitlines():
+        for line in marker_lines(text):
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
             else:
@@ -326,7 +348,7 @@ def review_report(text):
     if not verdict:
         invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
     findings = []
-    for line in text.splitlines():
+    for line in marker_lines(text):
         match = FINDING.match(line)
         if list(finding_markers(line)) != ([match[1]] if match else []):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")

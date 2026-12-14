@@ -469,6 +469,9 @@ Scoped file tools exclude launcher configuration, runtime snapshots and
 dedicated CLI profiles inside the checkout. If a CLI home is the checkout
 itself, its credential and configuration files remain excluded. This includes
 MiniMax `config.yaml`, Codex `config.toml` and Claude Code `settings.json`.
+The reader refuses files with multiple hard links because their other
+names may be outside the assignment. History accepts only commits reachable
+from this repository's refs or HEAD, including both ends of a range.
 Keep secrets out of Git history and supplied evidence.
 
 All managed Plan sync candidates use a private stdio MCP server for

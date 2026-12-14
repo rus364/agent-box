@@ -102,6 +102,10 @@ class DeltaReviewTests(WorkflowCase):
         """Emphasis around the entire field must not make a small unrelated edit eligible."""
         self.check_hidden_finding("- **Severity: HIGH** change.py:23 — missing check", separator=". ")
 
+    def test_wrapped_second_finding_cannot_lower_the_incremental_ceiling(self):
+        """Folding a line between a label and its location does not erase a reported problem."""
+        self.check_hidden_finding("- [HIGH]\n  change.py:31 — wrong account selected", separator=". ")
+
     def check_hidden_finding(self, finding, separator="\n"):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):

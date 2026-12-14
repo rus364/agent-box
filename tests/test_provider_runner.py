@@ -396,6 +396,20 @@ class ProviderRunnerTests(unittest.TestCase):
                             runner.review_report(first + second)
                         self.assertEqual(runner.review_report(first + "``" + second + "``"), runner.review_report(first))
 
+    def test_wrapping_between_the_second_label_and_its_source_cannot_drop_it(self):
+        """Physical and rendered breaks must have the same result before and after credential removal."""
+        from agent_box import provider_runner as runner
+        first = "Verdict: NEEDS_WORK\n- [LOW] ui.py:12 — typo. "
+        for marker in ("- [HIGH]", "[HIGH]", "1. **Severity: HIGH**", "- _High_"):
+            for wrap in ("\n  ", "\r\n", "\n\n", "<br>", "</li><li>"):
+                text = first + marker + wrap + "[auth.py:23](code) — wrong account"
+                with self.subTest(marker=marker, wrap=wrap), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(text)
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(first + "- [HIGH]\n  auth.py:23 — bug", set(), {"HIGH"}, set())
+        ordinary = first + "prints [HIGH]\n- [LOW] second.py:2 — typo"
+        self.assertEqual(len(runner.review_report(ordinary)["findings"]), 2)
+
     def test_literal_html_in_a_code_span_does_not_create_another_finding(self):
         """Only rendered line breaks can separate findings in an explanation."""
         from agent_box import provider_runner as runner

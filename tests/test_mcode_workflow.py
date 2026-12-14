@@ -1339,6 +1339,32 @@ open('consumed', 'w').close()
                     self.assertNotIn("GIT_CONFIG_COUNT", selected)
                     self.assertIn(oid, role_tools.history(root, {"commit": oid}, selected))
 
+    def test_scoped_history_requires_reachable_commits_even_in_a_shared_store(self):
+        """An alternate can contain another project's commits as well as this repository's HEAD."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            other = Path(tmp) / "other"
+            def git(repo, *args):
+                return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                                *args], cwd=repo, text=True).strip()
+            for repo in (root, other):
+                repo.mkdir()
+                git(repo, "init", "-q")
+                (repo / "file").write_text(repo.name)
+                git(repo, "add", "file")
+                git(repo, "commit", "-qm", repo.name)
+            head, foreign = (git(repo, "rev-parse", "HEAD") for repo in (root, other))
+            store = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(other / ".git/objects")}
+            for args in (dict(commit=foreign), dict(base=head, head=foreign), dict(base=foreign, head=head)):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    role_tools.history(root, args, store)
+            git(root, "checkout", "--detach", "-q")
+            git(root, "commit", "--allow-empty", "-qm", "detached")
+            detached = git(root, "rev-parse", "HEAD")
+            self.assertIn("+repo", role_tools.history(root, dict(commit=head), store))
+            self.assertIn(detached, role_tools.history(root, dict(base=head, head=detached), store))
+
     def test_worker_checks_protected_entries_by_identity_before_mutating_them(self):
         """A filesystem can resolve an alternate spelling to a protected file or directory."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1433,6 +1459,7 @@ open('consumed', 'w').close()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture")
             (root / "alias").hardlink_to(root / "active.json")
+            (root / "backup").hardlink_to(root / "mini/auth/prod/en/mcode-public/auth.json")
             (private / "state-link").symlink_to(root / "state")
             env = dict(AGENT_BOX_STATE_DIR=str(private / "state-link"), AGENT_BOX_CONFIG_DIR=str(root / "settings"),
                        AGENT_BOX_RUNTIME_CONFIG=str(root / "active.json"), CODEX_HOME=str(root / "codex"),
@@ -1449,6 +1476,8 @@ open('consumed', 'w').close()
                     if role == "worker":
                         with self.assertRaises(ValueError):
                             invoke("save_file", entry, text="changed")
+                with self.assertRaises(ValueError):
+                    invoke("inspect_path", "backup")
                 self.assertNotIn("active.json", invoke("inspect_path", "."))
                 self.assertIn("public", invoke("inspect_path", "source"))
             with patch.dict(os.environ, AGENT_BOX_CONFIG_DIR=str(root), AGENT_BOX_STATE_DIR=str(root)):

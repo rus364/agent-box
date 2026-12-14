@@ -208,7 +208,7 @@ def tools(role):
         result.append(tool("move_file", "Move a regular project file to a new path.",
                            ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
-        result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs. "
+        result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs reachable from this repository's refs. "
                            "Skip commits with skip. Page with start (line 1) and character offset.",
                            [], base="string", head="string", commit="string", skip="integer", start="integer", offset="integer"))
     if role == "sync":
@@ -228,18 +228,28 @@ def history(root, args, git=None):
     skip = args.get("skip", 0)
     if type(skip) is not int or skip < 0:
         raise ValueError
+    requested = []
     if "commit" in args:
-        options = ["-1", "-p", "--diff-merges=first-parent", oid("commit")]
+        requested = [oid("commit")]
+        options = ["-1", "-p", "--diff-merges=first-parent", *requested]
     else:
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
-            options.append(oid("base") + ".." + oid("head"))
+            requested = [oid("base"), oid("head")]
+            options.append("..".join(requested))
     # Use the coordinator's Git. Ambient Git settings could redirect even a
     # read-only query to a different checkout or trigger an external helper.
     env = git_environment()
     env.update({"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
     env.update(git or {})
-    command = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "log",
+    prefix = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false"]
+    if requested:
+        # Object stores can be shared across unrelated repositories. Subtract
+        # the assigned repository's refs and HEAD from both sides of a range.
+        check = [*prefix, "rev-list", "-1", *requested, "--not", "--all", "--"]
+        if subprocess.check_output(check, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20):
+            raise ValueError
+    command = [*prefix, "log",
                "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s", *options, "--"]
     with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           encoding="utf-8", errors="replace", env=env) as process:
@@ -537,7 +547,12 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             return "Saved"
         src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         stack.callback(os.close, src)
-        if not os.path.samestat(info, os.fstat(src)):
+        opened = os.fstat(src)
+        if not os.path.samestat(info, opened):
+            raise ValueError
+        # The other names of a hard-linked file can belong to an excluded
+        # profile or another checkout. The directory grant cannot prove otherwise.
+        if stat.S_ISREG(opened.st_mode) and (info.st_nlink != 1 or opened.st_nlink != 1):
             raise ValueError
         if stat.S_ISDIR(info.st_mode):
             hidden = {Path(p).name for p in protected if Path(p).parent == target}
