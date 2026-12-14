@@ -465,6 +465,10 @@ disable child delegation and goals. Named connections retain transport and
 model settings but cannot register extra tools or MCP servers through
 endpoint `config`.
 
+Scoped file tools exclude launcher configuration, runtime snapshots and
+CLI credential files even when their configured paths lie inside the checkout.
+Keep secrets out of Git history and supplied evidence.
+
 All managed Plan sync candidates use a private stdio MCP server for
 project reads, Git history and bound tracker operations. The tracker tool
 delivers the entire description or journal entry through stdin. No shell

@@ -391,6 +391,29 @@ CONTAINER_TRACKER_RUNTIME_DIR = HOST_HOME / ".local/share/agent-box/runtime/trac
 CONTAINER_WORKFLOW_STATE = HOST_HOME / ".local/share/agent-box/workflow"
 WORKFLOW_TEXTS = WORKFLOW_STATE / "texts"
 
+
+def launcher_private_paths(environ):
+    """An in-project launcher configuration or runtime can hold unrelated credentials."""
+    shared, local, _ = state_roots(environ)
+    config = env_path("AGENT_BOX_CONFIG_DIR", env_path("XDG_CONFIG_HOME", XDG_CONFIG_HOME, environ) / "agent-box", environ)
+    # Include the paths fixed at import as well as current session overrides.
+    # A config directory can itself be the checkout, so name the file too.
+    yield from (CONFIG_ROOT, CONFIG_FILE, config, config / "config.json", STATE_ROOT / "runtime",
+                NOTIFY_CREDENTIALS.parent, shared / "runtime", local / "runtime",
+                CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS)
+    if snapshot := environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        yield Path(snapshot)
+    for home, variable, home_var, filename in (
+            (CODEX_HOME, "CODEX_AUTH_PATH", "CODEX_HOME", "auth.json"),
+            (CLAUDE_HOME, "CLAUDE_CREDENTIALS_PATH", "CLAUDE_CONFIG_DIR", ".credentials.json")):
+        yield home / filename
+        yield env_path(home_var, home, environ) / filename
+        yield env_path(variable, home / filename, environ)
+    for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
+        if value := environ.get(key, "").strip():
+            yield expand_user(value) / "auth"
+
+
 # Registry and Helm logins, read where podman and Helm read them: their own
 # variables first, so a user who moved a file is followed and a nested launch
 # reads the copies its box was given. Podman's files are in its lookup order.

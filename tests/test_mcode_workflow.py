@@ -24,7 +24,7 @@ def connection(protocol="openai-completions"):
 
 def events(model, text):
     identity = dict(schemaVersion=1, runId="run", sessionId="session", turnId="turn")
-    usage = dict(inputTokens=12, outputTokens=4, secret="private")
+    usage = dict(inputTokens=12, outputTokens=4, totalTokens=16, secret="private")
     item = dict(id="a", type="agent_message")
     result = dict(identity, type="exec.result", status="succeeded", model=model, requestedModel=model,
                   output=text, usage=usage, usageIncomplete=False)
@@ -57,7 +57,28 @@ class MiniMaxTests(unittest.TestCase):
                     self.assertIsNone(meta.get("usage"))
                 else:
                     self.assertEqual((meta["usage"]["input_tokens"], meta["usage"]["output_tokens"]), (12, 4))
+                    self.assertEqual(meta["usage"]["total_tokens"], 16)
                 self.assertNotIn("private", str(meta))
+
+    def test_total_tokens_preserves_the_complete_cli_report_without_guessing(self):
+        """The reported total can include other counters. Missing or unsafe values stay unknown."""
+        model = {"modelId": "fixture"}
+        for value, expected in ((28, 28), (0, 0), (True, None), ("private", None), (-1, None), (10**16, None),
+                                (None, None)):
+            rows = events(model, "ok")
+            usage = rows[-1]["result"]["usage"]
+            if value is None:
+                del usage["totalTokens"]
+            else:
+                usage["totalTokens"] = value
+            meta = {}
+            with self.subTest(value=value):
+                mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), meta)
+                self.assertEqual(meta["usage"]["total_tokens"], expected)
+                self.assertNotIn("private", str(meta))
+                rows[-2]["usageIncomplete"] = True
+                mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), meta)
+                self.assertIsNone(meta["usage"])
 
     def test_explicit_worker_paths_survive_every_managed_candidate_order(self):
         """A preflight fallback cannot gain a shell or workspace-wide native edits."""
@@ -1396,6 +1417,47 @@ open('consumed', 'w').close()
                     role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
                 self.assertEqual(subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root), b"history")
 
+    def test_scoped_roles_cannot_read_or_replace_checkout_local_launcher_credentials(self):
+        """A delegated connection must never receive credentials from the coordinator's runtime."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            root = private / "repo"
+            root.mkdir()
+            (root / "source").write_text("public")
+            entries = ("state/runtime/tracker/sessions/id/config.json", "state/runtime/notify.json",
+                       "state/runtime/policy/config.json", "settings/config.json", "active.json",
+                       "codex/auth.json", "claude/.credentials.json", "mini/auth/prod/en/mcode-public/auth.json")
+            for entry in entries:
+                path = root / entry
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            (root / "alias").hardlink_to(root / "active.json")
+            (private / "state-link").symlink_to(root / "state")
+            env = dict(AGENT_BOX_STATE_DIR=str(private / "state-link"), AGENT_BOX_CONFIG_DIR=str(root / "settings"),
+                       AGENT_BOX_RUNTIME_CONFIG=str(root / "active.json"), CODEX_HOME=str(root / "codex"),
+                       CLAUDE_CONFIG_DIR=str(root / "claude"), MINIMAX_DATA_DIR=str(root / "mini"))
+            for role in ("scout", "reviewer", "worker", "sync"):
+                with patch.dict(os.environ, env):
+                    role_tools.server({}, role, private, root, [])
+                protected = json.loads((private / "scope.json").read_bytes())["protected"]
+                def invoke(tool, entry, **fields):
+                    return role_tools.file_tool(root, [], tool, dict(path=entry, **fields), ["."], protected)
+                for entry in (*entries, "alias"):
+                    with self.subTest(role=role, entry=entry), self.assertRaises(ValueError):
+                        invoke("inspect_path", entry)
+                    if role == "worker":
+                        with self.assertRaises(ValueError):
+                            invoke("save_file", entry, text="changed")
+                self.assertNotIn("active.json", invoke("inspect_path", "."))
+                self.assertIn("public", invoke("inspect_path", "source"))
+            with patch.dict(os.environ, AGENT_BOX_CONFIG_DIR=str(root), AGENT_BOX_STATE_DIR=str(root)):
+                role_tools.server({}, "worker", private, root, [])
+            protected = json.loads((private / "scope.json").read_bytes())["protected"]
+            for entry in ("config.json", "runtime/new"):
+                with self.assertRaises(ValueError):
+                    invoke("save_file", entry, text="changed")
+            self.assertIn("public", invoke("inspect_path", "source"))
+
     def test_scoped_roles_exclude_relocated_worktree_and_common_metadata(self):
         """Git settings must stay outside file tools even without a .git component."""
         import subprocess
@@ -1594,6 +1656,7 @@ open('consumed', 'w').close()
             workflow.gw.git(self.root, "commit", "-m", "Fixture change")
             result = self.run_workflow("review", "1", "--managed", "--author", "claude")
             self.assertEqual(result["reconciliation"]["status"], "applied")
+            self.assertEqual(result["usage"]["total_tokens"], 16)
             saved = workflow.read_evidence(self.root, self.task)["review"]
             self.assertEqual(saved["verdict"], "PASS")
             self.assertEqual(saved["route"]["provider"], "mcode")

@@ -18,6 +18,7 @@ def _usage(result):
     if not isinstance(usage, dict) or result.get("usageIncomplete") is not False:
         return None
     return response_metadata({"usage": {"input_tokens": usage.get("inputTokens"),
+                                        "total_tokens": usage.get("totalTokens"),
                                         "output_tokens": usage.get("outputTokens")}})["usage"]
 
 
@@ -99,8 +100,8 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata):
         invalid("stream", "missing MiniMax terminal event")
     # A denied operation can still be billed. Retain only counters confirmed
     # by both events, and never let a later success authorize the denied turn.
-    metadata.update(response_source="stdout.exec.completed",
-                    usage=_usage(result) if turn.get("usage") == result.get("usage") else None)
+    complete = turn.get("usageIncomplete", False) is False and turn.get("usage") == result.get("usage")
+    metadata.update(response_source="stdout.exec.completed", usage=_usage(result) if complete else None)
     if denial:
         raise ProviderFailure(denial, "denied")
     status = result.get("status")

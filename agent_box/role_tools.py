@@ -74,7 +74,8 @@ def git_path(private, environment):
 def server(route, role, private, root, read_paths):
     from . import runtime
     from .atomicio import atomic_write_json
-    from .external_launch import builtin_environment, tracker_transport
+    from .external_launch import BASELINE_ENV, builtin_environment, tracker_transport
+    from .paths import launcher_private_paths
     # The CLI can reapply endpoint settings before it starts this server.
     # Capture the tracker's own settings before crossing that boundary.
     original = builtin_environment(os.environ)
@@ -123,6 +124,17 @@ def server(route, role, private, root, read_paths):
         store = WORKFLOW_STATE.resolve()
         if store.is_relative_to(Path(root).resolve()):
             protected.append(str(store))
+    # Protect the resolved paths even when the project refers to the
+    # launcher directory through a different spelling. Never hide a whole
+    # checkout just because it doubles as the configuration directory.
+    roots = {Path(p).resolve() for p in (root, *read_paths)}
+    private_paths = set(launcher_private_paths(original))
+    if baseline := os.environ.get(BASELINE_ENV):
+        private_paths.add(Path(baseline))
+    for path in sorted(private_paths):
+        path = path.resolve()
+        if any(base in path.parents for base in roots) and str(path) not in protected:
+            protected.append(str(path))
     if explicit_history:
         from .repo_binding import repository_root
         from .errors import AgentBoxError

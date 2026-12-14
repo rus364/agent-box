@@ -146,3 +146,5 @@ model, terminal turn and answer before accepting Markdown. Reviewers must
 also supply a valid verdict. A timeout, tool denial or ambiguous error stops
 automatic retry. A missing CLI or missing account before launch can select
 a fallback. Usage counters describe the CLI report and do not establish cost.
+The workflow preserves the reported `totalTokens` as `total_tokens` when
+both terminal events agree. Missing totals stay unknown.

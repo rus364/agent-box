@@ -339,7 +339,7 @@ def review_report(text):
     return {"verdict": verdict[1], "findings": findings}
 
 
-TOKEN_COUNTERS = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
+TOKEN_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens", "cache_write_input_tokens",
                   "reasoning_output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 
@@ -720,6 +720,7 @@ def codex_initial_rejection(stream):
 def codex_usage(stream):
     """The final text omits both turn counters and client-side tool failures."""
     totals = {}
+    complete = True
     denied = False
     for event in json_events(stream, RESPONSE_LIMIT):
         if event.get("type") == "item.completed":
@@ -730,11 +731,13 @@ def codex_usage(stream):
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
-        for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
-                    "reasoning_output_tokens"):
+        complete &= usage.get("total_tokens") is not None
+        for key in TOKEN_COUNTERS:
             value = usage.get(key)
             if value is not None:
                 totals[key] = totals.get(key, 0) + value
+    if not complete:
+        totals.pop("total_tokens", None)
     counters = response_metadata({"usage": totals or None})
     if denied:
         counters["scope_failed"] = True

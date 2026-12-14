@@ -1,6 +1,7 @@
 """CLI results must distinguish provider failures from actual review findings."""
 import fcntl
 import importlib
+import io
 import json
 import os
 import errno
@@ -803,7 +804,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                  ({"value": float("nan")}, None), ({"value": float("inf")}, None),
                  ({"value": 10**15 + 1}, None), ({"value": 0}, 0),
                  ({"value": 1.5}, 1.5), ({"value": 10**15}, 10**15)]
-        for key in ("cache_write_input_tokens", "reasoning_output_tokens"):
+        for key in ("cache_write_input_tokens", "reasoning_output_tokens", "total_tokens"):
             for values, expected in cases:
                 with self.subTest(key=key, values=values):
                     usage = {"input_tokens": 1, "secret-key": 99}
@@ -819,6 +820,13 @@ class FailureDiagnosticsTests(unittest.TestCase):
             path.write_text((json.dumps({"type": "turn.completed", "usage": {key: 10**15}}) + "\n") * 2)
             with path.open('rb') as stream:
                 self.assertIsNone(self.r.codex_usage(stream)["usage"][key])
+
+    def test_codex_total_requires_a_report_from_every_turn(self):
+        """Summing only turns with known totals would understate the run."""
+        for later, expected in (({"total_tokens": 5}, 12), ({"input_tokens": 5}, None)):
+            payload = b"".join(json.dumps(dict(type="turn.completed", usage=row)).encode() + b"\n"
+                               for row in ({"total_tokens": 7, "input_tokens": 3}, later))
+            self.assertEqual(self.r.codex_usage(io.BytesIO(payload))["usage"]["total_tokens"], expected)
 
     def test_missing_success_counters_remain_unknown(self):
         """No usage event or envelope value must not turn into zero cost/tokens."""
