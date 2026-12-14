@@ -1,6 +1,5 @@
 """Private stdio MCP server for a single managed workflow role. Runs under python -I -S."""
 import contextlib
-from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -15,9 +14,6 @@ import tempfile
 import threading
 
 
-_worker_script = ContextVar("worker_script", default=None)
-
-
 @contextlib.contextmanager
 def worker_runtime(root):
     """Keep the editable package stable through any follow-up summary scout."""
@@ -25,17 +21,19 @@ def worker_runtime(root):
     if not script.parent.is_relative_to(Path(root).resolve()):
         yield
         return
-    # A different CLI can be the first to need MiniMax's launch and result
-    # modules after the worker returns. Resolve them before allowing changes.
-    from . import mcode_launch, mcode_result, runtime_bundle  # noqa: F401
+    # The worker runs exclusively. Keep lazy imports, scoped tools and
+    # quota subprocesses on one package until the report is delivered.
+    import agent_box
+    from . import runtime_bundle
     from .provider_runner import private_api_temp
     with private_api_temp({}, root) as directory:
         package = runtime_bundle.prepare(script.parent, Path(directory) / "runtime")
-        token = _worker_script.set(package / script.name)
+        original = agent_box.__path__
+        agent_box.__path__ = [str(package)]
         try:
             yield
         finally:
-            _worker_script.reset(token)
+            agent_box.__path__ = original
 
 
 def names(role):
@@ -96,16 +94,10 @@ def private_profile_paths(original, config):
 def private_locations(original, config, root):
     """Use the same private names for live tools, deleted paths and review inputs."""
     from .external_launch import BASELINE_ENV
-    from .paths import cli_private_paths, launcher_private_paths
+    from .paths import launcher_private_paths, private_path_overrides
     paths = set(launcher_private_paths(original))
     if config is not None:
-        # An invocation override does not make the saved login public.
-        saved = config.box.env.set
-        effective = config.box.env.overlay().set
-        for assignments in ([saved, effective] if saved != effective else [saved]):
-            overlay = {**original, **assignments}
-            paths.update(launcher_private_paths(overlay))
-            paths.update(cli_private_paths(overlay))
+        paths.update(private_path_overrides(config, original))
     paths.update(private_profile_paths(original, config))
     if baseline := os.environ.get(BASELINE_ENV):
         paths.add(Path(baseline))
@@ -256,7 +248,8 @@ def server(route, role, private, root, read_paths, *, config=None):
                                   protected=protected + workflow_paths, evidence_protected=protected,
                                   profiles=str(MCODE_PROFILES_HOME),
                                   assignment=route.get("assignment", {})), 0o600)
-    script = _worker_script.get() or Path(__file__).resolve()
+    import agent_box
+    script = Path(agent_box.__path__[0]) / "role_tools.py"
     if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
         # Editable installs can run from the very tree the worker will edit.
         # Freeze both the server and lazy imports before granting any writes.

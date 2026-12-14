@@ -1727,6 +1727,11 @@ def effective_config(base=None, *, include_project=True) -> Config:
             # checkout it no longer loads or validates although nothing the user saved is wrong.
             try:
                 base = Config.from_dict(rendered)
+                exclusions = rendered.get("private_paths", [])
+                if not isinstance(exclusions, list) or not all(
+                        isinstance(path, str) and "\0" not in path and Path(path).is_absolute() for path in exclusions):
+                    raise ValueError
+                base._private_paths = tuple(exclusions)
                 base._session_container = bool(rendered.get("container", False))
                 if isinstance(rendered.get("workflow_guidance"), dict):
                     base._workflow_guidance = rendered["workflow_guidance"]

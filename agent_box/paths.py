@@ -458,24 +458,31 @@ CONTAINER_WORKFLOW_STATE = HOST_HOME / ".local/share/agent-box/workflow"
 WORKFLOW_TEXTS = WORKFLOW_STATE / "texts"
 
 
-def launcher_private_paths(environ):
+def launcher_private_paths(environ, *, overrides_only=False):
     """An in-project launcher configuration or runtime can hold unrelated credentials."""
     shared, local, _ = state_roots(environ)
     config = env_path("AGENT_BOX_CONFIG_DIR", env_path("XDG_CONFIG_HOME", XDG_CONFIG_HOME, environ) / "agent-box", environ)
     # Include the paths fixed at import as well as current session overrides.
     # A config directory can itself be the checkout, so name the file too.
-    yield from (CONFIG_ROOT, CONFIG_FILE, config, config / "config.json", STATE_ROOT / "runtime",
-                NOTIFY_CREDENTIALS.parent, shared / "runtime", local / "runtime",
-                CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS)
+    if not overrides_only:
+        yield from (CONFIG_ROOT, CONFIG_FILE, STATE_ROOT / "runtime", NOTIFY_CREDENTIALS.parent,
+                    CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS)
+    if not overrides_only or environ.get("AGENT_BOX_CONFIG_DIR") or environ.get("XDG_CONFIG_HOME"):
+        yield from (config, config / "config.json")
+    if not overrides_only or environ.get("AGENT_BOX_STATE_DIR") or environ.get("XDG_DATA_HOME"):
+        yield from (shared / "runtime", local / "runtime")
     if snapshot := environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         yield Path(snapshot)
-    yield from integration_private_paths(environ)
+    yield from integration_private_paths(environ, overrides_only=overrides_only)
 
 
-def integration_private_paths(environ):
+def integration_private_paths(environ, *, overrides_only=False):
     """A dotfiles worktree can include logins unrelated to the assigned provider."""
     # Container copies use standard paths even when the host overrides XDG.
-    for config in {HOST_HOME / ".config", XDG_CONFIG_HOME, env_path("XDG_CONFIG_HOME", XDG_CONFIG_HOME, environ)}:
+    configs = set() if overrides_only else {HOST_HOME / ".config", XDG_CONFIG_HOME}
+    if value := environ.get("XDG_CONFIG_HOME"):
+        configs.add(expand_user(value))
+    for config in configs:
         for directory in ("gh", "glab-cli"):
             yield config / directory
             yield config / directory / "config.yml"
@@ -491,25 +498,34 @@ def integration_private_paths(environ):
                  "HELM_REPOSITORY_CONFIG", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"):
         if value := environ.get(name):
             yield expand_user(value)
-    for filename in (".gitconfig", ".git-credentials", ".netrc", ".ssh", ".kube", ".kube/config",
-                     ".kube/k3s.yaml", ".aws", ".aws/config", ".aws/credentials", ".docker/config.json"):
-        yield HOST_HOME / filename
     for value in environ.get("KUBECONFIG", "").split(os.pathsep):
         if value:
             yield expand_user(value)
-    yield from (*CONTAINERS_AUTH_FILES, HELM_REGISTRY_CONFIG, HELM_REPOSITORY_CONFIG)
+    if not overrides_only:
+        for filename in (".gitconfig", ".git-credentials", ".netrc", ".ssh", ".kube", ".kube/config",
+                         ".kube/k3s.yaml", ".aws", ".aws/config", ".aws/credentials", ".docker/config.json"):
+            yield HOST_HOME / filename
+        yield from (*CONTAINERS_AUTH_FILES, HELM_REGISTRY_CONFIG, HELM_REPOSITORY_CONFIG)
 
 
-def cli_private_paths(environ, minimax=None):
+def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
-    yield DEFAULT_CLAUDE_SIDECAR
-    yield env_path("CODEX_AUTH_PATH", CODEX_HOME / "auth.json", environ)
-    yield env_path("CLAUDE_CREDENTIALS_PATH", CLAUDE_HOME / ".credentials.json", environ)
-    for home in {CODEX_HOME, env_path("CODEX_HOME", CODEX_HOME, environ)}:
+    if not overrides_only:
+        yield DEFAULT_CLAUDE_SIDECAR
+    for name in ("CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"):
+        if value := environ.get(name):
+            yield expand_user(value)
+    codex = set() if overrides_only else {CODEX_HOME}
+    claude = set() if overrides_only else {CLAUDE_HOME}
+    if value := environ.get("CODEX_HOME"):
+        codex.add(expand_user(value))
+    if value := environ.get("CLAUDE_CONFIG_DIR"):
+        claude.add(expand_user(value))
+    for home in codex:
         yield home
         yield home / "auth.json"
         yield home / "config.toml"
-    for home in {CLAUDE_HOME, env_path("CLAUDE_CONFIG_DIR", CLAUDE_HOME, environ)}:
+    for home in claude:
         yield home
         for filename in (".credentials.json", "settings.json", "settings.local.json", ".claude.json", ".mcp.json"):
             yield home / filename
@@ -519,6 +535,24 @@ def cli_private_paths(environ, minimax=None):
         homes.add(minimax)
     for home in homes:
         yield from mcode_private_files(home)
+
+
+def private_path_overrides(config, original):
+    """A later launch can override an account without declassifying its files."""
+    base = getattr(config, "_project_base", config)
+    paths = set(map(Path, getattr(base, "_private_paths", ())))
+    for assignments in ({}, base.box.env.set, base.box.env.overlay().set, config.box.env.set):
+        env = {**original, **assignments}
+        paths.update(launcher_private_paths(env, overrides_only=True))
+        paths.update(cli_private_paths(env, overrides_only=True))
+    return paths
+
+
+def session_private_paths(config):
+    # Keep the spelling and the target even if a profile link disappears.
+    # Arbitrary environment settings must never enter the snapshot.
+    paths = private_path_overrides(config, os.environ)
+    return sorted({name for path in paths for name in (os.path.abspath(path), os.path.realpath(path))})
 
 
 # Registry and Helm logins, read where podman and Helm read them: their own

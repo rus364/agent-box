@@ -564,13 +564,22 @@ class WorkflowTextDeliveryTests(WorkflowCase):
 
     def test_summary_scout_uses_the_helper_from_before_the_worker_edit(self):
         """A draft helper must not run under a follow-up scout's account in an editable installation."""
+        import agent_box
         import subprocess
-        from agent_box import role_tools, runtime_bundle
+        from agent_box import role_tools, runtime_bundle, usage
 
         package = runtime_bundle.prepare(Path(role_tools.__file__).parent, self.root / "editable")
         script = package / "role_tools.py"
+        probe = package / "usage.py"
+        probe.write_text("def usage_snapshot(**args): return {'source': 'accepted'}")
         original = "source evidence " * 5000
         helpers = []
+        sources = []
+
+        def check_usage(provider, **kwargs):
+            if helpers:
+                sources.append(usage._builtin_snapshot({}, provider, True, False)["source"])
+            return {}
 
         def managed(route, role, root, prompt, **kwargs):
             private = Path(self.directory.name) / role
@@ -580,6 +589,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             helpers.append(Path(server["args"][-2]))
             if role == "worker":
                 script.write_text("raise SystemExit('unaccepted draft')")
+                probe.write_text("def usage_snapshot(**args): return {'source': 'draft'}")
                 return original
             entry = text_delivery.page_name(1)
             request = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=entry)))
@@ -588,9 +598,14 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(json.loads(reply)["result"]["content"][0]["text"], (pages[0] / entry).read_text())
             return "Evidence summarized."
 
-        with patch.object(role_tools, "__file__", str(script)), patch.object(workflow, "run", side_effect=managed):
+        with (patch.object(agent_box, "__path__", [str(package)]), patch.object(role_tools, "__file__", str(script)),
+              patch.object(usage, "__file__", str(probe)),
+              patch.object(workflow, "usage_snapshot", side_effect=check_usage),
+              patch.object(workflow, "run", side_effect=managed)):
             output = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
-                                       "--write-path", str(script.relative_to(self.root)))
+                                       "--write-path", str(script.relative_to(self.root)),
+                                       "--write-path", str(probe.relative_to(self.root)))
+        self.assertEqual(sources, ["accepted"])
         self.assertIn("Evidence summarized.", output["response"])
         self.assertEqual(Path(output["response_path"]).read_text(), original)
         self.assertEqual(helpers[0], helpers[1])

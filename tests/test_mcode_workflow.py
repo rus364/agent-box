@@ -833,6 +833,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
 
     def test_editable_worker_cannot_change_lazy_imports_of_its_own_file_server(self):
         """Editing the checked-out atomic writer must not change the code executing a later move."""
+        import agent_box
         import subprocess
         from agent_box import runtime_bundle
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,7 +842,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             package = runtime_bundle.prepare(Path(role_tools.__file__).parent, Path(tmp) / "editable")
             root = package.parent
             (root / "before").write_text("keep")
-            with patch.object(role_tools, "__file__", str(package / "role_tools.py")):
+            with patch.object(agent_box, "__path__", [str(package)]):
                 server, _ = role_tools.server({"assignment": {"writes": ["."]}}, "worker", private, root, [])
             def request(name, **args):
                 params = dict(name=name, arguments=args)
@@ -1910,6 +1911,39 @@ open('consumed', 'w').close()
                 for name in paths:
                     with self.subTest(role=role, name=name), self.assertRaises(ValueError):
                         role_tools.file_tool(home, [], "inspect_path", {"path": name}, protected=protected)
+
+    def test_rendered_sessions_keep_saved_and_overridden_login_paths_without_environment_values(self):
+        """Changing accounts at launch must not authorize a role to read the previous login."""
+        from agent_box import runtime
+        saved, active = self.root / "saved", self.root / "active"
+        for home in (saved, active):
+            home.mkdir()
+            (home / "config.yaml").write_text("synthetic-only")
+        kube = self.root / "cluster"
+        kube.write_text("synthetic-only")
+        base = config.Config()
+        base.box.env.set = dict(MINIMAX_DATA_DIR=str(saved), KUBECONFIG=str(kube), UNRELATED="never-render")
+        with tempfile.TemporaryDirectory() as tmp:
+            for container in (False, True):
+                launch = config.effective_config(base)
+                launch.box.env.set = dict(MINIMAX_DATA_DIR=str(active))
+                for depth in (1, 2):
+                    directory = Path(tmp) / str(container) / str(depth)
+                    runtime.sync_tracker_runtime(launch, directory, policy=True, container=container)
+                    snapshot = directory / "config.json"
+                    self.assertNotIn("never-render", snapshot.read_text())
+                    self.assertNotIn("env", json.loads(snapshot.read_bytes())["box"])
+                    with patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(snapshot)):
+                        launch = config.effective_config()
+                        private = workflow.private_inputs(self.root, launch)
+                        role_tools.server({}, "reviewer", directory, self.root, [], config=launch)
+                    hidden = json.loads((directory / "scope.json").read_bytes())["protected"]
+                    for file in (saved / "config.yaml", active / "config.yaml", kube):
+                        with self.subTest(mode=container, depth=depth, file=file):
+                            self.assertTrue(workflow.private_input(file, private))
+                            with self.assertRaises(ValueError):
+                                role_tools.file_tool(self.root, [], "inspect_path",
+                                                     {"path": str(file.relative_to(self.root))}, protected=hidden)
 
     def test_history_keeps_private_content_hidden_across_renames_copies_and_later_removal(self):
         """A destination outside a private directory must not turn a login into a public patch."""

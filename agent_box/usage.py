@@ -459,6 +459,7 @@ def current_window(window, now):
 
 
 def _builtin_snapshot(environment, provider, no_cache, allow_refresh):
+    import agent_box
     # urllib, TLS, OAuth renewal and import-time paths all read the process
     # environment. Keep the coordinator's endpoint settings out of those reads.
     script = """import json, sys
@@ -468,7 +469,7 @@ print(json.dumps(usage_snapshot(**json.load(sys.stdin))))
 """
     request = dict(provider=provider, no_cache=no_cache, allow_refresh=allow_refresh)
     try:
-        result = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", script, str(Path(__file__).resolve().parent.parent)],
+        result = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", script, str(Path(agent_box.__path__[0]).parent)],
                                 env=environment, input=json.dumps(request), text=True, capture_output=True, check=True)
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):

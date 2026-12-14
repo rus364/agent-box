@@ -75,6 +75,7 @@ from .paths import (
     CONTAINER_WORKFLOW_STATE,
     HOST_HOME,
     coordinator_path,
+    session_private_paths,
     glab_config_dir,
     host_browser_output_root,
     private_host_launch_root,
@@ -1199,6 +1200,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     browser_enabled = config.box.browser.active()
     network = config.box.network.to_dict()
     isolated_network = container and config.box.network.mode != "host"
+    private_paths = session_private_paths(config) if policy else []
     config = getattr(config, "_project_base", config)
     directory = TRACKER_RUNTIME_DIR if directory is None else directory
     if not policy and not (config.tracker.enabled or config.workflow.enabled):
@@ -1219,6 +1221,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
             for cli in EXTERNAL_AGENTS:
                 spec[cli]["url"] = container_tracker_url(spec[cli]["url"])
     rendered = {
+        **({"private_paths": private_paths} if private_paths else {}),
         **({"workflow_guidance": guidance} if guidance else {}),
         "tracker": tracker,
         "tracker_urls": {name: container_tracker_url(connection.url) if isolated_network else connection.url

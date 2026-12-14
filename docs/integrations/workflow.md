@@ -486,6 +486,10 @@ Scoped file tools exclude launcher configuration, runtime snapshots and
 dedicated CLI profiles inside the checkout. If a CLI home is the checkout
 itself, its credential and configuration files remain excluded. This includes
 MiniMax `config.yaml`, Codex `config.toml` and Claude Code `settings.json`.
+Session snapshots retain private path exclusions across account overrides
+and nested launches without copying the environment. In an editable
+installation, managed workers and automatic follow-up scouts use the
+pre-edit package for scoped tools, lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
 names may be outside the assignment. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
