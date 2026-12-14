@@ -299,13 +299,32 @@ class ProviderRunnerTests(unittest.TestCase):
         from agent_box import plan_sync, provider_runner as runner
         from agent_box.errors import AgentBoxError
         for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UNCHANGED", plan_sync.outcome)):
-            for tag in ("details", "DETAILS", "template", "kbd"):
+            for tag in ("details", "DETAILS", "template", "kbd", "dialog", "noscript", "title", "iframe", "head"):
                 opening = f'<{tag} title="x > y">\n<summary>Example output</summary>\n\n'
                 closing = f"\n</{tag}>\n"
                 block = opening + "<details open>Nested</details>\n<!-- </details> -->\n"
                 with self.subTest(tag=tag, label=label), self.assertRaises(AgentBoxError):
                     parse(block + label + closing)
                 parse(block + closing + label)
+
+    def test_html_hidden_is_an_attribute_and_survives_an_inner_close(self):
+        """Only the matching outer close can release a hidden example, regardless of its value."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome),
+                             ("Verdict: NEEDS_WORK\n- [HIGH] x:1 — error", runner.review_report)):
+            for tag in ("div", "span", "custom-box"):
+                for attr in ("hidden", "HIDDEN='false'", 'id="x > y"\nhidden = ""', "hidden=until-found",
+                             "data-x=hidden\thidden", "id='a\nb' hidden class=x", "aria-hidden=true",
+                             'style="display: none"', "inert"):
+                    block = f"<{tag} {attr}>\n<{tag}>inner</{tag}>\n<!-- </{tag}> -->\n"
+                    with self.subTest(tag=tag, label=label, attr=attr):
+                        with self.assertRaises(AgentBoxError):
+                            parse(block + label + f"\n</{tag}>")
+                        parse(block + f"</{tag}>\n" + label)
+            for prefix in ('<div title="hidden">', '<div data-hidden>', '<span class=hidden>', '<input hidden>',
+                           '<div><div hidden>example</div>', '<hr hidden>', '<img hidden src=x>'):
+                parse(prefix + "\n" + label)
 
     def test_a_multiline_title_or_quoted_paragraph_cannot_decide_a_workflow(self):
         """A title can hide a whole line, while a quoted heading ends before the next paragraph."""

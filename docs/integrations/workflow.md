@@ -410,11 +410,16 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
   Put the verdict and each finding on separate lines outside quotes,
   code blocks, link titles, HTML comments and collapsible `<details>` examples.
+  Keep decisions outside elements with `hidden`, `inert`, `aria-hidden`
+  or inline `style`. The parser does not evaluate CSS or visibility values.
   Managed reviewers on all three CLIs use the same read-only scope tools.
   They must fetch every required page in order with
   `inspect_path` using only `entry`. For nonempty changes they must also
   read the index or path inventory and relevant patch ranges from the
-  evidence package. Without those reads only INCONCLUSIVE is accepted.
+  evidence package. Include added or removed lines when the patch has
+  text hunks. Otherwise read the binary, mode or path changes. File headers,
+  context and line numbers alone do not count. Without those reads only
+  INCONCLUSIVE is accepted.
   If a permitted source read fails UTF-8 decoding, explain the limitation
   and return INCONCLUSIVE. An out-of-scope operation still fails the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.

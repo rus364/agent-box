@@ -1758,17 +1758,62 @@ open('consumed', 'w').close()
             self.assertTrue(role_tools.review_delivered(private, dict(reading, changes=False)))
             inspect(package / "changed-paths.txt")
             (package / "diff-index.txt").write_text("change\nmore\n")
-            (package / "full.diff").write_text("+ change\n  \n+ second\n")
+            (package / "full.diff").write_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n"
+                                               "@@ -1,2 +1,2 @@\n context\n-old\n+new\n")
             for name in ("full.diff", "diff-index.txt"):
                 inspect(package / name, offset=999, limit=1)
             self.assertFalse((private / "read-inventory").exists())
             self.assertFalse((private / "read-patch").exists())
-            inspect(package / "full.diff", start=2, limit=1)
+            inspect(package / "full.diff", limit=1)
+            inspect(package / "full.diff", start=2, limit=4)
+            inspect(package / "full.diff", start=6, limit=1, offset=4)
             inspect(package / "full.diff", start=20)
             inspect(package / "diff-index.txt")
             self.assertFalse(role_tools.review_delivered(private, reading))
-            inspect(package / "full.diff", start=2, limit=2, offset=999)
+            inspect(package / "full.diff", start=6, limit=2, offset=999)
             self.assertTrue(role_tools.review_delivered(private, reading))
+
+    def test_patch_credit_follows_changed_lines_across_all_display_views(self):
+        """A header, context or fragment label must not substitute for the changed source."""
+        from agent_box.review_navigation import escaped_patch, fragment_lines
+        def credit(name, start, **options):
+            return role_tools.file_tool(self.root, [], "inspect_path", dict(path=name, start=start, limit=1,
+                                        **options), with_source=True)[1]
+
+        raw = self.root / "full.diff"
+        header = b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n"
+        long = b"x" * 70000
+        patch = (header + b"@@ -1,2 +1,2 @@\n " + long + b"\r+fake\n--- old\n+++ " + long +
+                 b"\n\\ No newline at end of file\n" + header)
+        raw.write_bytes(patch)
+        view = b"".join(escaped_patch(patch))
+        (self.root / "diff-text.txt").write_bytes(view)
+        rows = list(fragment_lines(view))
+        (self.root / "diff-lines.txt").write_bytes(b"".join(rows))
+        for name in ("full.diff", "diff-text.txt"):
+            for n in range(1, 16):
+                with self.subTest(name=name, line=n):
+                    self.assertEqual(credit(name, n), n in (8, 9))
+            self.assertFalse(credit(name, 7, offset=70002))
+            self.assertTrue(credit(name, 9, offset=67000))
+        for n in (1, 2, len(rows) - 1, len(rows)):
+            self.assertEqual(credit("diff-lines.txt", n), rows[n - 1].startswith(b"9:"))
+        self.assertFalse(credit("diff-lines.txt", len(rows), offset=len(rows[-1]) - 1))
+        raw.write_bytes(header + b"@@ -0,0 +1 @@\n+\n")
+        self.assertTrue(credit("full.diff", 7))
+        self.assertFalse(credit("full.diff", 7, offset=1))
+
+    def test_metadata_only_reviews_require_an_actual_file_change(self):
+        """Binary files, empty files and pure moves have no added or deleted hunk lines."""
+        for change in ("Binary files a/x and b/x differ", "new file mode 100644", "deleted file mode 100644",
+                       "old mode 100755", "new mode 100644", "rename from x", "rename to y",
+                       "copy from x", "copy to y"):
+            with self.subTest(change=change):
+                (self.root / "full.diff").write_text(f"diff --git a/x b/y\n{change}\n")
+                for start in (1, 2):
+                    args = dict(path="full.diff", start=start, limit=1)
+                    self.assertEqual(role_tools.file_tool(self.root, [], "inspect_path", args,
+                                                          with_source=True)[1], start == 2)
 
     def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
         """An immutable source page must not silently normalize bytes under review."""

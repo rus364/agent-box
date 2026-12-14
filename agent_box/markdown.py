@@ -148,7 +148,10 @@ DEFINITION = re.compile(
 
 _LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|</([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(?=[\s/>]|$)")
 _TAG_DELIMITER = re.compile(r"""['">]""")
-_QUOTES = {"blockquote", "q", "pre", "code", "samp", "kbd", "details", "template"}
+_ATTRIBUTE = re.compile(r"""([^\s=/>]+)(?:\s*=\s*[^\s>]*)?""")
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+_QUOTES = {"blockquote", "q", "pre", "code", "samp", "kbd", "details", "template", "dialog", "noscript", "head"}
+_PRESENTATION = {"hidden", "inert", "aria-hidden", "style"}
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
 _TICKS = re.compile(r"`+")
@@ -198,6 +201,8 @@ class _ReportLiterals:
         # Scan each segment once, including attributes split over lines.
         text = line.lower()
         pos = 0
+        if self.tag:
+            self.attrs.append(" ")
         while pos < len(text):
             if self.end:
                 close = text.find(self.end, pos)
@@ -208,15 +213,22 @@ class _ReportLiterals:
             elif self.tag:
                 token = _TAG_DELIMITER.search(text, pos)
                 if not token:
+                    self.attrs.append(text[pos:])
                     break
+                self.attrs.append(text[pos:token.start()])
                 pos = token.end()
                 if token[0] == ">":
-                    if self.tag in _QUOTES:
-                        self.quotes.append(self.tag)
-                    elif self.tag in ("script", "style", "textarea"):
+                    # Do not infer visibility from CSS or attribute values.
+                    # Even hidden="false" hides its contents in HTML.
+                    styled = any(m[1] in _PRESENTATION for m in _ATTRIBUTE.finditer("".join(self.attrs)))
+                    if self.tag in ("script", "style", "textarea", "title", "iframe"):
                         self.end = f"</{self.tag}>"
+                    elif self.tag not in _VOID and (styled or self.tag in _QUOTES
+                                                    or self.quotes and self.tag == self.quotes[-1]):
+                        self.quotes.append(self.tag)
                     self.tag = None
                 else:
+                    self.attrs.append('""')
                     self.end = token[0]
             elif token := _LITERAL.search(text, pos):
                 pos = token.end()
@@ -239,6 +251,7 @@ class _ReportLiterals:
                         self.quotes.pop()
                 elif opening := token[2]:
                     self.tag = opening
+                    self.attrs = []
                 else:
                     self.end = _END[token[0]]
             else:
@@ -365,7 +378,7 @@ def standalone_controls(text, *patterns, sync=False):
         literals.feed(body, index, columns[-1])
         if not literals.quotes:
             raw_quote = False
-        elif re.match(r"<(?:blockquote|pre|details|template)(?=[\s>]|$)", body, re.I):
+        elif re.match(r"<" + BLOCK_TAG_NAME + r"(?=[\s>]|$)", body, re.I):
             raw_quote = True
     return True
 

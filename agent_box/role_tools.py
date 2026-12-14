@@ -860,6 +860,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         # profile or another checkout. The directory grant cannot prove otherwise.
         if stat.S_ISREG(opened.st_mode) and (info.st_nlink != 1 or opened.st_nlink != 1):
             raise ValueError
+        patch = with_source and leaf in ("full.diff", "diff-text.txt", "diff-lines.txt")
         if stat.S_ISDIR(info.st_mode):
             if git_metadata(src):
                 raise ValueError
@@ -877,9 +878,21 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                         text = raw.decode("utf-8")
                         return (text, True) if with_source else text
                     os.lseek(src, 0, os.SEEK_SET)
-            lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline="", closefd=False))
+            # Git and both companion views number lines by LF, even when
+            # a source contains a lone CR followed by patch-like text.
+            newline = "\n" if patch else ""
+            lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline=newline, closefd=False))
         if with_source:
-            text, _, source = _read_page(lines, args)
+            selected = set() if patch else None
+            text, _, source = _read_page(lines, args, selected=selected, fragments=leaf.endswith("-lines.txt"))
+            if patch and source:
+                raw = os.open("full.diff", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+                with os.fdopen(raw, "rb") as stream:
+                    info = os.fstat(raw)
+                    check_entry(info)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError
+                    source = _patch_delivered(stream, selected)
             return text, source and stat.S_ISREG(opened.st_mode)
         return page(lines, args)
 
@@ -888,7 +901,33 @@ def page(lines, args):
     return _read_page(lines, args)[0]
 
 
-def _read_page(lines, args):
+def _patch_delivered(stream, selected):
+    """Match delivered line numbers against the original Git patch, never its display markup."""
+    metadata = (b"Binary files ", b"old mode ", b"new mode ", b"new file mode ", b"deleted file mode ",
+                b"rename from ", b"rename to ", b"copy from ", b"copy to ")
+    in_hunk = text = detail = False
+    last = max(selected)
+    number = 0
+    while line := stream.readline(65536):
+        number += 1
+        if line.startswith(b"diff --git "):
+            in_hunk = False
+        elif line.startswith(b"@@ -"):
+            in_hunk = text = True
+        elif number in selected:
+            if in_hunk and line.startswith((b"+", b"-")):
+                return True
+            if line.startswith(metadata):
+                detail = True
+        # A metadata read qualifies only if no file has a text hunk.
+        if number >= last and (text or not detail):
+            return False
+        while line and not line.endswith(b"\n"):
+            line = stream.readline(65536)
+    return detail and not text
+
+
+def _read_page(lines, args, *, selected=None, fragments=False):
     start, count = args.get("start", 1), args.get("limit", 200)
     offset = args.get("offset", 0)
     if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
@@ -915,8 +954,8 @@ def _read_page(lines, args):
             yield number, chunk
             # A bounded readline can split CRLF. Wait for the next chunk
             # before treating a trailing CR at the boundary as a lone CR.
-            pending_cr = len(chunk) == limit and chunk.endswith("\r")
-            if not pending_cr and chunk.endswith(("\r", "\n")):
+            pending_cr = selected is None and len(chunk) == limit and chunk.endswith("\r")
+            if not pending_cr and chunk.endswith("\n" if selected is not None else ("\r", "\n")):
                 number += 1
 
     previous = None
@@ -930,17 +969,23 @@ def _read_page(lines, args):
         if i != previous:
             result.append(f"{i}\t")
             previous, cursor = i, 0
+            number, prefix = i, 0
+            if fragments:
+                # Number and byte offset belong to the view, not the source.
+                match = re.match(r"([0-9]+):[0-9]+\t", line)
+                number, prefix = (int(match[1]), match.end()) if match else (None, len(line))
         skip = min(len(line), max(0, offset - cursor)) if i == start else 0
+        shown = line[skip:skip + 65536 - size]
+        if number and shown[max(0, prefix - cursor - skip):].strip():
+            source = True
+            if selected is not None:
+                selected.add(number)
         cursor += len(line)
-        line = line[skip:]
-        if size + len(line) > 65536:
-            take = 65536 - size
-            result.append(f"{line[:take]}\n[more at line {i}, offset {cursor - len(line) + take}]")
-            return "".join(result), True, source or bool(line[:take].strip())
-        if line:
-            source = source or bool(line.strip())
-            result.append(line)
-        size += len(line)
+        result.append(shown)
+        if skip + len(shown) < len(line):
+            result.append(f"\n[more at line {i}, offset {cursor - len(line) + skip + len(shown)}]")
+            return "".join(result), True, source
+        size += len(shown)
     return "".join(result), False, source
 
 
@@ -1002,15 +1047,16 @@ def serve(config):
                         paths = list(map(Path, config["paths"]))
                         evidence = name == "inspect_path" and any((root / args["entry"]).is_relative_to(p) for p in paths)
                         protected = config["evidence_protected"] if evidence else config["protected"]
+                        target = root / args["entry"]
+                        track = (evidence and role == "reviewer" and "review_reads" in config["assignment"]
+                                 and target.parent == paths[0])
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
-                                           with_source=evidence)
-                        text, source = output if evidence else (output, False)
-                        if source and role == "reviewer" and "review_reads" in config["assignment"]:
-                            target = root / args["entry"]
-                            if target.parent == paths[0]:
-                                delivered = (Path(config["failed"]).parent, config["assignment"]["review_reads"],
-                                             target.name, text)
+                                           with_source=track)
+                        text, source = output if track else (output, False)
+                        if source:
+                            delivered = (Path(config["failed"]).parent, config["assignment"]["review_reads"],
+                                         target.name, text)
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise
