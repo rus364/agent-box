@@ -51,9 +51,65 @@ def thematic_break(text):
 
 
 LIST_MARKER = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|(?=\r?\n?$))")
-_LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|<(pre|code|blockquote|script|style|textarea)(?=[\s>]|$)")
+_LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|</([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(?=[\s/>]|$)")
+_TAG_DELIMITER = re.compile(r"""['">]""")
+_QUOTES = {"blockquote", "q", "pre", "code", "samp"}
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
+
+
+class _ReportLiterals:
+    """Track nested quotations separately from raw text with a single terminator."""
+
+    def __init__(self):
+        self.quotes = []
+        self.end = None
+        self.tag = None
+        self.ticks = 0
+
+    def feed(self, line):
+        # A closing tag in a comment, attribute or code span is literal.
+        # Scan each segment once, including attributes split over lines.
+        text = line.lower()
+        pos = 0
+        while pos < len(text):
+            if self.end:
+                close = text.find(self.end, pos)
+                if close < 0:
+                    break
+                pos = close + len(self.end)
+                self.end = None
+            elif self.tag:
+                token = _TAG_DELIMITER.search(text, pos)
+                if not token:
+                    break
+                pos = token.end()
+                if token[0] == ">":
+                    if self.tag in _QUOTES:
+                        self.quotes.append(self.tag)
+                    elif self.tag in ("script", "style", "textarea"):
+                        self.end = f"</{self.tag}>"
+                    self.tag = None
+                else:
+                    self.end = token[0]
+            elif token := _LITERAL.search(text, pos):
+                pos = token.end()
+                if token[0].startswith("`"):
+                    if not self.ticks and not escaped(text, token.start()):
+                        self.ticks = len(token[0])
+                    elif self.ticks == len(token[0]):
+                        self.ticks = 0
+                elif self.ticks or escaped(text, token.start()):
+                    continue
+                elif closing := token[1]:
+                    if self.quotes and closing == self.quotes[-1]:
+                        self.quotes.pop()
+                elif opening := token[2]:
+                    self.tag = opening
+                else:
+                    self.end = _END[token[0]]
+            else:
+                break
 
 
 def standalone_controls(text, *patterns, sync=False):
@@ -65,12 +121,13 @@ def standalone_controls(text, *patterns, sync=False):
     # splitlines also splits on characters that Markdown treats as text.
     if _NON_BREAK.search(text):
         return False
-    fence = end = None
+    fence = None
+    literals = _ReportLiterals()
     columns = [0]
     paragraph = empty_item = False
     quoted = ambiguous = False
+    raw_quote = False
     indented = padded = False
-    ticks = 0
     for line in text.splitlines():
         expanded = line.removeprefix("\ufeff").expandtabs(4)
         body = expanded.lstrip(" ")
@@ -80,23 +137,24 @@ def standalone_controls(text, *patterns, sync=False):
         empty_item = False
         continuing, paragraph = paragraph, False
         if not body:
-            quoted = False
-            ticks = 0
+            quoted = raw_quote = False
+            literals.ticks = 0
             continue
         # A dedent ends a list's fenced block implicitly. The same line
         # can open another fence in the parent, even with identical marks.
         if indent < columns[-1]:
             while indent < columns[-1]:
                 columns.pop()
-            fence = end = None
+            fence = None
             if not continuing:
-                ticks = 0
+                literals.ticks = 0
             continuing = False
         if padded and indent >= 4:
             return False
         padded = False
         if any(pattern.match(line) for pattern in patterns):
-            if fence or end or quoted or ambiguous or ticks or body.startswith(">"):
+            if (fence or quoted or ambiguous or body.startswith(">")
+                    or literals.quotes or literals.end or literals.tag or literals.ticks):
                 return False
             if indent >= 4:
                 # A single tab-padded Sync line is allowed. Adjacent
@@ -109,7 +167,7 @@ def standalone_controls(text, *patterns, sync=False):
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
             continue
-        if not end:
+        if not (literals.end or literals.tag):
             if thematic_break(body):
                 continue
             offset = 0
@@ -124,7 +182,9 @@ def standalone_controls(text, *patterns, sync=False):
                 padding = len(bullet["space"])
                 columns.append(indent + bullet.start("space") + (padding if not empty and padding <= 4 else 1))
                 offset = bullet.end()
-            if indent + offset >= columns[-1] + 4:
+            # A blank ends the raw HTML block, but not the enclosing
+            # quote. An indented closing tag after it is code again.
+            if indent + offset >= columns[-1] + 4 and not raw_quote:
                 continue
             if body.startswith(">", offset):
                 quoted = True
@@ -132,31 +192,14 @@ def standalone_controls(text, *patterns, sync=False):
             fence = fence_marker(body[offset:])
             if fence:
                 quoted = False
-                ticks = 0
+                literals.ticks = 0
                 continue
             paragraph = not empty_item and not re.match(r"#{1,6}(?: |$)", body[offset:])
-        # Comments and raw HTML can begin mid-line. Inside literal text
-        # only its own closing delimiter counts.
-        lower = body.lower()
-        pos = 0
-        while pos < len(lower):
-            if end:
-                close = lower.find(end, pos)
-                if close < 0:
-                    break
-                pos = close + len(end)
-                end = None
-            elif token := _LITERAL.search(lower, pos):
-                pos = token.end()
-                if token[0].startswith("`"):
-                    if not ticks and not escaped(lower, token.start()):
-                        ticks = len(token[0])
-                    elif ticks == len(token[0]):
-                        ticks = 0
-                elif not ticks:
-                    end = _END.get(token[0], f"</{token[1]}>")
-            else:
-                break
+        literals.feed(body)
+        if not literals.quotes:
+            raw_quote = False
+        elif re.match(r"<(?:blockquote|pre)(?=[\s>]|$)", body, re.I):
+            raw_quote = True
     return True
 
 

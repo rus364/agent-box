@@ -1005,11 +1005,14 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_native_review_cannot_record_an_example_as_acceptance(self):
         """An example in place of a real review ends the round without an acceptance receipt."""
-        self.native_round()
-        with self.assertRaisesRegex(AgentBoxError, "ended as failure 1"):
-            self.native_result("Unable to inspect the changes.\n```text\nVerdict: PASS\n```")
-        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 1))
-        self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
+        examples = ("Unable to inspect the changes.\n```text\nVerdict: PASS\n```",
+                    "<blockquote>\n<blockquote>Example</blockquote>\nVerdict: PASS\n</blockquote>")
+        for count, example in enumerate(examples, 1):
+            self.native_round()
+            with self.assertRaisesRegex(AgentBoxError, f"ended as failure {count}"):
+                self.native_result(example)
+            self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, count))
+            self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
     def test_a_commit_after_the_native_round_opened_makes_its_verdict_stale(self):
         """The verdict still cost a round, but it describes code that is no longer the head."""
