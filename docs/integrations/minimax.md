@@ -134,6 +134,7 @@ project MCP servers and project hooks. MiniMax uses the supplied scope tools
 to read project text and review evidence. Reviewers and sync can list commits
 and inspect patches. A reviewer can pass `entry` to `history` to read a
 file at the recorded review head even if the checkout changes.
+Source reads preserve line endings and report invalid UTF-8.
 Only workers can save, move or remove regular files.
 For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
@@ -146,6 +147,9 @@ Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git
 directories and nested repositories discovered at assignment time.
+File tools and history exclude known credential paths for integrations
+such as GitHub CLI, glab, Git, registries and cloud profiles. Keep
+unrelated secrets out of the checkout, commit messages and review inputs.
 When the checkout is also the MiniMax data directory, profile settings,
 session stores and the launch lock stay private. Project files under
 `.minimax/` remain accessible unless that directory is itself a profile.

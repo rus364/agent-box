@@ -1580,6 +1580,27 @@ open('consumed', 'w').close()
                     self.assertEqual(replies.pop(0)["content"][0]["text"], "2\tcontext\n")
                 self.assertTrue(all(reply.get("isError") for reply in replies))
 
+    def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
+        """An immutable source page must not silently normalize bytes under review."""
+        import subprocess
+        (self.root / "mixed").write_bytes(b"first\r\nsecond\rthird\nlast")
+        (self.root / "invalid").write_bytes(b"bad\xff")
+        workflow.gw.git(self.root, "-c", "core.autocrlf=false", "add", "mixed", "invalid")
+        workflow.gw.git(self.root, "commit", "-m", "Source bytes")
+        route = {"assignment": {"review_head": workflow.gw.head_sha(self.root)}}
+        with tempfile.TemporaryDirectory() as tmp:
+            server, _ = role_tools.server(route, "reviewer", Path(tmp), self.root, [])
+            for name in ("inspect_path", "history"):
+                calls = [dict(entry="mixed"), dict(entry="mixed", start=2, limit=1), dict(entry="invalid")]
+                payload = "".join(json.dumps(dict(id=i, method="tools/call",
+                                  params=dict(name=name, arguments=args))) + "\n" for i, args in enumerate(calls))
+                output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
+                first, page, bad = [json.loads(line)["result"] for line in output.splitlines()]
+                self.assertEqual(first["content"][0]["text"], "1\tfirst\r\n2\tsecond\r3\tthird\n4\tlast")
+                self.assertEqual(page["content"][0]["text"], "2\tsecond\r[more at line 3]")
+                self.assertTrue(bad["isError"])
+                self.assertIn("UTF-8", bad["content"][0]["text"])
+
     def test_scoped_history_requires_reachable_commits_even_in_a_shared_store(self):
         """An alternate can contain another project's commits as well as this repository's HEAD."""
         import subprocess
@@ -1720,6 +1741,46 @@ open('consumed', 'w').close()
                     with self.assertRaises(ValueError):
                         role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
                     alternates.unlink()
+
+    def test_dotfiles_checkout_excludes_integration_logins_from_files_and_git_patches(self):
+        """A reviewer of dotfiles can be routed to a provider unrelated to the local logins."""
+        from agent_box import paths
+        home = self.root
+        config = home / ".config"
+        entries = (".config/gh/hosts.yml", ".config/glab-cli/config.yml", ".config/git/config",
+                   ".git-credentials", ".gitconfig", ".config/helm/registry/config.json",
+                   ".config/containers/auth.json", ".config/yandex-cloud/config.yaml", ".aws/credentials",
+                   ".kube/config", "xdg/gh/hosts.yml", "xdg/glab-cli/config.yml", "hub/hosts.yml",
+                   "lab/config.yml", "active-kubeconfig", "second-kubeconfig", "private[1]/login")
+        for entry in entries:
+            file = home / entry
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("private-fixture")
+        (config / "editor").write_text("public")
+        (home / "hub/alias").symlink_to(home / "private[1]/login")
+        workflow.gw.git(home, "add", "-f", ".config/gh/hosts.yml", "private[1]/login", ".config/editor")
+        workflow.gw.git(home, "commit", "-m", "Mixed files")
+        head = workflow.gw.head_sha(home)
+        overrides = dict(XDG_CONFIG_HOME=str(home / "xdg"), GH_CONFIG_DIR=str(home / "hub"),
+                         GLAB_CONFIG_DIR=str(home / "lab"), REGISTRY_AUTH_FILE=str(home / "private[1]/login"),
+                         KUBECONFIG=os.pathsep.join(str(home / name) for name in ("active-kubeconfig", "second-kubeconfig")))
+        for root in (home, config, config / "gh"):
+            with (self.subTest(root=root), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(paths, "HOST_HOME", home), patch.dict(os.environ, overrides)):
+                role_tools.server({}, "reviewer", Path(tmp), root, [])
+                protected = json.loads((Path(tmp) / "scope.json").read_bytes())["protected"]
+                for entry in entries:
+                    if not (home / entry).is_relative_to(root):
+                        continue
+                    with self.subTest(entry=entry), self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], "inspect_path", dict(path=home / entry), protected=protected)
+                if root == home:
+                    with self.assertRaises(ValueError):
+                        role_tools.history(root, dict(entry=".config/gh/hosts.yml"), review_head=head, protected=protected)
+                    diff = role_tools.history(root, dict(commit=head), protected=protected)
+                    self.assertNotIn("private-fixture", diff)
+                    self.assertIn("+public", diff)
+                    self.assertNotIn("hosts.yml", role_tools.history(root, {}, protected=protected))
 
     def test_checkout_as_profile_keeps_state_private_and_project_settings_editable(self):
         """A grant to the whole checkout cannot authorize edits to live session policy or its locks."""

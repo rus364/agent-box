@@ -449,6 +449,35 @@ def launcher_private_paths(environ):
                 CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS)
     if snapshot := environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         yield Path(snapshot)
+    yield from integration_private_paths(environ)
+
+
+def integration_private_paths(environ):
+    """A dotfiles worktree can include logins unrelated to the assigned provider."""
+    # Container copies use standard paths even when the host overrides XDG.
+    for config in {HOST_HOME / ".config", XDG_CONFIG_HOME, env_path("XDG_CONFIG_HOME", XDG_CONFIG_HOME, environ)}:
+        for directory in ("gh", "glab-cli"):
+            yield config / directory
+            yield config / directory / "config.yml"
+            yield config / directory / "hosts.yml"
+        for name in ("git/config", "git/credentials", "containers/auth.json", "helm/registry/config.json",
+                     "helm/repositories.yaml", "yandex-cloud", "yandex-cloud/config.yaml"):
+            yield config / name
+    for name in ("GH_CONFIG_DIR", "GLAB_CONFIG_DIR"):
+        if value := environ.get(name):
+            directory = expand_user(value)
+            yield from (directory, directory / "config.yml", directory / "hosts.yml")
+    for name in ("GIT_CONFIG_GLOBAL", "REGISTRY_AUTH_FILE", "HELM_REGISTRY_CONFIG",
+                 "HELM_REPOSITORY_CONFIG", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"):
+        if value := environ.get(name):
+            yield expand_user(value)
+    for filename in (".gitconfig", ".git-credentials", ".netrc", ".ssh", ".kube", ".kube/config",
+                     ".kube/k3s.yaml", ".aws", ".aws/config", ".aws/credentials", ".docker/config.json"):
+        yield HOST_HOME / filename
+    for value in environ.get("KUBECONFIG", "").split(os.pathsep):
+        if value:
+            yield expand_user(value)
+    yield from (*CONTAINERS_AUTH_FILES, HELM_REGISTRY_CONFIG, HELM_REPOSITORY_CONFIG)
 
 
 def cli_private_paths(environ, minimax=None):

@@ -199,9 +199,9 @@ def server(route, role, private, root, read_paths, *, config=None):
         # Python 3.11 Path.resolve raises RuntimeError for a link cycle
         # even in non-strict mode. realpath keeps the unresolved suffix
         # excluded, and the file tools never follow links on traversal.
-        path = Path(os.path.realpath(path))
-        if any(base in path.parents for base in roots) and str(path) not in protected:
-            protected.append(str(path))
+        for location in {Path(os.path.abspath(path)), Path(os.path.realpath(path))}:
+            if any(base in location.parents for base in roots) and str(location) not in protected:
+                protected.append(str(location))
     if not pages_only:
         project = Path(root).resolve()
         excluded = set(protected + workflow_paths)
@@ -315,15 +315,20 @@ def history(root, args, git=None, *, review_head=None, protected=()):
         if subprocess.check_output(check, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20):
             raise ValueError
     if "entry" not in args:
+        # Never reintroduce a private path through a tracked patch or a
+        # rename. Keep empty commits and the original graph for pagination.
+        exclusions = [":(top,exclude,literal)" + str(Path(p).relative_to(root))
+                      for p in protected if Path(p).is_relative_to(root)]
         options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s",
-                   *options, "--"]
+                   *(["--no-renames", "--full-history", "--sparse"] if exclusions else []), *options, "--", *exclusions]
     command = [*prefix, *options]
     with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          encoding="utf-8", errors="replace", env=env) as process:
+                          encoding="utf-8", env=env) as process:
         # The deadline covers both a blocked pipe read and waiting for Git to exit.
         timer = threading.Timer(20, process.kill)
         timer.start()
         try:
+            process.stdout.reconfigure(newline="")
             text, more = _read_page(process.stdout, args)
             if more and process.poll() is None:
                 return text
@@ -856,6 +861,9 @@ def serve(config):
                             raise
                         text = "Not found"
                 result = {"content": [{"type": "text", "text": text}]}
+            except UnicodeDecodeError:
+                Path(config["failed"]).touch()
+                result = {"isError": True, "content": [{"type": "text", "text": "Cannot read source as UTF-8"}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 Path(config["failed"]).touch()
                 result = {"isError": True, "content": [{"type": "text", "text": "Operation failed or outside scope"}]}
