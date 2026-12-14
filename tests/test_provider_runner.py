@@ -343,7 +343,8 @@ class ProviderRunnerTests(unittest.TestCase):
             report = f"Verdict: NEEDS_WORK\n- [LOW] {location} — fix"
             self.assertEqual(runner.review_report(report)["findings"], [{"severity": "LOW", "location": location}])
         for duplicate in ("[HIGH]", "[HIGH](guide)", "**[HIGH]**", "[x] [HIGH]", "<b>&lbrack;HIGH&rbrack;</b>",
-                          "- [HIGH]", "> 1. [HIGH]", "\\[HIGH\\]", "[P1] `[HIGH]` file"):
+                          "- [HIGH]", "> 1. [HIGH]", "\\[HIGH\\]", "[P1] `[HIGH]` file",
+                          "**Severity: HIGH**", "[x] Severity: High", "Severity: _critical_", "**High:**"):
             with self.subTest(duplicate=duplicate), self.assertRaises(runner.ProviderFailure):
                 runner.review_report(f"Verdict: NEEDS_WORK\n- [LOW] {duplicate} a:1 — fix")
 

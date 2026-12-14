@@ -13,7 +13,12 @@ connection. Enable the connection and save. New connections start disabled.
 Opening a provider, its **Models** or one of its models asks the provider for
 the models it publishes: `GET {Codex URL}/models` (OpenAI shape, Bearer key)
 first, then `GET {Claude URL}/v1/models` (Anthropic shape, `x-api-key`).
-MiniMax is tried next using its configured format. The first successful list is shared. DeepSeek's Anthropic URL has none, while its
+MiniMax is tried next using its configured format. For `anthropic-messages`,
+discovery uses the same prefix as MiniMax Code 0.8.8 inference. Both
+`/tenant/anthropic` and `/tenant/anthropic/v1` select
+`/tenant/anthropic/v1/models` for listing and
+`/tenant/anthropic/v1/messages` for inference.
+The first successful list is shared. DeepSeek's Anthropic URL has none, while its
 OpenAI-compatible one does. Pages are followed only on the configured host.
 Browsing reuses the list for the same key and URLs during the menu session.
 **Sync all models from API** requests it again on every press, also after a

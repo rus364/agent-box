@@ -237,6 +237,8 @@ def severity_labels(line):
         while label := _LEADING_LABEL.match(line, end):
             end = label.end()
         yield from bracketed_severities(line[:end], location=True)
+        if level := bare_severity(line[end:]):
+            yield level
         return
     line = report_prose(line)
     if level := bare_severity(line):

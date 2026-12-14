@@ -1114,6 +1114,47 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             finally:
                 source.parent.chmod(0o755)
 
+    def test_scoped_save_refuses_a_parent_moved_outside_the_grant_during_staging(self):
+        """A replacement at the granted name cannot authorize publication through the old descriptor."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "docs/current"
+            parent.mkdir(parents=True)
+            (parent / "file").write_text("original")
+            chmod = os.fchmod
+
+            def relocate(fd, mode):
+                chmod(fd, mode)
+                parent.rename(root / "archive")
+                parent.mkdir()
+                (parent / "file").write_text("replacement")
+
+            with patch.object(os, "fchmod", side_effect=relocate), self.assertRaises(ValueError):
+                role_tools.file_tool(root, [], "save_file", dict(path="docs/current/file", text="edit"), ["docs/current"])
+            self.assertEqual((parent / "file").read_text(), "replacement")
+            self.assertEqual((root / "archive/file").read_text(), "original")
+            self.assertEqual([p.name for p in (root / "archive").iterdir()], ["file"])
+
+    def test_scoped_move_rechecks_the_source_after_preparing_the_destination(self):
+        """Creating a destination tree cannot extend the grant to a relocated source."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "docs/current"
+            source.mkdir(parents=True)
+            (source / "file").write_text("original")
+            mkdir = os.mkdir
+
+            def relocate(name, *args, **kwargs):
+                mkdir(name, *args, **kwargs)
+                if name == "new":
+                    source.rename(root / "archive")
+
+            with patch.object(os, "mkdir", side_effect=relocate), self.assertRaises(ValueError):
+                role_tools.file_tool(root, [], "move_file", dict(path="docs/current/file", destination="docs/new/file"),
+                                     ["docs/current", "docs/new"])
+            self.assertEqual((root / "archive/file").read_text(), "original")
+            self.assertFalse((root / "docs/new").exists())
+
     def test_scoped_save_failure_rolls_back_only_its_own_empty_directories(self):
         """Concurrent additions or replacements survive cleanup, even if the replacement is empty."""
         with tempfile.TemporaryDirectory() as tmp:

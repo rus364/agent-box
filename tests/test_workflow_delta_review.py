@@ -106,6 +106,10 @@ class DeltaReviewTests(WorkflowCase):
         """Folding a line between a label and its location does not erase a reported problem."""
         self.check_hidden_finding("- [HIGH]\n  change.py:31 — wrong account selected", separator=". ")
 
+    def test_duplicate_severity_field_cannot_be_recorded_as_a_location(self):
+        """An apparent LOW followed by a HIGH field cannot qualify for incremental acceptance."""
+        self.check_hidden_finding("- [LOW] **Severity: HIGH** change.py:12 — wrong account selected")
+
     def check_hidden_finding(self, finding, separator="\n"):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):

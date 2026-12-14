@@ -464,6 +464,21 @@ def write_parent(parent, name):
         raise
 
 
+def check_location(fd, expected):
+    # A pinned directory survives a rename out of the assigned tree.
+    # Reopening by name could instead follow a substituted ancestor.
+    if os.readlink(f"/proc/self/fd/{fd}") != os.path.abspath(expected):
+        raise ValueError
+
+
+@contextlib.contextmanager
+def at_location(fd, expected):
+    """A rename racing the operation prevents success without masking an earlier failure."""
+    check_location(fd, expected)
+    yield
+    check_location(fd, expected)
+
+
 def file_tool(root, paths, name, args, writes=(), protected=()):
     path = Path(args["path"])
     target = root / path
@@ -498,9 +513,13 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
     # or truncate an inode that could have another name outside the checkout.
     with contextlib.ExitStack() as stack:
         fd = None
+        parent = base
         for part in [str(base), *parts[:-1]]:
             if create and fd is not None:
+                check_location(fd, parent)
                 stack.enter_context(write_parent(fd, part))
+            if fd is not None:
+                parent /= part
             fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, fd)
             check_entry(os.fstat(fd))
@@ -517,17 +536,20 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             info = None
         if info and not stat.S_ISREG(info.st_mode) and (write or not stat.S_ISDIR(info.st_mode)):
             raise ValueError
+        stack.enter_context(at_location(fd, parent))
         if name == "remove_file":
             os.unlink(leaf, dir_fd=fd)
             return "Removed"
         if name == "move_file":
-            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, leaf)), writes, protected)
+            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, target)), writes, protected)
             return "Moved"
         if name == "destination":
             # Keep both parent descriptors pinned through one no-replace rename.
             from agent_box.atomicio import _rename_shared_file
             source, old = args["source"]
-            _rename_shared_file(f"/proc/self/fd/{source}/{old}", f"/proc/self/fd/{fd}/{leaf}", exchange=False)
+            check_location(source, old.parent)
+            check_location(fd, parent)
+            _rename_shared_file(f"/proc/self/fd/{source}/{old.name}", f"/proc/self/fd/{fd}/{leaf}", exchange=False)
             return
         if write:
             tmp, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{fd}")
@@ -540,6 +562,7 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
                             raise ValueError
                         mode = mode | stat.S_IXUSR if args["executable"] else mode & ~0o111
                     os.fchmod(out.fileno(), mode)
+                check_location(fd, parent)
                 os.replace(temp, leaf, dst_dir_fd=fd)
             finally:
                 with contextlib.suppress(FileNotFoundError):
@@ -547,6 +570,7 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             return "Saved"
         src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         stack.callback(os.close, src)
+        stack.enter_context(at_location(src, target))
         opened = os.fstat(src)
         if not os.path.samestat(info, opened):
             raise ValueError
