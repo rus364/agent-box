@@ -1106,6 +1106,52 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     for key, value in runtime.notify_module.bot_environment(bot).items():
                         self.assertEqual(sent.get(key), value if expected else None)
 
+    def test_explicit_notify_clears_inherited_suppression_for_one_launch_across_agents(self):
+        """The observer, local hooks and private pane handoff must agree on a launch override."""
+        bot = self.config.host.notifications
+        bot.enabled = True
+        bot.telegram_token, bot.telegram_chat_id = "fixture-token", "fixture-chat"
+        off = runtime.notify_module.NOTIFY_OFF_ENV
+        self.config.box.env.forward = [off]
+        with (mock.patch.dict(os.environ, {off: "1"}),
+              mock.patch.object(runtime, "launch_config", self.real_launch_config),
+              mock.patch.object(runtime, "runtime_config_base", return_value=self.config),
+              mock.patch("agent_box.project_config.load", return_value={}),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            for agent in ("claude", "codex", "mcode"):
+                options, args = launch_options.parse(["--notify", agent])
+                with (self.subTest(agent=agent, mode="host"),
+                      mock.patch.object(runtime, "tmux_enabled", return_value=False),
+                      mock.patch.object(runtime.shutil, "which", return_value="/bin/" + agent),
+                      mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                    runtime.host_main(agent, [], options)
+                    host = call.call_args.kwargs["env"]
+                    self.assertFalse(host.get(off))
+                    self.assertEqual(set(runtime.notify_module.BOT_KEYS).issubset(host), agent == "mcode")
+                for pane in (False, True):
+                    with (self.subTest(agent=agent, pane=pane),
+                          mock.patch.object(runtime, "tmux_enabled", return_value=pane)):
+                        with self.assertRaises(SystemExit):
+                            runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                        _, _, command, flags, env = self.launch.call_args.args
+                        sent = {}
+                        for item in flags:
+                            name, sep, value = item.partition("=")
+                            sent[name] = value if sep else env[name]
+                        if handoff := self.launch.call_args.kwargs.get("pane_env"):
+                            sent.update(handoff[2])
+                        self.assertFalse(sent.get(off))
+                        for name, value in runtime.notify_module.bot_environment(bot).items():
+                            self.assertEqual(sent.get(name), value)
+                            self.assertNotIn(value, str((command, flags)))
+                            if pane:
+                                self.assertNotIn(name, flags)
+                        if agent == "mcode":
+                            self.assertTrue(json.loads(command[command.index("_mcode-start") + 1])["notifications"])
+            self.assertEqual(os.environ[off], "1")
+            self.assertFalse(runtime.box_notifications(runtime.launch_config()))
+
     def test_notification_secrets_are_scoped_to_the_observer_launch(self):
         """Never send bot keys in public argv, to login commands or to the tmux server."""
         bot = self.config.host.notifications

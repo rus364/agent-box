@@ -60,8 +60,10 @@ Telegram channel, its interaction notifications are suppressed (the channel
 already relays them), but completion and failure still arrive. Notifications are
 one-way: nothing is read back from Telegram.
 
-`--notify` and `--no-notify` turn notifications on or off for one launch;
-turning them on needs them configured first.
+`--notify` enables configured notifications for one launch from the host,
+even when the shell or saved environment sets `AGENT_BOX_NOTIFY_OFF=1`.
+`--no-notify` or an explicit `--env AGENT_BOX_NOTIFY_OFF=1` on that launch
+keeps them off. The next launch uses its own environment and saved settings.
 
 **What is installed.** Saving or `agent-box config apply` adds agent-box's
 hooks to Claude's `~/.claude/settings.json` and a marked

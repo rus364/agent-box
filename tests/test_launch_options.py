@@ -187,6 +187,23 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
             runtime.host_main("codex", [])
         self.assertNotIn(notify.NOTIFY_OFF_ENV, call.call_args.kwargs["env"])
 
+    def test_notify_clears_only_an_inherited_opt_out(self):
+        """A saved or shell opt-out can be lifted for one launch without erasing an explicit restriction."""
+        config = Config()
+        bot = config.host.notifications
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "t", "c"
+        off = notify.NOTIFY_OFF_ENV
+        for saved, shell in (({off: "1"}, {}), ({}, {off: "1"}), ({}, {"AGENT_BOX_ENV_" + off: "1"})):
+            config.box.env.set = dict(saved)
+            with self.subTest(saved=saved, shell=shell), patch.dict(os.environ, shell), \
+                    patch.object(runtime, "runtime_config_base", return_value=config):
+                for flags, expected in ((["--notify"], True), (["--notify", "--env", off + "=1"], False),
+                                        (["--no-notify", "--env", off + "="], False), ([], False)):
+                    options, _ = launch_options.parse(flags)
+                    self.assertEqual(runtime.box_notifications(runtime.launch_config(options)), expected)
+                self.assertEqual(config.box.env.set, saved)
+                self.assertTrue(bot.enabled)
+
     def test_session_tracker_follows_the_provider_the_project_selects(self):
         """The saved configuration may name another provider; the account lands where the session reads it."""
         config = workflow_config()

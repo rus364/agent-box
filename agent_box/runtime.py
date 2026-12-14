@@ -1327,6 +1327,11 @@ def launch_config(options=None, *, box_policy=None):
             raise AgentBoxError("--notify applies to launches from the host; a session cannot turn notifications on")
         if not config.host.notifications.usable:
             raise AgentBoxError("--notify needs Telegram notifications enabled and set up in agent-box config")
+        # Clear inherited suppression in the same environment used by hooks,
+        # panes and observers. Keep an explicit --env opt-out on this launch.
+        off = notify_module.NOTIFY_OFF_ENV
+        if off not in dict(options.env) and policy.set.get(off, os.environ.get(off)):
+            policy = policy.overlay([(off, "")], environ={})
     config.box.env = policy
     if config.tracker.enabled:
         from .project_config import load
