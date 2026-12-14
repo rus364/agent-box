@@ -156,8 +156,10 @@ class ReviewWorkflowTests(WorkflowCase):
     def test_case_aliases_stay_private_after_the_login_files_disappear(self):
         """Historical aliases can outlive both the account and its case-insensitive mount."""
         from agent_box import role_tools
-        names = ("Config.yaml", "КЛЮЧИ/login")
-        self.config.box.env.set = dict(MINIMAX_DATA_DIR=str(self.root).swapcase(), KUBECONFIG=str(self.root / "ключи/login"))
+        names = ("Config.yaml", "КЛЮЧИ/login", "Strasse.yml", "office/login", "Straße.yml.bak")
+        self.config.box.env.set = dict(MINIMAX_DATA_DIR=str(self.root).swapcase(), GH_CONFIG_DIR=str(self.root / "oﬃce"),
+                                       KUBECONFIG=os.pathsep.join(str(self.root / name) for name in
+                                                                 ("ключи/login", "straße.yml", "STRASSE.yml.bak")))
         for name in names:
             file = self.root / name
             file.parent.mkdir(exist_ok=True)
@@ -218,12 +220,13 @@ class ReviewWorkflowTests(WorkflowCase):
     def test_private_blob_on_a_sibling_branch_stays_out_of_history_and_review(self):
         """An unchanged credential copy can cross branches without a rename in either history."""
         from agent_box import role_tools
-        login = self.root / "login"
-        self.config.box.env.set = {"KUBECONFIG": str(login)}
+        login = self.root / "strasse.yml"
+        configured = self.root / "straße.yml"
+        self.config.box.env.set = {"KUBECONFIG": str(configured)}
         branch = gw.git(self.root, "branch", "--show-current")
         gw.git(self.root, "switch", "-c", "account")
         login.write_text("synthetic-only\n")
-        gw.git(self.root, "add", "login")
+        gw.git(self.root, "add", login.name)
         gw.git(self.root, "commit", "-m", "Login")
         data = login.read_bytes()
         gw.git(self.root, "switch", branch)
@@ -233,9 +236,9 @@ class ReviewWorkflowTests(WorkflowCase):
         head = gw.head_sha(self.root)
         with self.assertRaisesRegex(AgentBoxError, "private integration content"):
             self.native_round()
-        self.assertNotIn("synthetic-only", role_tools.history(self.root, {"commit": head}, protected=[login]))
+        self.assertNotIn("synthetic-only", role_tools.history(self.root, {"commit": head}, protected=[configured]))
         with self.assertRaises(ValueError):
-            role_tools.history(self.root, {"entry": "alias"}, review_head=head, protected=[login])
+            role_tools.history(self.root, {"entry": "alias"}, review_head=head, protected=[configured])
 
     def test_removed_profile_is_private_in_review_evidence_and_history_without_a_live_directory(self):
         """A removed native login must not become readable through the patch or the old tree."""
@@ -267,6 +270,18 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.assertNotIn("synthetic-only", diff)
                 self.assertIn(commit, diff)
             self.assertIn("project-settings", diff)
+            # A named profile's wildcard can hide the path in log while
+            # failing to identify the same blob in a later, unrelated patch.
+            gw.git(self.root, "branch", "-f", "main", "HEAD")
+            (self.root / "copy").write_text("synthetic-only")
+            gw.git(self.root, "add", "copy")
+            gw.git(self.root, "commit", "-m", "Restore as ordinary file")
+            copied = gw.head_sha(self.root)
+            self.assertNotIn("synthetic-only", role_tools.history(self.root, dict(commit=copied)))
+            with self.assertRaises(ValueError):
+                role_tools.history(self.root, dict(entry="copy"), review_head=copied)
+            with self.assertRaisesRegex(AgentBoxError, "private integration content"):
+                self.native_round()
             login.parent.mkdir(parents=True)
             login.write_text("new login")
             with self.assertRaises(ValueError):

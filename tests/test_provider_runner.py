@@ -227,6 +227,23 @@ class ProviderRunnerTests(unittest.TestCase):
         for example in ("~~~text\ncheck\n~~~~", "<!-- example -->", "> quotation\n", "Use `<pre>` here."):
             self.assertEqual(runner.review_report(example + "\n**Verdict:** PASS")["verdict"], "PASS")
 
+    def test_a_dedented_fence_can_start_a_new_example_after_a_list(self):
+        """The enclosing block owns the next delimiter when a nested fence ends by dedent."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for marker in ("~~~", "```"):
+            for before, indent in (("- ", ""), ("- item\n  ", ""), ("1. - ", "   "), ("    ", ""),
+                                   ("-\n\n    ", "  "), ("- - -\n  ", "    "), ("Intro\n2. ", "   ")):
+                opening = f"{before}{marker}text\n{indent}{marker}\n"
+                for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+                    with self.subTest(block=opening, label=label), self.assertRaises(AgentBoxError):
+                        parse(opening + indent[:3] + label + "\n" + indent + marker)
+            example = f"- item\n  {marker}text\n  sample\n  {marker}\n"
+            self.assertEqual(runner.review_report(example + "Verdict: PASS")["verdict"], "PASS")
+            self.assertEqual(plan_sync.outcome(example + "Sync: UPDATED"), "UPDATED")
+            outside = f"- {marker}text\n{marker}\nexample\n{marker}\n"
+            self.assertEqual(runner.review_report(outside + "Verdict: PASS")["verdict"], "PASS")
+
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""
         from agent_box import provider_runner as runner

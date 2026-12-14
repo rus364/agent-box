@@ -9,6 +9,7 @@ from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
 from ..markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, fence_marker
+from ..markdown import LIST_MARKER as _LIST_MARKER, thematic_break as _thematic_break
 
 NORMALIZED_LABEL = "ab:normalized"
 
@@ -295,11 +296,6 @@ def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None 
     return sorted(ready, key=lambda t: (-t.priority, t.project, t.id))
 
 
-def _thematic_break(text):
-    return re.fullmatch(r"([-*_])(?: *\1){2,}", text.rstrip(" \r\n"))
-
-
-_LIST_MARKER = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|(?=\r?\n?$))")
 _BLOCK_TAG = re.compile(r"</?" + BLOCK_TAG_NAME + r"(?:\s|/?>|$)", re.I | re.ASCII)
 _TAG_LINE = re.compile(
     r"(?:</[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*" + OPEN_TAG_END + r")[ \f]*$", re.ASCII)

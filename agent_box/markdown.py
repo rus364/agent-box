@@ -46,7 +46,11 @@ def fence_marker(text):
         return match[1]
 
 
-_LIST_PREFIX = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)]) +")
+def thematic_break(text):
+    return re.fullmatch(r"([-*_])(?: *\1){2,}", text.rstrip(" \r\n"))
+
+
+LIST_MARKER = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|(?=\r?\n?$))")
 _LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|<(pre|code|blockquote|script|style|textarea)(?=[\s>]|$)")
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
@@ -62,40 +66,66 @@ def standalone_controls(text, *patterns, sync=False):
     if _NON_BREAK.search(text):
         return False
     fence = end = None
-    limit = 4
-    quoted = False
+    columns = [0]
+    paragraph = empty_item = False
+    quoted = ambiguous = False
     ticks = 0
     for raw in text.splitlines(keepends=True):
         line = raw.rstrip("\r\n")
         expanded = line.removeprefix("\ufeff").expandtabs(4)
         body = expanded.lstrip(" ")
         indent = len(expanded) - len(body)
+        if empty_item and not body:
+            columns.pop()
+        empty_item = False
+        continuing, paragraph = paragraph, False
         if any(pattern.match(line) for pattern in patterns):
             # Sync explicitly permits tab padding and a whole-line code span.
-            if (fence or end or quoted or ticks or body.startswith(">")
+            if (fence or end or quoted or ambiguous or ticks or body.startswith(">")
                     or indent >= 4 and not (sync and line.lstrip(" ").startswith("\t"))):
                 return False
-        if fence:
-            if indent < limit and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
-                fence = None
-            continue
         if not body:
             quoted = False
             ticks = 0
             continue
+        # A dedent ends a list's fenced block implicitly. The same line
+        # can open another fence in the parent, even with identical marks.
+        if indent < columns[-1]:
+            while indent < columns[-1]:
+                columns.pop()
+            fence = end = None
+            ticks = 0
+            continuing = False
+        if fence:
+            if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
+                fence = None
+            continue
         if not end:
-            if body.startswith(">"):
-                quoted = True
+            if thematic_break(body):
                 continue
             offset = 0
-            while bullet := _LIST_PREFIX.match(body, offset):
+            while indent + offset < columns[-1] + 4 and (bullet := LIST_MARKER.match(body, offset)):
+                empty = bullet.end() == len(body)
+                if continuing and (empty or bullet["number"] and int(bullet["number"]) != 1):
+                    # A numbered example other than 1 cannot interrupt a
+                    # paragraph. Never infer a decision from its delimiters.
+                    ambiguous |= "~~~" in body or "```" in body
+                    break
+                empty_item, continuing = empty, False
+                padding = len(bullet["space"])
+                columns.append(indent + bullet.start("space") + (padding if not empty and padding <= 4 else 1))
                 offset = bullet.end()
+            if indent + offset >= columns[-1] + 4:
+                continue
+            if body.startswith(">", offset):
+                quoted = True
+                continue
             fence = fence_marker(body[offset:])
             if fence:
-                limit = 4 + offset
                 quoted = False
                 ticks = 0
                 continue
+            paragraph = not empty_item and not re.match(r"#{1,6}(?: |$)", body[offset:])
         # Comments and raw HTML can begin mid-line. Inside literal text
         # only its own closing delimiter counts.
         lower = body.lower()
