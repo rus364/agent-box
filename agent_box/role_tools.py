@@ -393,6 +393,27 @@ def outstanding_updates(private, clean):
     return sorted(updates, key=lambda update: update["task"])
 
 
+@contextlib.contextmanager
+def write_parent(parent, name):
+    """Roll back newly created parents inside out while their parent fds are still pinned."""
+    try:
+        os.mkdir(name, dir_fd=parent)
+    except FileExistsError:
+        yield
+        return
+    created = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    try:
+        yield
+    except BaseException:
+        # A concurrent replacement or a new child belongs to its writer.
+        # rmdir refuses nonempty directories and never traverses their contents.
+        with contextlib.suppress(OSError):
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if os.path.samestat(created, current):
+                os.rmdir(name, dir_fd=parent)
+        raise
+
+
 def file_tool(root, paths, name, args, writes=(), protected=()):
     path = Path(args["path"])
     target = root / path
@@ -429,8 +450,7 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         fd = None
         for part in [str(base), *parts[:-1]]:
             if create and fd is not None:
-                with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, dir_fd=fd)
+                stack.enter_context(write_parent(fd, part))
             fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, fd)
             check_entry(os.fstat(fd))

@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped
+from .markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -94,7 +94,6 @@ _JOINED_LEVEL = re.compile(r"(?<!\S)" + _BULLET + r"(?:severity[\W_]+)?[*_~]*("
                            + "|".join(SEVERITIES) + r")[*_~:]*\s+", re.I)
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
-_LINK_WITH_TARGET = re.compile(r"\[[^\[\]]*(" + INLINE_TARGET.pattern + r")", re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
                          + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
@@ -105,7 +104,7 @@ def finding_markers(line):
     start = 0
     spans = code_spans(line)
     span = next(spans, None)
-    targets = (m.span(1) for m in _LINK_WITH_TARGET.finditer(line) if not escaped(line, m.start()))
+    targets = link_targets(line)
     target = None
     for boundary in _BREAK.finditer(line):
         while span and span[1] <= boundary.start():

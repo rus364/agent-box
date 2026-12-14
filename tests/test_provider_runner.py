@@ -404,6 +404,13 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.subTest(prefix=prefix), self.assertRaises(runner.ProviderFailure):
                 runner.review_report(text + prefix + "<br>- [HIGH] f:3 — bug`")
 
+    def test_link_title_cannot_hide_a_finding_in_a_false_code_span(self):
+        """The previous link's title cannot quote a finding that precedes real inline code."""
+        from agent_box import provider_runner as runner
+        line = 'Read [docs](/a "Example `")<br>- [HIGH] b:2 — wrong account in `login`'
+        with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+            runner.review_report("Verdict: PASS\n" + line)
+
     def test_html_break_attributes_cannot_hide_a_second_severity(self):
         """Rendered breaks can have quoted attributes including a literal greater-than sign."""
         from agent_box import provider_runner as runner

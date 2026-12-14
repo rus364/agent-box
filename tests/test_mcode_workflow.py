@@ -601,6 +601,17 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 quoted = body.replace("[staging]", "`[staging]`", 1)
                 self.assertEqual(sync_progress(quoted), sync_progress(quoted.replace("https://staging", "https://production")))
 
+    def test_backticks_in_link_targets_cannot_hide_completed_references(self):
+        """A literal backtick in a title must not consume the opening delimiter of the next code span."""
+        from agent_box.tracker.core import sync_progress
+        for target in ('/a "Example `"', "/a 'Example `'", "/a (Example `)", "/a`", "<a `>",
+                       '/a(b(c)) "Example `"', '/a\n  "Example `"'):
+            body = (f"- [x] Compare [a [baseline]]({target}) with [deployment] and `[example]`.\n\n"
+                    "[deployment]: staging\n[example]: later")
+            with self.subTest(target=target):
+                self.assertNotEqual(sync_progress(body), sync_progress(body.replace("staging", "production")))
+                self.assertEqual(sync_progress(body), sync_progress(body.replace("later", "soon")))
+
     def test_quoted_reference_continuations_preserve_completed_destinations(self):
         """Nested blockquote markers on a wrapped line are not part of the link label."""
         from agent_box.tracker.core import sync_progress
@@ -1072,12 +1083,38 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             try:
                 if os.access(source.parent, os.W_OK):
                     self.skipTest("privileged user bypasses directory permissions")
+                docs = root / "docs"
+                docs.mkdir()
                 with self.assertRaises(PermissionError):
-                    role_tools.file_tool(root, [], "move_file", dict(path="locked/file", destination="new"), ["."])
-                self.assertFalse((root / "new").exists())
+                    role_tools.file_tool(root, [], "move_file",
+                                         dict(path="locked/file", destination="docs/new/sub/file"), ["."])
+                self.assertEqual(list(docs.iterdir()), [])
                 self.assertEqual(source.read_text(), "original")
             finally:
                 source.parent.chmod(0o755)
+
+    def test_scoped_save_failure_rolls_back_only_its_own_empty_directories(self):
+        """Concurrent additions or replacements survive cleanup, even if the replacement is empty."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def save():
+                role_tools.file_tool(root, [], "save_file", dict(path="docs/new/file", text="text"), ["docs"])
+
+            with patch.object(os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+                save()
+            self.assertFalse((root / "docs").exists())
+
+            def interrupt(*args, **kwargs):
+                (root / "docs/new/other").write_text("concurrent")
+                (root / "docs/new").rename(root / "docs/renamed")
+                (root / "docs/new").mkdir()
+                raise PermissionError
+
+            with patch.object(os, "replace", side_effect=interrupt), self.assertRaises(PermissionError):
+                save()
+            self.assertEqual(list((root / "docs/new").iterdir()), [])
+            self.assertEqual([p.name for p in (root / "docs/renamed").iterdir()], ["other"])
+            self.assertEqual((root / "docs/renamed/other").read_text(), "concurrent")
 
     def test_only_a_prelaunch_failure_allows_fallback(self):
         """A clean tree after timeout cannot establish that the first attempt did nothing."""

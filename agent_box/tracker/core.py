@@ -514,8 +514,7 @@ def _claim_references(text):
     # and shortcut links use their caption, as do reference images.
     # A claim can span unrelated Markdown blocks. Only an unambiguous
     # same-line code span can exempt a label from reference protection.
-    spans = ((line.start() + start, line.start() + end)
-             for line in re.finditer(r"[^\n]+", text) for start, end in code_spans(line[0]))
+    spans = code_spans(text)
     span = next(spans, None)
     for match in _REFERENCE.finditer(text):
         while span and span[1] <= match.start():

@@ -412,6 +412,12 @@ class NotifyLogicTests(unittest.TestCase):
             '\\\\`<tg-button type="copy_text" text="even">Copy</tg-button>`', markdown,
         )
 
+    def test_link_title_backtick_cannot_hide_rich_markup(self):
+        """The title is literal, so markup before the next code span is still active."""
+        sent = self._codex_requests('[docs](/a "Example `") <tg-button>Copy</tg-button> `curl`')
+        markdown = sent[0][1]["rich_message"]["markdown"]
+        self.assertIn('&lt;tg-button>Copy&lt;/tg-button> `curl`', markdown)
+
     def test_codex_preserves_backslashes_inside_an_open_code_span(self):
         detail = '`<tg-button type="copy_text">Copy</tg-button>\\` tail'
 
