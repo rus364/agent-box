@@ -26,6 +26,21 @@ def coordinator_path(env):
     return os.pathsep.join(anchored)
 
 
+def anchor_ca_paths(env):
+    """Keep trust roots relative to the coordinator when a managed tool changes cwd."""
+    anchored = env.copy()
+    for name in ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        if path := env.get(name):
+            anchored[name] = str(Path(path).absolute())
+    if directories := env.get("SSL_CERT_DIR"):
+        entries = [str(Path(path).absolute()) if path else "" for path in directories.split(os.pathsep)]
+        if any(os.pathsep in path for path in entries):
+            from .errors import AgentBoxError
+            raise AgentBoxError("Cannot anchor relative SSL_CERT_DIR entries from a directory containing ':'")
+        anchored["SSL_CERT_DIR"] = os.pathsep.join(entries)
+    return anchored
+
+
 def public_launcher() -> Path:
     """Preserve the installer's symlink rather than pinning its current venv."""
     command = shutil.which("agent-box")

@@ -1561,6 +1561,46 @@ open('consumed', 'w').close()
                         role_tools.file_tool(root, [], "inspect_path", dict(path=path), [], protected)
                 self.assertIn("ordinary", role_tools.file_tool(root, [], "inspect_path", dict(path="source"), [], protected))
 
+    def test_nested_relocated_git_metadata_is_protected_even_after_role_launch(self):
+        """A separate nested Git directory may sit anywhere beneath a worker's broad grant."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            role_tools.server({}, "worker", base, root, [])
+            protected = json.loads((base / "scope.json").read_bytes())["protected"]
+            metadata = root / "store"
+            subprocess.run(["git", "init", "-q", "--separate-git-dir", metadata, root / "child"], check=True)
+            head = (metadata / "HEAD").read_bytes()
+            (root / "source").write_text("original")
+            for action, fields in (("inspect_path", dict(path="store/config")),
+                                   ("save_file", dict(path="store/refs/heads/new", text="changed")),
+                                   ("remove_file", dict(path="store/HEAD")),
+                                   ("move_file", dict(path="source", destination="store/new/file"))):
+                with self.subTest(action=action), self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], action, fields, ["."], protected)
+            self.assertFalse((metadata / "new").exists())
+            self.assertEqual((metadata / "HEAD").read_bytes(), head)
+            self.assertEqual((root / "source").read_text(), "original")
+            role_tools.file_tool(root, [], "save_file", dict(path="child/readme", text="ok"), ["."], protected)
+
+    def test_relative_ca_locations_survive_the_private_role_working_directory(self):
+        """The CLI and tracker use coordinator-relative trust roots even when they run in different directories."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            root = private / "project"
+            root.mkdir()
+            with patch.dict(os.environ, NODE_EXTRA_CA_CERTS="./ca.pem", SSL_CERT_FILE="trust/provider.pem",
+                            SSL_CERT_DIR="certs:/etc/ssl"), patch.object(mcode_launch, "host_binary", return_value="fixture"):
+                _, _, env = mcode_launch.role_environment(private, os.environ)
+                role_tools.server({}, "sync", private, root, [])
+            tracker = json.loads((private / "scope.json").read_bytes())["environment"]
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "ca.pem"))
+            for transport in (env, tracker):
+                self.assertEqual(transport["SSL_CERT_FILE"], str(Path.cwd() / "trust/provider.pem"))
+                self.assertEqual(transport["SSL_CERT_DIR"], str(Path.cwd() / "certs") + ":/etc/ssl")
+
     def test_scoped_roles_exclude_relocated_worktree_and_common_metadata(self):
         """Git settings must stay outside file tools even without a .git component."""
         import subprocess

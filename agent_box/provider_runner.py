@@ -151,7 +151,7 @@ def location_follows(line, start):
     return bool(_LOCATION.match(line, start) or link and _COORDINATE.search(link[0]))
 
 
-def bare_severity(line):
+def bare_severity(line, *, location=False):
     """A field or standalone heading can introduce a finding on the next line."""
     plain = re.sub(r"(?<!\]\()<[^<>]*>", "", line)
     label = _BARE_LABEL.match(plain)
@@ -162,6 +162,10 @@ def bare_severity(line):
         return None  # handled as a bracketed label or link
     rest = plain[label.end():]
     level, suffix = label["level"], label["suffix"]
+    # A filename can start with a severity word in any case. Only explicit
+    # fields or formatted labels can displace the recorded severity here.
+    if location and not (label["field"] or suffix or prefix.strip()):
+        return None
     if label["field"] or not rest or ":" in suffix or _PROBLEM.match(rest):
         return level.upper()
     # Ordinary prose can describe high effort and cite its implementation.
@@ -237,7 +241,7 @@ def severity_labels(line):
         while label := _LEADING_LABEL.match(line, end):
             end = label.end()
         yield from bracketed_severities(line[:end], location=True)
-        if level := bare_severity(line[end:]):
+        if level := bare_severity(line[end:], location=True):
             yield level
         return
     line = report_prose(line)
@@ -771,7 +775,8 @@ def codex_usage(stream):
 def managed_environment(env):
     """Startup hooks run before CLI role restrictions, including on named routes."""
     from .notify import BOT_KEYS
-    return {k: v for k, v in env.items()
+    from .paths import anchor_ca_paths
+    return {k: v for k, v in anchor_ca_paths(env).items()
             if k not in {*BOT_KEYS, "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
                          "SSLKEYLOGFILE", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
             and not k.startswith(("LD_", "DYLD_", "BASH_FUNC_"))

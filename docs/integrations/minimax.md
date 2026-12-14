@@ -117,8 +117,10 @@ The selected profile supplies its active API key or a current file login.
 Sign in again if the Token Plan login expires. Managed runs never copy the
 refresh token. Only Token Plan contributes subscription reserve windows.
 [Named connections](external-providers.md#launch) use their own endpoint and key.
-In a box, start with `--mcode-state` for built-in roles when another CLI
-coordinates the workflow.
+If a built-in MiniMax role or fallback can run in a box, pass
+`--mcode-state` at the first launch when the coordinator is another CLI
+or MiniMax on a named connection. Neither mounts built-in profiles by
+default. A running box without the mount needs a stop and relaunch.
 
 A fresh profile and working directory isolate each role from live sessions,
 project MCP servers and project hooks. MiniMax uses the supplied scope tools

@@ -95,7 +95,7 @@ def server(route, role, private, root, read_paths, *, config=None):
     from . import runtime
     from .atomicio import atomic_write_json
     from .external_launch import BASELINE_ENV, builtin_environment, tracker_transport
-    from .paths import launcher_private_paths
+    from .paths import anchor_ca_paths, launcher_private_paths
     # The CLI can reapply endpoint settings before it starts this server.
     # Capture the tracker's own settings before crossing that boundary.
     original = builtin_environment(os.environ)
@@ -105,6 +105,7 @@ def server(route, role, private, root, read_paths, *, config=None):
                 "XDG_DATA_HOME", "AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR",
                 "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"}
         environment = {k: v for k, v in original.items() if k in keys or tracker_transport(k)}
+        environment = anchor_ca_paths(environment)
     git = {}
     protected = []
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
@@ -380,19 +381,26 @@ def tracker(root, config, args):
             raise
         # MiniMax permanently fails a turn on an MCP tool error. Return a
         # diagnostic as data, and require this read to succeed before acceptance.
-        pending.write_bytes(b"")
+        pending.touch()
         return "Tracker read failed. Retry the same read before proceeding."
     if pending is not None:
-        pending.unlink(missing_ok=True)
+        def clear_transient(path):
+            # Nonempty records require an explicit choice even if a title
+            # or visible number becomes unique on a subsequent read.
+            if path.exists() and not path.stat().st_size:
+                path.unlink()
+
+        clear_transient(pending)
         if action == "get":
             if source:
                 found = json.loads(result.stdout)
                 canonical = str(found["id"])
-                for retry in failed.parent.glob("pending-read-*"):
-                    if record := retry.read_text():
-                        choices, comments = json.loads(record)
-                        if canonical in choices and (not comments or args.get("comments")):
-                            retry.unlink()
+                if args.get("canonical_id") or task.startswith(("https://", "http://")):
+                    for retry in failed.parent.glob("pending-read-*"):
+                        if record := retry.read_text():
+                            choices, comments = json.loads(record)
+                            if canonical in choices and (not comments or args.get("comments")):
+                                retry.unlink()
                 journal = obligation(canonical)
                 if journal.exists():
                     update = json.loads(journal.read_text())
@@ -411,7 +419,7 @@ def tracker(root, config, args):
                     failed.with_name("tracker-read").touch()
             if args.get("comments"):
                 key = hashlib.sha256(json.dumps(plain).encode()).hexdigest()
-                pending.with_name("pending-read-" + key).unlink(missing_ok=True)
+                clear_transient(pending.with_name("pending-read-" + key))
     else:
         if source and action == "update":
             canonical = str(json.loads(result.stdout)["id"])
@@ -462,6 +470,18 @@ def write_parent(parent, name):
             if os.path.samestat(created, current):
                 os.rmdir(name, dir_fd=parent)
         raise
+
+
+def git_metadata(fd):
+    """Recognize nested Git directories on traversal without scanning the entire project."""
+    def present(entry):
+        try:
+            os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+
+    return present("HEAD") and (present("commondir") or present("objects") and present("refs"))
 
 
 def check_location(fd, expected):
@@ -523,6 +543,8 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, fd)
             check_entry(os.fstat(fd))
+            if git_metadata(fd):
+                raise ValueError
             exclude(".git", fd)
             if write:
                 exclude(".agent-box.json", fd)
@@ -579,6 +601,8 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         if stat.S_ISREG(opened.st_mode) and (info.st_nlink != 1 or opened.st_nlink != 1):
             raise ValueError
         if stat.S_ISDIR(info.st_mode):
+            if git_metadata(src):
+                raise ValueError
             hidden = {Path(p).name for p in protected if Path(p).parent == target}
             hidden.add(".git")
             lines = (entry + "\n" for entry in sorted(os.listdir(src)) if entry not in hidden)

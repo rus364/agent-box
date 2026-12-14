@@ -158,7 +158,8 @@ class ProviderRunnerTests(unittest.TestCase):
                         self.assertEqual(kwargs["env"]["AGENT_BOX_NOTIFY_OFF"], "1")
                         self.assertNotIn("BASH_ENV", kwargs["env"])
                         self.assertNotIn("SSLKEYLOGFILE", kwargs["env"])
-                        self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], "/fixture/ca")
+                        self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "fixture/ca"))
+                        self.assertEqual(kwargs["env"]["SSL_CERT_DIR"], str(Path.cwd() / "trust") + ":/etc/ssl")
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
                         self.assertNotIn(marker, os.environ)
                         if provider == "codex" and api:
@@ -178,7 +179,8 @@ class ProviderRunnerTests(unittest.TestCase):
                             patch.dict(os.environ, {**{key: value for key, value in os.environ.items() if key != marker},
                                                     "AGENT_BOX_HERDR_RUN": "coordinator", "NODE_OPTIONS": "--require=project",
                                                     "AGENT_BOX_NOTIFY_TOKEN": "bot", "AGENT_BOX_NOTIFY_CHAT_ID": "id",
-                                                    "NODE_EXTRA_CA_CERTS": "/fixture/ca", "SSLKEYLOGFILE": "session.log"}, clear=True), \
+                                                    "NODE_EXTRA_CA_CERTS": "./fixture/ca", "SSL_CERT_DIR": "trust:/etc/ssl",
+                                                    "SSLKEYLOGFILE": "session.log"}, clear=True), \
                             patch.object(r.subprocess, "Popen", side_effect=popen), \
                             patch.object(config, "effective_config", return_value=config.Config()), \
                             patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"), \
@@ -339,7 +341,8 @@ class ProviderRunnerTests(unittest.TestCase):
         """A bracketed filename is a location, while a second standalone severity remains ambiguous."""
         from agent_box import provider_runner as runner
         for location in ("fixtures/[High]/input.py:12", "[HIGH]/input.py:1", "a/[LOW].md:2", "a[LOW]b:3",
-                         "docs/rollout [LOW] notes.md:12", "one [HIGH] [CRITICAL] two:5", "[LOW]:12"):
+                         "docs/rollout [LOW] notes.md:12", "one [HIGH] [CRITICAL] two:5", "[LOW]:12",
+                         "High Availability.md:12", "LOW Cost.md:2", "critical changes.txt:7"):
             report = f"Verdict: NEEDS_WORK\n- [LOW] {location} — fix"
             self.assertEqual(runner.review_report(report)["findings"], [{"severity": "LOW", "location": location}])
         for duplicate in ("[HIGH]", "[HIGH](guide)", "**[HIGH]**", "[x] [HIGH]", "<b>&lbrack;HIGH&rbrack;</b>",

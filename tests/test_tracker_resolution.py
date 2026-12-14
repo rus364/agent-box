@@ -384,6 +384,13 @@ class ResolutionTests(unittest.TestCase):
             self.assertIn('"319"', restricted)
             self.assertNotIn("322", restricted)
             self.assertIn("comments=true", restricted)
+            self.assertEqual(json.loads(read("Reviewer problem", comments=True))["id"], "319")
+            self.assertTrue(list(root.glob("pending-read-*")))
+            self.client.tasks[322]["index"] = 24
+            self.assertEqual(json.loads(read("#21", comments=True))["id"], "319")
+            self.assertTrue(list(root.glob("pending-read-*")))
+            with self.assertRaises(ValueError):
+                role_tools.tracker(root, settings, dict(action="update", task="319", revision="r", text="premature"))
             read("319", canonical_id=True)
             self.assertTrue(list(root.glob("pending-read-*")))
             read("319", canonical_id=True, comments=True)
