@@ -258,13 +258,13 @@ class _ReportLiterals:
                 break
 
 
-def _report_links(text, patterns):
-    """A title can contain both an example control and literal markup."""
+def _report_links(text, patterns, filtered):
+    """A title or image description can contain both a control and literal markup."""
     if "[" not in text:
         return text
     parts = []
     cursor = 0
-    for start, stop in link_targets(text, definitions=True):
+    for start, stop in link_targets(text, definitions=True, filtered=filtered):
         if stop <= cursor:
             continue
         start = max(start, cursor)
@@ -290,7 +290,16 @@ def standalone_controls(text, *patterns, sync=False):
     # splitlines also splits on characters that Markdown treats as text.
     if _NON_BREAK.search(text):
         return False
-    text = _report_links(text.replace("\r\n", "\n").replace("\r", "\n"), patterns)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Renderers may leave an image with a filtered URI as ordinary
+    # text. Never let that difference hide an opening or closing tag.
+    if "![" in text and _FILTERED_IMAGE.search(text):
+        if not _report_controls(_report_links(text, patterns, True), patterns, sync):
+            return False
+    return _report_controls(_report_links(text, patterns, False), patterns, sync)
+
+
+def _report_controls(text, patterns, sync):
     if text is None:
         return False
     fence = quote_fence = None
@@ -398,14 +407,39 @@ def standalone_controls(text, *patterns, sync=False):
 
 
 _LINK_TOKEN = re.compile(r"`+|[\[\]]")
+_REPORT_TOKEN = re.compile(r"`+|[\[\]<]")
+_INLINE_TAG = re.compile(r"<[a-zA-Z][a-zA-Z0-9-]*" + OPEN_TAG_END)
+_FILTERED_IMAGE = re.compile(r"(?:javascript|vbscript|data|file):", re.I)
 
 
-def _inline_targets(block):
+def reference_key(label):
+    # Continuation quote markers belong to the container, not the label.
+    label = re.sub(r"\n[ \t>]*", " ", label)
+    return " ".join(label.casefold().split())
+
+
+def _image_references(text, filtered):
+    # A definition inside a fence must not turn visible HTML into an
+    # image. The tracker already walks list and quote containers.
+    from .tracker.core import reference_definitions
+    for key, values in reference_definitions(text).items():
+        if filtered:
+            definition = DEFINITION.match(values[0])
+            destination = values[0][definition.end(1) + len("]:"):]
+            if _FILTERED_IMAGE.match(destination.lstrip().removeprefix("<")):
+                continue
+        yield key
+
+
+def _inline_targets(block, references=None, filtered=False):
     """Code in prose hides brackets. Once a link starts its title owns any backticks."""
     flat = block.replace("\n", " ")
     last = {len(run[0]): run.start() for run in _TICKS.finditer(flat)}
     brackets = ticks = end = 0
-    for token in _LINK_TOKEN.finditer(flat):
+    images = []
+    tokens = _LINK_TOKEN if references is None else _REPORT_TOKEN
+    last_comment = flat.rfind("-->")
+    for token in tokens.finditer(flat):
         pos = token.start()
         if pos < end:
             continue
@@ -418,13 +452,34 @@ def _inline_targets(block):
             elif ticks == width:
                 ticks = 0
         elif not ticks and not escaped(flat, pos):
-            if token[0] == "[":
+            if token[0] == "<":
+                # Brackets in an HTML attribute or comment do not end a caption.
+                if flat.startswith("<!--", pos) and last_comment >= pos + 4:
+                    end = flat.index("-->", pos + 4) + 3
+                elif tag := _INLINE_TAG.match(flat, pos):
+                    end = tag.end()
+            elif token[0] == "[":
                 brackets += 1
+                if references is not None and pos and flat[pos - 1] == "!" and not escaped(flat, pos - 1):
+                    images.append((brackets, pos))
             elif brackets:
+                image = images.pop()[1] if images and images[-1][0] == brackets else None
                 brackets -= 1
                 if target := INLINE_TARGET.match(flat, pos):
                     end = target.end()
-                    yield pos, end
+                    if filtered and image and _FILTERED_IMAGE.match(target[0][2:].lstrip().removeprefix("<")):
+                        image = None
+                elif references:
+                    label = REFERENCE.match(flat, pos + 1)
+                    if label and reference_key(label[1]) in references:
+                        end = label.end()
+                    elif (not label and image and pos - image <= 1000
+                          and reference_key(flat[image + 1:pos]) in references):
+                        end = pos + (3 if flat.startswith("[]", pos + 1) else 1)
+                if end > pos:
+                    # Ordinary link text renders as markup. Image descriptions
+                    # only supply alt text, including any nested links.
+                    yield image if image is not None else pos, end
 
 
 def _link_blocks(text):
@@ -441,15 +496,21 @@ def _link_blocks(text):
     yield start, text[start:]
 
 
-def link_targets(text, *, definitions=False):
+def link_targets(text, *, definitions=False, filtered=False):
     """Destinations and titles can contain literal backticks and angle brackets."""
     if "[" not in text:
         return
+    references = None
+    if definitions:
+        references = set(_image_references(text, filtered)) if "]:" in text else set()
     for offset, block in _link_blocks(text):
         if "[" not in block:
             continue
-        targets = _inline_targets(block)
+        targets = _inline_targets(block, references, filtered)
         if definitions:
+            # An outer image closes after its nested links.
+            if "![" in block:
+                targets = sorted(targets)
             targets = heapq.merge(targets, (match.span() for match in DEFINITION.finditer(block)))
         for start, stop in targets:
             yield offset + start, offset + stop

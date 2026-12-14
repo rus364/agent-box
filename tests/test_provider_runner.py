@@ -399,6 +399,40 @@ class ProviderRunnerTests(unittest.TestCase):
                 parse(evidence + "\n" + label)
         self.assertEqual(runner.review_report("> Paragraph\n## Verdict: PASS")["verdict"], "PASS")
 
+    def test_image_descriptions_cannot_open_or_close_report_examples(self):
+        """Image alt text and reference names are inert while normal link captions render markup."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            for tag in ("details", "blockquote", "code"):
+                closing = f"</{tag}>"
+                definitions = f"\n\n[Example ID]: /img\n[alt {closing}]: /img\n[{closing}]: /img"
+                for image in (f"![alt {closing}](img)", f"![alt {closing}][example  id]",
+                              f"![alt {closing}][]", f"![alt {closing}]", f"![logo][{closing}]",
+                              f"![alt [caption](doc) {closing}](image)", f"![![logo](logo) {closing}](img)",
+                              f'![alt <i title="]"> {closing}](img)', f'![alt <!-- ] --> {closing}](img)',
+                              f"![alt \\] {closing}](img)", f"![alt `]` {closing}](img)",
+                              f"![alt\ncontinued {closing}](img)", f"[![alt {closing}](img)](doc)"):
+                    prefix = f"<{tag}>\n\n{image}\n\n"
+                    with self.subTest(image=image, label=label):
+                        with self.assertRaises(AgentBoxError):
+                            parse(prefix + label + "\n\n" + closing + definitions)
+                        parse(prefix + closing + "\n\n" + label + definitions)
+                parse(f"![example <{tag}>](pic)\n\n" + label)
+                for ordinary in ("[caption", "\\![escaped"):
+                    parse(f"<{tag}>\n\n{ordinary} {closing}](url)\n\n" + label)
+            for ending in ("](img)", "][id]\n\n[id]: img"):
+                with self.assertRaises(AgentBoxError):
+                    parse("![sample\n" + label + "\nend" + ending)
+            for example in ("~~~\n[id]: img\n~~~", "    [id]: img", "<pre>\n[id]: img\n</pre>"):
+                with self.assertRaises(AgentBoxError):
+                    parse(f"![<details>][id]\n\n{label}\n\n</details>\n\n{example}")
+            for target in ("(javascript:example)", "[id]\n\n[id]: javascript:example"):
+                with self.assertRaises(AgentBoxError):
+                    parse(f"![<details>]{target}\n\n{label}\n\n</details>")
+            with self.assertRaises(AgentBoxError):
+                parse(f"<details>\n\n![</details>](data:image/png;base64,AA)\n\n{label}\n\n</details>")
+
     def test_link_fragments_in_separate_examples_cannot_capture_a_real_decision(self):
         """Only a real caption and title in a single block can quote a standalone result."""
         from agent_box import plan_sync, provider_runner as runner

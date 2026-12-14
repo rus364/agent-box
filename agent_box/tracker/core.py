@@ -9,7 +9,7 @@ from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
 from ..markdown import INLINE_TARGET, code_spans, escaped, fence_marker
-from ..markdown import REFERENCE as _REFERENCE, DEFINITION as _DEFINITION
+from ..markdown import REFERENCE as _REFERENCE, DEFINITION as _DEFINITION, reference_key as _reference_key
 from ..markdown import html_end as _html_end, interrupts as _interrupts, quoted_block, quoted_fence_line
 from ..markdown import LIST_MARKER as _LIST_MARKER, thematic_break as _thematic_break
 
@@ -452,10 +452,11 @@ def checkboxes(body: str):
     return _checklist(body)[0]
 
 
-def _reference_key(label):
-    # Continuation quote markers belong to the container, not the label.
-    label = re.sub(r"\n[ \t>]*", " ", label)
-    return " ".join(label.casefold().split())
+def reference_definitions(text):
+    """Use the same block boundaries for report links and completed tracker claims."""
+    definitions = {}
+    _checklist(text, definitions)
+    return definitions
 
 
 def _claim_references(text):
