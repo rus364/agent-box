@@ -1648,6 +1648,65 @@ open('consumed', 'w').close()
                     role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
                 self.assertEqual(subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root), b"history")
 
+    def test_nested_git_stores_are_private_across_worktrees_and_recursive_alternates(self):
+        """An alternate can look like an unrelated sibling of a nested repository."""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            first, second = root / "pool", root / "loose"
+            (first / "info").mkdir(parents=True)
+            second.mkdir()
+            (first / "info/alternates").write_text("../loose\n")
+            workflow.gw.git(root, "init", "-q")
+            with patch.dict(os.environ, GIT_OBJECT_DIRECTORY=str(second)):
+                oid = subprocess.check_output(["git", "hash-object", "-w", "--stdin"], cwd=root, input=b"content").decode().strip()
+            for mode in ("normal", "separate", "linked"):
+                child = root / mode
+                with self.subTest(mode=mode):
+                    if mode == "linked":
+                        owner = base / "owner"
+                        workflow.gw.git(root, "init", "-q", str(owner))
+                        workflow.gw.git(owner, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                        "commit", "--allow-empty", "-qm", "Initial")
+                        workflow.gw.git(owner, "worktree", "add", "-q", "--detach", str(child))
+                    else:
+                        args = ["--separate-git-dir", str(base / "metadata")] if mode == "separate" else []
+                        workflow.gw.git(root, "init", "-q", *args, str(child))
+                    common = Path(workflow.gw.git(child, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+                    alternates = common / "objects/info/alternates"
+                    alternates.write_text(str(first) + "\n")
+                    self.assertEqual(workflow.gw.git(child, "cat-file", "blob", oid), "content")
+                    role_tools.server({}, "worker", base, root, [])
+                    protected = json.loads((base / "scope.json").read_bytes())["protected"]
+                    with self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], "remove_file", dict(path=second / oid[:2] / oid[2:]), ["."], protected)
+                    with self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
+                    alternates.unlink()
+
+    def test_checkout_as_profile_keeps_state_private_and_project_settings_editable(self):
+        """A grant to the whole checkout cannot authorize edits to live session policy or its locks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            root = private / "checkout"
+            entries = ("hooks.json", "permission.json", "sessions/id/permission.json", "v2/sqlite/runtime-state.sqlite",
+                       "preferences/mcode-region.json", "codex-auth.json", "telegram-channel.yaml", mcode_bridge.LOCK)
+            for entry in entries:
+                path = root / entry
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("keep")
+            with patch.dict(os.environ, MINIMAX_DATA_DIR=str(root)):
+                role_tools.server({}, "worker", private, root, [])
+            protected = json.loads((private / "scope.json").read_bytes())["protected"]
+            for name in ("inspect_path", "save_file", "remove_file"):
+                for entry in entries:
+                    with self.subTest(action=name, entry=entry), self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], name, dict(path=entry, text="change"), ["."], protected)
+            for entry in (".minimax/hooks.json", ".minimax/permission.json", "ordinary"):
+                role_tools.file_tool(root, [], "save_file", dict(path=entry, text="ok"), ["."], protected)
+                self.assertEqual((root / entry).read_text(), "ok")
+
     def test_scoped_roles_cannot_read_or_replace_checkout_local_launcher_credentials(self):
         """A delegated connection must never receive credentials from the coordinator's runtime."""
         with tempfile.TemporaryDirectory() as tmp:

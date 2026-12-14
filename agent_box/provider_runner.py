@@ -104,10 +104,18 @@ _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});
 def marker_lines(text):
     """Check a wrapped source against the preceding finding without joining valid bullets."""
     previous = ""
+    in_finding = False
     for line in text.splitlines():
         stripped = line.lstrip()
         if not stripped:
+            in_finding = False
             continue
+        if in_finding and stripped != line and not FINDING.match(line):
+            # The standalone pass must see the same quoted examples as the
+            # combined scan. Keep unquoted labels and quoted prefixes visible.
+            line = mask_examples(line, continuation=True)
+        else:
+            in_finding = bool(FINDING.match(line))
         if previous:
             # Keep the continuation's own validation too. It may contain
             # malformed syntax even when the first line is unambiguous.
@@ -206,7 +214,24 @@ def joined_level(text, *, source=None, problem=None):
     return None
 
 
+def mask_examples(line, *, continuation=False):
+    parts, cursor = [], 0
+    for start, end in code_spans(line):
+        example = decode_entities(line[start:end])
+        gap = _AFTER_LINK.match(line, end)
+        if continuation and not _COORDINATE.search(example):
+            continue  # A quoted prefix can still have a source on the next line.
+        if (joined_level(example) or any(bracketed_severities(example))) and (
+                _COORDINATE.search(example) or not gap or not location_follows(line, gap.end())):
+            # Removing the entire prefix could turn later prose into a valid bullet.
+            parts.extend((line[cursor:start], "..." if continuation else " "))
+            cursor = end
+    return "".join([*parts, line[cursor:]]) if parts else line
+
+
 def report_prose(line, *, explanation=False):
+    if explanation:
+        line = mask_examples(line)
     if "`" in line:
         # Inline examples in prose are data. Preserve a quoted severity
         # at the finding prefix or immediately before a source location.
@@ -216,13 +241,6 @@ def report_prose(line, *, explanation=False):
             if not explanation and (not word or word.start() >= start or "[" not in line[start:end]):
                 continue
             gap = _AFTER_LINK.match(line, end)
-            if explanation:
-                example = decode_entities(line[start:end])
-                if (joined_level(example) or any(bracketed_severities(example))) and (
-                        _COORDINATE.search(example) or not gap or not location_follows(line, gap.end())):
-                    parts.extend((line[cursor:start], " "))
-                    cursor = end
-                    continue
             if gap and location_follows(line, gap.end()):
                 continue
             parts.extend((line[cursor:start], line[start:end].replace("[", " ")))

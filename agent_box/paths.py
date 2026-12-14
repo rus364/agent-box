@@ -322,9 +322,24 @@ def private_mcode_paths():
             yield from mcode_private_files(home)
 
 
+MCODE_LOCK = ".agent-box-mcode.lock"
+
+
 def mcode_private_files(home):
+    # The checkout itself can be the profile. Its .minimax subdirectory
+    # still contains project settings, not the profile's runtime state.
     yield home
-    for filename in ("auth", "config.yaml", "mcp.json"):
+    for filename in (
+        MCODE_LOCK, "auth", "config.yaml", "codex-auth.json", "account-identity.json", "preferences",
+        "hooks.json", "permission.json", "mcp.json", "mcp-runtime-names.json", "model-access",
+        "sessions", "v2", "sqlite.db", "sqlite.db-shm", "sqlite.db-wal", "sqlite.db-journal",
+        "local-runtime", "tui", "tui-settings.json", "logs", "cache", "tmp", "internal",
+        "memory", "memories", "scratchpads", "agents", "skills", "plugins", "plugin-hook-permissions",
+        "skill-hub.json", "browser", "browser-extension", "browser-config.json", "browser-claims.json",
+        "shadow-desktop", "channel-bindings.yaml", "channel-outbound-messages.yaml", "channel-routes.yaml",
+        "channel-owner.yaml", "access-control.yaml", "feishu-channel.yaml", "telegram-channel.yaml",
+        "wechat-channel.yaml", "qq-channel-bindings.yaml",
+    ):
         yield home / filename
 
 

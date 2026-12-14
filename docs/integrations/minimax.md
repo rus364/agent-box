@@ -144,7 +144,11 @@ prevents rollback, inspect the affected paths before retrying.
 Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git
-directories. In-project workflow storage is private. Reviewers can read
+directories and nested repositories discovered at assignment time.
+When the checkout is also the MiniMax data directory, profile settings,
+session stores and the launch lock stay private. Project files under
+`.minimax/` remain accessible unless that directory is itself a profile.
+In-project workflow storage is private. Reviewers can read
 their assigned evidence directory and summary scouts receive only the
 supplied pages. Workers also cannot edit `.agent-box.json`.
 With explicit paths, all worker candidates use these same managed file

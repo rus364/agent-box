@@ -93,6 +93,45 @@ def private_profile_paths(original, config):
     yield from cli_private_paths(account, profile)
 
 
+def nested_git_paths(root, search, excluded):
+    """An alternate object store can be a sibling of its only referring checkout."""
+    from .repo_binding import alternate_object_dirs, git_dir
+    env = git_environment() | {"PATH": search}
+    seen = set()
+    # Inspect names once per assignment, never on each paged read. Skip
+    # profiles, workflow data and Git internals, including relocated ones.
+    for base, dirs, files in os.walk(root):
+        directory = Path(base)
+        checkout = ".git" in dirs or ".git" in files
+        dirs[:] = [d for d in dirs if d != ".git" and os.path.join(base, d) not in excluded]
+        if directory == root:
+            continue
+        dotgit = directory / ".git"
+        if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+            common = directory
+            dirs.clear()
+        elif not checkout:
+            continue
+        elif dotgit.is_dir() and not os.path.lexists(dotgit / "commondir"):
+            common = dotgit.resolve()
+        elif dotgit.is_file() or dotgit.is_dir():
+            # Never apply the outer worktree's Git environment to a submodule.
+            selected = env | {"GIT_DIR": str(dotgit)}
+            yield git_dir(directory, environ=selected).resolve()
+            common = git_dir(directory, common=True, environ=selected).resolve()
+        else:
+            continue
+        if common in seen:
+            continue
+        seen.add(common)
+        yield common
+        objects = common / "objects"
+        if objects.is_symlink():
+            yield objects.resolve()
+        if os.path.lexists(objects / "info/alternates"):
+            yield from alternate_object_dirs(directory, env | {"GIT_DIR": str(common)})
+
+
 def server(route, role, private, root, read_paths, *, config=None):
     from . import runtime
     from .atomicio import atomic_write_json
@@ -116,7 +155,8 @@ def server(route, role, private, root, read_paths, *, config=None):
     probe = git_environment() | selected | stores
     explicit_history = role in ("sync", "reviewer") and (selected or stores)
     # A summary scout receives only supplied pages, never a checkout.
-    if not (role == "scout" and route.get("assignment", {}).get("pages_only")):
+    pages_only = role == "scout" and route.get("assignment", {}).get("pages_only")
+    if not pages_only:
         probe["PATH"] = git_path(private, original)
         dotgit = Path(root) / ".git"
         if os.path.lexists(dotgit) or selected or explicit_history:
@@ -162,6 +202,13 @@ def server(route, role, private, root, read_paths, *, config=None):
         path = Path(os.path.realpath(path))
         if any(base in path.parents for base in roots) and str(path) not in protected:
             protected.append(str(path))
+    if not pages_only:
+        project = Path(root).resolve()
+        excluded = set(protected + workflow_paths)
+        for path in nested_git_paths(project, probe["PATH"], excluded):
+            if path.is_relative_to(project) and str(path) not in excluded:
+                protected.append(str(path))
+                excluded.add(str(path))
     if explicit_history:
         from .repo_binding import repository_root
         from .errors import AgentBoxError

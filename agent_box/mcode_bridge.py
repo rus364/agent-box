@@ -19,7 +19,7 @@ from . import atomicio, herdr, mcode, mcode_account, notify, paths, personal_bro
 from .errors import AgentBoxError, SharedFileConflict
 
 
-LOCK = ".agent-box-mcode.lock"
+LOCK = paths.MCODE_LOCK
 NOTICE_EVENTS = ("Stop", "PermissionRequest")
 HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
 HOOK_BYTES = 256 * 1024

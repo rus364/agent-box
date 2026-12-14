@@ -337,6 +337,24 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(marker=marker), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(prefix + marker + " f:2 — unsafe")
 
+    def test_continuations_keep_complete_examples_quoted_without_hiding_real_findings(self):
+        """Line wrapping must not promote a literal example or hide a separate severity."""
+        from agent_box import provider_runner as runner
+        first = "Verdict: NEEDS_WORK\n- [LOW] parser.py:9 — rejects"
+        for wrap in ("\n  ", "\r\n    ", "\n  the following\n  "):
+            for sample in ("`- [HIGH] f:3 — bug`", "``- [HIGH] `a:3` — bug``", "`- HIGH a:2 — bug`"):
+                text = first + wrap + sample
+                self.assertEqual(runner.review_report(text), runner.review_report(first))
+                clean = runner.redact_report(text, set(), {"HIGH"}, set())
+                self.assertEqual(runner.review_report(clean), runner.review_report(first))
+                with self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(text + " - [HIGH] f:4 — real")
+                findings = runner.review_report(text + "\n  - [HIGH] f:4 — real")["findings"]
+                self.assertEqual([item["severity"] for item in findings], ["LOW", "HIGH"])
+            for prefix in ("`[HIGH]`", "- **[HIGH]**", "Severity: HIGH"):
+                with self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(first + wrap + prefix + " f:3 — real")
+
     def test_severity_words_inside_filenames_are_part_of_the_location(self):
         """A bracketed filename is a location, while a second standalone severity remains ambiguous."""
         from agent_box import provider_runner as runner
