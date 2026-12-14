@@ -1688,6 +1688,18 @@ open('consumed', 'w').close()
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     role_tools.history(root, args, store)
             (root / ".git/info/grafts").unlink()
+            with patch.dict(os.environ, store):
+                for ref in ("refs/replace/" + head, "refs/notes/review", "refs/stash"):
+                    git(root, "update-ref", ref, foreign)
+                    for args in (dict(commit=foreign), dict(base=head, head=foreign), dict(base=foreign, head=head)):
+                        with self.subTest(ref=ref, args=args), self.assertRaises(ValueError):
+                            role_tools.history(root, args, store)
+                    self.assertIn("+repo", role_tools.history(root, dict(commit=head), store))
+                    git(root, "update-ref", "-d", ref)
+                for ref in ("refs/tags/release", "refs/remotes/origin/main", "refs/heads/other"):
+                    git(root, "update-ref", ref, foreign)
+                    self.assertIn("+other", role_tools.history(root, dict(commit=foreign), store))
+                    git(root, "update-ref", "-d", ref)
             git(root, "checkout", "--detach", "-q")
             git(root, "commit", "--allow-empty", "-qm", "detached")
             detached = git(root, "rev-parse", "HEAD")

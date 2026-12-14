@@ -353,6 +353,21 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(finding=finding), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(f"Verdict: {verdict}\n- {finding}")
 
+    def test_a_linked_severity_heading_cannot_disappear_before_its_source(self):
+        """Linking a standalone severity must not conceal a finding on the next line."""
+        from agent_box import provider_runner as runner
+        for first in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
+            prefix = f"Verdict: {first}\n"
+            for heading in ("### [HIGH](guide)", "[Critical](guide)\n---", "> **[Medium](guide)**:",
+                            "<h3><em>[high severity](<two words>)</em></h3>", "## [HIGH](guide 'title') ##"):
+                report = prefix + heading + "\nauth.py:31 — Missing authorization"
+                with self.subTest(heading=heading), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                    runner.review_report(report)
+            for caption in ("### [High effort](guide)", "[High](guide) effort was selected.", "The [HIGH](guide)"):
+                self.assertEqual(runner.review_report(prefix + caption), runner.review_report(prefix))
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report("Verdict: PASS\n### [HIGH](guide)\na:3 — bug", set(), {"HIGH"}, set())
+
     def test_a_severity_bullet_cannot_hide_its_only_source_in_the_label_url(self):
         """A higher severity must block incremental acceptance even with no separator after the link."""
         from agent_box import provider_runner as runner

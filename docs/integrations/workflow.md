@@ -410,7 +410,7 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   in backticks, for example ``- [LOW] `notes 2. [HIGH] draft.md`:7 — typo``.
   An uppercase severity at the start of a bullet is reserved even when
   punctuation follows it directly or its source is on the next line. A standalone severity
-  heading or a separate `Severity: HIGH` field makes the report invalid,
+  heading (including a linked label) or a separate `Severity: HIGH` field makes the report invalid,
   even if the source location appears on the next line.
   The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
@@ -483,7 +483,9 @@ itself, its credential and configuration files remain excluded. This includes
 MiniMax `config.yaml`, Codex `config.toml` and Claude Code `settings.json`.
 The reader refuses files with multiple hard links because their other
 names may be outside the assignment. History accepts only commits reachable
-from this repository's refs or HEAD, including both ends of a range.
+from this checkout's HEAD, branches, remote-tracking branches or tags,
+including both ends of a range. Replacement refs and other administrative
+refs do not grant access.
 Keep secrets out of Git history and supplied evidence.
 
 All managed Plan sync candidates use a private stdio MCP server for

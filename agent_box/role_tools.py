@@ -335,9 +335,10 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
     env.update(ORIGINAL_OBJECTS)
     prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false"]
     if requested:
-        # Object stores can be shared across unrelated repositories. Subtract
-        # the assigned repository's refs and HEAD from both sides of a range.
-        check = [*prefix, "rev-list", "-1", *requested, "--not", "--all", "--"]
+        # --all also includes administrative refs such as refs/replace, even
+        # with substitution disabled. They can name a foreign object store's
+        # commits. Only ordinary project history may authorize either end.
+        check = [*prefix, "rev-list", "-1", *requested, "--not", "--branches", "--remotes", "--tags", "HEAD", "--"]
         if subprocess.check_output(check, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20):
             raise ValueError
     if "entry" not in args:

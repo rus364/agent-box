@@ -87,6 +87,7 @@ _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
 _LEADING_LABEL = re.compile(
     r"(?:[-+>*\#_~`\\ \t]|[0-9]{1,9}[.)][ \t])*\[[^\[\]]*(?:\]|" + INLINE_TARGET.pattern + r")[*_~`:]*[ \t]+", re.X)
 _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
+_HEADING_MARKS = re.compile(r"(?:[\s*_~>#:.,]|<[a-zA-Z][\w-]*" + OPEN_TAG_END + r"|</[\w-]+\s*>)*")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _LOCATION_BREAK = re.compile(r"\s[—–-]\s+|(?::|#L)[0-9]+(?=[:\s])")
@@ -312,7 +313,7 @@ def joined_labels(line):
 
 def bracketed_severities(line, *, filename=None, source=None, problem=None):
     prefixes = set(joined_labels(line))
-    leading = len(line) - len(line.lstrip(" \t*_~>#"))
+    leading = _HEADING_MARKS.match(line).end()
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
@@ -329,11 +330,11 @@ def bracketed_severities(line, *, filename=None, source=None, problem=None):
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
             target = filename is None and not escaped(line, match.start()) and INLINE_TARGET.match(line, match.end())
-            # A bullet linking the severity itself is still a finding, even
-            # if its only coordinate is in the URL. Keep multiword evidence
-            # captions such as "high effort" distinct from severity labels.
+            # A linked label can stand alone above its source or contain
+            # the only coordinate. Keep prose and effort captions distinct.
             if target and words[1:] in ([], ["SEVERITY"]) and (
-                    explicit or match.start() == leading and _COORDINATE.search(target[0])):
+                    explicit or match.start() == leading and
+                    (_COORDINATE.search(target[0]) or _HEADING_MARKS.fullmatch(line, target.end()))):
                 yield words[0]
                 continue
             if target or (not explicit and problem is not None and match.start() >= problem):
