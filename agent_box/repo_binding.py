@@ -169,6 +169,9 @@ def git_dir(cwd: Path | None = None, *, common=False, environ=None) -> Path:
     except (OSError, subprocess.TimeoutExpired):
         raise AgentBoxError(f"Cannot discover the Git directory in {directory}: Git could not run") from None
     if result.returncode:
+        if result.stderr.startswith((b"fatal: gitfile does not point to a valid repository:",
+                                     b"fatal: invalid gitfile format:", b"fatal: no path in gitfile:")):
+            raise NoWorktree("Run this command inside a Git repository")
         raise AgentBoxError("Run this command inside a Git repository")
     return Path(os.fsdecode(result.stdout).removesuffix("\n"))
 

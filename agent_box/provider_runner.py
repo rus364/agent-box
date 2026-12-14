@@ -175,6 +175,10 @@ def bare_severity(line, *, location=False):
     # fields or formatted labels can displace the recorded severity here.
     if location and not (label["field"] or suffix or prefix.strip()):
         return None
+    # Uppercase severity bullets are reserved even if their source wraps
+    # onto a later line. Title-case prose can still describe high effort.
+    if level.isupper() and re.search(_BULLET, prefix):
+        return level
     if label["field"] or not rest or ":" in suffix or _PROBLEM.match(rest):
         return level.upper()
     # Ordinary prose can describe high effort and cite its implementation.

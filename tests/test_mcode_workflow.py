@@ -1705,6 +1705,35 @@ open('consumed', 'w').close()
                     role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
                 self.assertEqual(subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root), b"history")
 
+    def test_stale_nested_pointer_does_not_block_scoped_work_or_disable_live_store_checks(self):
+        """An ignored vendor tree may outlive its separate Git metadata."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            root = private / "repo"
+            stale = root / "vendor/stale"
+            stale.mkdir(parents=True)
+            workflow.gw.git(root, "init", "-q")
+            (root / ".gitignore").write_text("vendor/\n")
+            live = root / "vendor/live"
+            workflow.gw.git(root, "init", "-q", "--separate-git-dir", str(root / "metadata"), str(live))
+            pool = root / "pool"
+            pool.mkdir()
+            alternates = root / "metadata/objects/info/alternates"
+            alternates.write_text(str(pool) + "\n")
+            for pointer in ("gitdir: ../../missing", "gitdir: " + str(private / "missing"), "not a pointer"):
+                (stale / ".git").write_text(pointer + "\n")
+                role_tools.server({"assignment": {"writes": ["README.md"]}}, "worker", private, root, [])
+                config = json.loads((private / "scope.json").read_bytes())
+                self.assertIn(str(pool), config["protected"])
+                role_tools.file_tool(root, [], "save_file", dict(path="README.md", text="ok"),
+                                     config["assignment"]["writes"], config["protected"])
+                self.assertEqual((root / "README.md").read_text(), "ok")
+            with self.assertRaises(AgentBoxError):
+                role_tools.server({}, "worker", private, stale, [])
+            with patch("agent_box.repo_binding.alternate_object_dirs", side_effect=AgentBoxError("unverified")):
+                with self.assertRaisesRegex(AgentBoxError, "unverified"):
+                    role_tools.server({}, "worker", private, root, [])
+
     def test_nested_git_stores_are_private_across_worktrees_and_recursive_alternates(self):
         """An alternate can look like an unrelated sibling of a nested repository."""
         import subprocess

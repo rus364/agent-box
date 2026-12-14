@@ -265,6 +265,22 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.redact_report("Verdict: PASS\n- **HIGH** b:2 — bug", set(), {"HIGH"}, set())
         runner.review_report("Verdict: PASS\n- High confidence after checking service.py.\nRead src/high.py:2")
 
+    def test_uppercase_severity_bullets_with_wrapped_sources_cannot_lower_the_ceiling(self):
+        """An explanation before a source must not hide a second, more serious issue."""
+        from agent_box import provider_runner as runner
+        for verdict in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
+            first = f"Verdict: {verdict}\n"
+            for label in ("- HIGH", "2. CRITICAL", "* **MEDIUM**", "> - _HIGH_", "- [x] HIGH"):
+                for wrap in ("\n  ", "\r\n", "<br>", "\n  when saving\n  "):
+                    report = first + label + " Settings are overwritten" + wrap + "src/config.py:71"
+                    with self.subTest(report=report), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                        runner.review_report(report)
+            for evidence in ("- High effort", "- **High** effort", "- Low confidence", "- Critical paths"):
+                self.assertEqual(runner.review_report(first + evidence + "\n  docs.md:51 — checked"),
+                                 runner.review_report(first))
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report("Verdict: PASS\n- HIGH Settings are overwritten\n  config.py:71", set(), {"HIGH"}, set())
+
     def test_severity_fields_are_reserved_even_when_the_source_is_on_another_line(self):
         """Rendered breaks and headings must not hide a reported defect from PASS or incremental review."""
         from agent_box import provider_runner as runner

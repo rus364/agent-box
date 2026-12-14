@@ -95,7 +95,7 @@ def private_profile_paths(original, config):
 
 def nested_git_paths(root, search, excluded):
     """An alternate object store can be a sibling of its only referring checkout."""
-    from .repo_binding import alternate_object_dirs, git_dir
+    from .repo_binding import NoWorktree, alternate_object_dirs, git_dir
     env = git_environment() | {"PATH": search}
     seen = set()
     # Inspect names once per assignment, never on each paged read. Skip
@@ -117,7 +117,13 @@ def nested_git_paths(root, search, excluded):
         elif dotgit.is_file() or dotgit.is_dir():
             # Never apply the outer worktree's Git environment to a submodule.
             selected = env | {"GIT_DIR": str(dotgit)}
-            yield git_dir(directory, environ=selected).resolve()
+            try:
+                local = git_dir(directory, environ=selected).resolve()
+            except NoWorktree:
+                # A stale nested pointer has no store. Errors inspecting a
+                # live repository or the assignment itself remain fatal.
+                continue
+            yield local
             common = git_dir(directory, common=True, environ=selected).resolve()
         else:
             continue

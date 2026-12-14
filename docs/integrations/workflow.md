@@ -403,7 +403,8 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   complete examples of findings in inline code. Ordinary brackets in paths
   are allowed. If a path contains a severity bullet or field, wrap the path
   in backticks, for example ``- [LOW] `notes 2. [HIGH] draft.md`:7 — typo``.
-  A standalone severity
+  An uppercase severity at the start of a bullet is reserved even when
+  its source is on the next line. A standalone severity
   heading or a separate `Severity: HIGH` field makes the report invalid,
   even if the source location appears on the next line.
   The coordinator verifies each finding, fixes what is
