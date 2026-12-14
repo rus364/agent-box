@@ -86,6 +86,8 @@ def builtin(profile, config, env, model, redactions):
         login = None if key else account.login(directory, source)
     except account.MissingProfiles:
         raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
+    except account.UnsupportedBillingFormat as exc:
+        raise ProviderFailure(str(exc), "configuration", stage="preflight") from None
     except (AgentBoxError, ValueError, OSError, KeyError, TypeError, RecursionError):
         raise ProviderFailure("Check MiniMax login or API-key settings", "authentication", stage="preflight") from None
     base, _, variant = model.partition("#")

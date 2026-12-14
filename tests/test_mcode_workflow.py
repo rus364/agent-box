@@ -1289,14 +1289,36 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         failure, = failed.exception.failures
         self.assertEqual((failure["stage"], failure["category"]), ("preflight", "configuration"))
 
+    def test_unsupported_billing_cannot_authorize_a_different_provider(self):
+        """An ambiguous key mapping requires a configuration correction without exposing the inputs."""
+        selected = candidate("mcode", "minimax/MiniMax-M3", "default")
+        selected["fallbacks"] = [candidate("claude", "backup", "high")]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(config, "effective_config", return_value=config.Config()), \
+                patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
+                patch.object(mcode_account, "configured_environment", return_value={"MINIMAX_DATA_DIR": tmp}), \
+                patch.object(provider_runner.subprocess, "Popen") as launch:
+            for setting in ('{apiKey: "fixture-only", apiKey: "other"}', '{apiKey: false}', '{apiKey: null}',
+                            '{apiKey: 1234}', '\n  apiKey: false', '{apiKey: "${KEY}", other: value}',
+                            '{apiKey:"${KEY}"}', '{apiKey:fixture}'):
+                (Path(tmp) / "config.yaml").write_text("minimaxModelSource: minimax_api_key\nminimax_api: " + setting)
+                with self.subTest(setting=setting), self.assertRaises(workflow.NoSyncProvider) as failed:
+                    workflow.execute(config.Config().workflow, selected, "sync", Path(tmp), "sync")
+                failure, = failed.exception.failures
+                self.assertEqual(failure["category"], "configuration")
+                self.assertIn("minimax_api.apiKey", failure["reason"])
+                self.assertNotIn("fixture-only", str(failure))
+            launch.assert_not_called()
+
     def test_native_account_billing_and_role_grants_are_isolated(self):
         """One managed worker must never load project servers or mutate a live database."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "source"
             source.mkdir()
-            (source / "config.yaml").write_text('minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: ${KEY}\n')
             for role in ("worker", "reviewer", "scout", "sync"):
+                setting = '{apiKey: "${KEY}"}' if role in ("reviewer", "sync") else '\n  apiKey: ${KEY}'
+                (source / "config.yaml").write_text('minimaxModelSource: minimax_api_key\nminimax_api: ' + setting + '\n')
                 private = root / role
                 private.mkdir()
                 account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key", NODE_OPTIONS="--require=./project",
@@ -1671,6 +1693,22 @@ open('consumed', 'w').close()
                         with self.subTest(role=role, home=home), self.assertRaises(ValueError):
                             role_tools.file_tool(root, [], "inspect_path", dict(path=home / "auth/auth.json"), [], protected)
                     self.assertIn("project", role_tools.file_tool(root, [], "inspect_path", dict(path=ordinary), [], protected))
+
+    def test_inactive_profile_link_cycle_does_not_strand_an_unrelated_sync(self):
+        """Non-strict path handling must also work on Python 3.11 where Path.resolve rejects loops."""
+        from agent_box import paths
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            profile = home / ".minimax-inactive"
+            profile.mkdir()
+            (profile / "auth").symlink_to("auth")
+            (profile / "config.yaml").write_text("fixture")
+            with patch.object(paths, "MCODE_PROFILES_HOME", home):
+                for root in (self.root, home):
+                    role_tools.server({}, "sync", home, root, [])
+                    protected = json.loads((home / "scope.json").read_text())["protected"]
+                    with self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], "inspect_path", dict(path=profile / "config.yaml"), [], protected)
 
     def test_nested_relocated_git_metadata_is_protected_even_after_role_launch(self):
         """A separate nested Git directory may sit anywhere beneath a worker's broad grant."""

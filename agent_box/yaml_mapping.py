@@ -24,6 +24,17 @@ class UnsupportedMapping(ValueError):
         super().__init__(f"Unsupported YAML mapping at line {line + 1}")
 
 
+def single_inline_field(parent: Field, key: str) -> Field:
+    """Recognize one flow entry without folding a duplicate or a second field into its value."""
+    name = re.escape(key)
+    match = re.fullmatch(
+        rf"""\s*\{{\s*(?:{name}\s*:\s+|(?:"{name}"|'{name}')\s*:\s*)"""
+        r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[A-Za-z0-9_./+=-]+)\s*,?\s*\}\s*(?:#.*)?""", parent.value)
+    if not match or parent.end != parent.start + 1:
+        raise UnsupportedMapping(parent.start)
+    return Field(key, match[1], parent.start, parent.end, parent.indent)
+
+
 def _scalar(text: str, line: int) -> str:
     text = text.strip()
     if text.startswith('"'):

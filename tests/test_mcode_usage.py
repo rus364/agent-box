@@ -336,6 +336,7 @@ class MiniMaxUsageTests(unittest.TestCase):
         env = dict(os.environ, TEST_KEY="fixture")
         with mock.patch.object(mcode_account, "session_model", return_value="minimax/model"):
             for text in ('minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: "${TEST_KEY}"',
+                         'minimaxModelSource: minimax_api_key\nminimax_api: {apiKey: "${TEST_KEY}"}',
                          'minimaxModelSource: minimax_api_key\nminimax_api: # billing\n  apiKey: "${TEST_KEY}"',
                          '{"minimaxModelSource":"minimax_api_key","minimax_api":{"apiKey":"${TEST_KEY}"}}'):
                 config.write_text(text)

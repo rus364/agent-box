@@ -145,7 +145,7 @@ def server(route, role, private, root, read_paths, *, config=None):
                     protected.append(str(path.resolve()) + ".lock")
     # Workflow inputs can be stored inside the checkout. Only the current
     # assignment's explicit page grant crosses that boundary.
-    workflow_roots = {path.resolve() for path in (WORKFLOW_STATE, state_roots(original)[2])}
+    workflow_roots = {Path(os.path.realpath(path)) for path in (WORKFLOW_STATE, state_roots(original)[2])}
     workflow_paths = sorted(str(path) for path in workflow_roots if path.is_relative_to(Path(root).resolve()))
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
@@ -156,7 +156,10 @@ def server(route, role, private, root, read_paths, *, config=None):
     if baseline := os.environ.get(BASELINE_ENV):
         private_paths.add(Path(baseline))
     for path in sorted(private_paths):
-        path = path.resolve()
+        # Python 3.11 Path.resolve raises RuntimeError for a link cycle
+        # even in non-strict mode. realpath keeps the unresolved suffix
+        # excluded, and the file tools never follow links on traversal.
+        path = Path(os.path.realpath(path))
         if any(base in path.parents for base in roots) and str(path) not in protected:
             protected.append(str(path))
     if explicit_history:

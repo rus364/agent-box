@@ -17,6 +17,10 @@ class MissingProfiles(AgentBoxError):
     """The workspace needs a different mount, not a new login."""
 
 
+class UnsupportedBillingFormat(AgentBoxError):
+    """A configuration error cannot authorize an automatic change of provider."""
+
+
 @dataclass(frozen=True)
 class Login:
     identity: str
@@ -227,14 +231,10 @@ def user_settings(directory, filename):
     return doc
 
 
-def billing_key(raw, environment):
-    """Return the active native API key, or None for Token Plan.
-
-    Both sources share the same SQLite model ID. Inspect the settings snapshot
-    being hashed without starting a second CLI in a live profile.
-    """
+def _billing_setting(raw):
+    """Inspect the same settings snapshot used for recovery without starting a second CLI."""
     from .atomicio import parse_shared_json
-    from .yaml_mapping import fields, scalar_value
+    from .yaml_mapping import fields, scalar_value, single_inline_field
 
     lines = [line for line in raw.decode("utf-8-sig").splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
@@ -265,13 +265,41 @@ def billing_key(raw, environment):
         if source == "token_plan":
             return None
         api = mapping.get("minimax_api")
-        if not api or api.value.partition("#")[0].strip() or api.start + 1 >= api.end:
+        if not api:
             raise ValueError
-        first = lines[api.start + 1]
-        nested = fields(lines, api.start + 1, api.end, len(first) - len(first.lstrip()))
-        value = next((scalar_value(lines, item) for item in nested if item.key == "apiKey"), None)
+        if api.value.lstrip().startswith("{"):
+            setting = single_inline_field(api, "apiKey")
+        else:
+            if api.value.partition("#")[0].strip() or api.start + 1 >= api.end:
+                raise ValueError
+            first = lines[api.start + 1]
+            nested = fields(lines, api.start + 1, api.end, len(first) - len(first.lstrip()))
+            setting = next((item for item in nested if item.key == "apiKey"), None)
+            if not setting:
+                raise ValueError
+        value = scalar_value(lines, setting)
+        # MiniMax ignores non-string YAML values. Do not turn a boolean
+        # or number into a literal credential in the disposable JSON.
+        if not setting.value.lstrip().startswith(("'", '"')) and re.fullmatch(
+                r"true|false|null|~|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?|0x[0-9a-f]+|0o[0-7]+|[-+]?\.(?:inf|nan)",
+                value, re.I):
+            raise ValueError
     if source != "minimax_api_key" or not isinstance(value, str):
         raise ValueError
+    return value
+
+
+def billing_key(raw, environment):
+    """Return the selected native key, or None for Token Plan. Never expose parser input."""
+    try:
+        value = _billing_setting(raw)
+    except (ValueError, RecursionError):
+        raise UnsupportedBillingFormat(
+            "Unsupported MiniMax config.yaml billing settings. Use minimaxModelSource: token_plan or "
+            "minimax_api_key with a single minimax_api.apiKey scalar in a block mapping, inline mapping or JSON."
+        ) from None
+    if value is None:
+        return None
     reference = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}", value)
     if reference:
         value = environment.get(reference[1], "")

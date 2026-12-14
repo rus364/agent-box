@@ -114,6 +114,11 @@ thinking, also selectable as `#thinking`. Speed must be inherit. The advisor
 is off to keep the assignment on the selected model.
 
 The selected profile supplies its active API key or a current file login.
+For key billing, use `minimaxModelSource: minimax_api_key` and a string
+`apiKey` under `minimax_api`. The reader accepts JSON, YAML block mappings
+and single-entry inline mappings such as `minimax_api: {apiKey: "${TEAM_KEY}"}`.
+Quote environment references in inline YAML. Unsupported billing formats
+require a configuration correction before the role can start.
 Sign in again if the Token Plan login expires. Managed runs never copy the
 refresh token. Only Token Plan contributes subscription reserve windows.
 [Named connections](external-providers.md#launch) use their own endpoint and key.
