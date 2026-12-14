@@ -229,6 +229,39 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual((saved["report"], saved["reconciliation"]["report"]), (original, recovery))
         self.assertNotIn("original_report_omitted", saved)
 
+    def test_interrupted_sync_delivery_cannot_release_the_replay_guard(self):
+        """A scout may die after tracker writes or their verification, before returning a summary."""
+        for recovering, outcome in ((False, "UPDATED"), (True, "UNCHANGED"), (True, "REQUIRED")):
+            with self.subTest(recovering=recovering, outcome=outcome):
+                report = "原" * 22000 + f"\nSync: {outcome}\n"
+                args = []
+                if recovering:
+                    plan_sync.save(self.root, self.task, self.sync_scope,
+                                   {"status": "ERROR", "backend": "managed", "report": "partial"})
+                    self.report.write_text(report)
+                    args = ["--reconcile", str(self.report)]
+                with patch.object(workflow, "run", return_value=report) as run, \
+                        patch.object(text_summary, "compact", side_effect=KeyboardInterrupt), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.run_workflow("sync", "1", *args)
+                self.assertEqual(run.call_count, 0 if recovering else 1)
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertIn(saved["status"], plan_sync.PENDING)
+                self.assertEqual((saved["reconciliation"] if recovering else saved)["report"], report)
+                if recovering:
+                    self.assertEqual(saved["report"], "partial")
+                self.report.write_text("Reread the tasks and verified the edits.\nSync: UPDATED\n")
+                with patch.object(workflow, "run") as run:
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*--reconcile FILE") as caught:
+                        self.run_workflow("inspect", "1")
+                    self.assertNotIn("原", str(caught.exception))
+                    with self.assertRaisesRegex(AgentBoxError, "--reconcile FILE"):
+                        self.run_workflow("sync", "1")
+                    result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                    self.assertEqual(result, self.run_workflow("inspect", "1")["plan_sync"]["last_result"])
+                self.assertEqual(result["status"], "UPDATED")
+                run.assert_not_called()
+
     def test_native_sync_answer_remains_direct_and_inspectable_above_the_managed_limit(self):
         """Recording an already delivered native answer must not turn success into an overflow."""
         report = "x" * 65536 + "\nSync: UPDATED\n"

@@ -844,7 +844,7 @@ class PlanSyncTests(WorkflowCase):
                           ("Task 5 reread; correction saved.", marker)):
                 report = "\r\n".join(parts) + "\r\n\r\n"
                 with self.subTest(parts=parts):
-                    result = plan_sync.complete(self.root, self.task, self.sync_scope, {}, report)
+                    result = plan_sync.complete(self.root, self.task, self.sync_scope, self.config, {}, report)
                     self.assertEqual(result["status"], "UPDATED")
                     self.assertEqual(result["report"], report)
                     self.assertEqual(plan_sync.outcome(report, reconciliation=True), "UPDATED")
@@ -858,7 +858,7 @@ class PlanSyncTests(WorkflowCase):
             report = "Could not verify the write.\n" + example
             result = {}
             with self.subTest(example=example), self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-                plan_sync.complete(self.root, self.task, self.sync_scope, result, report)
+                plan_sync.complete(self.root, self.task, self.sync_scope, self.config, result, report)
             self.assertEqual((result["status"], result["report"]), ("ERROR", report))
             with self.assertRaises(AgentBoxError):
                 plan_sync.outcome(report, reconciliation=True)

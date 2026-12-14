@@ -170,6 +170,9 @@ with existing-only branch switching. It never recreates lost work from base.
   head. A managed run may send an oversized report to the effective scout.
   Recovery can send only the new file. It gets the full delivery budget,
   and the original stays private if both reports would exceed that budget.
+  Both paths checkpoint the private report as RUNNING until the outcome and
+  its delivery can be saved together. Interrupted summaries remain recoverable
+  through `--reconcile`, including a request to retry with REQUIRED.
   Pending, ERROR and BLOCKED results cannot be silently overwritten by a new
   run. Repeating a completed after event at the same head requests nothing.
 
