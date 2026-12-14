@@ -6,9 +6,10 @@ import os
 import re
 from pathlib import Path
 
-from .atomicio import atomic_write_text
+from .atomicio import read_shared_file, retire_shared_file, write_shared_text
 from .config import TIERED_ROLES, TIERS
 from .delegation import profile_instructions
+from .errors import AgentBoxError, SharedFileConflict
 from .external_config import has_toml_spelling, toml_string
 from .speed import configuration_error, native_limitation
 
@@ -125,12 +126,12 @@ def profile_candidate(models, provider):
                 {"provider": provider, "model": "", "effort": "medium", "speed": "inherit", "api_provider": ""})
 
 
-def ownership_digests(marker):
+def ownership_digests(raw):
     """One committed hash, or the old/new pair prepared before replacing content."""
-    if not marker.is_file() or marker.is_symlink():
+    if not raw:
         return []
     try:
-        values = marker.read_text(encoding="ascii").splitlines()
+        values = raw.decode("ascii").splitlines()
     except UnicodeError:
         return []
     return values if 1 <= len(values) <= 2 and all(re.fullmatch(r"[0-9a-f]{64}", v) for v in values) else []
@@ -152,33 +153,35 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
     try:
         if home.is_symlink() or directory.is_symlink() or path.is_symlink() or not path.is_file():
             return False
-        digests = ownership_digests(marker)
+        digests = ownership_digests(read_shared_file(marker, preserve_special=True)[0])
         if not digests:
             return False
-        current = path.read_bytes()
+        current, _ = read_shared_file(path, preserve_special=True)
         expected = content_for(provider, role, tier, spec, models).encode()
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, SharedFileConflict):
         return False
     return current == expected and hashlib.sha256(current).hexdigest() in digests
 
 
-def reconcile_file(path, content, messages):
+def reconcile_file(path, content, messages, *, owned_only=False):
     """All providers share two-phase ownership, including MiniMax's nested profile."""
-    directory = path.parent
-    marker = directory / (path.name + ".agent-box")
-    digests = ownership_digests(marker)
-    current = None
-    if path.is_file() and not path.is_symlink():
-        current = hashlib.sha256(path.read_bytes()).hexdigest()
+    marker = path.with_name(path.name + ".agent-box")
+    saved, stamp = read_shared_file(marker, preserve_special=True)
+    digests = ownership_digests(saved)
+    if owned_only and not digests:
+        return
+    original, info = read_shared_file(path, preserve_special=True)
+    current = hashlib.sha256(original).hexdigest() if original is not None else None
     # A marker without its file is an interrupted creation/removal.
-    intact = bool(digests) and (current in digests or not path.exists())
-    if path.is_symlink() or marker.is_symlink() or (path.exists() or marker.exists()) and not intact:
+    intact = bool(digests) and (current in digests or info is None)
+    if (info is not None or stamp is not None) and not intact:
         messages.append(f"Preserved user-owned or edited agent profile: {path}")
         return
     if content is None:
         if intact:
-            path.unlink(missing_ok=True)
-            marker.unlink()
+            if info is not None:
+                retire_shared_file(path, original, info)
+            retire_shared_file(marker, saved, stamp)
         return
     if not has_toml_spelling(content):
         # Any configured field can carry a lone surrogate, which
@@ -188,14 +191,16 @@ def reconcile_file(path, content, messages):
         messages.append(f"{path.name}: the profile would carry text no UTF-8 file can hold; "
                         "native profile not installed")
         return
-    directory.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(content.encode()).hexdigest()
     # Prepare ownership first: interruption at either later write
     # leaves both the old and the new complete file recognizable.
-    prepared = [current, digest] if current and current != digest else [digest]
-    atomic_write_text(marker, "\n".join(prepared) + "\n", 0o644)
-    atomic_write_text(path, content, 0o644)
-    atomic_write_text(marker, digest + "\n", 0o644)
+    prepared = (current + "\n" if current and current != digest else "") + digest + "\n"
+    write_shared_text(marker, prepared, saved, stamp, 0o644)
+    saved, stamp = read_shared_file(marker, preserve_special=True)
+    if saved != prepared.encode():
+        raise SharedFileConflict(f"{marker} changed during apply; retry")
+    write_shared_text(path, content, original, info, 0o644)
+    write_shared_text(marker, digest + "\n", saved, stamp, 0o644)
 
 
 def mcode_scout(models):
@@ -228,10 +233,13 @@ def sync_mcode(home, models):
                     return []
                 raise
             directory = Path(f"/proc/self/fd/{fd}")
-        if content is None and not ownership_digests(directory / "agent.md.agent-box"):
-            return []
-        reconcile_file(directory / "agent.md", content, messages)
-        return [line.replace(str(directory), str(home / "agents/ab-scout")) for line in messages]
+        location = str(home / "agents/ab-scout")
+        try:
+            reconcile_file(directory / "agent.md", content, messages, owned_only=content is None)
+        except AgentBoxError as exc:
+            # Keep recovery paths usable after both pinned directory descriptors close.
+            messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
+        return [line.replace(str(directory), location) for line in messages]
 
 
 def sync(config, codex_home, claude_home):

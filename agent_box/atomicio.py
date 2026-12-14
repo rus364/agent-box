@@ -220,25 +220,40 @@ def retire_shared_symlink(path, owned):
         original = os.fstat(fd)
         if not stat.S_ISLNK(original.st_mode) or not owned(os.readlink("", dir_fd=fd)):
             return
-        directory = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=path.parent))
-        claimed = directory / path.name
-        try:
-            try:
-                os.rename(path, claimed)
-            except FileNotFoundError:
-                return
-            try:
-                if os.path.samestat(original, claimed.lstat()):
-                    claimed.unlink()
-                else:
-                    _rename_shared_file(claimed, path, exchange=False)
-            except (OSError, AgentBoxError) as exc:
-                raise SharedFileConflict(f"Check {path} and recover the entry at {claimed}: {exc}") from None
-        finally:
-            if not os.path.lexists(claimed):
-                directory.rmdir()
+        _retire_shared_entry(path, lambda claimed: os.path.samestat(original, claimed.lstat()))
     finally:
         os.close(fd)
+
+
+def _retire_shared_entry(path, matches):
+    """Only unlink the verified entry in a private directory. Never overwrite a later save."""
+    directory = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=path.parent))
+    claimed = directory / path.name
+    try:
+        try:
+            os.rename(path, claimed)
+        except FileNotFoundError:
+            return False
+        try:
+            if matches(claimed):
+                claimed.unlink()
+                return True
+            _rename_shared_file(claimed, path, exchange=False)
+            return False
+        except (OSError, AgentBoxError) as exc:
+            raise SharedFileConflict(f"Check {path} and recover the entry at {claimed}: {exc}") from None
+    finally:
+        if not os.path.lexists(claimed):
+            directory.rmdir()
+
+
+def retire_shared_file(path, original, original_stat):
+    conflict = f"{path} changed during removal; retry"
+    attributes = _shared_attributes(path)
+    _require_shared_snapshot(path, original_stat, conflict)
+    if not _retire_shared_entry(path, lambda claimed: _matches_exchanged_file(
+            claimed, original_stat, original, attributes)):
+        raise SharedFileConflict(conflict)
 
 
 def _exchange_files(staged, path):
@@ -314,6 +329,22 @@ def _require_shared_snapshot(path, original_stat, conflict):
 
 
 def write_shared_json(path, data, original, original_stat, *, compact=False):
+    def stage(staged):
+        try:
+            if compact:
+                atomic_write_bytes(staged, json_bytes(data, compact=True), 0o600)
+            else:
+                atomic_write_json(staged, data, 0o600)
+        except RecursionError:
+            raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
+    _write_shared_file(path, original, original_stat, stage)
+
+
+def write_shared_text(path, text, original, original_stat, mode=0o600):
+    _write_shared_file(path, original, original_stat, lambda staged: atomic_write_text(staged, text, mode))
+
+
+def _write_shared_file(path, original, original_stat, stage):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
     staged = directory / path.name
@@ -327,13 +358,7 @@ def write_shared_json(path, data, original, original_stat, *, compact=False):
             except FileNotFoundError:
                 raise SharedFileConflict(conflict) from None
             _require_shared_snapshot(path, original_stat, conflict)
-        try:
-            if compact:
-                atomic_write_bytes(staged, json_bytes(data, compact=True), 0o600)
-            else:
-                atomic_write_json(staged, data, 0o600)
-        except RecursionError:
-            raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
+        stage(staged)
         if original_stat is not None:
             with staged.open("rb") as stream:
                 preserve_access(stream.fileno(), original_stat, attributes)

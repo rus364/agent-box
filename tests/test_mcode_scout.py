@@ -118,6 +118,29 @@ class NativeScoutTests(WorkflowCase):
             agent_profiles.sync_mcode(self.home, self.models)
         self.assertFalse((target / "agent.md").exists())
 
+    def test_two_saves_during_retirement_keep_both_edits_and_report_the_recovery_path(self):
+        """A second save can take the live name before the first one is restored."""
+        root = Path(self.directory.name) / "other"
+        rename = os.rename
+        with mcode_bridge.registrations(root, (), scout=self.models) as report:
+            profile = root / "agents/ab-scout/agent.md"
+            first = root / "first"
+            first.write_text("first edit")
+
+            def save(source, dest):
+                if Path(source).name == profile.name:
+                    first.replace(profile)
+                    rename(source, dest)
+                    profile.write_text("second edit")
+                else:
+                    rename(source, dest)
+
+            self.enterContext(patch.object(os, "rename", save))
+        self.assertEqual(profile.read_text(), "second edit")
+        recovery, = profile.parent.glob(".agent-box-retire-*/agent.md")
+        self.assertEqual(recovery.read_text(), "first edit")
+        self.assertIn(str(recovery), " ".join(report))
+
     def child(self, launch):
         artifact = launch["input"]
         turn = "turn"

@@ -1,12 +1,15 @@
 """Native profile pins and local edits survive the apply/remove lifecycle."""
+import contextlib
 import json
+import os
 import tempfile
 import unittest
 from unittest import mock
 from pathlib import Path
 import tomllib
 from agent_box.agent_profiles import body, sync
-from agent_box import agent_profiles
+from agent_box import agent_profiles, atomicio
+from agent_box.errors import SharedFileConflict
 from agent_box.config import Config
 
 
@@ -15,6 +18,35 @@ def entry(provider, model, effort, **fields):
 
 
 class AgentProfileTests(unittest.TestCase):
+    def test_editor_save_at_publication_or_retirement_keeps_the_users_file(self):
+        """The editor does not participate in the account lock, even during automatic cleanup."""
+        for action in ("create", "upgrade", "retire"):
+            for sidecar in (False, True):
+                with self.subTest(action=action, sidecar=sidecar), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "agent.md"
+                    target = path.with_name("agent.md.agent-box") if sidecar else path
+                    if action != "create":
+                        agent_profiles.reconcile_file(path, "original", [])
+                    editor = path.with_name("editor")
+                    editor.write_text("mine")
+                    replace = os.replace
+
+                    def race(operation, position):
+                        def save(*args, **kwargs):
+                            if args[position] == target and editor.exists():
+                                replace(editor, target)
+                            return operation(*args, **kwargs)
+                        return save
+
+                    with contextlib.ExitStack() as stack:
+                        for module, name, index in ((os, "replace", 1), (os, "link", 1), (atomicio, "_exchange_files", 1),
+                                                    (os, "rename", 0), (os, "unlink", 0)):
+                            stack.enter_context(mock.patch.object(module, name, race(getattr(module, name), index)))
+                        with contextlib.suppress(SharedFileConflict):
+                            agent_profiles.reconcile_file(path, None if action == "retire" else "new", [])
+                    self.assertFalse(editor.exists())
+                    self.assertEqual(target.read_text(), "mine")
+
     def test_native_profile_verification_requires_owned_regular_files(self):
         """Even matching rendered bytes cannot establish ownership through a foreign file or symlink."""
         with tempfile.TemporaryDirectory() as directory:
@@ -52,7 +84,7 @@ class AgentProfileTests(unittest.TestCase):
                     if existing:
                         sync(config, codex, claude)
                     config.workflow.scout.models = [entry("codex", "new-model", "high")]
-                    write = agent_profiles.atomic_write_text
+                    write = agent_profiles.write_shared_text
                     calls = 0
                     def interrupted(*args):
                         nonlocal calls
@@ -60,7 +92,7 @@ class AgentProfileTests(unittest.TestCase):
                         if calls == fail_at:
                             raise OSError("interrupted profile publication")
                         return write(*args)
-                    with mock.patch.object(agent_profiles, "atomic_write_text", side_effect=interrupted):
+                    with mock.patch.object(agent_profiles, "write_shared_text", side_effect=interrupted):
                         with self.assertRaises(OSError):
                             sync(config, codex, claude)
                     self.assertEqual(sync(config, codex, claude), [])
@@ -80,12 +112,12 @@ class AgentProfileTests(unittest.TestCase):
             config.workflow.scout.models = [entry("codex", "old-model", "high")]
             sync(config, codex, claude)
             config.workflow.scout.models = [entry("codex", "new-model", "high")]
-            write = agent_profiles.atomic_write_text
+            write = agent_profiles.write_shared_text
             def interrupted(path, *args):
                 if path.suffix == ".toml":
                     raise OSError("interrupted")
                 return write(path, *args)
-            with mock.patch.object(agent_profiles, "atomic_write_text", side_effect=interrupted):
+            with mock.patch.object(agent_profiles, "write_shared_text", side_effect=interrupted):
                 with self.assertRaises(OSError):
                     sync(config, codex, claude)
             profile = codex / "agents/ab-scout.toml"
