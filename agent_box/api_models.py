@@ -68,20 +68,26 @@ def _items(base, protocol, key, require_complete):
             if index:
                 raise ListError(f'incomplete model list: {exc}') from None
             raise
-        if protocol is GOOGLE and isinstance(data, dict) and isinstance(data.get('models'), list):
+        if protocol is GOOGLE:
+            # Only a Google list can establish which models support generation.
+            # An unrelated data array must never authorize clearing the catalog.
+            if not isinstance(data, dict) or not isinstance(data.get('models'), list):
+                raise ListError('not a Google model list')
+            if 'links' in data or 'data' in data:
+                raise ListError('ambiguous Google model list')
             rows = []
             for item in data['models']:
-                if not isinstance(item, dict) or not isinstance(item.get('supportedGenerationMethods'), list):
+                if not isinstance(item, dict) or not _names(item.get('supportedGenerationMethods')):
                     raise ListError('invalid Google model capabilities')
+                name = item.get('name')
+                if not isinstance(name, str) or not name.startswith('models/') or not valid_model(name[7:]):
+                    raise ListError('invalid Google model ID')
                 if 'generateContent' not in item['supportedGenerationMethods']:
                     continue
-                name = item.get('name')
-                if not isinstance(name, str) or not name.startswith('models/'):
-                    raise ListError('invalid Google model ID')
                 rows.append(dict(id=name[7:], display_name=item.get('displayName'),
                                  context_window=item.get('inputTokenLimit'), max_output_tokens=item.get('outputTokenLimit')))
             token = data.get('nextPageToken', '')
-            if not isinstance(token, str):
+            if not isinstance(token, str) or token != token.strip():
                 raise ListError('invalid Google model cursor')
             following = first + '?' + urlencode({**query, 'pageToken': token}) if token else None
             data = {**data, 'data': rows, 'links': {'next': following}}

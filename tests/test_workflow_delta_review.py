@@ -78,6 +78,10 @@ class DeltaReviewTests(WorkflowCase):
         """A small fix to the LOW issue says nothing about the remaining concurrent write."""
         self.check_hidden_finding("- High: concurrent updates overwrite saved work (change.py:51)")
 
+    def test_explicit_severity_cannot_be_dropped_from_the_delta_gate(self):
+        """A severity field in a malformed bullet still prevents accepting just the typo fix."""
+        self.check_hidden_finding("- [Severity: HIGH] change.py:51 — concurrent updates overwrite saved work")
+
     def check_hidden_finding(self, finding):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):

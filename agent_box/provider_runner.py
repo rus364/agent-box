@@ -165,6 +165,10 @@ def severity_labels(line):
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
+        # An explicit severity field can have its own decoration or prefix.
+        # Keep the same rules for its value as for a standalone label.
+        if "SEVERITY" in words and words[0] not in SEVERITIES:
+            words = words[words.index("SEVERITY") + 1:]
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.

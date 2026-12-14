@@ -229,7 +229,8 @@ class ProviderRunnerTests(unittest.TestCase):
     def test_formatted_severity_cannot_disappear_beside_a_minor_finding(self):
         """Markup inside a severity must neither lower the recorded ceiling nor permit a contradictory PASS."""
         from agent_box import provider_runner as runner
-        for label in ("**HIGH**", "_high_", "~~HIGH~~", "H*I*G*H", "`HIGH`", "** HIGH **", "\\*HIGH\\*"):
+        for label in ("**HIGH**", "_high_", "~~HIGH~~", "H*I*G*H", "`HIGH`", "** HIGH **", "\\*HIGH\\*",
+                      "Severity: HIGH", "severity = **critical**", "Severity: H*I*G*H", "Issue Severity — High"):
             for verdict in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
                 report = f"Verdict: {verdict}\n- [{label}] b:2 — wrong result"
                 with self.subTest(label=label, verdict=verdict), self.assertRaises(runner.ProviderFailure):

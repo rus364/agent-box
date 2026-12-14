@@ -153,6 +153,30 @@ class LoadTests(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    def test_google_sync_requires_a_complete_google_list_on_every_page(self):
+        """Only an explicit empty catalog can clear saved models and defaults during sync."""
+        routes = {}
+        server = self.serve(routes)
+        draft = dict(provider(), mcode=dict(url=server.url, api_format='google-generative-ai'))
+        first = '/v1beta/models?pageSize=1000'
+        second = first + '&pageToken=more'
+        valid = {'name': 'models/generator', 'supportedGenerationMethods': ['generateContent']}
+        for invalid in ({'data': []}, {'models': None, 'data': [{'id': 'wrong'}]},
+                        {'models': [], 'links': {'next': '/next'}}, {'models': [], 'data': []},
+                        {'models': [dict(valid, supportedGenerationMethods=[None])]},
+                        {'models': [dict(valid, name='models/', supportedGenerationMethods=['embedContent'])]},
+                        {'models': [], 'nextPageToken': ' '}):
+            for page in (first, second):
+                routes[first] = (200, {'models': [valid], 'nextPageToken': 'more'})
+                routes[page] = (200, invalid)
+                with self.subTest(page=page, invalid=invalid):
+                    models, error = api_models.load(draft, require_complete=True)
+                    self.assertEqual(models, {})
+                    self.assertIn('Google', error)
+        routes[first] = (200, {'models': []})
+        self.assertEqual(api_models.load(draft, require_complete=True), ({}, None))
+        self.assertTrue(all(headers.get('x-goog-api-key') == KEY for _, headers in server.requests))
+
     def test_codex_url_is_asked_first_and_claude_url_is_the_fallback(self):
         """DeepSeek's Anthropic URL has no list, so the OpenAI-compatible one leads; either serves both CLIs."""
         server = self.serve({'/openai/models': (200, sample('deepseek.json'))})

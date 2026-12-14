@@ -863,6 +863,18 @@ class ExternalModelTests(unittest.TestCase):
             ({'listed-model': {}}, None), ({}, 'timeout')])
         self.assertIn('listed-model', edited.config.agents.external_apis['deepseek'].models)
 
+    def test_google_sync_with_the_wrong_response_shape_preserves_the_saved_default(self):
+        """Saving after a failed refresh must keep both the catalog and the selected MiniMax model."""
+        from test_mcode_workflow import connection
+        config = Config()
+        config.agents.external_apis = connection('google-generative-ai')
+        keys = [*self.walk(config, ('agents', 'external_apis', 'fixture', 'models')), 'S',
+                *['\x1b'] * 4, curses.KEY_END, curses.KEY_UP, '\n']
+        with patch.object(api_models, '_fetch', return_value={'data': []}):
+            edited, screen = menu_tests.ConfigMenuTests().edit(config, keys, responses=api_models.load)
+        self.assertIn('Sync failed:', '\n'.join(screen.frames))
+        self.assertEqual(edited.config.to_dict(), config.to_dict())
+
     def test_missing_cursor_status_preserves_the_entire_draft_on_any_page(self):
         """Cursor markers on the first page or prior pages require a definitive completion status before saving."""
         config = rich_config()
