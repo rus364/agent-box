@@ -42,11 +42,14 @@ def anchor_ca_paths(env):
     return anchored
 
 
-def tracker_paths(env):
-    """Preserve coordinator-relative launcher inputs when the tracker runs at the worktree root."""
+def anchored_launch_paths(env, *, include_profiles=False):
+    """Preserve coordinator-relative launcher inputs across a change of working directory."""
     selected = {}
-    for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-                 "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR", "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"):
+    names = ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+             "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR", "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR")
+    if include_profiles:
+        names += ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "MISE_DATA_DIR")
+    for name in names:
         if env.get(name, "").strip():
             selected[name] = str(expand_user(env[name]).absolute())
     # The rendered snapshot is a literal filename, unlike env_path overrides.

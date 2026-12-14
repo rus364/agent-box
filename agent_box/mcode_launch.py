@@ -181,9 +181,10 @@ def role_environment(private, env):
             raise ProviderFailure(str(exc), "unavailable", stage="preflight") from None
     profile = private / "profile"
     profile.mkdir(mode=0o700)
+    env = managed_environment(env)
     original = {k: v for k, v in env.items() if k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                                                         "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
-    env = {k: v for k, v in managed_environment(env).items() if not auth_name(k)
+    env = {k: v for k, v in env.items() if not auth_name(k)
            and not k.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_",
                                  "PYTHON", "GIT_"))}
     env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),

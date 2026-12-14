@@ -326,6 +326,25 @@ class ProviderRunnerTests(unittest.TestCase):
                            '<div><div hidden>example</div>', '<hr hidden>', '<img hidden src=x>'):
                 parse(prefix + "\n" + label)
 
+    def test_raw_html_owns_fences_and_controls_only_through_its_terminator(self):
+        """A literal delimiter cannot start a Markdown example that outlives the surrounding HTML."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            for start, end in (("<!DOCTYPE html", ">"), ("<!ENTITY sample", ">"), ("<!--", "-->"),
+                               ("<![CDATA[", "]]>"), ("<?xml", "?>"), ('<PRE class="x">', "</pre>"),
+                               ("<textarea>", "</textarea>"), ("<style>", "</style>"), ("<script>", "</script>")):
+                for line in ("```json", "~~~", "1. ```", "- ~~~", "    ```", "==="):
+                    block = f"{start}\n\n{line}\n"
+                    with self.subTest(start=start, line=line, label=label):
+                        with self.assertRaises(AgentBoxError):
+                            parse(block + label + "\n" + end)
+                        parse(block + end + "\n" + label)
+            with self.assertRaises(AgentBoxError):
+                parse("<pre>\n~~~\n</pre>\n~~~\n" + label)
+            with self.assertRaises(AgentBoxError):
+                parse("Text\n    <!DOCTYPE html\n" + label + "\n>")
+
     def test_numbered_inline_examples_do_not_poison_later_report_blocks(self):
         """A number other than one inside prose cannot start a list or a lasting fence."""
         from agent_box import plan_sync, provider_runner as runner

@@ -1015,6 +1015,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
 
     def test_custom_mise_data_root_reaches_only_the_shim_resolver(self):
         """A private HOME must not silently switch the configured MiniMax or Node installation."""
+        from contextlib import chdir
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             tools = base / "custom root"
@@ -1034,6 +1035,12 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             self.assertEqual(binary, str(tools / "mcode"))
             self.assertEqual(env["PATH"].split(os.pathsep)[0], str(tools))
             self.assertNotIn("MISE_DATA_DIR", env)
+            with chdir(base):
+                relative = base / "relative"
+                relative.mkdir()
+                binary, _, env = mcode_launch.role_environment(relative, dict(PATH=tmp, MISE_DATA_DIR=tools.name))
+                self.assertEqual(binary, str(tools / "mcode"))
+                self.assertNotIn("MISE_DATA_DIR", env)
 
     def test_host_role_checks_the_resolved_version_before_account_access(self):
         """An unsupported executable gets neither role instructions nor credentials."""
@@ -2411,11 +2418,24 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
     def test_sync_path_anchoring_matches_the_launcher_tilde_and_blank_rules(self):
         """Only launcher directory settings expand tilde, and blank directories use their defaults."""
         from agent_box import paths
-        result = paths.tracker_paths(dict(AGENT_BOX_CONFIG_DIR="~/config", AGENT_BOX_STATE_DIR="  ",
-                                          HOME="/wrong", AGENT_BOX_RUNTIME_CONFIG="~/snapshot",
-                                          XDG_DATA_HOME="/data", AGENT_BOX_WORKFLOW_STATE=""))
+        result = paths.anchored_launch_paths(dict(AGENT_BOX_CONFIG_DIR="~/config", AGENT_BOX_STATE_DIR="  ",
+                                                  HOME="/wrong", AGENT_BOX_RUNTIME_CONFIG="~/snapshot",
+                                                  XDG_DATA_HOME="/data", AGENT_BOX_WORKFLOW_STATE=""))
         self.assertEqual(result, dict(AGENT_BOX_CONFIG_DIR=str(paths.HOST_HOME / "config"), XDG_DATA_HOME="/data",
                                       AGENT_BOX_RUNTIME_CONFIG=str(Path.cwd() / "~/snapshot")))
+
+    def test_relative_cli_homes_follow_managed_roles_but_stay_out_of_the_tracker(self):
+        """Switching to a private cwd must not lose the selected login or forward other profiles to sync."""
+        from contextlib import chdir
+        from agent_box import paths
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            original = dict(CODEX_HOME="codex", CLAUDE_CONFIG_DIR="./claude", MISE_DATA_DIR="installer",
+                            XDG_DATA_HOME="share", XDG_CONFIG_HOME="etc")
+            env = provider_runner.managed_environment(original)
+            for key, value in original.items():
+                self.assertEqual(env[key], str(Path.cwd() / value))
+            self.assertEqual(provider_runner.managed_environment(env), env)
+            self.assertEqual(set(paths.anchored_launch_paths(original)), {"XDG_DATA_HOME", "XDG_CONFIG_HOME"})
 
     def test_relative_ca_locations_survive_the_private_role_working_directory(self):
         """The CLI and tracker use coordinator-relative trust roots even when they run in different directories."""

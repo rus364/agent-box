@@ -146,14 +146,14 @@ DEFINITION = re.compile(
     r"""(?:(?:[ \t]+|[ \t]*\n[ \t>]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*$""", re.M)
 
 
-_LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|</([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(?=[\s/>]|$)")
+_LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<!(?=[a-z])|<\?|</([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(?=[\s/>]|$)")
 _TAG_DELIMITER = re.compile(r"""['">]""")
 _ATTRIBUTE = re.compile(r"""([^\s=/>]+)(?:\s*=\s*[^\s>]*)?""")
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _QUOTES = {"blockquote", "q", "pre", "code", "samp", "kbd", "details", "template", "dialog", "noscript", "head"}
 _PRESENTATION = {"hidden", "inert", "aria-hidden", "style"}
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
-_END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
+_END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>", "<!": ">"}
 _TICKS = re.compile(r"`+")
 
 
@@ -332,8 +332,9 @@ def standalone_controls(text, *patterns, sync=False):
         if padded and indent >= 4:
             return False
         padded = False
+        literal_block = raw_html is not None and raw_html is not _BLANK
         if any(pattern.match(line) for pattern in patterns):
-            if (fence or quoted or body.startswith(">")
+            if (fence or quoted or literal_block or body.startswith(">")
                     or literals.quotes or literals.end or literals.tag or literals.ticks):
                 return False
             if indent >= 4:
@@ -352,11 +353,13 @@ def standalone_controls(text, *patterns, sync=False):
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
             continue
-        if continuation:
+        if continuation and not literal_block:
             # Indented code cannot interrupt prose. Keep scanning inline
             # literals even when the text resembles a heading or fence.
             paragraph = True
-        elif not (literals.end or literals.tag):
+        elif not (literal_block or literals.end or literals.tag):
+            # A list, fence or quotation inside a raw block cannot
+            # interrupt the search for its HTML terminator.
             if thematic_break(body) or continuing and re.fullmatch(r"(?:=+|-+) *", body):
                 continue
             offset = 0

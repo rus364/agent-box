@@ -912,8 +912,9 @@ def codex_usage(stream):
 def managed_environment(env):
     """Startup hooks run before CLI role restrictions, including on named routes."""
     from .notify import BOT_KEYS
-    from .paths import anchor_ca_paths
-    return {k: v for k, v in anchor_ca_paths(env).items()
+    from .paths import anchor_ca_paths, anchored_launch_paths
+    anchored = anchor_ca_paths(env) | anchored_launch_paths(env, include_profiles=True)
+    return {k: v for k, v in anchored.items()
             if k not in {*BOT_KEYS, "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
                          "SSLKEYLOGFILE", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
             and not k.startswith(("LD_", "DYLD_", "BASH_FUNC_"))
