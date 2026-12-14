@@ -140,8 +140,15 @@ _BARE_LABEL = re.compile(r"[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<l
                          + "|".join(SEVERITIES) + r")(?:(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)|(?=[\W_]))", re.I)
 # Consume adjacent punctuation together, so repeated list markers cannot
 # force a fresh scan of the same prefix for every bullet.
-_JOINED_START = re.compile(_BULLET + r"(?:\[x\][ \t]+)?[\W\d_]*|(?<![^\W\d_])(?=severity[\W_])", re.I)
+_FIELD_PREFIX = r"(?<![^\W\d_])severity[\W_][\W\d_]*"
+# A linked heading such as [low severity](<guide>) is already complete.
+_FIELD_END = re.compile(r"(?<![^\W\d_])severity[\]*_~` \t]*[:=—–-][\W_]*$", re.I)
+_JOINED_START = re.compile(_BULLET + r"(?:\[x\][ \t]+)?[\W\d_]*|" + _FIELD_PREFIX, re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
+
+
+def pending_field(text):
+    return _FIELD_END.search(re.sub(r"<[^<>]*>", "", decode_entities(text)))
 
 
 def marker_lines(text):
@@ -162,7 +169,7 @@ def marker_lines(text):
         if previous:
             # Keep the continuation's own validation too. It may contain
             # malformed syntax even when the first line is unambiguous.
-            if FINDING.match(previous) and not FINDING.match(line) and _COORDINATE.search(line):
+            if not FINDING.match(line) and (FINDING.match(previous) and _COORDINATE.search(line) or pending_field(previous)):
                 yield previous + "\n" + line
             else:
                 yield previous
@@ -269,9 +276,18 @@ def joined_level(text, *, source=None, problem=None, prose=False):
     return None
 
 
+def prose_examples(line):
+    """Quoting just the value of an explicit field does not quote the field."""
+    previous = 0
+    for start, end in code_spans(line):
+        if not pending_field(line[previous:start]):
+            yield start, end
+        previous = end
+
+
 def mask_examples(line, *, continuation=False):
     parts, cursor = [], 0
-    for start, end in code_spans(line):
+    for start, end in prose_examples(line):
         example = decode_entities(line[start:end])
         gap = _AFTER_LINK.match(line, end)
         if continuation and not _COORDINATE.search(example):
@@ -292,7 +308,7 @@ def report_prose(line, *, explanation=False):
         # at the finding prefix or immediately before a source location.
         word = re.search(r"[^\W\d_]", line)
         parts, cursor = [], 0
-        for start, end in code_spans(line):
+        for start, end in prose_examples(line):
             if not explanation and (not word or word.start() >= start or "[" not in line[start:end]):
                 continue
             gap = _AFTER_LINK.match(line, end)
@@ -344,7 +360,7 @@ def severity_labels(line):
 
 
 def joined_labels(line):
-    """Find list-prefixed labels in one pass, including decorated and wrapped bullets."""
+    """A bracketed value after a field is as explicit as one after a bullet."""
     for start in joined_starts(line):
         index = start.string.rfind("[", start.start(), start.end())
         if index >= 0:

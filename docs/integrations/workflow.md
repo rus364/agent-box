@@ -422,6 +422,8 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   punctuation follows it directly or its source is on the next line. A standalone severity
   heading (including a linked label) or a separate `Severity: HIGH` field makes the report invalid,
   even if the source location appears on the next line.
+  Brackets or inline code around the value still count as a severity field.
+  Quote the whole example when describing the format.
   The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
   the task.
@@ -478,7 +480,8 @@ request, which the coordinator runs through `ab-sync`. A run reports
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
 (`` `Sync: UPDATED` ``) and surrounding whitespace are accepted.
-Keep it outside quotes, code blocks and HTML comments. Missing,
+Keep it outside quotes, code blocks and HTML comments. A tab-padded
+outcome next to another indented line counts as code. Missing,
 unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 

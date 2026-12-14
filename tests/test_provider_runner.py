@@ -215,7 +215,7 @@ class ProviderRunnerTests(unittest.TestCase):
         """An incomplete review may show the requested format without issuing that verdict."""
         from agent_box import provider_runner as runner
         for start, end in (("```text", "```"), ("~~~", ""), ("  ````\n```", "````"),
-                           ("1. ~~~md", "   ~~~"), ("<!--", "-->"), ("Example <PRE class='a'>", "</pre>"),
+                           ("1. ~~~md\r\n   ", "   ~~~"), ("<!--", "-->"), ("Example <PRE class='a'>", "</pre>"),
                            ("<code>", "</code>"), ("<blockquote>\n", "</blockquote>"), ("> Example", ""),
                            ("Example `literal", "`"), ("    ", ""), ("> ", ""), ("text\u2028", "")):
             separator = "" if start.endswith((" ", "\u2028")) else "\r\n"
@@ -243,6 +243,12 @@ class ProviderRunnerTests(unittest.TestCase):
             self.assertEqual(plan_sync.outcome(example + "Sync: UPDATED"), "UPDATED")
             outside = f"- {marker}text\n{marker}\nexample\n{marker}\n"
             self.assertEqual(runner.review_report(outside + "Verdict: PASS")["verdict"], "PASS")
+            for left in ("- ", "1. ", "- 1. "):
+                sample = f"{left}{marker}text\n{' ' * len(left)}sample\n"
+                self.assertEqual(runner.review_report(sample + "Verdict: PASS")["verdict"], "PASS")
+                self.assertEqual(plan_sync.outcome(sample + "Sync: UPDATED"), "UPDATED")
+                finding = "Verdict: NEEDS_WORK\n\n" + sample + "- [LOW] f:1 — typo"
+                self.assertEqual(runner.review_report(finding)["findings"][0]["severity"], "LOW")
 
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""
@@ -401,6 +407,7 @@ class ProviderRunnerTests(unittest.TestCase):
         for first in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
             prefix = f"Verdict: {first}\n"
             for heading in ("### [HIGH](guide)", "[Critical](guide)\n---", "> **[Medium](guide)**:",
+                            "[low severity](<some guide>)\n===",
                             "<h3><em>[high severity](<two words>)</em></h3>", "## [HIGH](guide 'title') ##"):
                 report = prefix + heading + "\nauth.py:31 — Missing authorization"
                 with self.subTest(heading=heading), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
@@ -536,7 +543,9 @@ class ProviderRunnerTests(unittest.TestCase):
         from agent_box import provider_runner as runner
         first = "Verdict: NEEDS_WORK\n- [LOW] ui.py:12 — typo. "
         for marker in ("2. [HIGH]", "- <b>[Critical]</b>", "1) **HIGH**", "Severity: HIGH",
-                       "[Severity: HIGH]", "+ [HIGH]", "* **[HIGH]**", "1. &#91;HIGH&#93;"):
+                       "[Severity: HIGH]", "+ [HIGH]", "* **[HIGH]**", "1. &#91;HIGH&#93;",
+                       "Severity: [HIGH]", "severity = [Critical](levels)", "- **Severity:** [HIGH]",
+                       "Severity: [H*I*G*H]", "Severity &#58; &#91;HIGH&#93;", "Severity: <b>[HIGH]</b>"):
             item = marker + " Missing check"
             with self.subTest(item=item):
                 with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
@@ -544,6 +553,13 @@ class ProviderRunnerTests(unittest.TestCase):
                 self.assertEqual(runner.review_report(first + "`" + item + "`"), runner.review_report(first))
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report(first + "2. [HIGH] Missing check", set(), {"HIGH"}, set())
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(first + "Severity: [HIGH] Missing check", set(), {"HIGH"}, set())
+        for gap in (" ", "\n  ", "\r\n", "<br>"):
+            for value in ("[HIGH]", "`[HIGH]`", "[High](levels)", "HIGH"):
+                text = first + "Severity:" + gap + value + " Missing check"
+                with self.subTest(text=text), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                    runner.review_report(text)
 
     def test_joined_findings_keep_their_severity_across_source_link_formats(self):
         """Link formatting must not change whether a second defect is recognized or a code example is ignored."""

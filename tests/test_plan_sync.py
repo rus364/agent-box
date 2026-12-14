@@ -761,7 +761,9 @@ class PlanSyncTests(WorkflowCase):
     def test_sync_example_leaves_possible_tracker_writes_pending_reconciliation(self):
         """A quoted outcome cannot settle uncertain writes or allow an automatic retry."""
         for example in ("~~~\nSync: UNCHANGED\n~~~", "```text\n**Sync: UPDATED**\n```",
-                        "<!--\nSync: UPDATED\n-->", "> Example\nSync: UPDATED", "    Sync: UPDATED"):
+                        "<!--\nSync: UPDATED\n-->", "> Example\nSync: UPDATED", "    Sync: UPDATED",
+                        "\n\tExample\n\tSync: UPDATED", "\n    Example\n\n \t**Sync: UPDATED**",
+                        "\n\tSync: UPDATED\n\tExample", "\n\t`Sync: UPDATED`\n\n    Example"):
             report = "Could not verify the write.\n" + example
             result = {}
             with self.subTest(example=example), self.assertRaisesRegex(AgentBoxError, "--reconcile"):

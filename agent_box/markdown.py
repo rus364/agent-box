@@ -69,9 +69,9 @@ def standalone_controls(text, *patterns, sync=False):
     columns = [0]
     paragraph = empty_item = False
     quoted = ambiguous = False
+    indented = padded = False
     ticks = 0
-    for raw in text.splitlines(keepends=True):
-        line = raw.rstrip("\r\n")
+    for line in text.splitlines():
         expanded = line.removeprefix("\ufeff").expandtabs(4)
         body = expanded.lstrip(" ")
         indent = len(expanded) - len(body)
@@ -79,11 +79,6 @@ def standalone_controls(text, *patterns, sync=False):
             columns.pop()
         empty_item = False
         continuing, paragraph = paragraph, False
-        if any(pattern.match(line) for pattern in patterns):
-            # Sync explicitly permits tab padding and a whole-line code span.
-            if (fence or end or quoted or ambiguous or ticks or body.startswith(">")
-                    or indent >= 4 and not (sync and line.lstrip(" ").startswith("\t"))):
-                return False
         if not body:
             quoted = False
             ticks = 0
@@ -94,8 +89,22 @@ def standalone_controls(text, *patterns, sync=False):
             while indent < columns[-1]:
                 columns.pop()
             fence = end = None
-            ticks = 0
+            if not continuing:
+                ticks = 0
             continuing = False
+        if padded and indent >= 4:
+            return False
+        padded = False
+        if any(pattern.match(line) for pattern in patterns):
+            if fence or end or quoted or ambiguous or ticks or body.startswith(">"):
+                return False
+            if indent >= 4:
+                # A single tab-padded Sync line is allowed. Adjacent
+                # indented text, even across blanks, makes it an example.
+                if not sync or indented or not line.lstrip(" ").startswith("\t"):
+                    return False
+                padded = True
+        indented = indent >= 4
         if fence:
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
