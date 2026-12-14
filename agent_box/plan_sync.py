@@ -91,7 +91,7 @@ def decision(root, task, settings, event):
     if not base or not head:
         # Missing provenance cannot safely mean an unchanged source.
         return True, "source range unavailable; inspect Git history"
-    paths = workflow.gw.git(root, "diff", "--name-only", base, head).splitlines()
+    paths = workflow.gw.changed_paths(root, base, head)
     matched = [path for path in paths if any(fnmatch.fnmatchcase(path, pattern) for pattern in settings.paths)]
     if matched == ["AGENTS.md"] and managed_workflow_only(root, base, head):
         return False, "only managed workflow block changed"

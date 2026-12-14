@@ -13,6 +13,10 @@ _PUSH_CONFIG_OVERRIDES = {"push.followTags": "false", "push.recurseSubmodules": 
 # Object IDs must name the same trees and parents across validation, review
 # and integration. Disabling replace refs alone still honors info/grafts.
 ORIGINAL_OBJECTS = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": ""}
+# Eligibility, summary and patch describe the same parent tree, including
+# gitlinks but never the contents of another repository.
+COMMITTED_DIFF = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                  "--submodule=short", "--ignore-submodules=none", "--find-renames")
 
 
 def _push_config_args() -> list[str]:
@@ -137,8 +141,10 @@ def _query_origin(cwd: Path, branch: str, remote_url: str) -> RemoteState | None
     return state
 
 def _worktree_clean(cwd: Path) -> bool:
-    result = _run(['git', 'status', '--porcelain'], cwd=cwd)
-    return result.returncode == 0 and result.stdout.strip() == ''
+    try:
+        return not worktree_changes(cwd)
+    except AgentBoxError:
+        return False
 
 def _has_commit(cwd: Path, commit: str) -> bool:
     return _run(['git', 'cat-file', '-e', f'{commit}^{{commit}}'], cwd=cwd).returncode == 0
@@ -163,11 +169,17 @@ def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE):
     return result.stdout if raw or result.stdout is None else result.stdout.strip()
 
 
+def changed_paths(root, *revisions):
+    """Policy checks need both sides of renames and the actual filename bytes."""
+    names = git(root, *COMMITTED_DIFF, "--no-renames", "--name-only", "-z", *revisions, "--", raw=True)
+    return [os.fsdecode(name) for name in names.split(b"\0") if name]
+
+
 def worktree_changes(root):
     """Keep Git's quoted paths and XY columns; diagnostics must not refresh the index."""
     try:
         result = _run(['git', '--no-optional-locks', '-c', 'core.quotePath=false',
-                       'status', '--porcelain=v1', '--untracked-files=all'], cwd=root)
+                       'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'], cwd=root)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot inspect working tree: {type(exc).__name__}") from None
     if result.returncode:

@@ -528,6 +528,21 @@ class PlanSyncTests(WorkflowCase):
         workflow.save_evidence(self.root, self.task, {"base_head": base, "head": workflow.gw.head_sha(self.root)})
         self.assertTrue(plan_sync.decision(self.root, self.task, settings, "after")[0])
 
+    def test_a_rename_out_of_a_matched_sync_path_keeps_the_original_name(self):
+        """Git's quoted destination alone loses both a removed decision and its original spelling."""
+        name = "Décisions\n2026.md"
+        (self.root / name).write_text("Decision\n")
+        git = workflow.gw.git
+        git(self.root, "add", name)
+        git(self.root, "commit", "-m", "Decision")
+        base = workflow.gw.head_sha(self.root)
+        git(self.root, "mv", name, "archive")
+        git(self.root, "commit", "-m", "Move")
+        workflow.save_evidence(self.root, self.task, {"base_head": base, "head": workflow.gw.head_sha(self.root)})
+        settings = self.config.workflow.sync
+        settings.policy, settings.paths = "auto", [name]
+        self.assertTrue(plan_sync.decision(self.root, self.task, settings, "after")[0])
+
     def source_instructions(self, before, after, extra=None):
         path = self.root / "AGENTS.md"
         for title, content in (("source base", before), ("source update", after)):

@@ -153,6 +153,38 @@ class DeltaReviewTests(WorkflowCase):
         self.assertIn("still triggers review", blockers[0])
         self.assertIn("round", self.run_workflow("review", "1", "--native"))
 
+    def test_local_submodule_ignores_cannot_waive_review_of_a_sensitive_pointer(self):
+        """The checkout, incremental gate, recorded landing scope and sync all need the same gitlink."""
+        from agent_box import plan_sync
+        from workflow_fixtures import repository
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            child = repository(tmp, remote=False)
+            gw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", child, "auth/adapter")
+            gw.git(self.root, "commit", "-am", "Add adapter")
+            self.reviewed("Verdict: PASS")
+            base = gw.head_sha(self.root)
+            gw.git(self.root, "config", "diff.ignoreSubmodules", "all")
+            gw.git(self.root, "config", "submodule.auth/adapter.ignore", "all")
+            gw.git(self.root / "auth/adapter", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                   "commit", "--allow-empty", "-m", "New adapter")
+            self.assertFalse(gw._worktree_clean(self.root))
+            with self.assertRaisesRegex(AgentBoxError, "clean working tree"):
+                gw.require_clean(self.root)
+            gw.git(self.root, "add", "auth/adapter")
+            gw.git(self.root, "commit", "-m", "Advance adapter")
+            inspected = self.run_workflow("inspect", "1")["review"]
+            self.assertTrue(inspected["required"])
+            self.assertIn("sensitive path auth/adapter", " ".join(inspected["delta"]["reasons"]))
+            head = gw.head_sha(self.root)
+            saved = workflow.evidence(self.root, self.task, workflow.scope_fingerprint(head, base))
+            saved.update(head=head, base_head=base, validation={"exit": 0})
+            workflow.save_evidence(self.root, self.task, saved)
+            self.assertTrue(workflow.acceptance_reasons(self.root, self.config.workflow.review, [self.task], saved, head))
+            sync = self.config.workflow.sync
+            sync.policy, sync.paths = "auto", ["auth/*"]
+            self.assertTrue(plan_sync.decision(self.root, self.task, sync, "after")[0])
+
     def test_the_delta_adds_up_from_the_reviewed_head_not_from_the_last_accepted_one(self):
         """Accepting one small step must not reset the baseline for the next."""
         self.config.workflow.review.max_lines = 10

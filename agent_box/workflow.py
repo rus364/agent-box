@@ -728,7 +728,7 @@ def diff_stats(root, base, review, span=None):
     triggers review."""
     files, lines = [], 0
     span = span or f"{gw.base_ref(root, base)}...HEAD"
-    fields = gw.git(root, "diff", "--numstat", "-z", span, "--", raw=True).split(b"\0")
+    fields = gw.git(root, *gw.COMMITTED_DIFF, "--numstat", "-z", span, "--", raw=True).split(b"\0")
     index = 0
     while index < len(fields) and fields[index]:
         added, deleted, path = fields[index].split(b"\t", 2)
@@ -1626,19 +1626,15 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     check_input_directory(path)
     project = Path(root).resolve()
     private = private_inputs(project, config)
-    diff = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-            "--submodule=short", "--ignore-submodules=none", "--find-renames")
+    diff = gw.COMMITTED_DIFF
     span = boundaries["diff_range"]
     from .paths import MCODE_PROFILES_HOME
     if MCODE_PROFILES_HOME.is_relative_to(project) or any(project in location.parents for location in private):
         # Capture both sides of renames, including removed credentials.
         # Filtering a patch would falsely present it as a complete review.
-        names = gw.git(root, *diff, "--no-renames", "--name-only", "-z", span, "--", raw=True)
-        for raw in names.split(b"\0"):
-            if raw:
-                item = project / os.fsdecode(raw)
-                if private_input(item, private):
-                    raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
+        for name in gw.changed_paths(root, span):
+            if private_input(project / name, private):
+                raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
     try:
         path.mkdir(mode=0o700, parents=True)
     except OSError as exc:
@@ -1775,8 +1771,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "manifest": {"path": str(evidence_path / "manifest.json"), "sha256": manifest_sha256},
         "required_reading": {**{key: reading[key] for key in ("id", "bytes", "sha256", "pages", "path")},
                              "contents": [item["name"] for item in reading["sources"]]},
-        "change_summary": gw.git(root, "diff", "--no-ext-diff", "--no-textconv",
-                                 "--shortstat", diff_range, "--").strip(),
+        "change_summary": gw.git(root, *gw.COMMITTED_DIFF, "--shortstat", diff_range, "--"),
         "instruction_limitations": [f"{name} is a symlink and was not loaded"
                                     for name in INSTRUCTION_FILES if (Path(root) / name).is_symlink()],
         "scope_note": review_context.strip() or None,

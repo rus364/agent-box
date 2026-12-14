@@ -202,9 +202,12 @@ class ReviewWorkflowTests(WorkflowCase):
             if value == "before":
                 gw.git(self.root, "branch", "-f", "main", "HEAD")
         self.assertIn("synthetic-after", gw.git(self.root, "diff", "main...HEAD"))
+        gw.git(self.root, "config", "diff.ignoreSubmodules", "all")
         with patch.dict(os.environ, CODEX_AUTH_PATH=str(sub / "login")):
             opened = self.native_round()
-            manifest, _ = package(payload_of(self.delegation_input(opened).read_text()))
+            payload = payload_of(self.delegation_input(opened).read_text())
+            self.assertIn("1 file changed", payload["change_summary"])
+            manifest, _ = package(payload)
             evidence = Path(manifest["artifacts"]["full.diff"]["path"]).read_text()
             history = role_tools.history(self.root, dict(commit=gw.head_sha(self.root)), protected=[sub / "login"])
             for text in (evidence, history):

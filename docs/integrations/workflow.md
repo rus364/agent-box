@@ -351,6 +351,11 @@ Sensitive paths take precedence over ignores. The defaults include
 Markdown is ignored. A project's `sensitive_paths` replaces the default list;
 keep this pattern in a custom list when instruction changes need review.
 
+Local Git ignore settings for submodules cannot hide a changed checkout
+from the clean-tree check or a committed pointer from review and Plan sync.
+The parent patch shows the old and new commit IDs without nested source.
+Plan sync matches both names of a moved file.
+
 The same policy applies to subtasks and to the parent's complete diff.
 SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 
