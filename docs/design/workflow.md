@@ -150,10 +150,11 @@ with existing-only branch switching. It never recreates lost work from base.
   managed `workflow` block in the root `AGENTS.md`, comparing both committed
   versions; missing files or damaged blocks cannot qualify. Missing source
   commit evidence triggers inspection rather than a silent skip.
-- Codex uses a read-only project profile with network access. Managed
-  Claude and MiniMax receive scoped project, history and tracker tools.
-  Native Claude inherits session permissions, so its no-edit rule is a
-  contract. Description updates require a revision and a verification read.
+- Managed Codex, Claude Code and MiniMax use a private stdio MCP server
+  for project reads, Git history and bound tracker operations. The server
+  enforces the assignment. Codex runs read-only with its shell disabled.
+  Native agents inherit session permissions and follow the no-edit rule
+  by contract. Description updates require a revision and a verification read.
 - Managed sync agents receive `AGENT_BOX_SYNC_EXECUTOR=1` in their own
   environment; `workflow sync` refuses such callers before configuration,
   tracker access or locks. This diagnoses accidental recursion, not isolation.

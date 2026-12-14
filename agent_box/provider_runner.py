@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .markdown import BLOCK_TAG_NAME, OPEN_TAG_END, code_spans, escaped
+from .markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -83,15 +83,13 @@ FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
-_LINK_TARGET = re.compile(r"""\]\([ \t]*(?:<[^<>]*>|(?:\\.|[^\\()\s]|\([^()\s]*\))*)
-                              (?:[ \t]+(?:"[^"]*"|'[^']*'|\([^()]*\)))?[ \t]*\)""", re.X)
 _LEADING_LABEL = re.compile(
-    r"(?:[-+>*\#_~`\\ \t]|[0-9]{1,9}[.)][ \t])*\[[^\[\]]*(?:\]|" + _LINK_TARGET.pattern + r")[*_~`:]*[ \t]+", re.X)
+    r"(?:[-+>*\#_~`\\ \t]|[0-9]{1,9}[.)][ \t])*\[[^\[\]]*(?:\]|" + INLINE_TARGET.pattern + r")[*_~`:]*[ \t]+", re.X)
 _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
-_SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + _LINK_TARGET.pattern, re.X)
+_SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
                          + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
@@ -181,7 +179,7 @@ def severity_labels(line):
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
-            if not finding and not escaped(line, match.start()) and (target := _LINK_TARGET.match(line, match.end())):
+            if not finding and not escaped(line, match.start()) and (target := INLINE_TARGET.match(line, match.end())):
                 gap = _AFTER_LINK.match(line, target.end())
                 if not gap or not (location_follows(line, gap.end()) or _PROBLEM.match(line, gap.end())):
                     continue

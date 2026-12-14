@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
-from ..markdown import BLOCK_TAG_NAME, OPEN_TAG_END, code_spans, escaped
+from ..markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped
 
 NORMALIZED_LABEL = "ab:normalized"
 
@@ -523,8 +523,14 @@ def _claim_references(text):
         if span and span[0] <= match.start() or escaped(text, match.start()):
             continue
         full = match.start() > 0 and text[match.start() - 1] == "]"
-        if not full and (text.startswith("(", match.end()) or _REFERENCE.match(text, match.end())):
-            continue
+        if not full:
+            if INLINE_TARGET.match(text, match.end() - 1):
+                continue
+            # A blank second label reuses the caption. Across block
+            # boundaries the caption can stand as its own reference.
+            right = _REFERENCE.match(text, match.end())
+            if right and "\n" not in right[1] and right[1].strip():
+                continue
         yield _reference_key(match[1])
 
 

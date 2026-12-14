@@ -1,5 +1,17 @@
-"""Line-local Markdown boundaries shared by review reports and notifications."""
+"""Line-local Markdown boundaries shared by reports, tracker claims and notifications."""
 import re
+
+
+# Only exempt an unambiguous inline link from reference and severity checks.
+# An incomplete destination can leave the caption as a shortcut reference.
+INLINE_TARGET = re.compile(r"""
+    \]\([ \t]*
+    (?:
+        (?: <(?:\\.|[^<>\\\r\n])*> | (?!<)(?:\\\S|[^\\()\s]|\((?:\\\S|[^\\()\s])*\))+ )
+        (?:[ \t]+(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^()\\\r\n])*\)))?
+        [ \t]*
+    )?\)
+""", re.X)
 
 
 # CommonMark opening tags allow quoted values containing greater-than signs.

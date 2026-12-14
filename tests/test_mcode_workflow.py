@@ -546,10 +546,12 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                         patch.object(cli.sys, "stdin", io.StringIO(task.description.replace("Staging", "Production"))), \
                         self.assertRaisesRegex(AgentBoxError, "checklist progress"):
                     cli.dispatch(args)
-            task.description = "- [x] Verified the [deployment endpoint][target]\n\n[target]: https://staging"
-            with patch.object(cli.sys, "stdin", io.StringIO(task.description.replace("staging", "production"))), \
-                    self.assertRaisesRegex(AgentBoxError, "checklist progress"):
-                cli.dispatch(args)
+            for link in ("[deployment endpoint][target]", "[target](staging only)", "![target][ ]"):
+                task.description = f"- [x] Verified {link}\n\n[target]: https://staging"
+                changed = task.description.replace("https://staging", "https://production")
+                with self.subTest(link=link), patch.object(cli.sys, "stdin", io.StringIO(changed)), \
+                        self.assertRaisesRegex(AgentBoxError, "checklist progress"):
+                    cli.dispatch(args)
             task.description = "- [x] shipped\n1. [ ] pending"
             adapter.update.assert_not_called()
             corrected = "References\n- [x] shipped\n 1. [ ] clarified\n~~~\n- [x] example\n~~~"
@@ -574,6 +576,20 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         self.assertEqual(sync_progress(body), sync_progress(body.replace("example", "updated")))
         self.assertNotEqual(sync_progress(body), sync_progress(body.replace("staging", "other")))
         self.assertNotEqual(sync_progress(body), sync_progress(body.replace("~~~", "")))
+
+    def test_only_valid_inline_destinations_supersede_a_completed_reference(self):
+        """A parenthetical note after a shortcut link must not free its evidence URL for editing."""
+        from agent_box.tracker.core import sync_progress
+        for prefix in ("- [x] Follow ", "- [x] !", "## "):
+            for protected, suffixes in (
+                (True, ("(staging only)", "(unfinished", "(<bad)", r"(a\ b)", r"(a(b\))",
+                        '(url "unfinished)', '( "two words")', "[ ]", "[\n\ntext]")),
+                (False, ("()", "(url)", "(<a b>)", "(docs(v1))", r"(a\(b\))", '(url "a title")', "[other]")),
+            ):
+                for suffix in suffixes:
+                    body = prefix + "[Runbook]" + suffix + "\n- [x] Done\n\n[Runbook]: live"
+                    with self.subTest(prefix=prefix, suffix=suffix):
+                        self.assertEqual(sync_progress(body) != sync_progress(body.replace(": live", ": new")), protected)
 
     def test_code_delimiters_in_separate_blocks_cannot_hide_a_completed_link(self):
         """Pairing ticks across a paragraph or list boundary could let sync redirect evidence."""
