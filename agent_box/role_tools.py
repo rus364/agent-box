@@ -96,7 +96,8 @@ def server(route, role, private, root, read_paths, *, config=None):
     from . import runtime
     from .atomicio import atomic_write_json
     from .external_launch import BASELINE_ENV, builtin_environment, tracker_transport
-    from .paths import anchor_ca_paths, launcher_private_paths
+    from .paths import anchor_ca_paths, launcher_private_paths, state_roots
+    from .workflow_state import WORKFLOW_STATE
     # The CLI can reapply endpoint settings before it starts this server.
     # Capture the tracker's own settings before crossing that boundary.
     original = builtin_environment(os.environ)
@@ -141,11 +142,10 @@ def server(route, role, private, root, read_paths, *, config=None):
                 protected.append(str(path.resolve()))
                 if key == "GIT_INDEX_FILE":
                     protected.append(str(path.resolve()) + ".lock")
-    if role == "worker":
-        from .workflow_state import WORKFLOW_STATE
-        store = WORKFLOW_STATE.resolve()
-        if store.is_relative_to(Path(root).resolve()):
-            protected.append(str(store))
+    # Workflow inputs can be stored inside the checkout. Only the current
+    # assignment's explicit page grant crosses that boundary.
+    workflow_roots = {path.resolve() for path in (WORKFLOW_STATE, state_roots(original)[2])}
+    workflow_paths = sorted(str(path) for path in workflow_roots if path.is_relative_to(Path(root).resolve()))
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
@@ -173,7 +173,8 @@ def server(route, role, private, root, read_paths, *, config=None):
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
-                                  protected=protected, assignment=route.get("assignment", {})), 0o600)
+                                  protected=protected + workflow_paths, evidence_protected=protected,
+                                  assignment=route.get("assignment", {})), 0o600)
     script = _worker_script.get() or Path(__file__).resolve()
     if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
         # Editable installs can run from the very tree the worker will edit.
@@ -765,8 +766,11 @@ def serve(config):
                     text = history(root, args, config.get("git"))
                 else:
                     try:
-                        text = file_tool(root, list(map(Path, config["paths"])), name, dict(args, path=args["entry"]),
-                                         config["assignment"].get("writes", ()), config["protected"])
+                        paths = list(map(Path, config["paths"]))
+                        evidence = name == "inspect_path" and any((root / args["entry"]).is_relative_to(p) for p in paths)
+                        protected = config["evidence_protected"] if evidence else config["protected"]
+                        text = file_tool(root, paths, name, dict(args, path=args["entry"]),
+                                         config["assignment"].get("writes", ()), protected)
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise

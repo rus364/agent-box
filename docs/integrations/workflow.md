@@ -398,8 +398,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
   preserve severity. Use one finding per line with a plain bracketed
-  severity. Its explanation may quote other labels. Put complete examples
-  of findings in inline code so they cannot be mistaken for a second finding.
+  severity. Its explanation may quote other labels. A second severity bullet
+  on the same line invalidates the report even if it lacks a source. Put
+  complete examples of findings in inline code.
   A standalone severity
   heading or a separate `Severity: HIGH` field makes the report invalid,
   even if the source location appears on the next line.

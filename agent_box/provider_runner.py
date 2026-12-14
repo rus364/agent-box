@@ -193,10 +193,13 @@ def joined_level(text, *, source=None, problem=None):
             prefix = start.string[start.start():label.start("level")]
             if prefix.rfind("[") > prefix.rfind("]"):
                 continue  # bracketed_severities distinguishes links from labels
+            # An explicit field or decorated list label starts another
+            # issue even if the reviewer forgot the source entirely.
+            if label["field"] or label["suffix"] or label["level"].isupper():
+                return label["level"].upper()
             if source is not None and label.start("level") >= source:
-                break
-            if problem is not None and label.start("level") >= problem and not (
-                    label["field"] or label["suffix"] or label["level"].isupper() or location_follows(text, label.end())):
+                continue
+            if problem is not None and label.start("level") >= problem and not location_follows(text, label.end()):
                 continue
             return label["level"].upper()
     return None
@@ -211,12 +214,14 @@ def report_prose(line, *, explanation=False):
         for start, end in code_spans(line):
             if not explanation and (not word or word.start() >= start or "[" not in line[start:end]):
                 continue
-            if (explanation and _COORDINATE.search(line, start, end)
-                    and (any(bracketed_severities(line[start:end])) or joined_level(line[start:end]))):
-                parts.extend((line[cursor:start], " "))
-                cursor = end
-                continue
             gap = _AFTER_LINK.match(line, end)
+            if explanation:
+                example = decode_entities(line[start:end])
+                if (joined_level(example) or any(bracketed_severities(example))) and (
+                        _COORDINATE.search(example) or not gap or not location_follows(line, gap.end())):
+                    parts.extend((line[cursor:start], " "))
+                    cursor = end
+                    continue
             if gap and location_follows(line, gap.end()):
                 continue
             parts.extend((line[cursor:start], line[start:end].replace("[", " ")))
@@ -229,8 +234,6 @@ def joined_severities(explanation):
     """An explicit second finding remains ambiguous even with a malformed separator."""
     text = report_prose(explanation, explanation=True)
     source = max((m.start() for m in _COORDINATE.finditer(text)), default=0)
-    if not source:
-        return
     problem = max((m.start() for m in _PROBLEM.finditer(text)), default=0)
     yield from bracketed_severities(text, before=source, problem=problem)
     if level := joined_level(text, source=source, problem=problem):
@@ -269,19 +272,20 @@ def joined_labels(line):
 def bracketed_severities(line, *, location=False, before=None, problem=None):
     prefixes = set(joined_labels(line)) if problem is not None else ()
     for match in _LABEL.finditer(line):
-        if before is not None and match.start() >= before:
-            break
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
         # An explicit severity field can have its own decoration or prefix.
         # Keep the same rules for its value as for a standalone label.
-        if "SEVERITY" in words and words[0] not in SEVERITIES:
+        field = "SEVERITY" in words and words[0] not in SEVERITIES
+        if field:
             words = words[words.index("SEVERITY") + 1:]
+        if before is not None and match.start() >= before and match.start() not in prefixes and not field:
+            continue
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
             target = not location and not escaped(line, match.start()) and INLINE_TARGET.match(line, match.end())
-            if target or (problem is not None and match.start() >= problem and match.start() not in prefixes):
+            if target or (problem is not None and match.start() >= problem and match.start() not in prefixes and not field):
                 # An explanation can mention a label, e.g. "missing [HIGH]
                 # marker in f:1". A source immediately after it is ambiguous.
                 gap = _AFTER_LINK.match(line, target.end() if target else match.end() + 1)

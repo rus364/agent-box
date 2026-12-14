@@ -398,6 +398,20 @@ class ProviderRunnerTests(unittest.TestCase):
         for evidence in ("model - high effort in auth.py:31", "missing [HIGH] marker in auth.py:31"):
             self.assertEqual(runner.review_report(first + evidence), runner.review_report(first))
 
+    def test_secondary_list_labels_require_locations_even_after_a_valid_finding(self):
+        """An omitted source cannot hide explicit markers, while prose can still quote examples."""
+        from agent_box import provider_runner as runner
+        first = "Verdict: NEEDS_WORK\n- [LOW] ui.py:12 — typo. "
+        for marker in ("2. [HIGH]", "- <b>[Critical]</b>", "1) **HIGH**", "Severity: HIGH",
+                       "[Severity: HIGH]", "+ [HIGH]", "* **[HIGH]**", "1. &#91;HIGH&#93;"):
+            item = marker + " Missing check"
+            with self.subTest(item=item):
+                with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                    runner.review_report(first + item)
+                self.assertEqual(runner.review_report(first + "`" + item + "`"), runner.review_report(first))
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(first + "2. [HIGH] Missing check", set(), {"HIGH"}, set())
+
     def test_joined_findings_keep_their_severity_across_source_link_formats(self):
         """Link formatting must not change whether a second defect is recognized or a code example is ignored."""
         from agent_box import provider_runner as runner

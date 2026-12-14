@@ -1372,6 +1372,38 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
+    def test_in_tree_workflow_reads_are_limited_to_assigned_evidence(self):
+        """A fresh reviewer needs the current pages without access to any earlier handoff."""
+        import subprocess
+        from agent_box import workflow_state
+        state = self.root / "local-workflow"
+        current = state / "review-inputs/project/task/current"
+        prior = current.parent / "earlier"
+        for directory in (current, prior):
+            directory.mkdir(parents=True)
+            (directory / "page").write_text(directory.name)
+        (self.root / "source").write_text("ordinary")
+        for role in ("reviewer", "scout", "sync", "worker"):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(workflow_state, "WORKFLOW_STATE", state):
+                paths = [current] if role == "reviewer" else []
+                server, _ = role_tools.server({}, role, Path(tmp), self.root, paths)
+                entries = [".", "source", current / "page", (current / "page").relative_to(self.root),
+                           prior / "page", state, current.parent, current / "../earlier/page"]
+                payload = "".join(json.dumps(dict(id=i, method="tools/call",
+                                  params=dict(name="inspect_path", arguments=dict(entry=str(path))))) + "\n"
+                                  for i, path in enumerate(entries))
+                output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
+                replies = [json.loads(line)["result"] for line in output.splitlines()]
+                self.assertNotIn(state.name, replies[0]["content"][0]["text"])
+                self.assertIn("ordinary", replies[1]["content"][0]["text"])
+                for reply in replies[2:4]:
+                    if role == "reviewer":
+                        self.assertIn("current", reply["content"][0]["text"])
+                    else:
+                        self.assertTrue(reply.get("isError"))
+                self.assertTrue(all(reply.get("isError") for reply in replies[4:]))
+
     def test_worker_cannot_swap_the_coordinators_in_tree_work_lock(self):
         """Another worker must still be excluded after the first tries to remove its lock."""
         from agent_box import workflow_state

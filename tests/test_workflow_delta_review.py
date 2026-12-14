@@ -98,6 +98,10 @@ class DeltaReviewTests(WorkflowCase):
         """A malformed separator cannot turn a numbered HIGH finding into LOW evidence."""
         self.check_hidden_finding("2. [HIGH] auth.py:31: Missing check", separator=" ")
 
+    def test_missing_joined_location_cannot_lower_the_incremental_ceiling(self):
+        """An explicit HIGH bullet must not disappear when the reviewer omits its source."""
+        self.check_hidden_finding("2. [HIGH] Deployment overwrites live settings.", separator=" ")
+
     def test_linked_caption_cannot_hide_a_joined_finding_from_the_incremental_gate(self):
         """The caption alone can carry the line number of the second defect."""
         self.check_hidden_finding("- [HIGH] [change.py:31](https://example.com/change.py) — wrong account", separator=". ")

@@ -135,8 +135,9 @@ prevents rollback, inspect the affected paths before retrying.
 Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git
-directories. Workers also cannot edit `.agent-box.json` or workflow storage
-inside the project.
+directories. In-project workflow storage is private. Reviewers can read
+their assigned evidence directory and summary scouts receive only the
+supplied pages. Workers also cannot edit `.agent-box.json`.
 With explicit paths, all worker candidates use these same managed file
 tools, including Codex and Claude Code after a preflight failure.
 
