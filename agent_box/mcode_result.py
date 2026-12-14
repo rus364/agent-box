@@ -43,7 +43,7 @@ def failure_category(status, error, code):
     return "provider-error"
 
 
-def final_message(stream, exit_code, expected, allowed_tools, metadata):
+def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_denied_report=None):
     """A denied tool can still produce exit zero and a successful final message."""
     prefix = ("exec.started", "session.started", "turn.started")
     ids = turn = result = message = None
@@ -103,6 +103,9 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata):
     complete = turn.get("usageIncomplete", False) is False and turn.get("usage") == result.get("usage")
     metadata.update(response_source="stdout.exec.completed", usage=_usage(result) if complete else None)
     if denial:
+        if (on_denied_report and not exit_code and turn["type"] == "turn.completed"
+                and result.get("status") == "succeeded" and isinstance(message, str) and message == result.get("output")):
+            on_denied_report(message)
         raise ProviderFailure(denial, "denied")
     status = result.get("status")
     if exit_code or turn["type"] != "turn.completed" or status != "succeeded":

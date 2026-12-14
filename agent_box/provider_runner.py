@@ -561,7 +561,7 @@ def claude_initial_rejection(result):
             and not usage.get("iterations") and not result.get("permission_denials"))
 
 
-def parse_result(provider, returncode, output, stderr, *, metadata=None):
+def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None):
     """An agent's final message as written; Claude wraps it in a JSON envelope."""
     metadata = metadata if metadata is not None else {}
     try:
@@ -606,6 +606,8 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None):
                               category, stage=stage, reason=reason)
     if provider == "claude":
         if envelope.get("permission_denials"):
+            if on_denied_report and isinstance(envelope.get("result"), str):
+                on_denied_report(envelope["result"])
             raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied")
         if not isinstance(result, dict) or not isinstance(result.get("result"), str):
             invalid("envelope", "Claude envelope has no result text")
@@ -1021,7 +1023,7 @@ def _watch_captures(process, stdout, stderr, result):
 
 
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
-        streams=None, on_sync_writes=None):
+        streams=None, on_sync_checkpoint=None):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
 
     ``streams()`` returns a private directory that receives the raw stdout, stderr
@@ -1034,9 +1036,23 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     from .git_workflow import ORIGINAL_OBJECTS
     from .runtime import agent_proxy_environment
     from .herdr import PRIVATE_ENV
-    env = builtin_environment(os.environ)
-    api_config = effective_config(include_project=bool(route.get("api_provider")))
-    proxy = agent_proxy_environment(api_config, env)
+    from .workflow_state import checkout_key, scratch
+    try:
+        setup = "provider configuration"
+        env = builtin_environment(os.environ)
+        api_config = effective_config(include_project=bool(route.get("api_provider")))
+        setup = "agent proxy settings or workspace proxy handoff"
+        proxy = agent_proxy_environment(api_config, env)
+        setup = "workflow scratch directory"
+        key = checkout_key()
+        workdir = scratch(WORKFLOW_STATE, key) if key else None
+    except (AgentBoxError, OSError, ValueError):
+        # None of these shared inputs can be repaired by a provider switch.
+        # The underlying exception may include paths or credentials.
+        reason = f"Cannot prepare {setup}"
+        exc = ProviderFailure(reason, "configuration", stage="preflight", reason=reason)
+        exc.diagnostic = dict(failure_metadata(route, role), stage=exc.stage, reason=reason)
+        raise exc from None
     if env.pop(AGENT_PROXY_ACTIVE, None) == "1":
         for name in AGENT_PROXY_VARIABLES:
             env.pop(name, None)
@@ -1060,16 +1076,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             diagnostics["raw_streams"] = "temporary"
         streams = None
     from .mcode import BROKER
-    for key in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE", BROKER):
-        env.pop(key, None)
+    for name in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE", BROKER):
+        env.pop(name, None)
     from .notify import NOTIFY_OFF_ENV, SUPPRESS_NOTIFY_ENV
     env[SUPPRESS_NOTIFY_ENV] = env[NOTIFY_OFF_ENV] = "1"
     metadata = failure_metadata(route, role)
     started = time.monotonic()
     process = None
-    from .workflow_state import checkout_key, scratch
-    key = checkout_key()
-    workdir = scratch(WORKFLOW_STATE, key) if key else None
     with contextlib.ExitStack() as temporary:
         try:
             if workdir is not None:
@@ -1115,6 +1128,23 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if len(parts) == 2:
                     secrets.add(parts[1].strip())
             return redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
+
+        def save_sync_report(text):
+            # Only the private, tracker-bound checkpoint may carry report
+            # text. Provider diagnostics also appear in errors and stdout.
+            if not text.strip():
+                return
+            try:
+                size = len(text.encode("utf-8"))
+            except UnicodeEncodeError:
+                invalid("response", "invalid text in sync report")
+            if size > RESPONSE_LIMIT:
+                invalid("response", "response exceeds 4 MiB limit")
+            cleaned = clean_report(text) if confidential else text
+            on_sync_checkpoint({"report": cleaned})
+            return cleaned
+
+        checkpoint_report = save_sync_report if role == "sync" and on_sync_checkpoint else None
 
         def sync_writes():
             writes = role_tools.sync_evidence(private, clean_report)
@@ -1266,8 +1296,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     finally:
                         # The provider is gone. Checkpoint its writes before
                         # restoring signal handlers or parsing any response.
-                        if scoped and role == "sync" and on_sync_writes and (writes := sync_writes()):
-                            on_sync_writes(writes)
+                        if scoped and role == "sync" and on_sync_checkpoint and (writes := sync_writes()):
+                            on_sync_checkpoint(writes)
                 if (route["provider"] == "codex" and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)
@@ -1276,7 +1306,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
                 if mini:
-                    output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata)
+                    output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
+                                           on_denied_report=checkpoint_report)
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -1290,13 +1321,16 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
                     output = stdout.buffer.read(RESPONSE_LIMIT + 1)
+                denial = None
                 if route["provider"] == "codex":
                     counters = codex_usage(stdout.buffer)
                     metadata["usage"] = counters["usage"]
                     if scoped and counters.get("scope_failed"):
-                        raise ProviderFailure("Codex could not complete a scoped tool call; inspect effects", "denied")
+                        denial = "Codex could not complete a scoped tool call; inspect effects"
                 if scoped and (failed.exists() or (private / "tracker-pending").exists()):
-                    raise ProviderFailure("Managed role tool failed; inspect effects", "denied")
+                    denial = denial or "Managed role tool failed; inspect effects"
+                if denial and (not checkpoint_report or process.returncode):
+                    raise ProviderFailure(denial, "denied")
                 if len(output) > RESPONSE_LIMIT:
                     if not process.returncode:
                         invalid("response", "response exceeds 4 MiB limit")
@@ -1312,7 +1346,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     else:
                         invalid("response", "response is not valid UTF-8")
                 report = parse_result(route["provider"], process.returncode, output,
-                                      error.decode("utf-8", errors="replace"), metadata=metadata)
+                                      error.decode("utf-8", errors="replace"), metadata=metadata,
+                                      on_denied_report=checkpoint_report)
+                if checkpoint_report:
+                    report = checkpoint_report(report)
+                elif confidential:
+                    report = clean_report(report)
+                if denial:
+                    raise ProviderFailure(denial, "denied")
                 if scoped and role == "sync":
                     status = None
                     # Plan sync retains malformed reports with their format diagnostic.
@@ -1321,14 +1362,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     # Failed reads are returned as tool data so the agent can
                     # identify partial writes in a recoverable error report.
                     if status != "ERROR" and any(private.glob("pending-read-*")):
-                        raise ProviderFailure("Unresolved tracker read; inspect effects", "denied")
+                        raise ProviderFailure("Unresolved tracker read; inspect effects", "denied",
+                                              reason="unresolved tracker read")
                     if route.get("assignment", {}).get("source") and status in ("UPDATED", "UNCHANGED") and (
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
                             or (status == "UPDATED") != (private / "tracker-verified").exists()
                             or (status == "UNCHANGED" and (private / "tracker-attempted").exists())):
-                        raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
-                if confidential:
-                    report = clean_report(report)
+                        raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report",
+                                              reason="sync outcome contradicts tracker activity")
                 if summary and (not reading or not role_tools.reading_delivered(private, reading)):
                     invalid("summary", "scout did not read the complete source in order")
                 if reviewer:

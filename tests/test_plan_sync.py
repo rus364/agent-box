@@ -761,6 +761,29 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(failed.exception.failures[0]["stage"], "preflight")
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
 
+    def test_missing_proxy_handoff_is_retryable_before_any_provider_launch(self):
+        """A shared setup failure cannot leave tracker writes or justify trying a backup."""
+        from agent_box import config, external_launch
+        self.config.workflow.sync.models.append(candidate("claude", "fallback", "high"))
+        selected = workflow.candidates(self.config, "sync", None)
+        missing = str(self.root / "private-filename")
+        for variable in (config.AGENT_PROXY_FILE, external_launch.BASELINE_ENV):
+            with (self.subTest(variable=variable), patch.dict(os.environ, {variable: missing}),
+                  patch.object(workflow, "candidates", return_value=selected),
+                  patch.object(config, "effective_config", return_value=self.config),
+                  patch.object(provider_runner, "subprocess", wraps=subprocess) as runner,
+                  self.assertRaises(workflow.NoSyncProvider) as caught):
+                os.environ.pop(config.AGENT_PROXY_ACTIVE, None)
+                self.run_workflow("sync", "1", "--managed")
+            runner.Popen.assert_not_called()
+            failure, = caught.exception.failures
+            self.assertEqual((failure["category"], failure["stage"]), ("configuration", "preflight"))
+            saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(saved["status"], "REQUIRED")
+            self.assertNotIn(missing, str(saved))
+        with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
+            self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
+
     def test_invalid_child_environment_leaves_sync_required_without_dispatch(self):
         """A process creation error precedes tracker writes and needs no reconciliation."""
         with patch.object(provider_runner, "managed_environment", return_value={"KEY": "synthetic\0value"}), \
@@ -1165,8 +1188,89 @@ class PlanSyncTests(WorkflowCase):
             runner.Popen.assert_called_once()
             result = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(result["status"], "ERROR")
+            self.assertEqual(result["report"], "Sync: UPDATED")
             self.assertIn("owner/project#42", result["reason"])
             self.assertNotIn("private", result["reason"])
+
+    def test_rejected_success_preserves_private_redacted_report_until_reconciliation(self):
+        """The journal is missing, so retain the explanation without accepting or replaying the update."""
+        from agent_box import config, role_tools
+        secret = "synthetic-sync-credential"
+        report = f"Task 2 changed using {secret}.\nSync: UPDATED\n"
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            replies = [dict(id="1"), dict(id="2"), dict(id="2", description="saved")]
+            with patch.object(role_tools.subprocess, "run",
+                              side_effect=[Mock(returncode=0, stdout=json.dumps(item)) for item in replies]):
+                for action, task in (("get", "1"), ("update", "2"), ("get", "2")):
+                    role_tools.tracker(self.root, scope, dict(action=action, task=task, revision="r", text="saved"))
+            kwargs["stdout"].write(json.dumps({"result": report}))
+            return Mock(returncode=0)
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default"), candidate("codex", "backup", "high")]
+        with (patch.dict(os.environ, ANTHROPIC_API_KEY=secret),
+              patch.object(config, "effective_config", return_value=self.config),
+              patch.object(provider_runner, "subprocess", wraps=subprocess) as runner):
+            runner.Popen.side_effect = launch
+            with self.assertRaisesRegex(AgentBoxError, "contradicts tracker activity") as caught:
+                self.run_workflow("sync", "1", "--managed")
+            saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(saved["status"], "ERROR")
+            self.assertEqual(saved["report"], report.replace(secret, "<redacted credential>"))
+            self.assertEqual(saved["outstanding_updates"], [{"task": "2", "stage": "verified"}])
+            self.assertNotIn(secret, json.dumps(saved))
+            self.assertNotIn("Task 2 changed", str(caught.exception))
+            with self.assertRaisesRegex(AgentBoxError, "reconcile"):
+                self.run_workflow("sync", "1", "--managed")
+            self.report.write_text("Task 2 checked and comment confirmed.\nSync: UPDATED")
+            result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+            self.assertEqual(result["report"], saved["report"])
+            self.assertEqual(result["reconciliation"]["previous_status"], "ERROR")
+            runner.Popen.assert_called_once()
+
+    def test_denied_sync_turn_can_preserve_a_final_answer_but_never_authorize_replay(self):
+        """Client denials can accompany a success message even without a scope server call."""
+        from agent_box import config, mcode_launch
+        from test_mcode_workflow import events, stream
+        from workflow_fixtures import codex_reply
+        secret = "synthetic-denied-key"
+        report = f"Unverified work with {secret}.\nSync: UNCHANGED"
+        model = {"modelId": "fixture"}
+
+        def mini(route, role, api_config, private, env, *args, **kwargs):
+            return ["mcode"], env, private, model, set(), private / "tool-failed"
+
+        def launch(argv, **kwargs):
+            output = kwargs["stdout"]
+            if provider == "claude":
+                output.write(json.dumps(dict(result=report, permission_denials=[{"tool_name": "Bash"}])))
+            elif provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool="tracker", status="failed")
+                output.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                codex_reply(output, report)
+            else:
+                rows = events(model, report)
+                tool = dict(id="b", type="tool_call", toolCall=dict(name="forbidden", status=2))
+                rows[3:3] = [dict(row, item=tool) for row in rows[3:5]]
+                output.buffer.write(stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
+            return Mock(returncode=0)
+
+        for provider in ("claude", "codex", "mcode"):
+            checkpoint = {}
+            name = "minimax/MiniMax-M3" if provider == "mcode" else "fixture"
+            spec = dict(candidate(provider, name, "default"), assignment={"source": "1", "parent": ""})
+            with (self.subTest(provider=provider), patch.dict(os.environ, OPENAI_API_KEY=secret),
+                  patch.object(config, "effective_config", return_value=self.config),
+                  patch.object(mcode_launch, "managed", side_effect=mini),
+                  patch.object(provider_runner.subprocess, "Popen", side_effect=launch)):
+                with self.assertRaises(ProviderFailure) as caught:
+                    provider_runner.run(spec, "sync", self.root, "brief", on_sync_checkpoint=checkpoint.update)
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertFalse(caught.exception.before_work)
+                self.assertEqual(checkpoint["report"], report.replace(secret, "<redacted credential>"))
+                self.assertNotIn("Unverified work", str(caught.exception.diagnostic))
 
     def test_failed_verification_keeps_redacted_partial_writes_pending_without_replay(self):
         """An unresolved scope read must leave the coordinator enough evidence to reconcile."""

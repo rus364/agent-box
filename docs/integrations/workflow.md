@@ -590,9 +590,13 @@ Native Claude sync still uses its own session permissions. If its shell
 cannot pass a long description, reconcile any partial changes before
 switching to a managed run.
 
-A rejected native or managed report is retained with its format diagnostic.
+A rejected native or managed report is retained with its diagnostic.
+For managed runs this includes a redacted final answer that contradicts
+tracker activity, such as a claimed update without a confirmed comment.
+The stored status governs recovery even when the answer claims success.
 If all attempts ended before work, the sync stays `REQUIRED`. Restore an
 available provider or correct the reported configuration error and rerun the same event.
+This includes an unreadable workspace proxy handoff before the CLI starts.
 If the CLI failed after possible tracker writes, the sync records `ERROR`.
 Managed sync keeps confirmed task and comment IDs in `confirmed_updates`,
 unfinished task verification or journaling in `outstanding_updates` and
