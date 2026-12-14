@@ -65,6 +65,12 @@ _HTML_BLOCKS = (
 _BLANK = re.compile(r"^ *$")
 
 
+def list_content_column(marker, empty):
+    """An empty item or indented code uses just one column after the marker."""
+    padding = len(marker["space"])
+    return marker.start("space") + (padding if not empty and padding <= 4 else 1)
+
+
 def html_end(text, paragraph):
     """Raw blocks use terminators, other HTML blocks run to the next blank line."""
     if text.startswith("<"):
@@ -449,8 +455,7 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
                         return False
                     break
                 empty_item, continuing = empty, False
-                padding = len(bullet["space"])
-                columns.append(indent + bullet.start("space") + (padding if not empty and padding <= 4 else 1))
+                columns.append(indent + list_content_column(bullet, empty))
                 offset = bullet.end()
             # Indentation stays literal until the HTML block terminates,
             # even after a heading-like line inside it.

@@ -437,13 +437,40 @@ class NotifyLogicTests(unittest.TestCase):
                         self.assertNotIn("tg://", text)
                         self.assertIn("`curl`", text)
 
+    def test_top_level_indented_fences_preserve_xml_and_resume_escaping_after_close(self):
+        """Entity references would display literally inside fenced code delivered by either hook."""
+        for marker in ("```", "~~~"):
+            for indent in (" ", "  ", "   "):
+                code = f"{indent}{marker}xml\n{indent}<tag>&amp;</tag>\n{indent}{marker}"
+                report = "Output\n\n" + code + "\n<tg-button>Copy</tg-button>"
+                self.assertIn(code, self._codex_requests(code)[0][1]["rich_message"]["markdown"])
+                for sent in (self._codex_requests(report), self._claude_requests({
+                        "hook_event_name": "Stop", "cwd": "/work/example",
+                        "last_assistant_message": report, "background_tasks": []})):
+                    with self.subTest(marker=marker, indent=len(indent)):
+                        markdown = sent[0][1]["rich_message"]["markdown"]
+                        self.assertIn(code + "\n&lt;tg-button>Copy&lt;/tg-button>", markdown)
+
     def test_a_table_boundary_or_an_ambiguous_fence_cannot_exempt_a_button(self):
         """A nested fence may close on dedent and a table cell ends at its separator."""
         for source in ("A|B\n-|-\n`left|{}right`", "- item\n  ```html\n{}\n  ```",
+                       "1. item\n\n   ~~~xml\n{}\n   ~~~", "-\n  ```\n{}\n  ```",
                        "```text\n```\u00a0\n```\n{}", "text\u2028```html\n{}"):
             with self.subTest(source=source):
                 sent = self._codex_requests(source.format("<tg-button>Copy</tg-button>"))
                 self.assertIn("&lt;tg-button>", sent[0][1]["rich_message"]["markdown"])
+
+    def test_a_top_level_fence_after_a_list_stays_literal_across_message_boundaries(self):
+        """A split in prose cannot create a new list which would end the code block on dedent."""
+        code = "  ```xml\n<tag>\n  ```"
+        for prefix in ("1. ordered\n", "- item\n\nNew paragraph\n\n", "---\n"):
+            self.assertEqual(notify.sanitize_rich_markdown(prefix + code), prefix + code)
+        for marker in ("- ", "+ ", "* ", "1. ", "9) "):
+            source = "x" * 300 + marker + "details\n" + code
+            chunks = notify.split_rich_markdown(notify.sanitize_rich_markdown(source), limit=300)
+            self.assertEqual("".join(chunks), source)
+            self.assertEqual(len(chunks), 2)
+            self.assertTrue(chunks[1].startswith("x"))
 
     def test_codex_preserves_backslashes_inside_an_open_code_span(self):
         detail = '`<tg-button type="copy_text">Copy</tg-button>\\` tail'

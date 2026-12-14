@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
-from .markdown import code_spans, escaped
+from .markdown import LIST_MARKER, code_spans, escaped, list_content_column, thematic_break
 from .paths import NOTIFY_CREDENTIALS, NOTIFY_STATE_ROOT
 
 NOTIFY_STATE_TTL = 1800
@@ -267,6 +267,27 @@ def _markdown_lines(text: str):
         yield match[0]
 
 
+def _possible_list_fence(prose: list[str], indent: int) -> bool:
+    """A list needs at least two columns. A blank followed by dedented prose ends it."""
+    if indent < 2:
+        return False
+    column = 4
+    blank = False
+    for prior in prose:
+        line = prior.rstrip("\n").expandtabs(4)
+        body = line.lstrip(" ")
+        if not body:
+            blank = True
+            continue
+        start = len(line) - len(body)
+        if blank and start < column:
+            column = 4
+        blank = False
+        if (marker := LIST_MARKER.match(line, start)) and not thematic_break(body):
+            column = min(column, list_content_column(marker, marker.end() == len(line)))
+    return indent >= column
+
+
 def sanitize_rich_markdown(markdown: str) -> str:
     """Allow ordinary Markdown while disabling Telegram-specific extensions."""
     result: list[str] = []
@@ -284,12 +305,11 @@ def sanitize_rich_markdown(markdown: str) -> str:
         match = _fence_opening(line)
         if match:
             result.append(_sanitize_prose("".join(prose)))
-            prose.clear()
-            if line.startswith(" "):
-                # A list can close a nested fence on dedent. The next
-                # marker could then be an opener or a closer.
+            # Inside a list a dedent can end the fence without a closing marker.
+            if _possible_list_fence(prose, match.start(1)):
                 result.append(_sanitize_prose(line + "".join(lines), literal_code=False))
                 return "".join(result)
+            prose.clear()
             marker = match.group(1)
             fence_character = marker[0]
             fence_length = len(marker)
@@ -392,14 +412,16 @@ def split_rich_markdown(
             if not opening_line and "`" in line:
                 raise ValueError("oversized line may contain inline code")
 
-            # A split can create a delimiter on either side. If the suffix
-            # would start one, keep the entire run with a preceding character
-            # that cannot start a fence, even when the cut is inside the run.
+            # A new list at a chunk boundary could also absorb a later
+            # indented fence. Keep such markers attached to the prose.
             state = opening_line, closing_marker
             cut = limit - len(chunk) - reserve
+            if not opening_line and cut > 0 and LIST_MARKER.match(line[cut:].lstrip(" ")):
+                cut = len(line[:cut].rstrip(" 0123456789")) - 1
             if cut > 0 and _fence_transition(line[cut:], *state) != state:
                 cut = len(line[:cut].rstrip(" `~")) - 1
-            if cut <= 0 or _fence_transition(line[:cut], *state) != state:
+            if (cut <= 0 or _fence_transition(line[:cut], *state) != state
+                    or not opening_line and LIST_MARKER.match(line[cut:].lstrip(" "))):
                 if len(chunk) > base_length:
                     close_and_store()
                     continue
@@ -488,6 +510,8 @@ def telegram_send_rich_report(
     safe_project = _escape_markdown_inline(project)
     safe_status = _escape_markdown_inline(status)
     prefix = f"✅ **{safe_agent} · {safe_project}**\n{safe_status}\n\n"
+    # The first line's indentation determines how a fenced block renders.
+    detail = detail.strip("\r\n")
     markdown = sanitize_rich_markdown(detail)
     try:
         chunks = split_rich_markdown(markdown, first_prefix=prefix)
@@ -645,8 +669,8 @@ def notify_claude() -> None:
             # bare "finished" ping. It is optional in the hook schema, and a
             # turn can end on a tool result with no closing prose, so a missing
             # or empty message still reports plain completion.
-            summary = str(obj.get("last_assistant_message") or "").strip()
-            if summary:
+            summary = str(obj.get("last_assistant_message") or "")
+            if summary.strip():
                 telegram_send_rich_report("Claude", project, "Turn finished", summary)
             else:
                 telegram_send(telegram_notice("✅", "Claude", project, "Turn finished"))
@@ -671,7 +695,7 @@ def notify_codex(payload: str | None) -> None:
     if obj.get("type") != "agent-turn-complete":
         return
     project = notify_project(str(obj.get("cwd") or os.getcwd()))
-    detail = str(obj.get("last-assistant-message") or "Turn completed.").strip()
+    detail = str(obj.get("last-assistant-message") or "Turn completed.")
     telegram_send_rich_report("Codex", project, "Turn finished", detail)
 
 
