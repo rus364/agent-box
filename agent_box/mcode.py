@@ -48,6 +48,10 @@ DATA_ENV = "MINIMAX_DATA_DIR"
 PROFILE_DIR_ENV = "AGENT_BOX_MCODE_PROFILE_DIR"
 
 
+class ProfileError(AgentBoxError):
+    """A selection diagnostic safe to show before any account is read."""
+
+
 class Invocation(NamedTuple):
     command: str | None
     subcommand: str | None
@@ -199,7 +203,7 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
         if inherited and environment.get(DATA_ENV) == inherited and "MINIMAX_PROFILE" not in explicit:
             profile = Path(inherited).name
             if inherited != str(root / profile):
-                raise AgentBoxError("Invalid inherited MiniMax Code profile directory")
+                raise ProfileError("Invalid inherited MiniMax Code profile directory")
         else:
             profile = environment.get("MINIMAX_PROFILE") or "default"
     check_profile(profile)
@@ -226,7 +230,7 @@ def check_profile(profile):
     if (not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", profile)
             or ".." in profile or profile.endswith(".")
             or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", profile, re.I)):
-        raise AgentBoxError("Invalid MiniMax Code profile name")
+        raise ProfileError("Invalid MiniMax Code profile name")
 
 
 def native_profile_directories():

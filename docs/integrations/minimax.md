@@ -134,7 +134,9 @@ project MCP servers and project hooks. MiniMax uses the supplied scope tools
 to read project text and review evidence. Reviewers and sync can list commits
 and inspect patches. A reviewer can pass `entry` to `history` to read a
 file at the recorded review head even if the checkout changes.
-Source reads preserve line endings and report invalid UTF-8.
+Source reads preserve line endings. A reviewer that encounters invalid UTF-8
+or lacks permission to traverse or read an assigned path must explain the
+limitation and return `INCONCLUSIVE`.
 Only workers can save, move or remove regular files.
 For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
@@ -177,7 +179,8 @@ The runner checks the process exit, stream identity, tool calls, selected
 model, terminal turn and answer before accepting Markdown. Reviewers must
 also supply a valid verdict. A timeout, tool denial or ambiguous error stops
 automatic retry. A missing CLI or missing account before launch can select
-a fallback. Usage counters describe the CLI report and do not establish cost.
+a fallback. An invalid profile selection stops routing so the coordinator
+can correct it. Usage counters describe the CLI report and do not establish cost.
 The workflow preserves the reported `totalTokens` as `total_tokens` when
 both terminal events agree on a valid numeric counter. A boolean cannot
 confirm a numeric value. Missing totals stay unknown.

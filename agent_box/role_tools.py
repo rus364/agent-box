@@ -734,7 +734,7 @@ def move_file(source, destination, original, parents):
 
 
 class SourcePermissionError(PermissionError):
-    """Only access to a source file that passed scope checks can fail this way."""
+    """A read within the assigned paths could not establish access to the source."""
 
 
 @contextlib.contextmanager
@@ -792,6 +792,10 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     # Keep the directory open across replacement. Never follow a project link
     # or truncate an inode that could have another name outside the checkout.
     with contextlib.ExitStack() as stack:
+        if not write:
+            # Traversal and any second read of the original patch need the
+            # same missing-evidence response as the final source file.
+            stack.enter_context(source_access())
         fd = None
         parent = base
         for part in [str(base), *parts[:-1]]:
@@ -868,8 +872,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         regular = stat.S_ISREG(info.st_mode)
         if regular and info.st_nlink != 1:
             raise ValueError
-        with source_access() if regular else contextlib.nullcontext():
-            src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         stack.callback(os.close, src)
         stack.enter_context(at_location(src, target))
         opened = os.fstat(src)
@@ -892,8 +895,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 from agent_box.text_delivery import METADATA_BYTES, PAGE_BYTES
                 bound = PAGE_BYTES + METADATA_BYTES
                 if info.st_size <= bound:
-                    with source_access():
-                        raw = os.read(src, bound + 1)
+                    raw = os.read(src, bound + 1)
                     if raw.startswith(b"agent-box text ") and len(raw) == info.st_size:
                         text = raw.decode("utf-8")
                         return (text, True) if with_source else text
@@ -902,11 +904,10 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             # a source contains a lone CR followed by patch-like text.
             newline = "\n" if patch else ""
             lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline=newline, closefd=False))
-        with source_access() if regular else contextlib.nullcontext():
-            if not with_source:
-                return page(lines, args)
-            selected = set() if patch else None
-            text, _, source = _read_page(lines, args, selected=selected, fragments=leaf.endswith("-lines.txt"))
+        if not with_source:
+            return page(lines, args)
+        selected = set() if patch else None
+        text, _, source = _read_page(lines, args, selected=selected, fragments=leaf.endswith("-lines.txt"))
         if patch and source:
             # Keep LF numbering in every view. Only the first delivery needs
             # a second pass through the original patch to qualify the slice.
@@ -1100,7 +1101,7 @@ def serve(config):
             except (UnicodeDecodeError, SourcePermissionError) as exc:
                 failed = Path(config["failed"])
                 message = ("Cannot read source as UTF-8" if isinstance(exc, UnicodeDecodeError)
-                           else "Cannot read source (permission denied)")
+                           else "Cannot establish source access (permission denied)")
                 if role == "reviewer":
                     # A tool error ends the MiniMax turn. Keep the missing
                     # evidence explicit while allowing a reasoned refusal.

@@ -1442,6 +1442,24 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         failure, = failed.exception.failures
         self.assertEqual((failure["stage"], failure["category"]), ("preflight", "configuration"))
 
+    def test_invalid_profile_stops_mixed_routing_before_any_provider_launch(self):
+        """Selection mistakes belong to the coordinator and cannot authorize a different provider."""
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MINIMAX_PROFILE": "bad/profile"}, clear=True), \
+                patch.object(config, "effective_config", return_value=config.Config()), \
+                patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
+                patch.object(provider_runner.subprocess, "Popen", side_effect=OSError) as launch:
+            for coordinator in ("codex", "claude"):
+                selected = candidate("mcode", "minimax/MiniMax-M3", "default")
+                selected["fallbacks"] = [candidate(coordinator, "backup", "high")]
+                with routing_session(coordinator), self.assertRaises(workflow.NoSyncProvider) as failed:
+                    workflow.execute(config.Config().workflow, selected, "sync", Path(tmp), "sync")
+                failure, = failed.exception.failures
+                self.assertEqual((failure["stage"], failure["category"]), ("preflight", "configuration"))
+                self.assertIn("Invalid MiniMax Code profile name", failure["reason"])
+                self.assertNotIn("bad/profile", str(failure))
+            launch.assert_not_called()
+
     def test_unsupported_billing_cannot_authorize_a_different_provider(self):
         """An ambiguous key mapping requires a configuration correction without exposing the inputs."""
         selected = candidate("mcode", "minimax/MiniMax-M3", "default")
@@ -1891,21 +1909,34 @@ open('consumed', 'w').close()
         (self.root / "linked").mkdir()
         (self.root / "linked/AGENTS.md").write_text("other")
         (self.root / "alias").hardlink_to(self.root / "linked/AGENTS.md")
+        (self.root / "link").symlink_to(nested, target_is_directory=True)
         original = os.open
+
         def deny(name, *args, **kwargs):
-            if name == "AGENTS.md":
+            if name == blocked:
                 raise PermissionError
             return original(name, *args, **kwargs)
-        for role, entry, allowed in (("reviewer", "nested/AGENTS.md", True),
-                                     ("scout", "nested/AGENTS.md", False),
-                                     ("reviewer", "../AGENTS.md", False),
-                                     ("reviewer", ".git/AGENTS.md", False),
-                                     ("reviewer", "linked/AGENTS.md", False)):
-            with self.subTest(role=role, entry=entry), tempfile.TemporaryDirectory() as tmp:
+        cases = (
+            ("reviewer", "nested/AGENTS.md", "AGENTS.md", True),
+            ("reviewer", "nested/AGENTS.md", "nested", True),
+            ("reviewer", "nested", "nested", True),
+            ("worker", "nested/AGENTS.md", "nested", False),
+            ("scout", "nested/AGENTS.md", "nested", False),
+            ("scout", "nested/AGENTS.md", "AGENTS.md", False),
+            ("reviewer", "../AGENTS.md", "AGENTS.md", False),
+            ("reviewer", ".git/AGENTS.md", "AGENTS.md", False),
+            ("reviewer", "nested/.git/config", "nested", False),
+            ("reviewer", "nested/../other", "nested", False),
+            ("reviewer", "linked/AGENTS.md", "AGENTS.md", False),
+            ("reviewer", "link/AGENTS.md", "nested", False),
+        )
+        for role, entry, blocked, allowed in cases:
+            with self.subTest(role=role, entry=entry, blocked=blocked), tempfile.TemporaryDirectory() as tmp:
                 server, failed = role_tools.server({}, role, Path(tmp), self.root, [])
                 with patch.object(os, "open", deny):
                     reply = self.inspect_reply(server, entry)
                 self.assertEqual(reply.get("isError", False), not allowed)
+                self.assertNotIn("instructions", reply["content"][0]["text"])
                 self.assertEqual("INCONCLUSIVE" in reply["content"][0]["text"], allowed)
                 self.assertEqual(failed.with_name("unreadable-source").exists(), allowed)
                 self.assertEqual(failed.exists(), not allowed)

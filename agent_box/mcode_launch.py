@@ -81,12 +81,17 @@ def builtin(profile, config, env, model, redactions):
     try:
         source = account.configured_environment(config)
         directory = account.profile_directory(source)
+    except account.MissingProfiles:
+        raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
+    except mcode.ProfileError as exc:
+        raise ProviderFailure(str(exc), "configuration", stage="preflight") from None
+    except AgentBoxError:
+        raise ProviderFailure("Check MiniMax login or API-key settings", "configuration", stage="preflight") from None
+    try:
         raw, _ = read_shared_file(directory / "config.yaml")
         key = account.billing_key(raw or b"", source)
         login = None if key else account.login(directory, source)
         region = account.selected_region(directory, source) if key else login.region
-    except account.MissingProfiles:
-        raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
     except account.UnsupportedBillingFormat as exc:
         raise ProviderFailure(str(exc), "configuration", stage="preflight") from None
     except (AgentBoxError, ValueError, OSError, KeyError, TypeError, RecursionError):

@@ -71,7 +71,7 @@ def profile_directory(environment, args=()):
             raise MissingProfiles(mcode.STATE_UNAVAILABLE)
         return paths.CONTAINER_MCODE_ROOT / profile
     if environment.get("HOME", str(paths.HOST_HOME)) != str(paths.HOST_HOME):
-        raise AgentBoxError("MiniMax HOME differs from the account home. Set MINIMAX_DATA_DIR explicitly.")
+        raise mcode.ProfileError("MiniMax HOME differs from the account home. Set MINIMAX_DATA_DIR explicitly.")
     return paths.mcode_profile_home(profile)
 
 
