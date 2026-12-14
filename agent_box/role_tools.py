@@ -154,10 +154,19 @@ def nested_git_paths(root, search, excluded):
 
 def project_scope(root, original, config, search, *, roots=None, history=False, pages_only=False):
     """Share exclusions with instruction imports, which may point outside the checkout."""
-    from .paths import state_roots
+    from .paths import folded_path, private_workflow_roots
     from .workflow_state import WORKFLOW_STATE
     git = {}
     protected = []
+    project = Path(root).resolve()
+    folded = folded_path(project)
+
+    def project_name(location):
+        # Keep the actual base spelling for grant checks and Git pathspecs.
+        if not location.is_relative_to(project) and folded_path(location).is_relative_to(folded):
+            return project.joinpath(*location.parts[len(project.parts):])
+        return location
+
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
     stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
     probe = git_environment() | selected | stores
@@ -191,17 +200,17 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
                     protected.append(str(path.resolve()) + ".lock")
     # Workflow inputs can be stored inside the checkout. Only the current
     # assignment's explicit page grant crosses that boundary.
-    workflow_roots = {Path(os.path.realpath(path)) for path in (WORKFLOW_STATE, state_roots(original)[2])}
-    workflow_paths = sorted(str(path) for path in workflow_roots
-                            if roots is None or path.is_relative_to(Path(root).resolve()))
+    workflow_roots = private_workflow_roots(original) | {WORKFLOW_STATE}
+    workflow_roots.update(Path(os.path.realpath(path)) for path in tuple(workflow_roots))
+    workflow_paths = sorted({str(path) for path in map(project_name, workflow_roots)
+                             if roots is None or path.is_relative_to(project)})
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
-    for location in sorted(private_locations(original, config, root)):
+    for location in sorted(map(project_name, private_locations(original, config, root))):
         if (roots is None or any(base in location.parents for base in roots)) and str(location) not in protected:
             protected.append(str(location))
     if not pages_only:
-        project = Path(root).resolve()
         excluded = set(protected + workflow_paths)
         for path in nested_git_paths(project, probe["PATH"], excluded):
             if (roots is None or path.is_relative_to(project)) and str(path) not in excluded:
@@ -302,7 +311,7 @@ def tools(role):
 
 def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
     from agent_box import git_workflow as gw
-    from agent_box.paths import MCODE_PROFILES_HOME, native_profile_entry
+    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     def oid(value):
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
@@ -317,9 +326,8 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         # Only the coordinator's recorded head remains authorized after a ref moves.
         path = Path(args["entry"])
         if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
-                or path.is_absolute() or not path.parts or ".." in path.parts or ".git" in path.parts
-                or home.is_relative_to(root) and native_profile_entry(root / path, home)
-                or any((root / path).is_relative_to(p) for p in protected)):
+                or path.is_absolute() or not path.parts or ".." in path.parts
+                or private_entry(root / path, set(map(folded_path, protected)), home if home.is_relative_to(root) else None)):
             raise ValueError
         options = ["cat-file", "blob", f"{oid(review_head)}:{path}"]
     elif "commit" in args:
@@ -346,7 +354,8 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         # commits. Only ordinary project history may authorize either end.
         if read("rev-list", "-1", *requested, "--not", *gw.PROJECT_REFS, "--"):
             raise ValueError
-    specs = list(gw.private_specs(root, protected, home))
+    heads = [review_head] if "entry" in args else requested
+    specs = list(gw.private_specs(root, protected, home, read, *heads))
     if "entry" in args:
         blobs = gw.private_blobs(read, review_head, specs)
         if blobs and read("rev-parse", "--verify", options[-1]).strip() in blobs:
@@ -706,12 +715,10 @@ def move_file(source, destination, original, parents):
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None):
-    from agent_box.paths import MCODE_PROFILES_HOME, native_profile_entry
+    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
     path = Path(args["path"])
     target = root / path
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
-    if home.is_relative_to(root) and native_profile_entry(target, home):
-        raise ValueError
     write = name != "inspect_path"
     base = next((base for base in ([root] if write else [root, *paths]) if target.is_relative_to(base)), None)
     if base is None:
@@ -719,7 +726,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None):
     parts = target.relative_to(base).parts
     if ".." in parts or ".git" in parts or write and not parts:
         raise ValueError
-    if any(target.is_relative_to(metadata) for metadata in protected):
+    if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
         raise ValueError
     if write and (".agent-box.json" in parts or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):

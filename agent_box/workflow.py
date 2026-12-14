@@ -145,9 +145,8 @@ def private_inputs(root, config):
 
 
 def private_input(path, private):
-    from .paths import native_profile_entry
-    return (".git" in path.parts or path in private or not private.isdisjoint(path.parents)
-            or native_profile_entry(path))
+    from .paths import MCODE_PROFILES_HOME, folded_path, private_entry
+    return private_entry(path, set(map(folded_path, private)), MCODE_PROFILES_HOME)
 
 
 def repository_instruction_evidence(root, settings=None, *, reading=False, config=None, private=None):
@@ -165,6 +164,13 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
     pending = [(root / name, 0) for name in repository_instruction_paths(root)]
     if pending and private is None:
         private = private_inputs(root, config)
+    # An imported file may have another name on the current mount.
+    # Check the opened inode and enclosing directories as well as spelling.
+    excluded = set()
+    for location in private or ():
+        with contextlib.suppress(OSError):
+            info = os.lstat(location)
+            excluded.add((info.st_dev, info.st_ino))
     result, seen, size = [], set(), 0
     for path, depth in pending:
         path = Path(os.path.abspath(path))
@@ -180,8 +186,11 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
             if depth > 4:
                 raise AgentBoxError(f"Repository instruction import {name} exceeds four hops; shorten the import chain")
             with path.open("rb") as stream:
-                if os.fstat(stream.fileno()).st_nlink != 1:
+                opened = os.fstat(stream.fileno())
+                if opened.st_nlink != 1:
                     raise AgentBoxError("A repository instruction has another hard link. Use a standalone file before delegation.")
+                if any((item.st_dev, item.st_ino) in excluded for item in (opened, *map(os.lstat, path.parents))):
+                    raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
                 raw = stream.read(bound - size + 1)
             size += len(raw)
             if not reading:
@@ -1627,18 +1636,19 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     private = private_inputs(project, config)
     diff = gw.COMMITTED_DIFF
     span = boundaries["diff_range"]
-    from .paths import MCODE_PROFILES_HOME
+    from .paths import MCODE_PROFILES_HOME, folded_path, private_entry
     if MCODE_PROFILES_HOME.is_relative_to(project) or any(project in location.parents for location in private):
         # Capture both sides of renames, including removed credentials.
         # Filtering a patch would falsely present it as a complete review.
+        folded = set(map(folded_path, private))
         for name in gw.changed_paths(root, span):
-            if private_input(project / name, private):
+            if private_entry(project / name, folded, MCODE_PROFILES_HOME):
                 raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
         def read(*args):
             return gw.git(root, *args, raw=True)
 
-        specs = list(gw.private_specs(project, private, MCODE_PROFILES_HOME))
         head = boundaries["head_commit"]
+        specs = list(gw.private_specs(project, private, MCODE_PROFILES_HOME, read, head))
         blobs = gw.private_blobs(read, head, specs)
         if any(gw.private_patch_paths(read, head, blobs, span=span)):
             raise AgentBoxError("Review changes reuse private integration content. Keep credential files out of the review diff.")

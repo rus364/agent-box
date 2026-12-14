@@ -11,6 +11,7 @@ import os
 import pwd
 import re
 import shutil
+import unicodedata
 from pathlib import Path
 
 
@@ -296,6 +297,16 @@ def state_roots(environ):
 
 
 _SHARED_STATE_ROOT, STATE_ROOT, WORKFLOW_STATE = state_roots(os.environ)
+
+
+def private_workflow_roots(environ):
+    """Selecting a different store does not release previous reviews to a new role."""
+    shared, local, workflow = state_roots(environ)
+    return {workflow, WORKFLOW_STATE, shared / "workflow", local / "workflow", STATE_ROOT / "workflow",
+            HOST_HOME / ".local/share/agent-box/workflow", XDG_DATA_HOME / "agent-box/workflow",
+            env_path("XDG_DATA_HOME", XDG_DATA_HOME, environ) / "agent-box/workflow"}
+
+
 CONFIG_ROOT = env_path("AGENT_BOX_CONFIG_DIR", XDG_CONFIG_HOME / "agent-box")
 HOST_SESSIONS_ROOT = STATE_ROOT / "runtime/host-sessions"
 HOST_TMUX_CONFIG = Path(__file__).with_name("tmux.conf")
@@ -322,6 +333,18 @@ def native_profile_entry(path, home=None):
         return False
     parts = path.relative_to(home).parts
     return len(parts) > 1 and (parts[0] == ".minimax" or parts[0].startswith(".minimax-"))
+
+
+def folded_path(path):
+    """Git can retain another spelling after a private file or directory is removed."""
+    return Path(unicodedata.normalize("NFC", os.fspath(path).casefold()))
+
+
+def private_entry(path, folded, home):
+    """Reuse the folded inventory across an entire patch or history traversal."""
+    path = folded_path(path)
+    return (".git" in path.parts or home is not None and native_profile_entry(path, folded_path(home))
+            or path in folded or not folded.isdisjoint(path.parents))
 
 
 def mcode_profile_names():

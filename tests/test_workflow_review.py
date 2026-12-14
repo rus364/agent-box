@@ -153,6 +153,47 @@ class ReviewWorkflowTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "private integration path"):
                 self.native_round()
 
+    def test_case_aliases_stay_private_after_the_login_files_disappear(self):
+        """Historical aliases can outlive both the account and its case-insensitive mount."""
+        from agent_box import role_tools
+        names = ("Config.yaml", "КЛЮЧИ/login")
+        self.config.box.env.set = dict(MINIMAX_DATA_DIR=str(self.root).swapcase(), KUBECONFIG=str(self.root / "ключи/login"))
+        for name in names:
+            file = self.root / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_text("synthetic-only " + name)
+        gw.git(self.root, "add", "-f", *names)
+        gw.git(self.root, "commit", "-m", "Logins")
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        head = gw.head_sha(self.root)
+        gw.git(self.root, "rm", *names)
+        gw.git(self.root, "commit", "-m", "Removed")
+        private = workflow.private_inputs(self.root, self.config)
+        for name in names:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                role_tools.history(self.root, {"entry": name}, review_head=head, protected=private)
+        for revision in (head, gw.head_sha(self.root)):
+            text = role_tools.history(self.root, {"commit": revision}, protected=private)
+            self.assertNotIn("synthetic-only", text)
+        with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+            self.native_round()
+
+    def test_an_instruction_alias_cannot_read_a_private_inode_or_a_private_directory(self):
+        """Simulate lookup aliases whose filesystem spelling differs from Unicode case folding."""
+        directory = self.root / "ordinary"
+        directory.mkdir()
+        file = directory / "readme"
+        file.write_text("synthetic-only")
+        (self.root / "AGENTS.md").write_text("@ordinary/readme\n")
+        private = self.root / "protected"
+        original = os.lstat
+        for alias in (file, directory):
+            def lookup(path, **kwargs):
+                return original(alias if path == private else path, **kwargs)
+            with (self.subTest(alias=alias), patch.object(os, "lstat", side_effect=lookup),
+                  self.assertRaisesRegex(AgentBoxError, "private integration path")):
+                workflow.repository_instruction_evidence(self.root, private={private})
+
     def test_box_only_credentials_cannot_enter_a_review_or_its_instruction_imports(self):
         """A workflow launched from a plain shell must still respect the box's integration paths."""
         login = self.root / "integration"

@@ -1659,6 +1659,24 @@ open('consumed', 'w').close()
                     self.assertEqual(replies.pop(0)["content"][0]["text"], "2\tcontext\n")
                 self.assertTrue(all(reply.get("isError") for reply in replies))
 
+    def test_overridden_workflow_root_does_not_publish_old_reviews_to_another_role(self):
+        """Switching stores must not grant a fresh reviewer or a project-wide worker access to old reports."""
+        from agent_box import paths
+        store = self.root / ".local/share/agent-box/workflow"
+        store.mkdir(parents=True)
+        report = store / "previous"
+        report.write_text("old verdict")
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(paths, "HOST_HOME", self.root),
+              patch.dict(os.environ, AGENT_BOX_WORKFLOW_STATE=tmp)):
+            for role in ("reviewer", "worker", "sync", "scout"):
+                role_tools.server({}, role, Path(tmp), self.root, [])
+                hidden = json.loads((Path(tmp) / "scope.json").read_bytes())["protected"]
+                for action in ("inspect_path", "remove_file"):
+                    with self.subTest(role=role, action=action), self.assertRaises(ValueError):
+                        role_tools.file_tool(self.root, [], action, dict(path=report), ["."], hidden)
+            self.assertEqual(report.read_text(), "old verdict")
+            self.assertTrue(workflow.private_input(report, workflow.private_inputs(self.root, self.config)))
+
     def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
         """An immutable source page must not silently normalize bytes under review."""
         import subprocess

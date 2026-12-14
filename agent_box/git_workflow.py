@@ -176,19 +176,34 @@ def changed_paths(root, *revisions):
     return [os.fsdecode(name) for name in names.split(b"\0") if name]
 
 
-def private_specs(root, protected, home):
+def private_specs(root, protected, home, read, *heads):
     """Use the same literal names and profile patterns for exclusions and historical object lookup."""
+    from .paths import folded_path, private_entry
+    private = set()
     for entry in protected:
         path = Path(entry)
         if path.is_relative_to(root) and path != root:
             relative = path.relative_to(root)
             if ".git" not in relative.parts:
-                yield "literal", str(relative)
+                private.add(folded_path(path))
+                yield "icase,literal", str(relative)
     if home.is_relative_to(root):
         # A deleted profile is absent from the launcher's live inventory.
         prefix = re.sub(r"([\\*?\[])", r"\\\1", (home / ".minimax").relative_to(root).as_posix())
         for suffix in ("/**", "-*/**"):
-            yield "glob", prefix + suffix
+            yield "icase,glob", prefix + suffix
+    if private or home.is_relative_to(root):
+        # Git's icase uses byte folding. Discover other spellings from
+        # non-ASCII path names only, without asking Git for any contents.
+        pattern = ":(top,glob)**/*[!\x01-\x7f]*"
+        names = read("log", "--format=", "--no-show-signature", "--name-only", "-z", "--no-renames",
+                     "--no-ext-diff", "--no-textconv", "--submodule=short",
+                     "--ignore-submodules=none", "--full-history", "--root", "--diff-merges=first-parent",
+                     *heads, *PROJECT_REFS, "--", pattern, pattern + "/**")
+        for raw in set(names.split(b"\0")) - {b""}:
+            name = os.fsdecode(raw)
+            if private_entry(root / name, private, home if home.is_relative_to(root) else None):
+                yield "literal", name
 
 
 def private_blobs(read, head, specs):
