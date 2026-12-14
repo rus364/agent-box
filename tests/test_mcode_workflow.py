@@ -606,6 +606,21 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         self.assertNotEqual(sync_progress(body), sync_progress(body.replace("staging", "other")))
         self.assertNotEqual(sync_progress(body), sync_progress(body.replace("~~~", "")))
 
+    def test_quoted_code_examples_do_not_supply_completed_link_definitions(self):
+        """Only the actual destination after an explicit close or a container exit is protected."""
+        from agent_box.tracker.core import sync_progress
+        for opening, continuation in (("> ", "> "), ("> > ", ">> "), ("> - ", ">   "),
+                                      ("- > ", "  > "), ("> 1. > ", ">    > ")):
+            for marker in ("```", "~~~~"):
+                sample = opening + marker + "md\n" + continuation + "[runbook]: sample\n"
+                for ending in ("", continuation + marker + marker[0] + "\n", continuation + marker[:-1] + "\n"):
+                    body = "- [x] [runbook]\n\n" + sample + ending + "\n[runbook]: actual"
+                    with self.subTest(body=body):
+                        self.assertEqual(sync_progress(body), sync_progress(body.replace("sample", "other")))
+                        self.assertNotEqual(sync_progress(body), sync_progress(body.replace("actual", "other")))
+        body = "- [x] [runbook]\n\n> ~~~\n> [runbook]: sample\n> ~~~\n> [runbook]: actual"
+        self.assertNotEqual(sync_progress(body), sync_progress(body.replace("actual", "other")))
+
     def test_only_valid_inline_destinations_supersede_a_completed_reference(self):
         """A parenthetical note after a shortcut link must not free its evidence URL for editing."""
         from agent_box.tracker.core import sync_progress

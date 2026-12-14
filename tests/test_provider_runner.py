@@ -222,14 +222,37 @@ class ProviderRunnerTests(unittest.TestCase):
             for prefix, marker in (("Review incomplete.", "Verdict: PASS"),
                                    ("Verdict: NEEDS_WORK", "- [LOW] doc:1 — typo")):
                 report = f"{prefix}\r\n{start}{separator}{marker}\r\n{end}"
-                if start == "> Example" and marker.startswith("- "):
-                    # A new list interrupts a quoted paragraph.
+                if start in ("> Example", "Example `literal") and marker.startswith("- "):
+                    # A new list interrupts a paragraph, including a lazy
+                    # quote or an unmatched delimiter before the list.
                     self.assertEqual(runner.review_report(report)["findings"][0]["severity"], "LOW")
                 else:
                     with self.subTest(report=report), self.assertRaises(runner.ProviderFailure):
                         runner.review_report(report)
         for example in ("~~~text\ncheck\n~~~~", "<!-- example -->", "> quotation\n", "Use `<pre>` here."):
             self.assertEqual(runner.review_report(example + "\n**Verdict:** PASS")["verdict"], "PASS")
+
+    def test_only_a_matching_backtick_run_in_the_same_block_can_hide_an_outcome(self):
+        """A stray backtick in prose must not suppress an independent review or sync decision."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UNCHANGED", plan_sync.outcome)):
+            for ticks in ("`", "``", "```", "````"):
+                paragraph = "Prose " + ticks + " literal\n" + label
+                for boundary in ("", "\n\n", "\n- item ", "\n> ", "\n# Heading ", "\n---\n"):
+                    with self.subTest(label=label, ticks=ticks, boundary=boundary):
+                        parse(paragraph + (boundary + ticks if boundary else ""))
+                parse(paragraph + "\nunequal " + ticks + "`")
+                for continuation in ("plain ", "2. still prose ", "    indented ", "\\"):
+                    with self.subTest(continuation=continuation, ticks=ticks), self.assertRaises(AgentBoxError):
+                        parse(paragraph + "\n" + continuation + ticks)
+            parse("> ~~~\n> Example\n" + label)
+            parse("- Prose ` literal\n" + label + "\n2. new item `")
+            parse("Escaped \\``word`\n" + label + "\nend `")
+            with self.assertRaises(AgentBoxError):
+                parse("Escaped \\``word\n" + label + "\nend `")
+            with self.assertRaises(AgentBoxError):
+                parse("Unmatched ` then ``code\n" + label + "\nends``")
 
     def test_a_dedented_fence_can_start_a_new_example_after_a_list(self):
         """The enclosing block owns the next delimiter when a nested fence ends by dedent."""

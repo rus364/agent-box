@@ -10,7 +10,7 @@ from typing import Callable, Protocol
 from ..errors import AgentBoxError
 from ..markdown import INLINE_TARGET, code_spans, escaped, fence_marker
 from ..markdown import REFERENCE as _REFERENCE, DEFINITION as _DEFINITION
-from ..markdown import html_end as _html_end, interrupts as _interrupts, quoted_paragraph as _quoted_paragraph
+from ..markdown import html_end as _html_end, interrupts as _interrupts, quoted_block, quoted_fence_line
 from ..markdown import LIST_MARKER as _LIST_MARKER, thematic_break as _thematic_break
 
 NORMALIZED_LABEL = "ab:normalized"
@@ -338,7 +338,7 @@ def _checklist(body, definitions=None):
     containers = [_ListBlock(0)]
     paragraph_start = 0
     definition_end = 0
-    fence = html_end = None
+    fence = html_end = quote_fence = None
     paragraph = quoted = empty_item = table = False
     previous = ""
     offset = 0
@@ -356,7 +356,7 @@ def _checklist(body, definitions=None):
         if stripped and indent < containers[-1].indent and (not paragraph or _interrupts(stripped, paragraph=False)):
             while indent < containers[-1].indent:
                 containers.pop()
-            fence = html_end = None
+            fence = html_end = quote_fence = None
             table = False
             paragraph = False
         # A quoted paragraph accepts lazy text, but cannot prevent a new
@@ -374,6 +374,12 @@ def _checklist(body, definitions=None):
                 stripped = ""
             elif _table_delimiter(previous, stripped):
                 table = True
+        if quote_fence:
+            inside, quote_fence = quoted_fence_line(expanded[containers[-1].indent:], quote_fence)
+            if inside:
+                # Keep the original line as evidence for its owner, but
+                # never parse a reference or checkbox from the example.
+                stripped = ""
         if fence is not None:
             if (indent < containers[-1].indent + 4 and stripped.startswith(fence)
                     and not stripped.rstrip(" ").strip(fence[0])):
@@ -416,7 +422,8 @@ def _checklist(body, definitions=None):
                 if html_end and html_end.search(stripped):
                     html_end = None
                 if stripped.startswith(">"):
-                    quoted = paragraph = _quoted_paragraph(stripped)
+                    quoted, quote_fence = quoted_block(stripped)
+                    paragraph = quoted
                 else:
                     paragraph = bool(stripped and not _interrupts(stripped) and not html_end)
                 if heading := re.match(r"(#{1,6})(?: |$)", stripped):

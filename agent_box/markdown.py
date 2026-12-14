@@ -82,10 +82,11 @@ def interrupts(text, *, paragraph=True):
             or re.match(r"#{1,6}(?: |$)|>", text) or html_end(text, paragraph))
 
 
-def quoted_paragraph(text):
-    """Only paragraph content can continue without a quote marker or list indentation."""
+def quoted_block(text):
+    """Return lazy paragraph eligibility and any fence with its enclosing quote/list prefixes."""
     pos = 0
     run = None
+    prefixes = []
     while text.startswith(">", pos):
         run = None
         pos += 1
@@ -93,20 +94,49 @@ def quoted_paragraph(text):
         while text.startswith(" ", pos + spaces):
             spaces += 1
         if spaces > 4:
-            return False
+            return False, None
+        base = pos + min(spaces, 1)
         pos += spaces
+        width = 0
         while bullet := LIST_MARKER.match(text, pos):
             # Only the final run of like markers can form a thematic
             # break. Scanning each suffix makes nested lists quadratic.
             if run is None or text[run] != text[pos]:
                 run = pos
             if len(bullet["space"]) > 4:
-                return False
+                return False, None
             pos = bullet.end()
+            width = pos - base
+        prefixes.append(width)
     if run is not None and thematic_break(text[run:]):
-        return False
+        return False, None
     text = text[pos:]
-    return bool(text and not interrupts(text, paragraph=False))
+    if marker := fence_marker(text):
+        return False, (marker, prefixes)
+    return bool(text and not interrupts(text, paragraph=False)), None
+
+
+_QUOTE = re.compile(r" {0,3}> ?")
+
+
+def quoted_fence_line(text, fence):
+    """Return whether this line belongs to the example and the fence still open after it."""
+    delimiter, prefixes = fence
+    pos = 0
+    for width in prefixes:
+        marker = _QUOTE.match(text, pos)
+        if not marker:
+            return False, None
+        pos = marker.end()
+        if width and not text.startswith(" " * width, pos):
+            return (False, None) if text[pos:].strip() else (True, fence)
+        pos += width
+    content = text[pos:]
+    closing = content.lstrip(" ")
+    if (len(content) - len(closing) < 4 and closing.startswith(delimiter)
+            and not closing.rstrip(" ").strip(delimiter[0])):
+        return True, None
+    return True, fence
 
 
 REFERENCE = re.compile(r"\[((?:\\.|[^\[\]\\]){1,999})\]")
@@ -121,18 +151,46 @@ _TAG_DELIMITER = re.compile(r"""['">]""")
 _QUOTES = {"blockquote", "q", "pre", "code", "samp"}
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
+_TICKS = re.compile(r"`+")
+
+
+def _tick_block(lines, start, column):
+    """Index the last possible closer of each width once per paragraph."""
+    last = {}
+    stop = start
+    while stop < len(lines):
+        line = lines[stop].removeprefix("\ufeff").expandtabs(4)
+        body = line.lstrip(" ")
+        if not body:
+            break
+        indent = len(line) - len(body)
+        if stop > start and indent < column + 4:
+            bullet = LIST_MARKER.match(body)
+            if (thematic_break(body) or fence_marker(body) or html_end(body, True)
+                    or re.match(r"#{1,6}(?: |$)|>|(?:=+|-+) *$", body)
+                    or bullet and (indent < column or bullet.end() < len(body)
+                                   and (not bullet["number"] or int(bullet["number"]) == 1))):
+                break
+        for run in _TICKS.finditer(body.lower()):
+            last[len(run[0])] = (stop, run.start())
+        stop += 1
+        if stop == start + 1 and re.match(r"#{1,6}(?: |$)", line[max(indent, column):]):
+            break
+    return stop, last
 
 
 class _ReportLiterals:
     """Track nested quotations separately from raw text with a single terminator."""
 
-    def __init__(self):
+    def __init__(self, lines):
+        self.lines = lines
+        self.stop = 0
         self.quotes = []
         self.end = None
         self.tag = None
         self.ticks = 0
 
-    def feed(self, line):
+    def feed(self, line, index, column):
         # A closing tag in a comment, attribute or code span is literal.
         # Scan each segment once, including attributes split over lines.
         text = line.lower()
@@ -160,9 +218,16 @@ class _ReportLiterals:
             elif token := _LITERAL.search(text, pos):
                 pos = token.end()
                 if token[0].startswith("`"):
-                    if not self.ticks and not escaped(text, token.start()):
-                        self.ticks = len(token[0])
-                    elif self.ticks == len(token[0]):
+                    width = len(token[0])
+                    if not self.ticks:
+                        # In prose one escape consumes only the first tick.
+                        # Inside a code span even a backslash is literal.
+                        width -= int(escaped(text, token.start()))
+                        if index >= self.stop:
+                            self.stop, self.last = _tick_block(self.lines, index, column)
+                        if self.last.get(width, (-1, -1)) > (index, token.start()):
+                            self.ticks = width
+                    elif self.ticks == width:
                         self.ticks = 0
                 elif self.ticks or escaped(text, token.start()):
                     continue
@@ -213,14 +278,15 @@ def standalone_controls(text, *patterns, sync=False):
     text = _report_links(text.replace("\r\n", "\n").replace("\r", "\n"), patterns)
     if text is None:
         return False
-    fence = None
-    literals = _ReportLiterals()
+    fence = quote_fence = None
+    lines = text.splitlines()
+    literals = _ReportLiterals(lines)
     columns = [0]
     paragraph = empty_item = False
     quoted = ambiguous = False
     raw_quote = False
     indented = padded = False
-    for line in text.splitlines():
+    for index, line in enumerate(lines):
         expanded = line.removeprefix("\ufeff").expandtabs(4)
         body = expanded.lstrip(" ")
         indent = len(expanded) - len(body)
@@ -230,6 +296,7 @@ def standalone_controls(text, *patterns, sync=False):
         continuing, paragraph = paragraph, False
         if not body:
             quoted = raw_quote = False
+            quote_fence = None
             literals.ticks = 0
             continue
         if quoted and interrupts(body, paragraph=False):
@@ -239,7 +306,7 @@ def standalone_controls(text, *patterns, sync=False):
         if indent < columns[-1]:
             while indent < columns[-1]:
                 columns.pop()
-            fence = None
+            fence = quote_fence = None
             if not continuing:
                 literals.ticks = 0
             continuing = False
@@ -257,6 +324,10 @@ def standalone_controls(text, *patterns, sync=False):
                     return False
                 padded = True
         indented = indent >= 4
+        if quote_fence:
+            inside, quote_fence = quoted_fence_line(expanded[columns[-1]:], quote_fence)
+            if inside:
+                continue
         if fence:
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
@@ -281,7 +352,7 @@ def standalone_controls(text, *patterns, sync=False):
             if indent + offset >= columns[-1] + 4 and not raw_quote:
                 continue
             if body.startswith(">", offset):
-                quoted = quoted_paragraph(body[offset:])
+                quoted, quote_fence = quoted_block(body[offset:])
                 continue
             fence = fence_marker(body[offset:])
             if fence:
@@ -289,7 +360,7 @@ def standalone_controls(text, *patterns, sync=False):
                 literals.ticks = 0
                 continue
             paragraph = not empty_item and not re.match(r"#{1,6}(?: |$)", body[offset:])
-        literals.feed(body)
+        literals.feed(body, index, columns[-1])
         if not literals.quotes:
             raw_quote = False
         elif re.match(r"<(?:blockquote|pre)(?=[\s>]|$)", body, re.I):
@@ -328,16 +399,17 @@ def code_spans(text):
 
 def _line_spans(line, offset, literal):
     """Pair equal backtick runs without rescanning the suffix for unmatched openers."""
-    last = {len(run[0]): run.start() for run in re.finditer(r"`+", line)}
-    runs = re.finditer(r"`+", line)
+    last = {len(run[0]): run.start() for run in _TICKS.finditer(line)}
+    runs = _TICKS.finditer(line)
     for opener in runs:
-        width = len(opener[0])
         if literal(offset + opener.start()):
             continue
-        if last[width] == opener.start() or escaped(line, opener.start()):
+        start = opener.start() + int(escaped(line, opener.start()))
+        width = opener.end() - start
+        if last.get(width, -1) <= start:
             continue
         # Inside a code span backslashes are literal, including before the closer.
         for closer in runs:
             if len(closer[0]) == width:
-                yield opener.start(), closer.end()
+                yield start, closer.end()
                 break
