@@ -1692,6 +1692,8 @@ class FailureDiagnosticsTests(unittest.TestCase):
         for override in ({"num_turns": 2}, {"num_turns": True}, {"terminal_reason": None},
                          {"modelUsage": {"model": {}}}, {"usage": {}}, {"permission_denials": ["Bash"]},
                          {"total_cost_usd": 1}, {"subagent_stats": {"spawned": 1}},
+                         {"total_cost_usd": False}, {"subagent_stats": {"spawned": False}},
+                         {"permission_denials": False}, {"usage": {**refusal["usage"], "iterations": 0}},
                          {"usage": {**refusal["usage"], "output_tokens": 3}},
                          {"usage": {**refusal["usage"], "reasoning_output_tokens": 9}},
                          {"usage": {**refusal["usage"], "cached_input_tokens": 1}},

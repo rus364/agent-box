@@ -617,11 +617,11 @@ def link_targets(text, *, definitions=False, filtered=False):
     yield from inline(cursor, text[cursor:])
 
 
-def code_spans(text):
+def code_spans(text, *, definitions=False):
     """Keep code spans line-local even when a link title wraps across lines."""
     if "`" not in text:
         return
-    targets = link_targets(text)
+    targets = link_targets(text, definitions=definitions)
     target = next(targets, None)
 
     def literal(position):

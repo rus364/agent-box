@@ -383,6 +383,7 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertNotIn("<tg-button", markdown)
 
     def test_codex_distinguishes_escaped_and_valid_inline_code_spans(self):
+        """Unpaired ticks must render literally without stealing a later code delimiter."""
         detail = (
             '\\`<tg-button type="copy_text" text="x">Copy</tg-button>`\n'
             '`<tg-button type="copy_text" text="valid">Copy</tg-button>`\n'
@@ -395,7 +396,7 @@ class NotifyLogicTests(unittest.TestCase):
         markdown = sent[0][1]["rich_message"]["markdown"]
 
         self.assertIn(
-            r'\`&lt;tg-button type="copy_text" text="x">Copy&lt;/tg-button>`',
+            r'\`&lt;tg-button type="copy_text" text="x">Copy&lt;/tg-button>&#96;',
             markdown,
         )
         self.assertIn(
@@ -405,7 +406,7 @@ class NotifyLogicTests(unittest.TestCase):
             '``<tg-button type="copy_text" text="multi">Copy</tg-button>``', markdown,
         )
         self.assertIn(
-            '``&lt;tg-button type="copy_text" text="unmatched">Copy&lt;/tg-button>`',
+            '&#96;&#96;&lt;tg-button type="copy_text" text="unmatched">Copy&lt;/tg-button>&#96;',
             markdown,
         )
         self.assertIn(
@@ -417,6 +418,32 @@ class NotifyLogicTests(unittest.TestCase):
         sent = self._codex_requests('[docs](/a "Example `") <tg-button>Copy</tg-button> `curl`')
         markdown = sent[0][1]["rich_message"]["markdown"]
         self.assertIn('&lt;tg-button>Copy&lt;/tg-button> `curl`', markdown)
+
+    def test_wrapped_link_titles_never_authorize_telegram_markup_in_prose(self):
+        """The title and the markup can be in different messages after splitting."""
+        payload = '<tg-button>Copy</tg-button> ![media](file) [user](tg://user?id=1)'
+        for prefix, continuation in (('[docs](/a "Example', '`")'), ('[docs](/a', '"title `")'),
+                                     ('[docs', 'link](/a "title `")'), ('> [docs](/a "title', '> `")'),
+                                     ('[docs](/a (title', '`))')):
+            for newline in ("\n", "\r\n", "\r"):
+                for padding in ("", "x" * (notify.TELEGRAM_RICH_TEXT_LIMIT - 80)):
+                    detail = padding + prefix + newline + continuation + " " + payload + " `curl`"
+                    with self.subTest(prefix=prefix, newline=newline, padding=len(padding)):
+                        sent = self._codex_requests(detail)
+                        self.assertEqual([method for method, _ in sent], ["sendRichMessage"] * (2 if padding else 1))
+                        text = sent[-1][1]["rich_message"]["markdown"]
+                        self.assertNotIn("<tg-button", text)
+                        self.assertNotIn("![", text)
+                        self.assertNotIn("tg://", text)
+                        self.assertIn("`curl`", text)
+
+    def test_a_table_boundary_or_an_ambiguous_fence_cannot_exempt_a_button(self):
+        """A nested fence may close on dedent and a table cell ends at its separator."""
+        for source in ("A|B\n-|-\n`left|{}right`", "- item\n  ```html\n{}\n  ```",
+                       "```text\n```\u00a0\n```\n{}", "text\u2028```html\n{}"):
+            with self.subTest(source=source):
+                sent = self._codex_requests(source.format("<tg-button>Copy</tg-button>"))
+                self.assertIn("&lt;tg-button>", sent[0][1]["rich_message"]["markdown"])
 
     def test_codex_preserves_backslashes_inside_an_open_code_span(self):
         detail = '`<tg-button type="copy_text">Copy</tg-button>\\` tail'

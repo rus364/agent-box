@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
-from .markdown import code_spans
+from .markdown import code_spans, escaped
 from .paths import NOTIFY_CREDENTIALS, NOTIFY_STATE_ROOT
 
 NOTIFY_STATE_TTL = 1800
@@ -171,7 +171,22 @@ def _escape_markdown_inline(text: str) -> str:
     return _MARKDOWN_PUNCTUATION_RE.sub(r"\\\1", text.replace("\r", " ").replace("\n", " "))
 
 
-def _sanitize_markdown_line(line: str) -> str:
+def _literal_spans(text: str):
+    """Exempt only code that cannot start inside a link or cross a table cell."""
+    target = text.find("](")
+    bracket = text.find("[")
+    for start, end in code_spans(text, definitions=True):
+        # Quote prefixes, unmatched ticks and chunk boundaries can change
+        # which links resolve. A span straddling a possible closing delimiter
+        # must remain safe under either interpretation.
+        if (0 <= target < start and ")" in text[start:end]
+                or 0 <= bracket < start and "]" in text[start:end]
+                or "|" in text[start:end]):
+            continue
+        yield start, end
+
+
+def _sanitize_prose(text: str, *, literal_code=True) -> str:
     """Neutralize Rich Markdown extensions outside inline code spans.
 
     Rich Markdown intentionally accepts raw Rich HTML, including interactive
@@ -180,39 +195,47 @@ def _sanitize_markdown_line(line: str) -> str:
     inert. Dangerous introducers become character references, which CommonMark
     resolves as text without parsing the result again. Existing ampersands are
     encoded first so model-provided references can't synthesize an introducer.
-    Code spans are copied byte-for-byte because markup is not active in them.
+    Only unambiguous code spans can be copied byte-for-byte.
     """
     result: list[str] = []
-    spans = code_spans(line)
+    # Titles can wrap. Only line-local code outside their full source
+    # ranges can remain literal when delivery splits at a line boundary.
+    spans = _literal_spans(text) if literal_code else iter(())
     span = next(spans, None)
     index = 0
-    while index < len(line):
+    while index < len(text):
         if span and index == span[0]:
-            result.append(line[index:span[1]])
+            result.append(text[index:span[1]])
             index = span[1]
             span = next(spans, None)
             continue
-        if line.startswith("![", index):
+        if span and text[index] == "`" and not escaped(text, index):
+            # An unmatched run or a title orphaned by a message split
+            # must not consume the opening delimiter of a later span.
+            result.append("&#96;")
+            index += 1
+            continue
+        if text.startswith("![", index):
             result.append("&#33;[")
             index += 2
             continue
-        if line[index] == "<":
+        if text[index] == "<":
             result.append("&lt;")
             index += 1
             continue
-        if line[index] == "&":
+        if text[index] == "&":
             result.append("&amp;")
             index += 1
             continue
-        if line[index:index + 2].lower() == "tg":
+        if text[index:index + 2].lower() == "tg":
             target = index + 2
-            while target < len(line) and line[target] == "\\":
+            while target < len(text) and text[target] == "\\":
                 target += 1
-            if target < len(line) and line[target] == ":":
-                result.append(f"{line[index]}\u200b{line[index + 1]}")
+            if target < len(text) and text[target] == ":":
+                result.append(f"{text[index]}\u200b{text[index + 1]}")
                 index += 2
                 continue
-        result.append(line[index])
+        result.append(text[index])
         index += 1
     return "".join(result)
 
@@ -233,16 +256,25 @@ def _fence_closes(line: str, character: str, length: int) -> bool:
         match
         and match.group(1)[0] == character
         and len(match.group(1)) >= length
-        and not match.group(2).strip()
+        and not match.group(2).strip(" \t")
     )
+
+
+def _markdown_lines(text: str):
+    # Unicode separators do not start a Markdown block. Splitting on
+    # them during delivery could also tear a trusted code span in two.
+    for match in re.finditer(r"[^\n]*\n|[^\n]+$", text.replace("\r\n", "\n").replace("\r", "\n")):
+        yield match[0]
 
 
 def sanitize_rich_markdown(markdown: str) -> str:
     """Allow ordinary Markdown while disabling Telegram-specific extensions."""
     result: list[str] = []
+    prose = []
     fence_character = ""
     fence_length = 0
-    for line in markdown.splitlines(keepends=True):
+    lines = _markdown_lines(markdown)
+    for line in lines:
         if fence_character:
             result.append(line)
             if _fence_closes(line, fence_character, fence_length):
@@ -251,12 +283,20 @@ def sanitize_rich_markdown(markdown: str) -> str:
             continue
         match = _fence_opening(line)
         if match:
+            result.append(_sanitize_prose("".join(prose)))
+            prose.clear()
+            if line.startswith(" "):
+                # A list can close a nested fence on dedent. The next
+                # marker could then be an opener or a closer.
+                result.append(_sanitize_prose(line + "".join(lines), literal_code=False))
+                return "".join(result)
             marker = match.group(1)
             fence_character = marker[0]
             fence_length = len(marker)
             result.append(line)
             continue
-        result.append(_sanitize_markdown_line(line))
+        prose.append(line)
+    result.append(_sanitize_prose("".join(prose)))
     return "".join(result)
 
 
@@ -303,7 +343,7 @@ def split_rich_markdown(
         chunk = f"{opening_line}\n" if opening_line else ""
         base_length = len(chunk)
 
-    for source_line in markdown.splitlines(keepends=True):
+    for source_line in _markdown_lines(markdown):
         line = source_line
         is_fence_line = _FENCE_RE.match(line) is not None
         while line:

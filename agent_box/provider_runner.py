@@ -551,14 +551,17 @@ def claude_initial_rejection(result):
             return False
         counters.extend(details.values())
     subagents = result.get("subagent_stats", {})
+    cost = result.get("total_cost_usd", 0)
+    if not isinstance(subagents, dict) or type(cost) not in (int, float):
+        return False
+    counters.append(subagents.get("spawned", 0))
     return (result.get("type") == "result" and result.get("is_error") is True
             and result.get("terminal_reason") == "api_error"
             and type(result.get("num_turns")) is int and result["num_turns"] == 1
             and result.get("modelUsage") == {}
             and all(type(count) is int and count == 0 for count in counters)
-            and isinstance(subagents, dict) and subagents.get("spawned", 0) == 0
-            and result.get("total_cost_usd", 0) == 0
-            and not usage.get("iterations") and not result.get("permission_denials"))
+            and cost == 0
+            and usage.get("iterations", []) == [] and result.get("permission_denials", []) == [])
 
 
 def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None):

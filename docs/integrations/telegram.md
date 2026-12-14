@@ -53,7 +53,8 @@ Telegram. `--no-remote-control` also keeps one launch off Telegram.
 | Codex | A turn completes, with the final assistant message |
 | MiniMax | A permission is requested or a turn finishes, with project name and status only |
 
-Claude and Codex messages include sanitized, length-limited text. An oversized
+Claude and Codex messages include sanitized, length-limited text. Code with
+ambiguous link, table or fence boundaries can show escaped markup. An oversized
 message is replaced by an explicit notice. While a Claude session owns the
 Telegram channel, its interaction notifications are suppressed (the channel
 already relays them), but completion and failure still arrive. Notifications are

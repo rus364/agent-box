@@ -13,9 +13,8 @@ def _matches(event, ids):
             and _identity(event) == ids)
 
 
-def _usage(result):
-    usage = result.get("usage")
-    if not isinstance(usage, dict) or result.get("usageIncomplete") is not False:
+def _usage(usage):
+    if not isinstance(usage, dict):
         return None
     return response_metadata({"usage": {"input_tokens": usage.get("inputTokens"),
                                         "total_tokens": usage.get("totalTokens"),
@@ -100,8 +99,12 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
         invalid("stream", "missing MiniMax terminal event")
     # A denied operation can still be billed. Retain only counters confirmed
     # by both events, and never let a later success authorize the denied turn.
-    complete = turn.get("usageIncomplete", False) is False and turn.get("usage") == result.get("usage")
-    metadata.update(response_source="stdout.exec.completed", usage=_usage(result) if complete else None)
+    # Raw JSON equality alone treats a boolean as the integer zero or one.
+    # Apply the counter allowlist independently before comparing both events.
+    usage = _usage(result.get("usage"))
+    agreed = turn.get("usage") == result.get("usage") and _usage(turn.get("usage")) == usage
+    complete = turn.get("usageIncomplete", False) is False and result.get("usageIncomplete") is False
+    metadata.update(response_source="stdout.exec.completed", usage=usage if agreed and complete else None)
     if denial:
         if (on_denied_report and not exit_code and turn["type"] == "turn.completed"
                 and result.get("status") == "succeeded" and isinstance(message, str) and message == result.get("output")):
@@ -119,7 +122,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
               if expected.get("providerKind") == "minimax-api-key" else expected)
     if (active or "modelReplacement" in result or "error" in result or "error" in turn or result.get("model") != actual
             or result.get("requestedModel") != expected or turn.get("model") != actual
-            or turn.get("usage") != result.get("usage")):
+            or not agreed):
         invalid("envelope", "inconsistent MiniMax turn or model")
     if not isinstance(message, str) or message != result.get("output"):
         invalid("response", "inconsistent MiniMax final message")

@@ -60,6 +60,20 @@ class MiniMaxTests(unittest.TestCase):
                     self.assertEqual(meta["usage"]["total_tokens"], 16)
                 self.assertNotIn("private", str(meta))
 
+    def test_boolean_and_number_do_not_confirm_each_others_usage(self):
+        """Equal Python values can represent contradictory JSON counters in either event."""
+        model = {"modelId": "fixture"}
+        for name in ("inputTokens", "outputTokens", "totalTokens"):
+            for first, last in ((True, 1), (1, True), (False, 0), (0, False), (True, 1.0)):
+                rows = events(model, "ok")
+                rows[-2]["usage"] = {**rows[-2]["usage"], name: first}
+                rows[-1]["result"]["usage"][name] = last
+                meta = {}
+                with self.subTest(name=name, first=first, last=last):
+                    with self.assertRaisesRegex(provider_runner.ProviderFailure, "inconsistent MiniMax turn"):
+                        mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), meta)
+                    self.assertIsNone(meta["usage"])
+
     def test_total_tokens_preserves_the_complete_cli_report_without_guessing(self):
         """The reported total can include other counters. Missing or unsafe values stay unknown."""
         model = {"modelId": "fixture"}

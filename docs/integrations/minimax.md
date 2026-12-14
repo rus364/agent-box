@@ -179,4 +179,5 @@ also supply a valid verdict. A timeout, tool denial or ambiguous error stops
 automatic retry. A missing CLI or missing account before launch can select
 a fallback. Usage counters describe the CLI report and do not establish cost.
 The workflow preserves the reported `totalTokens` as `total_tokens` when
-both terminal events agree. Missing totals stay unknown.
+both terminal events agree on a valid numeric counter. A boolean cannot
+confirm a numeric value. Missing totals stay unknown.
