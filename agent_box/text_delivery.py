@@ -85,6 +85,11 @@ def page_name(index):
     return f"page-{index:06d}.txt"
 
 
+def required_reads(pages, *, changes=False):
+    """Receipts bind the entire tool reply, including page identity and continuation."""
+    return {"pages": [hashlib.sha256(content).hexdigest() for _, content in pages], "changes": changes}
+
+
 def page_files(directory, raw, size):
     parts = list(chunks(raw, size))
     for index, (offset, part) in enumerate(parts, 1):

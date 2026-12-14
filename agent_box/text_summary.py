@@ -60,13 +60,15 @@ def compact(text, config, root, *, label, budget=None, protected=()):
                     "and limitations; omit repetition and incidental narration. Preserve every existing Verdict: "
                     "or Sync: outcome line and every severity-tagged finding bullet exactly. Do not add such lines. "
                     f"Aim for at most {min(16384, available)} UTF-8 bytes; the hard output budget is {available}. "
-                    "Return only the summary in the source language.\n"
+                    "Return only the summary in the source language. "
+                    "Fetch every page in order using inspect_path with entry alone.\n"
                   + text_delivery.message({"id": path.name, "bytes": len(raw), "pages": len(pages),
                                            "path": str(path / pages[0][0])}))
         try:
             with scout_slot(root, config.workflow.scout.limit):
                 output = workflow.execute(config.workflow, selected, "scout", root, prompt, read_paths=(path,),
-                                          assignment={"pages_only": True})
+                                          assignment={"pages_only": True,
+                                                      "required_reads": text_delivery.required_reads(pages)})
         except AgentBoxError as exc:
             raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; {exc}. Original retained; stop and tell the user.") from exc
     answer = output["report"]

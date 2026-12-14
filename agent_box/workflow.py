@@ -1572,7 +1572,7 @@ def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False):
         raise
 
 
-def read_delegation_input(root, descriptor, *, review_reads=None):
+def read_delegation_input(root, descriptor, *, required_reads=None):
     """Read canonical bytes; mode is operational read-only, hashes detect alteration."""
     path = delegation_input_path(root, descriptor)
     artifact = descriptor.get("input")
@@ -1627,9 +1627,10 @@ def read_delegation_input(root, descriptor, *, review_reads=None):
                 if digest.hexdigest() != expected:
                     raise AgentBoxError(f"Review evidence changed: {source.name}")
             pages = check_required_reading(path, value, recorded.parent)
-            if review_reads is not None:
-                review_reads["pages"] = [hashlib.sha256(content).hexdigest() for _, content in pages]
-                review_reads["changes"] = value["artifacts"]["full.diff"]["sha256"] != hashlib.sha256(b"").hexdigest()
+            if required_reads is not None:
+                from . import text_delivery
+                changed = value["artifacts"]["full.diff"]["sha256"] != hashlib.sha256(b"").hexdigest()
+                required_reads.update(text_delivery.required_reads(pages, changes=changed))
         return raw.decode("utf-8")
     except (OSError, UnicodeError, AgentBoxError) as exc:
         raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
@@ -2805,11 +2806,11 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
                                       config.workflow.languages().engineering,
                                       text_settings=config.workflow, text_config=config)
-            assignment = {"review_head": saved["head"], "review_reads": {}}
+            assignment = {"review_head": saved["head"], "required_reads": {}}
             managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)
-            delivered = read_delegation_input(root, descriptor, review_reads=assignment["review_reads"])
+            delivered = read_delegation_input(root, descriptor, required_reads=assignment["required_reads"])
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
                          settings=settings, final_review=final)
             try:

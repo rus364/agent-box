@@ -426,7 +426,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
-  preserve severity. Use one finding per line with a plain bracketed
+  preserve severity. Numbering can resume immediately after the verdict.
+  After ordinary prose, start at one or leave a blank line before the list.
+  Use one finding per line with a plain bracketed
   severity. Its explanation may quote other labels. A second severity bullet
   on the same line invalidates the report even if it lacks a source. Put
   complete examples of findings in inline code. Ordinary brackets in paths
@@ -766,8 +768,9 @@ Oversized supplemental notes and captured managed reports get one managed summar
 from the effective scout route. A session `--scout` pin takes precedence over
 `workflow.scout.models` and its fallbacks. This step can run while preparing
 a native assignment or reconciling a managed result.
-Only the scout may read the oversized source, through temporary bounded pages;
-its source is capped at the existing 4 MiB managed-response bound. Its own short
+Only the scout may read the oversized source, through temporary bounded pages.
+Each attempt must fetch every complete page in order with `inspect_path`
+using only `entry`. The source is capped at the existing 4 MiB managed-response bound. Its own short
 assignment and final summary obey the normal delivery limit. No recursive summary
 or automatic limit increase is allowed. Empty scout configuration, provider failure,
 an oversized/invalid summary or oversized authoritative input stops delivery.

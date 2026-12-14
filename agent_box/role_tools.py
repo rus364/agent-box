@@ -42,7 +42,7 @@ def names(role):
 
 
 def role_prompt(role, root, prompt, assignment=None):
-    if role == "reviewer" and "review_reads" in (assignment or {}):
+    if role == "reviewer" and "required_reads" in (assignment or {}):
         # The sealed handoff already includes managed reader instructions.
         return prompt
     if role == "sync":
@@ -277,7 +277,7 @@ def server(route, role, private, root, read_paths, *, config=None):
 def uses_scope(route, role, assignment=None):
     assignment = route.get("assignment", assignment)
     return (route.get("scope_required") or route["provider"] == "mcode" or role == "sync"
-            or role == "reviewer" and "review_reads" in (assignment or {})
+            or role == "reviewer" and "required_reads" in (assignment or {})
             or role == "worker" and bool((assignment or {}).get("writes"))
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 
@@ -987,13 +987,13 @@ def _read_page(lines, args, *, selected=None, fragments=False):
     return "".join(result), False, source
 
 
-def review_reply_lock(private, *, timeout=None):
+def delivery_lock(private, *, timeout=None):
     """Keep a flushed reply and its receipt together across managed shutdown."""
     from agent_box.runtime import host_coordination_lock
-    return host_coordination_lock(private / "review-reply.lock", timeout=timeout)
+    return host_coordination_lock(private / "delivery.lock", timeout=timeout)
 
 
-def review_read(private, reading, entry, text):
+def record_delivery(private, reading, entry, text):
     """Only complete pages from this attempt can advance the ordered reading."""
     if match := re.fullmatch(r"page-([0-9]{6})\.txt", entry):
         index = int(match[1])
@@ -1007,7 +1007,7 @@ def review_read(private, reading, entry, text):
         (private / "read-patch").touch()
 
 
-def review_delivered(private, reading):
+def reading_delivered(private, reading):
     if not reading.get("pages") or not (private / f"read-page-{len(reading['pages'])}").exists():
         return False
     return not reading["changes"] or all((private / name).exists() for name in ("read-inventory", "read-patch"))
@@ -1052,15 +1052,18 @@ def serve(config):
                         evidence = name == "inspect_path" and any((root / args["entry"]).is_relative_to(p) for p in paths)
                         protected = config["evidence_protected"] if evidence else config["protected"]
                         target = root / args["entry"]
-                        track = (evidence and role == "reviewer" and "review_reads" in config["assignment"]
-                                 and target.parent == paths[0])
+                        # A summary scout has only the page directory as its
+                        # root. A reviewer receives it alongside the checkout.
+                        reading = config["assignment"].get("required_reads")
+                        track = (name == "inspect_path" and reading is not None and (
+                            role == "reviewer" and evidence and target.parent == paths[0]
+                            or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
                                            with_source=track)
                         text, source = output if track else (output, False)
                         if source:
-                            delivered = (Path(config["failed"]).parent, config["assignment"]["review_reads"],
-                                         target.name, text)
+                            delivered = (Path(config["failed"]).parent, reading, target.name, text)
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise
@@ -1086,10 +1089,10 @@ def serve(config):
             print(json.dumps(reply), flush=True)
             continue
         frame = json.dumps({**reply, "result": result})
-        with review_reply_lock(delivered[0]) if delivered else contextlib.nullcontext():
+        with delivery_lock(delivered[0]) if delivered else contextlib.nullcontext():
             print(frame, flush=True)
             if delivered:
-                review_read(*delivered)
+                record_delivery(*delivered)
 
 
 if __name__ == "__main__":

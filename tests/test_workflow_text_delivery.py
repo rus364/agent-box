@@ -613,7 +613,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
 
         def managed(route, role, root, prompt, **kwargs):
             private = Path(self.directory.name) / role
-            private.mkdir()
+            private.mkdir(mode=0o700)
             pages = kwargs["read_paths"]
             server, _ = role_tools.server(route, role, private, pages[0] if pages else root, [])
             helpers.append(Path(server["args"][-2]))
@@ -621,11 +621,14 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 script.write_text("raise SystemExit('unaccepted draft')")
                 probe.write_text("def usage_snapshot(**args): return {'source': 'draft'}")
                 return original
-            entry = text_delivery.page_name(1)
-            request = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=entry)))
+            source = sorted(pages[0].glob("page-*.txt"))
+            requests = [dict(id=i, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=p.name)))
+                        for i, p in enumerate(source)]
             reply = subprocess.check_output([server["command"], *server["args"]],
-                                            input=json.dumps(request) + "\n", text=True)
-            self.assertEqual(json.loads(reply)["result"]["content"][0]["text"], (pages[0] / entry).read_text())
+                                            input="".join(json.dumps(r) + "\n" for r in requests), text=True)
+            self.assertEqual([json.loads(line)["result"]["content"][0]["text"] for line in reply.splitlines()],
+                             [p.read_text() for p in source])
+            self.assertTrue(role_tools.reading_delivered(private, route["assignment"]["required_reads"]))
             return "Evidence summarized."
 
         with (patch.object(agent_box, "__path__", [str(package)]), patch.object(role_tools, "__file__", str(script)),
@@ -669,6 +672,51 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 with self.assertRaisesRegex(AgentBoxError, "Review attempt budget exhausted"):
                     self.run_workflow("review", "1", "--brief", str(self.review_brief), *flags)
                 run.assert_not_called()
+
+    def test_summary_requires_delivery_of_every_original_page_in_order(self):
+        """A plausible reply cannot replace worker evidence after a partial or failed read."""
+        import sys
+        from unittest.mock import Mock
+        from agent_box import role_tools
+
+        def launch(command, **kwargs):
+            server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_bytes())
+            pages = sorted(Path(scope["root"]).glob("page-*.txt"))
+            indexes = list(range(len(pages)))
+            if mode == "none":
+                indexes.clear()
+            elif mode == "missing":
+                indexes.pop()
+            elif mode == "reversed":
+                indexes.reverse()
+            elif mode == "changed":
+                pages[-1].chmod(0o600)
+                pages[-1].write_text("agent-box text altered")
+            calls = []
+            for index in indexes:
+                args = dict(entry=str(pages[index]) if index % 2 else pages[index].name)
+                if mode == "slice" and index == 0:
+                    args["limit"] = 1
+                calls.append(json.dumps(dict(id=index, method="tools/call",
+                                             params=dict(name="inspect_path", arguments=args))))
+            with patch.object(sys, "stdin", io.StringIO("\n".join(calls))), patch.object(sys, "stdout", io.StringIO()):
+                role_tools.serve(scope)
+            kwargs["stdout"].write(json.dumps(dict(result="Worker evidence.")))
+            return Mock(returncode=0)
+
+        selected = {**candidate("claude", "fixture", "high"), "fallbacks": [candidate("codex", "backup", "high")]}
+        for mode in ("complete", "none", "missing", "reversed", "slice", "changed"):
+            with (self.subTest(mode=mode), patch.object(workflow, "candidates", return_value=selected),
+                  patch.object(provider_runner.subprocess, "Popen", side_effect=launch) as started):
+                source = "work 🧪\r\n" * 7000
+                if mode == "complete":
+                    summary, _ = text_summary.compact(source, self.config, self.root, label="worker")
+                    self.assertIn("Worker evidence.", summary)
+                else:
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED.*Original retained"):
+                        text_summary.compact(source, self.config, self.root, label="worker")
+                started.assert_called_once()
 
     def test_summary_source_bound_and_role_behavior_apply_before_provider_work(self):
         """The cheap route has a finite source bound and receives the maintained scout guidance."""

@@ -1747,7 +1747,7 @@ open('consumed', 'w').close()
                 (self.root / name).write_bytes(content)
             first, last = (name for name, _ in pages)
             reading = dict(pages=[hashlib.sha256(content).hexdigest() for _, content in pages], changes=True)
-            route = {"assignment": {"review_reads": reading}}
+            route = {"assignment": {"required_reads": reading}}
             server, _ = role_tools.server(route, "reviewer", private, self.root, [package])
             def inspect(entry, **options):
                 command = [server["command"], *server["args"]]
@@ -1760,9 +1760,9 @@ open('consumed', 'w').close()
             inspect(first)
             inspect(package / last)
             inspect(package / first)
-            self.assertFalse(role_tools.review_delivered(private, dict(reading, changes=False)))
+            self.assertFalse(role_tools.reading_delivered(private, dict(reading, changes=False)))
             inspect(package / last)
-            self.assertTrue(role_tools.review_delivered(private, dict(reading, changes=False)))
+            self.assertTrue(role_tools.reading_delivered(private, dict(reading, changes=False)))
             inspect(package / "changed-paths.txt")
             (package / "diff-index.txt").write_text("change\nmore\n")
             (package / "full.diff").write_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n"
@@ -1776,9 +1776,9 @@ open('consumed', 'w').close()
             inspect(package / "full.diff", start=6, limit=1, offset=4)
             inspect(package / "full.diff", start=20)
             inspect(package / "diff-index.txt")
-            self.assertFalse(role_tools.review_delivered(private, reading))
+            self.assertFalse(role_tools.reading_delivered(private, reading))
             inspect(package / "full.diff", start=6, limit=2, offset=999)
-            self.assertTrue(role_tools.review_delivered(private, reading))
+            self.assertTrue(role_tools.reading_delivered(private, reading))
 
     def test_patch_credit_follows_changed_lines_across_all_display_views(self):
         """A header, context or fragment label must not substitute for the changed source."""
@@ -2667,7 +2667,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
                 # the required reading from a managed review.
                 role = "reviewer"
                 evidence = [package]
-                grant = {"review_head": head, "review_reads": {"pages": ["0" * 64], "changes": False}}
+                grant = {"review_head": head, "required_reads": {"pages": ["0" * 64], "changes": False}}
                 with self.assertRaisesRegex(workflow.ProviderFailures, "required pages"):
                     workflow.execute(self.config.workflow, dict(other, fallbacks=[]), role, self.root,
                                      "check", evidence, assignment=grant)

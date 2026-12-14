@@ -974,15 +974,15 @@ def _managed_group(process):
         yield
 
 
-def _finish_review_reads(private):
+def _finish_delivery(private):
     # A client can exit as soon as it reads the last frame. Let the server
     # finish recording it, but never wait indefinitely for a blocked pipe.
-    from .role_tools import review_reply_lock
+    from .role_tools import delivery_lock
     try:
-        with review_reply_lock(private, timeout=2):
+        with delivery_lock(private, timeout=2):
             pass
     except (AgentBoxError, OSError) as exc:
-        raise ProviderFailure("Cannot confirm managed review evidence delivery", "invalid-report") from exc
+        raise ProviderFailure("Cannot confirm managed evidence delivery", "invalid-report") from exc
 
 
 def _check_captures(stdout, stderr, result):
@@ -1146,6 +1146,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         from . import role_tools
         mini = route["provider"] == "mcode"
         scoped = role_tools.uses_scope(route, role)
+        assignment = route.get("assignment", {})
+        summary = role == "scout" and assignment.get("pages_only")
+        reading = assignment.get("required_reads")
         try:
             if mini:
                 check_settings(route)
@@ -1167,7 +1170,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if scoped or key and route.get("api_provider"):
                 # Do not start a scoped CLI in a caller-selected project.
                 private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
-            if scoped and role == "scout" and route.get("assignment", {}).get("pages_only"):
+            if scoped and summary:
                 root, = read_paths
                 read_paths = ()
             if scoped and not mini:
@@ -1249,8 +1252,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     try:
                         with _managed_group(process), _watch_captures(process, stdout, stderr, result):
                             communicate(process, prompt, timeout)
-                            if reviewer and scoped and not process.returncode and "review_reads" in route.get("assignment", {}):
-                                _finish_review_reads(private)
+                            if scoped and reading is not None and not process.returncode:
+                                _finish_delivery(private)
                         # A fast exit can precede the first sample. Include
                         # trailing tool output after group shutdown.
                         stdout.flush()
@@ -1326,13 +1329,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report")
                 if confidential:
                     report = clean_report(report)
+                if summary and (not reading or not role_tools.reading_delivered(private, reading)):
+                    invalid("summary", "scout did not read the complete source in order")
                 if reviewer:
                     report = {**review_report(report), "text": report}
-                    assignment = route.get("assignment", {})
                     if scoped and report["verdict"] != "INCONCLUSIVE":
                         if (private / "unreadable-source").exists():
                             invalid("verdict", "reviewer encountered unreadable source and must report INCONCLUSIVE")
-                        if "review_reads" in assignment and not role_tools.review_delivered(private, assignment["review_reads"]):
+                        if reading is not None and not role_tools.reading_delivered(private, reading):
                             invalid("verdict", "scoped reviewer did not read required pages or change evidence")
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]

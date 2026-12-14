@@ -49,7 +49,7 @@ class ProviderRunnerTests(unittest.TestCase):
     def test_summary_exposes_only_the_supplied_pages(self):
         """An oversized assignment does not grant a scout access to the checkout."""
         import tomllib
-        from agent_box import config, provider_runner, role_tools, workflow
+        from agent_box import config, provider_runner, role_tools, text_delivery, workflow
 
         def popen(command, **kwargs):
             self.assertNotIn(str(root), command)
@@ -75,6 +75,9 @@ class ProviderRunnerTests(unittest.TestCase):
             self.assertEqual((scope["root"], scope["paths"]), (str(pages.resolve()), []))
             tool, = role_tools.tools(scope["role"])
             self.assertTrue(tool["annotations"]["readOnlyHint"])
+            request = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=name)))
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), patch.object(sys, "stdout", io.StringIO()):
+                role_tools.serve(scope)
             return unittest.mock.Mock(returncode=0)
 
         settings = config.Config()
@@ -88,11 +91,15 @@ class ProviderRunnerTests(unittest.TestCase):
             root, pages = Path(tmp) / "repo", Path(tmp) / "pages"
             root.mkdir()
             pages.mkdir()
+            source = list(text_delivery.page_files(pages, b"input", 256))
+            name, content = source[0]
+            (pages / name).write_bytes(content)
+            assignment = {"pages_only": True, "required_reads": text_delivery.required_reads(source)}
             for provider, api in (("claude", ""), ("codex", ""), ("codex", "fixture")):
                 with self.subTest(provider=provider, api=api):
                     route = dict(provider=provider, api_provider=api, model="fixture", effort="high", fallbacks=[])
                     result = workflow.execute(settings.workflow, route, "scout", root, "brief",
-                                              read_paths=[pages], assignment={"pages_only": True})
+                                              read_paths=[pages], assignment=assignment)
                     self.assertEqual(result["report"], "summary")
 
     def test_scoped_tool_activity_overrules_a_reported_initial_quota_rejection(self):
@@ -367,12 +374,29 @@ class ProviderRunnerTests(unittest.TestCase):
         verdict = "Verdict: NEEDS_WORK\n\n"
         for marker in ("2.", "12)"):
             finding = f"{marker} [HIGH] src:2 — issue"
-            for block in ("> sample", "> > nested", "A|B\n-|-"):
+            for block in ("> sample", "> > nested", "> sample\ncontinued", "A|B\n-|-"):
                 self.assertEqual(runner.review_report(verdict + block + "\n" + finding),
                                  runner.review_report(verdict + finding))
             for example in ("> sample\n> " + finding, finding + "\n    |---|"):
                 with self.assertRaises(runner.ProviderFailure):
                     runner.review_report(verdict + example)
+
+    def test_findings_require_a_list_item_rather_than_paragraph_text_or_indented_code(self):
+        """Noninitial numbers can resume sibling lists but cannot interrupt ordinary prose."""
+        from agent_box import provider_runner as runner
+        prefix = "Verdict: NEEDS_WORK\n\n"
+        for marker in ("0)", "2.", "034)", "999999999."):
+            finding = f"{marker} [LOW] f.py:12 — Example finding"
+            for prose in ("Intro", "Intro\ncontinued", "1. Intro\n   Detail\n  continued\n   more"):
+                indent = "   " if prose.startswith("1.") else ""
+                with self.subTest(marker=marker, prose=prose), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(prefix + prose + "\n" + indent + finding)
+            for block in ("Intro\n", "1. Intro", "- item\ncontinued", "# Heading", "Intro\n---"):
+                runner.review_report(prefix + block + "\n" + finding)
+        for marker in ("-", "1.", "2)"):
+            runner.review_report(prefix + marker + "    [HIGH] f:2 — issue")
+            with self.assertRaises(runner.ProviderFailure):
+                runner.review_report(prefix + marker + "     [HIGH] f:2 — issue")
 
     def test_numbered_inline_examples_do_not_poison_later_report_blocks(self):
         """A number other than one inside prose cannot start a list or a lasting fence."""
@@ -1845,11 +1869,11 @@ if not os.fork():
     os.close(response[0])
     sys.stdin = os.fdopen(request[0])
     sys.stdout = os.fdopen(response[1], "w")
-    original = role_tools.review_read
+    original = role_tools.record_delivery
     def delay(*args):
         time.sleep(.25)
         original(*args)
-    role_tools.review_read = delay
+    role_tools.record_delivery = delay
     role_tools.serve(config)
     sys.exit()
 os.close(request[0])
@@ -1868,7 +1892,7 @@ print(json.dumps(dict(result="Verdict: PASS")))
             return popen([sys.executable, "-I", "-S", "-c", cli, str(Path(self.r.__file__).resolve().parents[1]),
                           server["args"][-1], str(evidence / name)], **kwargs)
         with patch.object(self.r.subprocess, "Popen", side_effect=launch):
-            result = self.r.run(dict(self.route, assignment={"review_reads": reading}), "reviewer", self.root,
+            result = self.r.run(dict(self.route, assignment={"required_reads": reading}), "reviewer", self.root,
                                 "Read the page", read_paths=[evidence], timeout=10)
         self.assertEqual(result["verdict"], "PASS")
 
@@ -1882,7 +1906,7 @@ print(json.dumps(dict(result="Verdict: PASS")))
         reading = dict(pages=[hashlib.sha256(data).hexdigest()], changes=False)
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp)
-            route = dict(self.route, assignment={"review_reads": reading})
+            route = dict(self.route, assignment={"required_reads": reading})
             server, _ = role_tools.server(route, "reviewer", private, self.root, [self.root])
             scope = json.loads(Path(server["args"][-1]).read_bytes())
             call = dict(id=1, method="tools/call", params=dict(name="inspect_path",
@@ -1891,10 +1915,10 @@ print(json.dumps(dict(result="Verdict: PASS")))
                 output.flush.side_effect = BrokenPipeError
                 with self.assertRaises(BrokenPipeError):
                     role_tools.serve(scope)
-            self.assertFalse(role_tools.review_delivered(private, reading))
-            with role_tools.review_reply_lock(private), patch.object(runtime.time, "monotonic", side_effect=[0, 3]):
+            self.assertFalse(role_tools.reading_delivered(private, reading))
+            with role_tools.delivery_lock(private), patch.object(runtime.time, "monotonic", side_effect=[0, 3]):
                 with self.assertRaises(self.r.ProviderFailure) as caught:
-                    self.r._finish_review_reads(private)
+                    self.r._finish_delivery(private)
                 self.assertEqual(caught.exception.category, "invalid-report")
 
     def test_launch_interrupt_waits_for_group_cleanup_before_returning(self):

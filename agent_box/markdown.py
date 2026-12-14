@@ -376,7 +376,7 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
             continue
         continuation = indent >= columns[-1] + 4 and (continuing or quoted)
         if quoted and not continuation and interrupts(body, paragraph=False):
-            quoted = False
+            quoted = continuing = False
         # A dedent ends a list's fenced block implicitly. The same line
         # can open another fence in the parent, even with identical marks.
         if indent < columns[-1] and (not continuing or interrupts(body, paragraph=False)):
@@ -429,9 +429,14 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
                 continue
             while indent + offset < columns[-1] + 4 and (bullet := LIST_MARKER.match(body, offset)):
                 empty = bullet.end() == len(body)
-                if continuing and (empty or bullet["number"] and int(bullet["number"]) != 1):
+                # A standalone verdict separates the following findings from
+                # prose. A finding's own paragraph still owns its continuations.
+                after_verdict = control and previous_control and len(columns) == 1
+                if continuing and not after_verdict and (empty or bullet["number"] and int(bullet["number"]) != 1):
                     # A non-interrupting marker belongs to the paragraph.
                     # Its backticks use the same inline rules as prose.
+                    if control:
+                        return False
                     break
                 empty_item, continuing = empty, False
                 padding = len(bullet["space"])
@@ -441,6 +446,9 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
             # even after a heading-like line inside it.
             if (indent + offset >= columns[-1] + 4 and not raw_html
                     and not (previous_quote and body.startswith(">", offset))):
+                if control and offset:
+                    # Five spaces after a bullet introduce indented code.
+                    return False
                 continue
             if body.startswith(">", offset):
                 quote_line = True
