@@ -167,8 +167,9 @@ with existing-only branch switching. It never recreates lost work from base.
   and GitHub repository) and task ID. Rebinding preserves the previous
   project's record separately. `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
-  head. For managed runs it can send the saved report or the recovery file
-  through the effective scout route to fit the delivery budget.
+  head. A managed run may send an oversized report to the effective scout.
+  Recovery can send only the new file. It gets the full delivery budget,
+  and the original stays private if both reports would exceed that budget.
   Pending, ERROR and BLOCKED results cannot be silently overwritten by a new
   run. Repeating a completed after event at the same head requests nothing.
 

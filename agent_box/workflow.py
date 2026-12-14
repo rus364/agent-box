@@ -2039,7 +2039,8 @@ def parser():
         description = {
             "pause": "Preserve committed task work and return to the base; lifecycle and dependencies stay unchanged",
             "resume": "Resume existing task branches; refuse lost work instead of recreating it from the base",
-            "sync": "Synchronize live tracker tasks with a separate agent; repository is read-only",
+            "sync": "Synchronize tracker tasks with a separate agent. Repository access is read-only. "
+                    "A managed run may use a scout for an oversized report.",
             "inspect": "Read branch, acceptance availability, review budget and next step; works before begin or with uncommitted files",
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
                         "records nothing. A worker needs the task branch",
@@ -2072,7 +2073,7 @@ def parser():
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
             mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
                               "record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED "
-                              "line. Managed recovery may use a scout for the saved report or FILE to fit the delivery budget.")
+                              "line. Managed recovery may use a scout only for an oversized FILE. The earlier report stays saved.")
             cmd.add_argument("--event", choices=("manual", "before", "after", "plan"), default="manual",
                              help="Manual always runs; other events follow plan sync settings")
             cmd.add_argument("--output", choices=("inline", "reference"), default="inline",
@@ -3041,7 +3042,7 @@ def main(argv):
     try:
         args = parser().parse_args(argv)
         result = dispatch(args)
-        if args.command == "sync" and isinstance(result.get("report"), str):
+        if args.command == "sync" and ("report" in result or "reconciliation" in result):
             from . import text_delivery
             from .plan_sync import checked_result, native_result
             config = effective_config()

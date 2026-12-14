@@ -119,7 +119,7 @@ class BehaviorConfigTests(unittest.TestCase):
         """Approval needs to account for automatic scouts and cloud PR readers."""
         cases = {
             "review-result": ("may use a scout", "summary is missing or too large"),
-            "sync": ("may use a scout", "report or FILE"),
+            "sync": ("may use a scout for an oversized report", "may use a scout only for an oversized FILE"),
             "review": ("post task descriptions and any brief", "GitHub PR"),
         }
         for command, details in cases.items():

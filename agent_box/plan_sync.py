@@ -125,18 +125,30 @@ def native_result(result):
 
 def checked_result(result, config):
     """Status and recovery commands must not redisclose a previously refused report."""
-    if result and not native_result(result) and isinstance(result.get("report"), str):
-        from .text_delivery import check_size
-        result = dict(result)
-        if delivery := result.pop("report_delivery", None):
-            result.update(report=delivery["text"], summary=delivery["summary"])
-        if result.get("reconciliation"):
-            result["reconciliation"] = dict(result["reconciliation"])
-            if delivery := result["reconciliation"].pop("report_delivery", None):
-                result["reconciliation"].update(report=delivery["text"], summary=delivery["summary"])
-        size = len(result["report"].encode("utf-8"))
-        size += len(result.get("reconciliation", {}).get("report", "").encode("utf-8"))
-        check_size(size, config.workflow, "plan sync report (original saved)")
+    if not result or native_result(result):
+        return result
+    from .text_delivery import check_size
+
+    def delivered(record):
+        copy = dict(record)
+        if delivery := copy.pop("report_delivery", None):
+            copy.update(report=delivery["text"], summary=delivery["summary"])
+        return copy
+
+    result = delivered(result)
+    size = len(result.get("report", "").encode("utf-8"))
+    if result.get("reconciliation"):
+        recovery = result["reconciliation"] = delivered(result["reconciliation"])
+        recovered = len(recovery["report"].encode("utf-8"))
+        # The verified recovery owns the outcome. Never require another paid
+        # attempt to deliver an older report just to close a pending write.
+        if size and size + recovered > config.workflow.text_max_bytes:
+            result.pop("report")
+            result.pop("summary", None)
+            result["original_report_omitted"] = True
+            size = 0
+        size += recovered
+    check_size(size, config.workflow, "plan sync report (original saved)")
     return result
 
 
@@ -147,9 +159,6 @@ def prepare_report(root, config, result, *, reconciliation=False):
     from .text_summary import compact
     target = result["reconciliation"] if reconciliation else result
     budget = config.workflow.text_max_bytes
-    if reconciliation:
-        previous = result.get("report_delivery", {}).get("text", result.get("report", ""))
-        budget -= len(previous.encode("utf-8"))
     report = target.get("report", "")
     delivery = target.get("report_delivery")
     if (delivery and delivery["summary"]["source_sha256"] == hashlib.sha256(report.encode("utf-8")).hexdigest()
@@ -302,8 +311,6 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             result["status"] = status
             save(root, task, scope, result)
             try:
-                prepare_report(root, config, result)
-                save(root, task, scope, result)
                 prepare_report(root, config, result, reconciliation=True)
             except (AgentBoxError, OSError) as exc:
                 result.update(status="ERROR", reason=str(exc))

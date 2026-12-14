@@ -207,6 +207,28 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
             self.run_workflow("inspect", "1")
 
+    def test_verified_sync_recovery_takes_priority_over_a_refused_managed_report(self):
+        """A refused original is private evidence, not a prerequisite for closing uncertain writes."""
+        original = "原" * 22000 + "\nSync: UPDATED\n"
+        recovery = "Verified the affected tasks.\nSync: UPDATED\n"
+        self.config.workflow.scout.models = []
+        with patch.object(workflow, "run", return_value=original), self.assertRaisesRegex(
+                AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
+            self.run_workflow("sync", "1")
+        self.report.write_text(recovery)
+        with patch.object(workflow, "run") as run:
+            result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+            inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+        run.assert_not_called()
+        for delivered in (result, inspected):
+            self.assertEqual(delivered["status"], "UPDATED")
+            self.assertTrue(delivered["original_report_omitted"])
+            self.assertNotIn("原", json.dumps(delivered, ensure_ascii=False))
+            self.assertEqual(delivered["reconciliation"]["report"], recovery)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual((saved["report"], saved["reconciliation"]["report"]), (original, recovery))
+        self.assertNotIn("original_report_omitted", saved)
+
     def test_native_sync_answer_remains_direct_and_inspectable_above_the_managed_limit(self):
         """Recording an already delivered native answer must not turn success into an overflow."""
         report = "x" * 65536 + "\nSync: UPDATED\n"
@@ -225,6 +247,25 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 result.pop("backend")
                 plan_sync.save(self.root, self.task, self.sync_scope, result)
             self.assertEqual(self.run_workflow("inspect", "1")["plan_sync"]["last_result"]["report"], report)
+
+    def test_only_the_recovery_is_paged_when_history_is_missing_or_would_overflow(self):
+        """A crash before capture and two individually small reports both need bounded recovery delivery."""
+        recovery = "Checked related tasks. " * 2100 + "\nSync: UNCHANGED\n"
+        self.report.write_text(recovery)
+        for original in ("", "未" * 7000 + "\nSync: ERROR\n"):
+            pending = dict(task=self.task.id, head=workflow.gw.head_sha(self.root), status="RUNNING", backend="managed")
+            if original:
+                pending.update(report=original, status="ERROR")
+            plan_sync.save(self.root, self.task, self.sync_scope, pending)
+            with patch.object(workflow, "run") as run, contextlib.redirect_stdout(io.StringIO()) as stdout:
+                code = workflow.main(["sync", "1", "--reconcile", str(self.report), "--output", "reference"])
+            run.assert_not_called()
+            self.assertEqual(code, 0)
+            result = json.loads(stdout.getvalue())
+            self.assertNotIn("report", result)
+            self.assertEqual(bool(result.get("original_report_omitted")), bool(original))
+            self.assertEqual(delivered_bytes(result["reconciliation"]["report_text"]), recovery.encode())
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope).get("report", ""), original)
 
     def test_sync_reference_pages_reconciliation_without_changing_saved_evidence(self):
         """Recovery evidence needs the same bounded transport as the sync agent's original report."""
@@ -761,15 +802,19 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=original):
             with self.assertRaisesRegex(AgentBoxError, "missing standalone Sync line"):
                 self.run_workflow("sync", "1")
-        self.report.write_text("Reread affected tasks; all required changes were saved.\nSync: UPDATED\n")
+        self.report.write_text("Reread affected tasks. " * 3200 + "\nSync: UPDATED\n")
         with patch.object(workflow, "run", return_value=""):
             with self.assertRaisesRegex(AgentBoxError, "reconciliation evidence saved"):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["status"], saved["report"]), ("ERROR", original))
         self.assertEqual(saved["reconciliation"]["report"], self.report.read_text())
-        with patch.object(workflow, "run", return_value="The original contained no outcome marker.") as run:
+        with patch.object(workflow, "run", return_value="Verified all saved changes.\nSync: UPDATED") as run:
             result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+            inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
         run.assert_called_once()
         self.assertEqual(result["status"], "UPDATED")
+        self.assertEqual(result, inspected)
+        self.assertTrue(result["original_report_omitted"])
+        self.assertIn("Verified all saved changes.", result["reconciliation"]["report"])
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], original)

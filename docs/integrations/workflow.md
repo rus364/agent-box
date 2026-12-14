@@ -421,9 +421,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   text hunks. Otherwise read the binary, mode or path changes. File headers,
   context and line numbers alone do not count. Without those reads only
   INCONCLUSIVE is accepted.
-  If an authorized source file cannot be opened or read due to permissions,
-  or its contents fail UTF-8 decoding, identify the file and return
-  INCONCLUSIVE. Scope check failures still stop the run.
+  If permissions prevent traversing an assigned path or reading the file,
+  or its contents fail UTF-8 decoding, identify the path and return
+  INCONCLUSIVE. Scope violations still stop the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
@@ -785,9 +785,11 @@ metadata where returned. Captured originals keep their existing storage/receipt
 meaning. Review verdict and finding bullets and plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
-Inspect and result reads reuse saved summaries. Explicit reconciliation may
-summarize the original managed report or plan sync recovery file to fit the
-current delivery budget.
+Inspect and result reads reuse saved summaries. Explicit review reconciliation
+may summarize the original managed report. A verified plan sync recovery
+gets the full delivery budget and may itself need a summary. If the previous
+report or its saved summary no longer fits alongside it, the response sets
+`original_report_omitted`. The original stays in the private record.
 Native final answers remain direct and are exempt from this report guard.
 
 `text write` always preserves exact UTF-8 and refuses excess input; it never calls
