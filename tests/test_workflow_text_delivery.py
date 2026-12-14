@@ -28,6 +28,7 @@ def required_reading(prompt):
 class WorkflowTextDeliveryTests(WorkflowCase):
     def setUp(self):
         super().setUp()
+        self.sync_scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
         # A smaller explicit user limit must remain effective when package defaults grow.
         self.config.workflow.text_max_bytes = 65536
         for role in ("worker", "scout", "sync"):
@@ -53,22 +54,22 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                     run.assert_not_called()
                     self.assertFalse(text_delivery.WORKFLOW_TEXTS.exists())
                     self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
-                    self.assertIsNone(plan_sync.last_result(self.root, self.task))
+                    self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_scoped_prompt_size_failure_never_reserves_review_or_sync(self):
-        """Check the first scoped candidate, even when only a fallback needs tools."""
+        """The opening reviewer and sync agent need scoped tools even without MiniMax as primary."""
         selected = dict(candidate("codex", "fixture", "high"),
                         fallbacks=[candidate("mcode", "minimax/MiniMax-M3", "default")])
         with (patch.object(workflow, "candidates", return_value=selected),
               patch.object(workflow, "preflight"), patch.object(workflow, "run") as run,
               patch("agent_box.role_tools.role_prompt", return_value="ü" * 33000)):
             before = workflow.read_review_state(self.root, BINDING, self.task)
-            for command, provider in (("review", "mcode"), ("sync", "codex")):
-                with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, f"TEXT_LIMIT_EXCEEDED.*{provider}"):
+            for command in ("review", "sync"):
+                with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*codex"):
                     self.run_workflow(command, "1", "--managed")
                 run.assert_not_called()
                 self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), before)
-                self.assertIsNone(plan_sync.last_result(self.root, self.task))
+                self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_the_reviewed_task_counts_with_the_assignment_instead_of_resetting_its_budget(self):
         """Paging related requirements must not let the inline task text escape the delivery limit."""
@@ -194,13 +195,13 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(workflow.main(["sync", "1", "--output", "reference"]), 0)
         result = json.loads(stdout.getvalue())
         self.assertEqual(delivered_bytes(result["report_text"]), report.encode())
-        self.assertEqual(plan_sync.last_result(self.root, self.task)["report"], report)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], report)
         oversized = "x" * 65536 + "\nSync: UPDATED\n"
         self.config.workflow.scout.models = []
         with patch.object(workflow, "run", return_value=oversized):
             with self.assertRaisesRegex(AgentBoxError, "task writes may have completed.*TEXT_LIMIT_EXCEEDED"):
                 self.run_workflow("sync", "1")
-        saved = plan_sync.last_result(self.root, self.task)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(saved["status"], "ERROR")
         self.assertEqual(saved["report"], oversized)
         with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
@@ -222,7 +223,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         for legacy in (False, True):
             if legacy:
                 result.pop("backend")
-                plan_sync.save(self.root, self.task, result)
+                plan_sync.save(self.root, self.task, self.sync_scope, result)
             self.assertEqual(self.run_workflow("inspect", "1")["plan_sync"]["last_result"]["report"], report)
 
     def test_sync_reference_pages_reconciliation_without_changing_saved_evidence(self):
@@ -240,7 +241,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual(result["report"], original)
         self.assertLess(len(stdout.getvalue().encode()), text_delivery.PAGE_BYTES)
         self.assertEqual(delivered_bytes(result["reconciliation"]["report_text"]), recovery.encode())
-        saved = plan_sync.last_result(self.root, self.task)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["report"], saved["reconciliation"]["report"]), (original, recovery))
         self.assertNotIn("report_text", saved["reconciliation"])
 
@@ -427,6 +428,35 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.native_result()
         self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
+    def test_instruction_imports_cannot_expand_the_checkout_grant(self):
+        """A nested import, including a directory swapped during open, must not forward outside text."""
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "rules").write_text("outside")
+        local = self.root / "docs"
+        local.mkdir()
+        (local / "rules").write_text("inside")
+        (self.root / "AGENTS.md").write_text("@instructions")
+        instructions = self.root / "instructions"
+        for target in (str(outside / "rules"), "../outside/rules", "~/rules"):
+            instructions.write_text("@" + target)
+            for reading in (True, False):
+                with patch("agent_box.paths.HOST_HOME", outside), self.subTest(target=target, reading=reading), \
+                        self.assertRaisesRegex(AgentBoxError, "outside the checkout"):
+                    workflow.repository_instruction_evidence(self.root, reading=reading, private=set())
+        instructions.write_text("@docs/rules")
+        original = os.open
+
+        def switch(name, *args, **kwargs):
+            if name == "docs":
+                local.rename(self.root / "original")
+                local.symlink_to(outside)
+            return original(name, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=switch), self.assertRaisesRegex(AgentBoxError, "docs/rules"):
+            workflow.repository_instruction_evidence(self.root, private=set())
+        self.assertTrue(local.is_symlink())
+
     def test_instruction_imports_preserve_bytes_skip_examples_and_bound_cycles_and_depth(self):
         """Only actual imports add mandatory context; aliases and examples cannot duplicate or invent it."""
         (self.root / "docs").mkdir()
@@ -546,7 +576,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         raw_sync = "x" * 70000 + "\nSync: UPDATED\n"
         with patch.object(workflow, "run", side_effect=[raw_sync, "Saved corrections.\nSync: UPDATED\n"]):
             result = self.run_workflow("sync", "1", "--managed")
-        self.assertEqual(plan_sync.last_result(self.root, self.task)["report"], raw_sync)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], raw_sync)
         self.assertIn("Scout summary", result["report"])
         self.assertNotIn("report_delivery", result)
         with patch.object(workflow, "run") as run:
@@ -687,11 +717,11 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=""):
             with self.assertRaisesRegex(AgentBoxError, "reconciliation evidence saved"):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
-        saved = plan_sync.last_result(self.root, self.task)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["status"], saved["report"]), ("ERROR", original))
         self.assertEqual(saved["reconciliation"]["report"], self.report.read_text())
         with patch.object(workflow, "run", return_value="The original contained no outcome marker.") as run:
             result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
         run.assert_called_once()
         self.assertEqual(result["status"], "UPDATED")
-        self.assertEqual(plan_sync.last_result(self.root, self.task)["report"], original)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], original)

@@ -38,15 +38,15 @@ def outcome_lines(report):
     return [line for line in report.splitlines() if SYNC_LINE.match(line)]
 
 
-def record_path(root, task):
+def record_path(root, task, scope):
     from . import workflow
-    ident = hashlib.sha256(task.id.encode()).hexdigest()[:24]
+    ident = hashlib.sha256(json.dumps([scope, task.id]).encode()).hexdigest()[:24]
     return workflow.WORKFLOW_STATE / "plan-sync" / workflow.repository_key(root) / f"{ident}.json"
 
 
-def last_result(root, task):
+def last_result(root, task, scope):
     try:
-        result = migrations.read(record_path(root, task), migrations.PLAN_SYNC)
+        result = migrations.read(record_path(root, task, scope), migrations.PLAN_SYNC)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:
@@ -57,8 +57,8 @@ def last_result(root, task):
     return result
 
 
-def save(root, task, result):
-    path = record_path(root, task)
+def save(root, task, scope, result):
+    path = record_path(root, task, scope)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     migrations.write(path, result, migrations.PLAN_SYNC)
 
@@ -157,12 +157,12 @@ def prepare_report(root, config, result, *, reconciliation=False):
         target["report_delivery"] = {"text": text, "summary": summary}
 
 
-def describe(root, task, config):
+def describe(root, task, scope, config):
     from .workflow import execution
     result = {"policy": config.workflow.sync.policy, "events": config.workflow.sync.events,
               "scope": config.workflow.sync.scope, "references": config.workflow.sync.references,
               "execution": execution(config, "sync", config.workflow.effective_tier(task.tier), task.id),
-              "command": f"agent-box workflow sync {task.id}", "last_result": checked_result(last_result(root, task), config)}
+              "command": f"agent-box workflow sync {task.id}", "last_result": checked_result(last_result(root, task, scope), config)}
     prior = result["last_result"] or {}
     if prior.get("status") == "REQUIRED":
         result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
@@ -179,18 +179,19 @@ def schedule(root, binding, adapter, config, task, event):
     if not required:
         return {"status": "SKIPPED", "reason": reason}
     from .workflow import gw
+    scope = tracker_scope(root, binding, adapter)
     result = {"status": "REQUIRED", "task": task.id, "head": gw.head_sha(root), "event": event,
             "command": f"agent-box workflow sync {task.id} --event {event}",
-            "execution": describe(root, task, config)["execution"]}
+            "execution": describe(root, task, scope, config)["execution"]}
     with lock(root, "work", handoff=True):
-        prior = last_result(root, task)
+        prior = last_result(root, task, scope)
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
             return checked_result(prior, config)
         # Do not hide an interrupted run behind a new automatic request.
         if prior and prior.get("status") in PENDING:
             return checked_result(prior, config)
-        save(root, task, result)
+        save(root, task, scope, result)
     return result
 
 
@@ -214,7 +215,7 @@ def outcome(report, *, reconciliation=False):
     return match[1]
 
 
-def complete(root, task, result, report):
+def complete(root, task, scope, result, report):
     result["report"] = report
     try:
         result["status"] = outcome(report)
@@ -222,9 +223,9 @@ def complete(root, task, result, report):
         reason = (f"{exc}; original report retained. Inspect the report and reread affected tasks, "
                   f"then workflow sync {task.id} --reconcile FILE; do not restart the sync agent")
         result.update(status="ERROR", reason=reason)
-        save(root, task, result)
+        save(root, task, scope, result)
         raise AgentBoxError(reason) from None
-    save(root, task, result)
+    save(root, task, scope, result)
     return result
 
 
@@ -266,10 +267,11 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     if provider and not native:
         raise AgentBoxError("--provider names the session of a native run; pass it with --native")
     settings = config.workflow.sync
+    scope = tracker_scope(root, binding, adapter)
     if reconcile_file is not None:
         binding.require_task_projects(adapter, [task])
         with lock(root, "work", handoff=True):
-            result = last_result(root, task)
+            result = last_result(root, task, scope)
             if not result or result.get("status") not in PENDING:
                 raise AgentBoxError("No pending plan sync result to reconcile")
             report = Path(reconcile_file).read_text()
@@ -279,26 +281,26 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             if "record_error" in result:
                 result["reconciliation"]["record_error"] = result.pop("record_error")
             result["status"] = status
-            save(root, task, result)
+            save(root, task, scope, result)
             try:
                 prepare_report(root, config, result)
-                save(root, task, result)
+                save(root, task, scope, result)
                 prepare_report(root, config, result, reconciliation=True)
             except (AgentBoxError, OSError) as exc:
                 result.update(status="ERROR", reason=str(exc))
-                save(root, task, result)
+                save(root, task, scope, result)
                 raise AgentBoxError(f"Plan sync delivery failed; reconciliation evidence saved: {exc}") from None
-            save(root, task, result)
+            save(root, task, scope, result)
             return checked_result(result, config)
     if result_file is not None:
         with lock(root, "work", handoff=True):
-            result = last_result(root, task)
+            result = last_result(root, task, scope)
             if not result or result.get("status") != "NATIVE":
                 raise AgentBoxError("No pending native sync assignment")
             if result["head"] != workflow.gw.head_sha(root):
                 raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
             result["backend"] = "native"
-            return complete(root, task, result, Path(result_file).read_text())
+            return complete(root, task, scope, result, Path(result_file).read_text())
     required, reason = decision(root, task, settings, event)
     if not required:
         return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
@@ -328,7 +330,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
     with lock(root, "work", handoff=True):
-        prior = last_result(root, task)
+        prior = last_result(root, task, scope)
         if prior and prior.get("status") in PENDING:
             raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
                                 f"then workflow sync {task.id} --reconcile FILE before retrying")
@@ -344,21 +346,21 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)
-            save(root, task, result)
+            save(root, task, scope, result)
             from .delegation import bootstrap
             return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
                     "message": bootstrap("sync", artifact), "input": artifact,
                     "result_command": f"agent-box workflow sync {task.id} --result FILE"}
         assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
-                      "scope": tracker_scope(root, binding, adapter)}
+                      "scope": scope}
         workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
-        save(root, task, result)
+        save(root, task, scope, result)
 
         def checkpoint(writes):
             # RUNNING still blocks a replay if the coordinator exits before
             # parsing the answer. Keep the task IDs needed to reconcile it.
             result.update(writes)
-            save(root, task, result)
+            save(root, task, scope, result)
 
         try:
             output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
@@ -370,11 +372,11 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
                     result[key] = updates
             if output.get("failures"):
                 result["failures"] = output["failures"]
-            complete(root, task, result, report)
+            complete(root, task, scope, result, report)
             prepare_report(root, config, result)
         except workflow.NoSyncProvider as exc:
             result.update(status="REQUIRED", reason=str(exc))
-            save(root, task, result)
+            save(root, task, scope, result)
             raise
         except (AgentBoxError, OSError) as exc:
             if isinstance(exc, workflow.ProviderFailures) and exc.failures:
@@ -382,7 +384,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
                     if updates := exc.failures[-1].get(key):
                         result[key] = updates
             result.update(status="ERROR", reason=str(exc))
-            save(root, task, result)
+            save(root, task, scope, result)
             raise AgentBoxError(f"Plan sync failed; task writes may have completed. Inspect tasks before retrying: {exc}") from None
-        save(root, task, result)
+        save(root, task, scope, result)
         return checked_result(result, config)

@@ -37,6 +37,8 @@ STDERR_LIMIT = 64 * 1024
 DIAGNOSTIC_MAX_FILES = 20
 DIAGNOSTIC_MAX_AGE = 7 * 24 * 3600
 STREAM_LIMIT = 8 * 1024 * 1024
+# Repeated partial messages and tool output can dwarf the final answer.
+CAPTURE_LIMIT = 128 * 1024 * 1024
 SYNC_EXECUTOR_ENV = "AGENT_BOX_SYNC_EXECUTOR"
 CLAUDE_NATIVE_OVERRIDE_ENV = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_EFFORT_LEVEL")
 
@@ -971,6 +973,41 @@ def _managed_group(process):
         yield
 
 
+def _check_captures(stdout, stderr, result):
+    sizes = [os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)]
+    with contextlib.suppress(FileNotFoundError):
+        sizes.append(result.stat().st_size)
+    if max(sizes) > CAPTURE_LIMIT:
+        invalid("stream", "managed output exceeded the per-file capture limit")
+
+
+@contextlib.contextmanager
+def _watch_captures(process, stdout, stderr, result):
+    """Keep direct crash evidence without imposing a file-size limit on project edits."""
+    stopped = threading.Event()
+    errors = []
+
+    def monitor():
+        while not stopped.wait(0.1):
+            try:
+                _check_captures(stdout, stderr, result)
+            except (OSError, ProviderFailure) as exc:
+                errors.append(exc)
+                # Wake communicate. The owner reaps the entire pinned group.
+                process.kill()
+                return
+
+    watcher = threading.Thread(target=monitor, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        watcher.join()
+    if errors:
+        raise errors[0]
+
+
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
         streams=None, on_sync_writes=None):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
@@ -1198,8 +1235,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     except OSError:
                         raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
                     try:
-                        with _managed_group(process):
+                        with _managed_group(process), _watch_captures(process, stdout, stderr, result):
                             communicate(process, prompt, timeout)
+                        # A fast exit can precede the first sample. Include
+                        # trailing tool output after group shutdown.
+                        stdout.flush()
+                        stderr.flush()
+                        _check_captures(stdout, stderr, result)
                     except subprocess.TimeoutExpired:
                         raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
@@ -1209,8 +1251,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         # restoring signal handlers or parsing any response.
                         if scoped and role == "sync" and on_sync_writes and (writes := sync_writes()):
                             on_sync_writes(writes)
-                stdout.flush()
-                stderr.flush()
                 if (route["provider"] == "codex" and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)
@@ -1274,6 +1314,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     report = clean_report(report)
                 if reviewer:
                     report = {**review_report(report), "text": report}
+                    assignment = route.get("assignment", {})
+                    if (scoped and "review_reads" in assignment and report["verdict"] != "INCONCLUSIVE"
+                            and not role_tools.review_delivered(private, assignment["review_reads"])):
+                        invalid("verdict", "scoped reviewer did not read required pages or change evidence")
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
                     if scoped and role == "sync":

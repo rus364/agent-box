@@ -163,7 +163,9 @@ with existing-only branch switching. It never recreates lost work from base.
   verified initial provider rejection. Exhausting those candidates leaves the
   event REQUIRED. A configuration refusal before work stops selection and also
   leaves the event REQUIRED. Possible tracker writes require reconciliation.
-  `--reconcile FILE` updates only the local plan sync record
+  Records are keyed by checkout, tracker binding (including recursive scope
+  and GitHub repository) and task ID. Rebinding preserves the previous
+  project's record separately. `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. For managed runs it can send the saved report or the recovery file
   through the effective scout route to fit the delivery budget.
@@ -486,6 +488,10 @@ would also need to earn back its own usage while preserving review coverage.
 - Receipts live in `WORKFLOW_STATE/review-results` (directories 0700, files
   0400), at most 20 per checkout, 32 MiB total, 8 MiB each and seven days.
   Pruning removes only verified owned files.
+- All managed runs sample stdout, stderr and the result file every 100 ms
+  and check again after group shutdown. A file over 128 MiB stops the run
+  without accepting its output. Bursts can exceed that threshold between
+  samples. The final response limit remains 4 MiB.
 - Raw managed reviewer streams go to
   `review-results/<checkout>/streams/<task>/<round>/<run>`, read-only and cut to
   8 MiB once finished, removed when the task is Done and otherwise bounded like

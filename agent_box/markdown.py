@@ -1,4 +1,5 @@
 """Markdown boundaries shared by reports, tracker claims and notifications."""
+import heapq
 import re
 
 
@@ -51,6 +52,70 @@ def thematic_break(text):
 
 
 LIST_MARKER = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|(?=\r?\n?$))")
+_BLOCK_TAG = re.compile(r"</?" + BLOCK_TAG_NAME + r"(?:\s|/?>|$)", re.I | re.ASCII)
+_TAG_LINE = re.compile(
+    r"(?:</[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*" + OPEN_TAG_END + r")[ \f]*$", re.ASCII)
+_HTML_BLOCKS = (
+    (re.compile(r"<(?:script|pre|style|textarea)(?:\s|>|$)", re.I | re.ASCII),
+     re.compile(r"</(?:script|pre|style|textarea)>", re.I | re.ASCII)),
+    (re.compile(r"<!--"), re.compile(r"-->")),
+    (re.compile(r"<\?"), re.compile(r"\?>")),
+    (re.compile(r"<![a-zA-Z]"), re.compile(">")),
+    (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
+)
+_BLANK = re.compile(r"^ *$")
+
+
+def html_end(text, paragraph):
+    """Raw blocks use terminators, other HTML blocks run to the next blank line."""
+    if text.startswith("<"):
+        for start, end in _HTML_BLOCKS:
+            if start.match(text):
+                return end
+        # A complete inline tag alone cannot interrupt a paragraph.
+        if _BLOCK_TAG.match(text) or (not paragraph and _TAG_LINE.match(text)):
+            return _BLANK
+
+
+def interrupts(text, *, paragraph=True):
+    return (LIST_MARKER.match(text) or fence_marker(text) or thematic_break(text)
+            or re.match(r"#{1,6}(?: |$)|>", text) or html_end(text, paragraph))
+
+
+def quoted_paragraph(text):
+    """Only paragraph content can continue without a quote marker or list indentation."""
+    pos = 0
+    run = None
+    while text.startswith(">", pos):
+        run = None
+        pos += 1
+        spaces = 0
+        while text.startswith(" ", pos + spaces):
+            spaces += 1
+        if spaces > 4:
+            return False
+        pos += spaces
+        while bullet := LIST_MARKER.match(text, pos):
+            # Only the final run of like markers can form a thematic
+            # break. Scanning each suffix makes nested lists quadratic.
+            if run is None or text[run] != text[pos]:
+                run = pos
+            if len(bullet["space"]) > 4:
+                return False
+            pos = bullet.end()
+    if run is not None and thematic_break(text[run:]):
+        return False
+    text = text[pos:]
+    return bool(text and not interrupts(text, paragraph=False))
+
+
+REFERENCE = re.compile(r"\[((?:\\.|[^\[\]\\]){1,999})\]")
+DEFINITION = re.compile(
+    r"^(?:[ \t>]|(?:[-+*]|[0-9]{1,9}[.)])[ \t])*" + REFERENCE.pattern +
+    r":[ \t]*(?:\n[ \t>]*)?(?:<[^>\n]*>|\S+)"
+    r"""(?:(?:[ \t]+|[ \t]*\n[ \t>]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*$""", re.M)
+
+
 _LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|</([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(?=[\s/>]|$)")
 _TAG_DELIMITER = re.compile(r"""['">]""")
 _QUOTES = {"blockquote", "q", "pre", "code", "samp"}
@@ -112,6 +177,30 @@ class _ReportLiterals:
                 break
 
 
+def _report_links(text, patterns):
+    """A title can contain both an example control and literal markup."""
+    if "[" not in text:
+        return text
+    parts = []
+    cursor = 0
+    definitions = (match.span() for match in DEFINITION.finditer(text))
+    for start, stop in heapq.merge(link_targets(text), definitions):
+        if stop <= cursor:
+            continue
+        start = max(start, cursor)
+        target = text[start:stop]
+        if "\n" in target and any(p.match(line) for line in target.split("\n")[1:] for p in patterns):
+            return None
+        # A closing HTML tag or backtick in a title cannot change the
+        # surrounding block. Keep line boundaries and offsets intact.
+        parts.extend((text[cursor:start], target.translate(_LINK_LITERAL)))
+        cursor = stop
+    return "".join([*parts, text[cursor:]]) if parts else text
+
+
+_LINK_LITERAL = str.maketrans("<>`", "xxx")
+
+
 def standalone_controls(text, *patterns, sync=False):
     """Reject ambiguous report controls instead of promoting examples to decisions.
 
@@ -120,6 +209,9 @@ def standalone_controls(text, *patterns, sync=False):
     """
     # splitlines also splits on characters that Markdown treats as text.
     if _NON_BREAK.search(text):
+        return False
+    text = _report_links(text.replace("\r\n", "\n").replace("\r", "\n"), patterns)
+    if text is None:
         return False
     fence = None
     literals = _ReportLiterals()
@@ -140,6 +232,8 @@ def standalone_controls(text, *patterns, sync=False):
             quoted = raw_quote = False
             literals.ticks = 0
             continue
+        if quoted and interrupts(body, paragraph=False):
+            quoted = False
         # A dedent ends a list's fenced block implicitly. The same line
         # can open another fence in the parent, even with identical marks.
         if indent < columns[-1]:
@@ -187,7 +281,7 @@ def standalone_controls(text, *patterns, sync=False):
             if indent + offset >= columns[-1] + 4 and not raw_quote:
                 continue
             if body.startswith(">", offset):
-                quoted = True
+                quoted = quoted_paragraph(body[offset:])
                 continue
             fence = fence_marker(body[offset:])
             if fence:

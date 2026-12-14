@@ -48,7 +48,7 @@ from .routing import eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
-from .workflow_state import HANDOFF_DIR_ENV, balance_vendor, lock, repository_key, scout_slot
+from .workflow_state import HANDOFF_DIR_ENV, balance_vendor, lock, open_directory, repository_key, scout_slot
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -160,7 +160,7 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
     from .text_delivery import check_size
     settings = settings or WorkflowConfig()
     bound = REVIEW_READING_MAX_BYTES if reading else settings.text_max_bytes
-    root = Path(root).absolute()
+    root = Path(os.path.abspath(root))
     pending = [(root / name, 0) for name in repository_instruction_paths(root)]
     if pending and private is None:
         private = private_inputs(root, config)
@@ -177,19 +177,33 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
         if path in seen:
             continue
         seen.add(path)
-        name = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
         if private_input(path, private):
             raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
+        if not path.is_relative_to(root):
+            raise AgentBoxError("Repository instruction import outside the checkout. Keep imported files in the project.")
+        name = str(path.relative_to(root))
         try:
             if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
                 raise AgentBoxError(f"Repository instruction import {name} is missing, non-regular or symlinked")
             if depth > 4:
                 raise AgentBoxError(f"Repository instruction import {name} exceeds four hops; shorten the import chain")
-            with path.open("rb") as stream:
+            # Pin each component so a replaced parent or leaf cannot turn
+            # a checked import into a read outside the assignment.
+            with contextlib.ExitStack() as stack:
+                parent = None
+                for part in (root, *path.relative_to(root).parts[:-1]):
+                    parent = stack.enter_context(open_directory(part, parent))
+                    directory = os.fstat(parent)
+                    if (directory.st_dev, directory.st_ino) in excluded:
+                        raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                stream = stack.enter_context(os.fdopen(fd, "rb"))
                 opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode):
+                    raise AgentBoxError(f"Repository instruction import {name} is not a regular file")
                 if opened.st_nlink != 1:
                     raise AgentBoxError("A repository instruction has another hard link. Use a standalone file before delegation.")
-                if any((item.st_dev, item.st_ino) in excluded for item in (opened, *map(os.lstat, path.parents))):
+                if (opened.st_dev, opened.st_ino) in excluded:
                     raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
                 raw = stream.read(bound - size + 1)
             size += len(raw)
@@ -1212,8 +1226,8 @@ def inspect(root, binding, adapter, task, config, authors=None):
     expected_handoff = WORKFLOW_STATE / "workspaces" / repository_key(root)
     if handoff and Path(handoff) == expected_handoff and expected_handoff.is_dir():
         result["handoff_directory"] = handoff
-    from .plan_sync import describe
-    result["plan_sync"] = describe(root, task, config)
+    from .plan_sync import describe, tracker_scope
+    result["plan_sync"] = describe(root, task, tracker_scope(root, binding, adapter), config)
     from .external_config import model_warnings
     result["warnings"] = model_warnings(config)
     if advisory:
@@ -1381,7 +1395,8 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
     check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
     for candidate in [selected, *selected["fallbacks"]]:
         if uses_scope(candidate, role, assignment):
-            scoped = role_prompt(role, read_paths[0] if (assignment or {}).get("pages_only") else root, prompt)
+            base = read_paths[0] if (assignment or {}).get("pages_only") else root
+            scoped = role_prompt(role, base, prompt, assignment)
             check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
             return scoped
 
@@ -1390,7 +1405,12 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             on_sync_writes=None):
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
-    for candidate in [selected, *selected["fallbacks"]]:
+    candidates = [selected, *selected["fallbacks"]]
+    # Requiring evidence delivery does not change the retry policy for
+    # read-only reviews on an ordinary Codex / Claude list.
+    strict = (scoped_prompt is not None if role != "reviewer" else
+              any(c.get("scope_required") or c["provider"] == "mcode" for c in candidates))
+    for candidate in candidates:
         try:
             diagnostics = {"usage": None}
             def completed(report):
@@ -1423,7 +1443,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if not retryable:
                     raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
                 continue
-            if scoped_prompt is not None or exc.category == "denied":
+            if strict or exc.category == "denied":
                 if exc.before_work and retryable:
                     continue
                 raise ProviderFailures(f"Managed {role} failed ({exc.category}) without a confirmed pre-work "
@@ -1552,7 +1572,7 @@ def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False):
         raise
 
 
-def read_delegation_input(root, descriptor):
+def read_delegation_input(root, descriptor, *, review_reads=None):
     """Read canonical bytes; mode is operational read-only, hashes detect alteration."""
     path = delegation_input_path(root, descriptor)
     artifact = descriptor.get("input")
@@ -1606,7 +1626,10 @@ def read_delegation_input(root, descriptor):
                         digest.update(chunk)
                 if digest.hexdigest() != expected:
                     raise AgentBoxError(f"Review evidence changed: {source.name}")
-            check_required_reading(path, value, recorded.parent)
+            pages = check_required_reading(path, value, recorded.parent)
+            if review_reads is not None:
+                review_reads["pages"] = [hashlib.sha256(content).hexdigest() for _, content in pages]
+                review_reads["changes"] = value["artifacts"]["full.diff"]["sha256"] != hashlib.sha256(b"").hexdigest()
         return raw.decode("utf-8")
     except (OSError, UnicodeError, AgentBoxError) as exc:
         raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
@@ -1765,10 +1788,11 @@ def check_required_reading(directory, manifest, recorded_directory):
         with page.open("rb") as stream:
             if stream.read(len(expected) + 1) != expected:
                 raise AgentBoxError("Review required reading changed")
+    return pages
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     text_settings, text_config=None, selected=None):
+                     text_settings, text_config=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -1807,6 +1831,10 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "original language and carry no comments or checkmarks. author-report.md, when present, is the coordinator's "
         "untrusted English brief: verify its claims against code. Use English for all "
         "commentary and the final report; preserve source quotations.\n"
+        "With scope tools use only mcp__scope__history and mcp__scope__inspect_path. "
+        "Use inspect_path with absolute evidence paths, entry alone for each page, "
+        "and project-relative paths for source. For nonempty changes read the inventory or index and relevant "
+        "patch ranges from the package before PASS or NEEDS_WORK. "
         "Start with bounded reads of diff-index.txt if listed, otherwise changed-paths.txt. "
         "The index's patch= column gives a file's section in full.diff. Its hunks= column gives "
         "patch-line:head-line+count. Use diff-text.txt for patch reads at the same line numbers when listed. "
@@ -1851,12 +1879,12 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         cleanup_review_evidence(evidence_path)
         raise AgentBoxError(
             f"Compact reviewer handoff exceeds {REVIEW_HANDOFF_MAX_BYTES} bytes; shorten repository path metadata")
-    prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root, selected=selected)
+    prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root)
     atomic_write_text(evidence_path / "handoff.txt", prompt, 0o400)
     return prompt
 
 
-def review_delivery(directory, prompt, settings, *, config=None, root=None, selected=None):
+def review_delivery(directory, prompt, settings, *, config=None, root=None):
     """The reviewed task and notes travel with the assignment; related requirements are paged
     required reading, and path and diff evidence is inspected on demand."""
     from .text_delivery import check_size
@@ -1870,8 +1898,7 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None, sele
                *((name, manifest["artifacts"][name]["path"], manifest["artifacts"][name]["sha256"])
                  for name in ("task.md", "author-report.md") if name in manifest["artifacts"])]
     parts = [prompt]
-    scoped = managed_prompt(settings, selected, "reviewer", root, prompt) if selected else None
-    size = len((scoped or prompt).encode("utf-8"))
+    size = len(prompt.encode("utf-8"))
     check_size(size, settings, "reviewer assignment")
     for name, source, digest in sources:
         path = Path(source)
@@ -2776,16 +2803,17 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             prepare(config)
             prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
                                       config.workflow.languages().engineering,
-                                      text_settings=config.workflow, text_config=config, selected=selected)
-            managed_prompt(config.workflow, selected, "reviewer", root, prompt)
+                                      text_settings=config.workflow, text_config=config)
+            assignment = {"review_head": saved["head"], "review_reads": {}}
+            managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)
-            delivered = read_delegation_input(root, descriptor)
+            delivered = read_delegation_input(root, descriptor, review_reads=assignment["review_reads"])
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
                          settings=settings, final_review=final)
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, delivered,
-                        assignment={"review_head": saved["head"]},
+                        assignment=assignment,
                         read_paths=[review_evidence_path(root, task.id, round_id)], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, repository, task.id, round_id)))
             except ProviderFailures as exc:

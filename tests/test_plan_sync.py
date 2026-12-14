@@ -25,24 +25,44 @@ REAL_RESOLVE = workflow.resolve
 class PlanSyncTests(WorkflowCase):
     def setUp(self):
         super().setUp()
+        self.sync_scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
         self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
         install_profiles(self.config)
         self.adapter.subtree.return_value = ["1"]
         self.binding = BINDING
         self.run_as("codex")
 
+    def test_another_tracker_binding_cannot_reconcile_or_reuse_a_sync_receipt(self):
+        """A checkout and task number can remain the same after switching tracker projects or repositories."""
+        from dataclasses import replace
+        prior = {"event": "manual", "status": "ERROR", "report": "Check the first project"}
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
+        other = replace(BINDING, project="2")
+        scope = plan_sync.tracker_scope(self.root, other, self.adapter)
+        self.assertIsNone(plan_sync.describe(self.root, self.task, scope, self.config)["last_result"])
+        self.adapter.subtree.return_value = ["1", "2"]
+        with self.assertRaisesRegex(AgentBoxError, "No pending plan sync"):
+            plan_sync.run(self.root, other, self.adapter, self.config, self.task, reconcile_file="unused")
+        github = replace(BINDING, provider="github")
+        for repository in ("owner/one", "owner/two"):
+            self.adapter.repository.return_value = repository
+            scope = plan_sync.tracker_scope(self.root, github, self.adapter)
+            self.assertIsNone(plan_sync.last_result(self.root, self.task, scope))
+            plan_sync.save(self.root, self.task, scope, {"status": "NATIVE"})
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
+
     def test_nonregular_checkout_record_is_refused_without_waiting_for_a_writer(self):
         """A reused checkout may contain a pipe or link where inspect expects a plan sync record."""
-        path = plan_sync.record_path(self.root, self.task)
+        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
         path.parent.mkdir(parents=True, exist_ok=True)
         os.mkfifo(path)
         probe = (
             "import sys; from pathlib import Path; from types import SimpleNamespace; "
             "from agent_box import workflow, plan_sync; workflow.WORKFLOW_STATE=Path(sys.argv[1]); "
-            "plan_sync.last_result(Path(sys.argv[2]), SimpleNamespace(id=sys.argv[3]))"
+            "plan_sync.last_result(Path(sys.argv[2]), SimpleNamespace(id=sys.argv[3]), sys.argv[4])"
         )
         env = {**os.environ, "PYTHONPATH": str(Path(workflow.__file__).resolve().parents[1])}
-        result = subprocess.run([sys.executable, "-c", probe, str(workflow.WORKFLOW_STATE), str(self.root), self.task.id],
+        result = subprocess.run([sys.executable, "-c", probe, str(workflow.WORKFLOW_STATE), str(self.root), self.task.id, self.sync_scope],
                                 capture_output=True, text=True, timeout=5, env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Refusing nonregular migration target", result.stderr)
@@ -51,9 +71,9 @@ class PlanSyncTests(WorkflowCase):
         original.write_text('{"status":"NATIVE"}')
         path.symlink_to(original)
         with self.assertRaisesRegex(AgentBoxError, "nonregular"):
-            plan_sync.last_result(self.root, self.task)
+            plan_sync.last_result(self.root, self.task, self.sync_scope)
         with self.assertRaisesRegex(AgentBoxError, "nonregular"):
-            plan_sync.save(self.root, self.task, {"status": "NEW"})
+            plan_sync.save(self.root, self.task, self.sync_scope, {"status": "NEW"})
         self.assertEqual(original.read_text(), '{"status":"NATIVE"}')
 
     def test_balanced_sync_native_result_and_managed_run_share_one_rotation(self):
@@ -169,7 +189,7 @@ class PlanSyncTests(WorkflowCase):
             result = self.run_workflow(*command, "--managed")
         self.assertEqual(result["route"]["model"], "weighted")
         self.assertEqual((result["status"], result["event"], result["backend"]), ("UNCHANGED", "plan", "managed"))
-        saved = plan_sync.last_result(self.root, self.task)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["status"], saved["event"], saved["backend"]), ("UNCHANGED", "plan", "managed"))
         self.assertEqual(run.call_count, 1)
         self.adapter.set_state.assert_not_called()
@@ -188,7 +208,7 @@ class PlanSyncTests(WorkflowCase):
         with routing_session(None), patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")):
             with self.assertRaisesRegex(AgentBoxError, "run agent-box workflow sync 1 --output reference$"):
                 self.run_workflow("sync", "1", "--native")
-        self.assertIsNone(plan_sync.last_result(self.root, self.task))
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_explicit_native_sync_checks_the_reserve_before_creating_a_record(self):
         """A reserve refusal must leave sync retryable without a pending run or reconciliation requirement."""
@@ -205,7 +225,7 @@ class PlanSyncTests(WorkflowCase):
                     self.run_workflow("sync", "1", "--native")
                 usage.assert_called_once_with("codex", no_cache=True)
                 save.assert_not_called()
-            self.assertIsNone(plan_sync.last_result(self.root, self.task))
+            self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
         with routing_session("codex"), patch.object(workflow, "usage_snapshot", return_value={
                 "windows": [{"remaining": 6, "reset_at": 4102444800}]}) as usage:
             opened = self.run_workflow("sync", "1", "--native")
@@ -231,7 +251,7 @@ class PlanSyncTests(WorkflowCase):
                 with self.assertRaisesRegex(AgentBoxError, "sync agent.*tracker"):
                     self.run_workflow("sync", "1", *flags)
         self.adapter.get.assert_not_called()
-        self.assertIsNone(plan_sync.last_result(self.root, self.task))
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_executor_marker_does_not_block_direct_tracker_edits(self):
         """The recursion diagnostic must leave the sync agent's actual description/comment work usable."""
@@ -282,7 +302,7 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(execute.call_count, 0 if native else 1)
                 self.assertEqual(result["status"], "ERROR")
                 self.assertEqual(result["report"], report)
-                self.assertEqual(plan_sync.last_result(self.root, self.task), result)
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
                 self.assertIn("--reconcile FILE", self.run_workflow("inspect", "1")["next_step"])
                 self.report.write_text("Readback still unavailable; do not repeat writes.\nSync: ERROR\n")
                 unresolved = self.run_workflow("sync", "1", "--reconcile", str(self.report))
@@ -403,13 +423,13 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(result["route"], blocked["route"])
         self.assertEqual(plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
                                             self.task, "after"), result)
-        self.assertNotIn("next_step", plan_sync.describe(self.root, self.task, self.config))
+        self.assertNotIn("next_step", plan_sync.describe(self.root, self.task, self.sync_scope, self.config))
         self.adapter.update.assert_not_called()
         self.adapter.set_state.assert_not_called()
 
     def test_invalid_saved_status_requires_reconciliation_before_another_executor(self):
         """Missing status cannot erase a pending run that may already have written tracker tasks."""
-        path = plan_sync.record_path(self.root, self.task)
+        path = plan_sync.record_path(self.root, self.task, self.sync_scope)
         path.parent.mkdir(parents=True, exist_ok=True)
         for fields in ({}, {"status": "interrupted"}, {"status": []}):
             with self.subTest(fields=fields), patch.object(workflow, "execute") as execute:
@@ -431,19 +451,19 @@ class PlanSyncTests(WorkflowCase):
         """A manual retry must not silently discard possible tracker writes from either backend."""
         for status in ("BLOCKED", "ERROR", "NATIVE", "RUNNING"):
             prior = {"status": status, "head": workflow.gw.head_sha(self.root), "event": "plan"}
-            plan_sync.save(self.root, self.task, prior)
+            plan_sync.save(self.root, self.task, self.sync_scope, prior)
             for flags in ([], ["--native"]):
                 with self.subTest(status=status, flags=flags), patch.object(workflow, "execute") as execute:
                     with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
                         self.run_workflow("sync", "1", *flags)
-                    self.assertEqual(plan_sync.last_result(self.root, self.task), prior)
+                    self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
                     execute.assert_not_called()
 
     def test_reconciliation_can_require_a_fresh_run_after_interrupted_executor_stops(self):
         """Recovery may verify partial writes without claiming synchronization is complete."""
         prior = {"status": "ERROR", "head": workflow.gw.head_sha(self.root), "event": "plan",
                  "reason": "response lost"}
-        plan_sync.save(self.root, self.task, prior)
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
         self.report.write_text("Sync agent stopped; reread saved edits, remaining tasks need plan sync.\nSync: REQUIRED\n")
         result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
         self.assertEqual(result["status"], "REQUIRED")
@@ -459,14 +479,14 @@ class PlanSyncTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, r"managed for this claude session.*"
                                                    r"run agent-box workflow sync 1 --output reference"):
             self.run_workflow("sync", "1", "--native")
-        self.assertIsNone(plan_sync.last_result(self.root, self.task))
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
         with self.assertRaisesRegex(AgentBoxError, "pass it with --native"):
             self.run_workflow("sync", "1", "--provider", "claude")
 
     def test_reconciliation_never_credits_old_work_to_a_new_head(self):
         """A moved checkout can reconcile old writes but must still schedule new decisions."""
         prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after"}
-        plan_sync.save(self.root, self.task, prior)
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
         workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "new source")
         self.report.write_text("Prior run verified; only blocker was historical Done text.\nSync: UNCHANGED\n")
         result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
@@ -481,14 +501,14 @@ class PlanSyncTests(WorkflowCase):
         """A bare outcome is not evidence, and successful results need no administrative override."""
         prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after"}
         for report in ("", "Sync: UPDATED\n", "\n **Sync: UNCHANGED**\n \t", "why\nSync: UPDATED\nSync: REQUIRED"):
-            plan_sync.save(self.root, self.task, prior)
+            plan_sync.save(self.root, self.task, self.sync_scope, prior)
             self.report.write_text(report)
             with self.subTest(report=report), self.assertRaises(AgentBoxError):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
-            self.assertEqual(plan_sync.last_result(self.root, self.task), prior)
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
         self.report.write_text("Verified all tasks.\nSync: UNCHANGED\n")
         for status in ("UPDATED", "UNCHANGED", "REQUIRED"):
-            plan_sync.save(self.root, self.task, {**prior, "status": status})
+            plan_sync.save(self.root, self.task, self.sync_scope, {**prior, "status": status})
             with self.subTest(status=status), self.assertRaisesRegex(AgentBoxError, "No pending"):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
 
@@ -646,14 +666,14 @@ class PlanSyncTests(WorkflowCase):
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["before", "after", "plan"]
         for event in ("before", "after", "plan"):
-            plan_sync.save(self.root, self.task, {"event": event, "head": workflow.gw.head_sha(self.root),
+            plan_sync.save(self.root, self.task, self.sync_scope, {"event": event, "head": workflow.gw.head_sha(self.root),
                                                  "status": "UNCHANGED"})
             scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, event)
             self.assertEqual(scheduled["status"], "UNCHANGED" if event == "after" else "REQUIRED")
-        plan_sync.save(self.root, self.task, {"event": "plan", "status": "ERROR", "reason": "response lost"})
+        plan_sync.save(self.root, self.task, self.sync_scope, {"event": "plan", "status": "ERROR", "reason": "response lost"})
         scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
         self.assertEqual(scheduled["status"], "ERROR")
-        self.assertEqual(plan_sync.describe(self.root, self.task, self.config)["last_result"], scheduled)
+        self.assertEqual(plan_sync.describe(self.root, self.task, self.sync_scope, self.config)["last_result"], scheduled)
         self.assertIn("Reconcile", self.run_workflow("inspect", "1")["next_step"])
 
     def test_initial_quota_rejections_reach_the_first_working_sync_without_reconciliation(self):
@@ -674,7 +694,7 @@ class PlanSyncTests(WorkflowCase):
         with patch.object(provider_runner, "build_command", side_effect=command):
             with self.assertRaisesRegex(workflow.NoSyncProvider, "No available plan sync provider"):
                 self.run_workflow("sync", "1", "--managed")
-            self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
             self.config.workflow.sync.models.append(last)
             result = self.run_workflow("sync", "1", "--managed")
         self.assertEqual((result["status"], result["route"]["model"]), ("UNCHANGED", "three"))
@@ -691,7 +711,7 @@ class PlanSyncTests(WorkflowCase):
         server.assert_called_once()
         self.assertNotIn("private-path", str(failed.exception))
         self.assertEqual(failed.exception.failures[0]["stage"], "preflight")
-        self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
 
     def test_invalid_child_environment_leaves_sync_required_without_dispatch(self):
         """A process creation error precedes tracker writes and needs no reconciliation."""
@@ -700,7 +720,7 @@ class PlanSyncTests(WorkflowCase):
                 self.assertRaises(workflow.NoSyncProvider) as caught:
             self.run_workflow("sync", "1", "--managed")
         self.assertEqual(caught.exception.failures[0]["stage"], "launch")
-        saved = plan_sync.last_result(self.root, self.task)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(saved["status"], "REQUIRED")
         self.assertNotIn("synthetic", json.dumps(saved))
         with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
@@ -727,7 +747,7 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "Could not configure the sync agent"):
                 self.run_workflow("sync", "1", "--managed")
         self.assertEqual(run.call_count, 2)
-        self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "REQUIRED")
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
         with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
             self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
 
@@ -753,7 +773,7 @@ class PlanSyncTests(WorkflowCase):
                           ("Task 5 reread; correction saved.", marker)):
                 report = "\r\n".join(parts) + "\r\n\r\n"
                 with self.subTest(parts=parts):
-                    result = plan_sync.complete(self.root, self.task, {}, report)
+                    result = plan_sync.complete(self.root, self.task, self.sync_scope, {}, report)
                     self.assertEqual(result["status"], "UPDATED")
                     self.assertEqual(result["report"], report)
                     self.assertEqual(plan_sync.outcome(report, reconciliation=True), "UPDATED")
@@ -767,7 +787,7 @@ class PlanSyncTests(WorkflowCase):
             report = "Could not verify the write.\n" + example
             result = {}
             with self.subTest(example=example), self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-                plan_sync.complete(self.root, self.task, result, report)
+                plan_sync.complete(self.root, self.task, self.sync_scope, result, report)
             self.assertEqual((result["status"], result["report"]), ("ERROR", report))
             with self.assertRaises(AgentBoxError):
                 plan_sync.outcome(report, reconciliation=True)
@@ -801,7 +821,7 @@ class PlanSyncTests(WorkflowCase):
                     self.report.write_text(report)
                 with self.assertRaisesRegex(AgentBoxError, "Invalid plan sync report.*original report retained"):
                     self.run_workflow("sync", "1", *(["--result", str(self.report)] if native else ["--managed"]))
-                saved = plan_sync.last_result(self.root, self.task)
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
                 self.assertEqual((saved["status"], saved["report"]), ("ERROR", report))
                 self.assertIn("missing standalone Sync line", saved["reason"])
                 inspected = self.run_workflow("inspect", "1")
@@ -828,7 +848,7 @@ class PlanSyncTests(WorkflowCase):
                 patch.object(workflow, "execute", side_effect=AgentBoxError("lost response")):
             with self.assertRaisesRegex(AgentBoxError, "writes may have completed"):
                 self.run_workflow("sync", "1", "--managed")
-        self.assertEqual(plan_sync.last_result(self.root, self.task)["status"], "ERROR")
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "ERROR")
 
     def test_stale_native_result_cannot_close_a_changed_source(self):
         self.run_workflow("sync", "1", "--native")
@@ -991,7 +1011,7 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "timeout"):
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
-            result = plan_sync.last_result(self.root, self.task)
+            result = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(result["status"], "ERROR")
             self.assertEqual(result["outstanding_updates"],
                              [{"task": "APP-3", "stage": "verified"}, {"task": "owner/repo#4", "stage": "updated"}])
@@ -1022,7 +1042,7 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "reconcile"):
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
-        result = plan_sync.last_result(self.root, self.task)
+        result = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(result["status"], "RUNNING")
         self.assertEqual(result["confirmed_updates"], [{"task": "2", "comment": "71"}])
         self.assertNotIn("saved", str(result))
@@ -1062,7 +1082,7 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "timeout"):
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
-        result = plan_sync.last_result(self.root, self.task)
+        result = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(result["status"], "ERROR")
         self.assertCountEqual(result["confirmed_updates"], [{"task": "1", "comment": key} for key in ("first", "72")])
         self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
@@ -1095,7 +1115,7 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "owner/project#42"):
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
-            result = plan_sync.last_result(self.root, self.task)
+            result = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(result["status"], "ERROR")
             self.assertIn("owner/project#42", result["reason"])
             self.assertNotIn("private", result["reason"])
@@ -1129,7 +1149,7 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(result["status"], "ERROR")
             self.assertEqual(result["report"], report.replace(secret, "<redacted credential>"))
             self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
-            self.assertEqual(plan_sync.last_result(self.root, self.task), result)
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
             with self.assertRaisesRegex(AgentBoxError, "reconcile"):
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()

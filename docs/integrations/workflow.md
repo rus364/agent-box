@@ -409,7 +409,13 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
 
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
   Put the verdict and each finding on separate lines outside quotes,
-  code blocks and HTML comments. A quoted example cannot authorize acceptance.
+  code blocks, link titles and HTML comments. A quoted example cannot authorize acceptance.
+  Managed reviewers on all three CLIs use the same read-only scope tools.
+  They must fetch every required page in order with
+  `inspect_path` using only `entry`. For nonempty changes they must also
+  read the index or path inventory and relevant patch ranges from the
+  evidence package. Without those reads only INCONCLUSIVE is accepted.
+  This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
   preserve severity. Use one finding per line with a plain bracketed
@@ -480,7 +486,7 @@ request, which the coordinator runs through `ab-sync`. A run reports
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
 (`` `Sync: UPDATED` ``) and surrounding whitespace are accepted.
-Keep it outside quotes, code blocks and HTML comments. A tab-padded
+Keep it outside quotes, code blocks, link titles and HTML comments. A tab-padded
 outcome next to another indented line counts as code. Missing,
 unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
@@ -538,8 +544,9 @@ result. Each entry identifies an update awaiting readback (`updated`), a
 matching readback awaiting a journal comment (`verified`), or a mismatched
 description (`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
-such as submitting an unchanged description, fails the tool without adding
-an uncertain write. Reread affected tasks and comments before reconciliation.
+such as submitting an unchanged description, permits a corrected write
+after rereading that task. An uncertain write requires reconciliation.
+Reread affected tasks and comments before reconciliation.
 For every managed sync route the tracker CLI checks the assigned checkout,
 tracker binding and, for GitHub, the repository owning local issue numbers.
 The last task read before a journal entry must still match the authorized
@@ -726,8 +733,9 @@ The complete Git inventory in `changed-paths.txt` and the saved `full.diff`
 remain hashed evidence. Review refuses changes touching known private
 integration paths, including deletions and either side of a rename.
 This includes removed MiniMax profiles in a home-directory checkout.
-Repository instructions cannot import private inputs, Git metadata,
-workflow state or hard-linked files. Submodule patches
+Repository instruction imports must stay inside the checkout. They cannot
+include private inputs, Git metadata, workflow state, symlinks or hard-linked files.
+Keep workflow storage distinct from the checkout root. Submodule patches
 show the commit change without including another repository's files.
 For a large patch, an optional bounded `diff-index.txt`
 adds file sections and a preview of hunk locations in

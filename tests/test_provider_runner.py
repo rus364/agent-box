@@ -222,8 +222,12 @@ class ProviderRunnerTests(unittest.TestCase):
             for prefix, marker in (("Review incomplete.", "Verdict: PASS"),
                                    ("Verdict: NEEDS_WORK", "- [LOW] doc:1 — typo")):
                 report = f"{prefix}\r\n{start}{separator}{marker}\r\n{end}"
-                with self.subTest(report=report), self.assertRaises(runner.ProviderFailure):
-                    runner.review_report(report)
+                if start == "> Example" and marker.startswith("- "):
+                    # A new list interrupts a quoted paragraph.
+                    self.assertEqual(runner.review_report(report)["findings"][0]["severity"], "LOW")
+                else:
+                    with self.subTest(report=report), self.assertRaises(runner.ProviderFailure):
+                        runner.review_report(report)
         for example in ("~~~text\ncheck\n~~~~", "<!-- example -->", "> quotation\n", "Use `<pre>` here."):
             self.assertEqual(runner.review_report(example + "\n**Verdict:** PASS")["verdict"], "PASS")
 
@@ -266,6 +270,24 @@ class ProviderRunnerTests(unittest.TestCase):
                     with self.assertRaises(AgentBoxError):
                         parse(sample + marker + "\n</blockquote>")
                     parse(sample + "</blockquote>\n" + marker)
+
+    def test_a_multiline_title_or_quoted_paragraph_cannot_decide_a_workflow(self):
+        """A title can hide a whole line, while a quoted heading ends before the next paragraph."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            for template in ('[Example](guide "Start\n{}\nEnd")', "[ref]: guide 'Text\n{}\nEnd'",
+                             "![image](<two words> (Title\n{}\nEnd))", "> paragraph\n{}",
+                             '<blockquote>\n\n[demo](guide "</blockquote>")\n{}\n</blockquote>'):
+                for newline in ("\r", "\n", "\r\n"):
+                    text = template.format(label).replace("\n", newline)
+                    with self.subTest(text=text), self.assertRaises(AgentBoxError):
+                        parse(text)
+            for evidence in ("> # Evidence", "> > ## Evidence", "> ---", "> - ## Summary",
+                             '[Example](guide "Start\nEnd")', "[ref]: guide 'Text\nEnd'",
+                             '[demo](guide "literal <blockquote>")'):
+                parse(evidence + "\n" + label)
+        self.assertEqual(runner.review_report("> Paragraph\n## Verdict: PASS")["verdict"], "PASS")
 
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""
@@ -1327,6 +1349,21 @@ class FailureDiagnosticsTests(unittest.TestCase):
         self.assertEqual(self.run_response(b"codex events", route={**self.route, "provider": "codex"},
                                            result=prose.encode()), expected)
         self.assertFalse((self.state / "provider-failures").exists())
+
+    def test_oversized_managed_stream_stops_the_cli_and_cannot_authorize_completion(self):
+        """Neither a stalled writer nor a quick exit with a plausible verdict can escape the capture check."""
+        with patch.object(self.r, "CAPTURE_LIMIT", 1024):
+            for fd in (1, 2):
+                script = f"import os,time; os.write({fd}, b'x'*1025); time.sleep(60)"
+                command = [sys.executable, "-c", script]
+                with self.subTest(fd=fd), patch.object(self.r, "build_command", return_value=command), \
+                        self.assertRaisesRegex(self.r.ProviderFailure, "capture limit") as caught:
+                    self.r.run(self.route, "reviewer", self.root, "prompt", timeout=5)
+                self.assertEqual(caught.exception.diagnostic["exit_code"], -signal.SIGKILL)
+            completed = unittest.mock.Mock()
+            with self.assertRaisesRegex(self.r.ProviderFailure, "capture limit"):
+                self.run_response(self.envelope, stderr=b"x" * 1025, on_completed=completed)
+            completed.assert_not_called()
 
     def test_streams_are_written_where_they_survive_a_killed_runner(self):
         """The process writes straight into the private run directory, so a kill leaves its streams behind.

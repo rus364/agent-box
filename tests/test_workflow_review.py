@@ -2255,14 +2255,14 @@ class ReviewerInputTests(unittest.TestCase):
             (root / "AGENTS.md").write_text("Mandatory review rule.\n")
             task = Task("1", "1", "Review", description="## Goal\nReview it.\n")
             evidence_path = workflow.review_evidence_path(root, task.id, "unreadable-instruction")
-            original_open = Path.open
+            original_open = os.open
 
             def fail_instruction_read(path, *args, **kwargs):
-                if path == root / "AGENTS.md":
+                if path == "AGENTS.md" and kwargs.get("dir_fd") is not None:
                     raise OSError("synthetic read failure")
                 return original_open(path, *args, **kwargs)
 
-            with patch.object(Path, "open", new=fail_instruction_read), \
+            with patch.object(os, "open", new=fail_instruction_read), \
                  self.assertRaisesRegex(AgentBoxError, "Cannot read repository instruction AGENTS.md"):
                 workflow.reviewer_handoff(root, "main", task, task, [task], "Validation: not run.", committed_scope(root),
                                           "", "unreadable-instruction",

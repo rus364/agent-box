@@ -385,8 +385,16 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 adapter.update.side_effect = TrackerError("No changes requested")
                 with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
                     role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
-                    with self.assertRaises(ValueError):
-                        role_tools.tracker(root, settings, dict(action="update", task="1", revision=revision, text=text))
+                    args = dict(action="update", task="1", revision=revision, text=text)
+                    if dispatched:
+                        with self.assertRaises(ValueError):
+                            role_tools.tracker(root, settings, args)
+                    else:
+                        self.assertIn("before dispatch", role_tools.tracker(root, settings, args))
+                        with self.assertRaises(ValueError):
+                            role_tools.tracker(root, settings, args)
+                        role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
+                        self.assertIn("before dispatch", role_tools.tracker(root, settings, args))
                 self.assertEqual(adapter.update.called, dispatched)
                 self.assertEqual((root / "tracker-pending").exists(), dispatched)
                 self.assertEqual(role_tools.outstanding_updates(root, str), [])
@@ -417,8 +425,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                     adapter.writable = Mock(return_value=changed)
                 with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
                     role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
-                    with self.assertRaises(ValueError):
-                        role_tools.tracker(root, settings, dict(action="update", task="1", revision="r", text="new"))
+                    refused = role_tools.tracker(root, settings, dict(action="update", task="1", revision="r", text="new"))
+                    self.assertIn("before dispatch", refused)
                 self.assertEqual(client.mock_calls, [])
                 self.assertFalse((root / "tracker-pending").exists())
 
@@ -1677,6 +1685,71 @@ open('consumed', 'w').close()
             self.assertEqual(report.read_text(), "old verdict")
             self.assertTrue(workflow.private_input(report, workflow.private_inputs(self.root, self.config)))
 
+    def test_workflow_storage_equal_to_the_checkout_is_diagnosed_before_granting_tools(self):
+        """Removing the overlapping exclusion would expose every old review to the next reviewer."""
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, AGENT_BOX_WORKFLOW_STATE=str(self.root)):
+            with self.assertRaisesRegex(AgentBoxError, "checkout root"):
+                role_tools.server({}, "reviewer", Path(tmp), self.root, [])
+
+    def test_unusable_home_does_not_disable_an_unrelated_tool(self):
+        """A cycle or a non-directory cannot have live children, but the home itself stays excluded."""
+        home = self.root / "inactive"
+        (self.root / "source").write_text("ordinary")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=str(home)):
+            for kind in ("cycle", "file"):
+                if kind == "cycle":
+                    home.symlink_to(home.name)
+                else:
+                    home.write_text("private")
+                role_tools.server({}, "reviewer", Path(tmp), self.root, [], config=config.Config())
+                hidden = json.loads((Path(tmp) / "scope.json").read_bytes())["protected"]
+                self.assertIn("ordinary", role_tools.file_tool(self.root, [], "inspect_path",
+                                                              dict(path="source"), protected=hidden))
+                for entry in ("inactive", "inactive/auth.json"):
+                    with self.subTest(kind=kind, entry=entry), self.assertRaises(ValueError):
+                        role_tools.file_tool(self.root, [], "inspect_path", dict(path=entry), protected=hidden)
+                home.unlink()
+
+    def test_only_complete_ordered_reads_from_the_round_can_authorize_review(self):
+        """Partial, missing and same-named project files cannot prove delivery of the supplied package."""
+        import hashlib
+        import subprocess
+        from agent_box.text_delivery import page_files
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            package.mkdir()
+            pages = list(page_files(package, b"x" * 300, 256))
+            for name, content in pages:
+                (package / name).write_bytes(content)
+                (self.root / name).write_bytes(content)
+            first, last = (name for name, _ in pages)
+            reading = dict(pages=[hashlib.sha256(content).hexdigest() for _, content in pages], changes=True)
+            route = {"assignment": {"review_reads": reading}}
+            server, _ = role_tools.server(route, "reviewer", private, self.root, [package])
+            def inspect(entry, **options):
+                command = [server["command"], *server["args"]]
+                args = dict(entry=str(entry), **options)
+                call = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=args))
+                reply = subprocess.check_output(command, input=json.dumps(call) + "\n", text=True)
+                self.assertNotIn("isError", json.loads(reply)["result"])
+            inspect(package / last)
+            inspect(package / first, limit=1)
+            inspect(first)
+            inspect(package / last)
+            inspect(package / first)
+            self.assertFalse(role_tools.review_delivered(private, dict(reading, changes=False)))
+            inspect(package / last)
+            self.assertTrue(role_tools.review_delivered(private, dict(reading, changes=False)))
+            inspect(package / "changed-paths.txt")
+            (package / "diff-index.txt").write_text("change\n")
+            (package / "full.diff").write_text("+ change\n")
+            inspect(package / "full.diff", start=20)
+            inspect(package / "diff-index.txt")
+            self.assertFalse(role_tools.review_delivered(private, reading))
+            inspect(package / "full.diff")
+            self.assertTrue(role_tools.review_delivered(private, reading))
+
     def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
         """An immutable source page must not silently normalize bytes under review."""
         import subprocess
@@ -2452,6 +2525,14 @@ open('consumed', 'w').close()
                             result = workflow.execute(self.config.workflow, selected, role, self.root,
                                                       "check", evidence, assignment=grant)
                             self.assertEqual(result["route"]["provider"], provider)
+                # Removing MiniMax from the configuration must not remove
+                # the required reading from a managed review.
+                role = "reviewer"
+                evidence = [package]
+                grant = {"review_head": head, "review_reads": {"pages": ["0" * 64], "changes": False}}
+                with self.assertRaisesRegex(workflow.ProviderFailures, "required pages"):
+                    workflow.execute(self.config.workflow, dict(other, fallbacks=[]), role, self.root,
+                                     "check", evidence, assignment=grant)
 
     def test_wrong_minimax_version_cannot_reserve_a_managed_review(self):
         """A deterministic installation mismatch must not consume either failed-launch allowance."""
@@ -2480,8 +2561,10 @@ open('consumed', 'w').close()
         bin_dir.mkdir()
         model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
                      protocol="openai-completions", providerSource="custom_provider", variant="thinking")
+        version = "import sys\nif sys.argv[1:] == ['--version']: print('0.8.8'); sys.exit()\n"
+        answer = "sys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")"
         for name, script in (("claude", "open('change', 'w').write('done')\nprint('{\u0022result\u0022:\u0022Edited\u0022}')"),
-                             ("mcode", "import sys\nif sys.argv[1:] == ['--version']: print('0.8.8'); sys.exit()\nsys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")")):
+                             ("mcode", version + answer)):
             exe = bin_dir / name
             exe.write_text("#!/usr/bin/env python3\n" + script)
             exe.chmod(0o700)
@@ -2493,6 +2576,24 @@ open('consumed', 'w').close()
             self.assertEqual((self.root / "change").read_text(), "done")
             workflow.gw.git(self.root, "add", "change")
             workflow.gw.git(self.root, "commit", "-m", "Fixture change")
+            with self.assertRaisesRegex(workflow.ProviderFailures, "invalid-report"):
+                self.run_workflow("review", "1", "--managed", "--author", "claude")
+            self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
+            reader = r"""
+import json, os, subprocess
+from pathlib import Path
+server = json.loads((Path(os.environ["MINIMAX_DATA_DIR"]) / "mcp.json").read_bytes())["mcpServers"]["scope"]
+prompt = sys.stdin.read()
+handoff = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])[0]
+pages = handoff["required_reading"]
+root = Path(pages["path"]).parent
+entries = [f"page-{i:06d}.txt" for i in range(1, pages["pages"] + 1)] + ["changed-paths.txt", "full.diff"]
+calls = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(name="inspect_path",
+                arguments=dict(entry=str(root / name))))) + "\n" for i, name in enumerate(entries))
+replies = subprocess.check_output([server["command"], *server["args"]], input=calls, text=True)
+assert all(not json.loads(line)["result"].get("isError") for line in replies.splitlines())
+"""
+            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + reader + answer)
             with patch.object(role_tools, "server", wraps=role_tools.server) as server:
                 result = self.run_workflow("review", "1", "--managed", "--author", "claude")
                 self.assertEqual(server.call_args.args[0]["assignment"]["review_head"], workflow.gw.head_sha(self.root))

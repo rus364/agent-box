@@ -1,5 +1,6 @@
 """Private stdio MCP server for a single managed workflow role. Runs under python -I -S."""
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -40,7 +41,10 @@ def names(role):
     return {"mcp__scope__" + item["name"] for item in tools(role)}
 
 
-def role_prompt(role, root, prompt):
+def role_prompt(role, root, prompt, assignment=None):
+    if role == "reviewer" and "review_reads" in (assignment or {}):
+        # The sealed handoff already includes managed reader instructions.
+        return prompt
     if role == "sync":
         from .plan_sync import tool_prompt
         prompt = tool_prompt(prompt)
@@ -153,7 +157,7 @@ def nested_git_paths(root, search, excluded):
 
 
 def project_scope(root, original, config, search, *, roots=None, history=False, pages_only=False):
-    """Share exclusions with instruction imports, which may point outside the checkout."""
+    """Share exclusions between scoped file tools and instruction imports."""
     from .paths import folded_path, private_workflow_roots
     from .workflow_state import WORKFLOW_STATE
     git = {}
@@ -202,6 +206,9 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     # assignment's explicit page grant crosses that boundary.
     workflow_roots = private_workflow_roots(original) | {WORKFLOW_STATE}
     workflow_roots.update(Path(os.path.realpath(path)) for path in tuple(workflow_roots))
+    if project in workflow_roots and not pages_only:
+        from .errors import AgentBoxError
+        raise AgentBoxError("Workflow storage cannot be the checkout root. Select a separate workflow directory.")
     workflow_paths = sorted({str(path) for path in map(project_name, workflow_roots)
                              if roots is None or path.is_relative_to(project)})
     # Protect the resolved paths even when the project refers to the
@@ -272,6 +279,7 @@ def server(route, role, private, root, read_paths, *, config=None):
 def uses_scope(route, role, assignment=None):
     assignment = route.get("assignment", assignment)
     return (route.get("scope_required") or route["provider"] == "mcode" or role == "sync"
+            or role == "reviewer" and "review_reads" in (assignment or {})
             or role == "worker" and bool((assignment or {}).get("writes"))
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 
@@ -478,11 +486,17 @@ def tracker(root, config, args):
                     failed.with_name("pending-read-conflict-" + journal.name).touch()
                     failed.with_name("tracker-pending").unlink()
                     return f"Verification conflict for task {task}. Stop and report Sync: ERROR."
-                # A local refusal still fails the tool. Only positive evidence
-                # that no mutation was sent removes the reconciliation target.
+                # Only a proved local refusal can be retried in this turn.
+                # MCP errors terminate MiniMax, so return data and require
+                # a fresh canonical read before allowing another write.
                 if (action in ("comment", "update") and isinstance(detail, dict)
                         and detail.get("write_dispatched") is False):
+                    if source:
+                        failed.with_name("pending-read-refused-" + journal.name).touch()
                     failed.with_name("tracker-pending").unlink()
+                    if source:
+                        return (f"Tracker refused {action} before dispatch. Reread task {task} with canonical_id=true "
+                                "before correcting the write or report Sync: ERROR.")
                 if action == "get" and isinstance(detail, dict) and (choices := detail.get("ambiguous_ids")):
                     # The tracker has already checked read scope for each ID.
                     # Never pass through stderr or choose between candidates here.
@@ -522,6 +536,7 @@ def tracker(root, config, args):
                                     and (not comments or args.get("comments"))):
                                 retry.unlink()
                 journal = obligation(canonical)
+                clear_transient(failed.with_name("pending-read-refused-" + journal.name))
                 if journal.exists():
                     update = json.loads(journal.read_text())
                     # A conflicting readback is evidence for reconciliation.
@@ -736,9 +751,15 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None):
     excluded = set()
 
     def exclude(entry, parent=None):
-        with contextlib.suppress(FileNotFoundError):
+        try:
             item = os.stat(entry, dir_fd=parent, follow_symlinks=False)
-            excluded.add((item.st_dev, item.st_ino))
+        except OSError as exc:
+            # A stale home may be a file or link cycle. Its inaccessible
+            # children have no inode to alias. Keep the path exclusions.
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            return
+        excluded.add((item.st_dev, item.st_ino))
 
     def check_entry(info):
         if (info.st_dev, info.st_ino) in excluded:
@@ -910,12 +931,36 @@ def _read_page(lines, args):
     return "".join(result), False
 
 
+def review_read(private, reading, entry, text):
+    """Only complete pages from this attempt can advance the ordered reading."""
+    if match := re.fullmatch(r"page-([0-9]{6})\.txt", entry):
+        index = int(match[1])
+        if (1 <= index <= len(reading["pages"])
+                and (index == 1 or (private / f"read-page-{index - 1}").exists())
+                and hashlib.sha256(text.encode()).hexdigest() == reading["pages"][index - 1]):
+            (private / f"read-page-{index}").touch()
+    elif re.search(r"^\d+\t[^\r\n]+", text, re.M):
+        # Empty ranges, directory listings and missing-file notices do
+        # not demonstrate delivery of any part of the assigned changes.
+        if entry in ("changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt"):
+            (private / "read-inventory").touch()
+        elif entry in ("full.diff", "diff-text.txt", "diff-lines.txt"):
+            (private / "read-patch").touch()
+
+
+def review_delivered(private, reading):
+    if not reading.get("pages") or not (private / f"read-page-{len(reading['pages'])}").exists():
+        return False
+    return not reading["changes"] or all((private / name).exists() for name in ("read-inventory", "read-patch"))
+
+
 def serve(config):
     role = config["role"]
     root = Path(config["root"])
     catalog = tools(role)
     # Decode complete JSON frames from bytes, independently of stdio's locale.
     for line in getattr(sys.stdin, "buffer", sys.stdin):
+        delivered = None
         request = json.loads(line)
         if "id" not in request:
             continue
@@ -949,6 +994,11 @@ def serve(config):
                         protected = config["evidence_protected"] if evidence else config["protected"]
                         text = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                          config["assignment"].get("writes", ()), protected, config.get("profiles"))
+                        if evidence and role == "reviewer" and "review_reads" in config["assignment"]:
+                            target = root / args["entry"]
+                            if target.parent == paths[0]:
+                                delivered = (Path(config["failed"]).parent, config["assignment"]["review_reads"],
+                                             target.name, text)
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise
@@ -965,6 +1015,8 @@ def serve(config):
             print(json.dumps(reply), flush=True)
             continue
         print(json.dumps({**reply, "result": result}), flush=True)
+        if delivered:
+            review_read(*delivered)
 
 
 if __name__ == "__main__":

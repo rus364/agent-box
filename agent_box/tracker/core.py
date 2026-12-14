@@ -8,7 +8,9 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
-from ..markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, fence_marker
+from ..markdown import INLINE_TARGET, code_spans, escaped, fence_marker
+from ..markdown import REFERENCE as _REFERENCE, DEFINITION as _DEFINITION
+from ..markdown import html_end as _html_end, interrupts as _interrupts, quoted_paragraph as _quoted_paragraph
 from ..markdown import LIST_MARKER as _LIST_MARKER, thematic_break as _thematic_break
 
 NORMALIZED_LABEL = "ab:normalized"
@@ -296,51 +298,6 @@ def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None 
     return sorted(ready, key=lambda t: (-t.priority, t.project, t.id))
 
 
-_BLOCK_TAG = re.compile(r"</?" + BLOCK_TAG_NAME + r"(?:\s|/?>|$)", re.I | re.ASCII)
-_TAG_LINE = re.compile(
-    r"(?:</[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*" + OPEN_TAG_END + r")[ \f]*$", re.ASCII)
-_HTML_BLOCKS = (
-    (re.compile(r"<(?:script|pre|style|textarea)(?:\s|>|$)", re.I | re.ASCII),
-     re.compile(r"</(?:script|pre|style|textarea)>", re.I | re.ASCII)),
-    (re.compile(r"<!--"), re.compile(r"-->")),
-    (re.compile(r"<\?"), re.compile(r"\?>")),
-    (re.compile(r"<![a-zA-Z]"), re.compile(">")),
-    (re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")),
-)
-_BLANK = re.compile(r"^ *$")
-
-
-def _html_end(text, paragraph):
-    """Raw blocks use terminators, other HTML blocks run to the next blank line."""
-    if text.startswith("<"):
-        for start, end in _HTML_BLOCKS:
-            if start.match(text):
-                return end
-        # A complete inline tag alone cannot interrupt a paragraph.
-        if _BLOCK_TAG.match(text) or (not paragraph and _TAG_LINE.match(text)):
-            return _BLANK
-
-
-def _interrupts(text, *, paragraph=True):
-    return (_LIST_MARKER.match(text) or fence_marker(text) or _thematic_break(text)
-            or re.match(r"#{1,6}(?: |$)|>", text) or _html_end(text, paragraph))
-
-
-def _quoted_paragraph(text):
-    """Only paragraph content can continue without a quote marker or list indentation."""
-    while text.startswith(">"):
-        text = text[1:]
-        spaces = len(text) - len(text.lstrip(" "))
-        if spaces > 4:
-            return False
-        text = text[spaces:]
-        while (bullet := _LIST_MARKER.match(text)) and not _thematic_break(text):
-            if len(bullet["space"]) > 4:
-                return False
-            text = text[bullet.end():]
-    return bool(text and not _interrupts(text, paragraph=False))
-
-
 def _table_delimiter(header, text):
     """GFM requires one alignment cell per column of the preceding line."""
     if text[0] not in "|:-" or _LIST_MARKER.match(text):
@@ -486,13 +443,6 @@ def _checklist(body, definitions=None):
 
 def checkboxes(body: str):
     return _checklist(body)[0]
-
-
-_REFERENCE = re.compile(r"\[((?:\\.|[^\[\]\\]){1,999})\]")
-_DEFINITION = re.compile(
-    r"^(?:[ \t>]|(?:[-+*]|[0-9]{1,9}[.)])[ \t])*" + _REFERENCE.pattern +
-    r":[ \t]*(?:\n[ \t>]*)?(?:<[^>\n]*>|\S+)"
-    r"""(?:(?:[ \t]+|[ \t]*\n[ \t>]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*$""", re.M)
 
 
 def _reference_key(label):
