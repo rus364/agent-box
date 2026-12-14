@@ -200,7 +200,8 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
                 for flags, expected in ((["--notify"], True), (["--notify", "--env", off + "=1"], False),
                                         (["--no-notify", "--env", off + "="], False), ([], False)):
                     options, _ = launch_options.parse(flags)
-                    self.assertEqual(runtime.box_notifications(runtime.launch_config(options)), expected)
+                    credentials = runtime.session_notifications(runtime.launch_config(options), "codex", [])
+                    self.assertEqual(bool(credentials), expected)
                 self.assertEqual(config.box.env.set, saved)
                 self.assertTrue(bot.enabled)
 

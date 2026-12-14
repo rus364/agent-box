@@ -3715,9 +3715,28 @@ def launch_in_workspace_container(
 PRESSURE_REAP_OPT_OUT = "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"
 
 
-def box_notifications(config):
+def session_notifications(config, agent, rest, *, host_env=None):
+    """Choose one complete grant before any literal session environment overrides."""
+    env = os.environ if host_env is None else host_env
     off = notify_module.NOTIFY_OFF_ENV
-    return config.host.notifications.usable and not config.box.env.set.get(off, os.environ.get(off))
+    if (agent not in LAUNCH_AGENTS or getattr(config, "_launch", {}).get("notify") is False
+            or config.box.env.set.get(off, env.get(off))):
+        return {}
+    session = (is_claude_session_invocation(rest) if agent == "claude"
+               else host_interactive_invocation(agent, rest, batch=True))
+    if not session:
+        return {}
+    if host_env is not None:
+        if env.get("AGENT_BOX_RUNTIME_CONFIG") and inside_box():
+            # A workspace snapshot omits host settings. Only the parent
+            # session can supply this pair, never a mix with --env values.
+            keys = notify_module.BOT_KEYS
+            return {k: env[k] for k in keys} if all(env.get(k) for k in keys) else {}
+        if agent != "mcode":
+            # Host hooks read their own file. MiniMax uses a separate observer.
+            return {}
+    bot = config.host.notifications
+    return notify_module.bot_environment(bot) if bot.usable else {}
 
 
 def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None = None,
@@ -3758,9 +3777,6 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         env.update(proxy)
         forwarded.extend(f"--env={name}" for name in proxy)
     forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in notify_module.BOT_KEYS]
-    if agent in {"claude", "codex"} and box_notifications(config):
-        env.update(notify_module.bot_environment(config.host.notifications))
-        forwarded.extend(f"--env={name}" for name in notify_module.BOT_KEYS)
     # `--env=NAME` means inherit NAME from the local podman client. Convert
     # the existing helpers' argv spelling into exec_argv's compact form.
     # Other agents may also run managed Claude children.
@@ -4235,6 +4251,7 @@ def _runtime_main(
         shell_proxy = (path, proxy)
         proxy = {AGENT_PROXY_FILE: str(CONTAINER_LAUNCH_ENV / path.name)}
     try:
+        notifications = session_notifications(config, agent, rest) if session_tools else {}
         if agent == "shell":
             command = ["bash", "--login", *rest]
         elif agent == "doctor":
@@ -4264,8 +4281,7 @@ def _runtime_main(
         elif agent == "mcode":
             browsers = {name: browser.box_client(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            mcode_notify = session_tools and box_notifications(config)
-            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=mcode_notify,
+            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=bool(notifications),
                                             desktop=bool(herdr_key) and apply_integrations,
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
                                             setup=not apply_integrations)
@@ -4307,13 +4323,12 @@ def _runtime_main(
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
                                                      inherited_proxy=inherited_proxy)
+            process_env.update(notifications)
+            invocation.extend(notifications)
             # The first client seeds the shared server. Only TERM belongs
             # there. Deliver the rest to this pane after tmux starts it.
             terminal_env = [item for item in invocation if item.startswith("TERM=")]
             if agent == "mcode":
-                if mcode_notify:
-                    process_env.update(notify_module.bot_environment(config.host.notifications))
-                    invocation.extend(notify_module.BOT_KEYS)
                 invocation = [item for item in invocation if item not in data
                               and item not in {"MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED"}]
                 if not session:
@@ -5139,6 +5154,7 @@ def _host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env[PRESSURE_REAP_OPT_OUT] = "1"
         proxy = agent_proxy_environment(config, inherited_proxy)
+        notifications = session_notifications(config, agent, rest, host_env=env)
         # ``box.env.set`` states what a session should have; a host session is still a
         # session. ``box.env.forward`` has nothing to do here -- host mode already
         # runs in the very shell those names would have been forwarded from, so
@@ -5186,11 +5202,9 @@ def _host_main(
             env[CLAUDE_SAFE_MODE_ENV] = "1"
         if getattr(config, "_launch", {}).get("notify") is False:
             env[notify_module.NOTIFY_OFF_ENV] = "1"
-        if not nested or env.get(notify_module.NOTIFY_OFF_ENV):
-            # Host hooks read their own credential file. A nested box still
-            # needs the explicit grant from the parent session.
-            for key in notify_module.BOT_KEYS:
-                env.pop(key, None)
+        for key in notify_module.BOT_KEYS:
+            env.pop(key, None)
+        env.update(notifications)
         # agent-box's own request channel is not part of the session it describes.
         for key in [k for k in env if k.startswith(ENV_PREFIX)]:
             del env[key]
@@ -5244,12 +5258,6 @@ def _host_main(
         if agent == "mcode":
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
-            # Information commands exec directly, without the observer wrapper.
-            for key in notify_module.BOT_KEYS:
-                env.pop(key, None)
-            mcode_notify = session_tools and config.host.notifications.usable and not env.get(notify_module.NOTIFY_OFF_ENV)
-            if mcode_notify:
-                env.update(notify_module.bot_environment(config.host.notifications))
         remote = not api_provider and remote_control_invocation(agent, rest, options)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
@@ -5265,7 +5273,7 @@ def _host_main(
         desktop_created = desktop_launch(config, agent, rest)
         herdr_terminal = bool(desktop_created)
         if agent == "mcode":
-            command = mcode_bridge.command(command, browsers, notifications=mcode_notify, desktop=herdr_terminal,
+            command = mcode_bridge.command(command, browsers, notifications=bool(notifications), desktop=herdr_terminal,
                                             skills=mcode_bridge.shared_skills() if session_tools else None)
             # Quota, managed roles and Herdr inherit the account without argv.
             call = mcode.invocation(rest)

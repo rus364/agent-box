@@ -87,5 +87,8 @@ to prompts in the terminal. Phone control is unavailable with MiniMax Code
 `~/.config/agent-box/config.json` (mode 0600). Boxes never see that file; they
 receive only the token and chat ID, and only while notifications are usable.
 A box pane receives them through a private one-use file, keeping them out
-of the shared tmux server. Managed workflow roles drop both variables.
+of the shared tmux server. Inside a workspace, a nested `--host` session
+can reuse only the complete pair passed to its parent. Environment
+overrides cannot supply or redirect it. Help, version and login commands
+receive neither value. Managed workflow roles drop both variables.
 Use `--no-notify` to disable notices for one launch.

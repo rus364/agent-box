@@ -1023,6 +1023,64 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.host_main("mcode", ["update"])
             call.assert_called_once()
 
+    def test_nested_sessions_reuse_only_the_whole_parent_notification_grant(self):
+        """A rendered box has no host settings. An overlay cannot supply or redirect the parent's grant."""
+        notify = runtime.notify_module
+        token, chat = notify.BOT_KEYS
+        parent = {token: "fixture-token", chat: "fixture-chat"}
+        bot = self.config.host.notifications
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, parent[token], parent[chat]
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime.sync_tracker_runtime(self.config, directory, policy=True, container=True)
+        snapshot = directory / "config.json"
+        self.assertNotIn("fixture-", snapshot.read_text())
+        with (mock.patch.object(runtime, "launch_config", self.real_launch_config),
+              mock.patch("agent_box.project_config.load", return_value={}),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(mcode, "check_image"), mock.patch.object(mcode, "profiles_mounted", return_value=True),
+              mock.patch.object(runtime, "tmux_enabled", return_value=False),
+              mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for agent in ("claude", "codex", "mcode"):
+                batch = ["-p", "prompt"] if agent == "claude" else ["exec", "prompt"]
+                for inherited, flags, args, expected in (
+                        (parent, [], [], parent),
+                        (parent, [], batch, parent),
+                        (parent, ["--env", chat + "=other"], [], parent),
+                        (parent | {notify.NOTIFY_OFF_ENV: "1"}, [], [], {}),
+                        (parent, ["--no-notify", "--env", notify.NOTIFY_OFF_ENV + "="], [], {}),
+                        (parent, ["--env", notify.NOTIFY_OFF_ENV + "=1"], [], {}),
+                        ({token: parent[token]}, ["--env", chat + "=other"], [], {}),
+                        ({}, ["--env", token + "=other", "--env", chat + "=other"], [], {}),
+                        (parent, [], ["--version"], {})):
+                    source = dict(inherited, AGENT_BOX_RUNTIME_CONFIG=str(snapshot))
+                    with self.subTest(agent=agent, flags=flags, args=args), mock.patch.dict(os.environ, source, clear=True):
+                        options, _ = launch_options.parse([*flags, agent])
+                        runtime.host_main(agent, args, options)
+                        command = call.call_args.args[0]
+                        env = call.call_args.kwargs["env"]
+                        self.assertNotIn("fixture-", str(command))
+                        self.assertEqual({k: env[k] for k in notify.BOT_KEYS if k in env}, expected)
+                        if agent == "mcode" and args != ["--version"]:
+                            settings = json.loads(command[command.index("_mcode-start") + 1])
+                            with mock.patch.dict(os.environ, env, clear=True):
+                                events = runtime.mcode_bridge.session_events(settings, os.getpid())
+                            self.assertEqual(events, runtime.mcode_bridge.NOTICE_EVENTS if expected else ())
+
+    def test_box_information_commands_do_not_receive_notification_credentials(self):
+        """Only sessions can deliver events, even when a usable bot is configured."""
+        bot = self.config.host.notifications
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "fixture-token", "fixture-chat"
+        for agent in ("claude", "codex", "mcode"):
+            for args in (["--version"], ["--help"], ["auth", "login"] if agent == "claude" else ["login"]):
+                with self.subTest(agent=agent, args=args), mock.patch.object(runtime, "tmux_enabled", return_value=False):
+                    with self.assertRaises(SystemExit):
+                        runtime.runtime_main([agent, *args], runtime.PACKAGE_ROOT)
+                    _, _, command, flags, env = self.launch.call_args.args
+                    self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(env))
+                    self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(flags))
+                    self.assertNotIn("fixture-", str((command, flags)))
+
     def test_nested_notification_keys_cannot_bypass_opt_out_or_reach_information_commands(self):
         """A parent client or literal session setting can carry another client's bot credentials."""
         bot = self.config.host.notifications
@@ -1150,7 +1208,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         if agent == "mcode":
                             self.assertTrue(json.loads(command[command.index("_mcode-start") + 1])["notifications"])
             self.assertEqual(os.environ[off], "1")
-            self.assertFalse(runtime.box_notifications(runtime.launch_config()))
+            self.assertFalse(runtime.session_notifications(runtime.launch_config(), "mcode", []))
 
     def test_notification_secrets_are_scoped_to_the_observer_launch(self):
         """Never send bot keys in public argv, to login commands or to the tmux server."""
