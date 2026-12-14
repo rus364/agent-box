@@ -1398,6 +1398,9 @@ class ReviewWorkflowTests(WorkflowCase):
         prompt = self.delegation_input(self.native_round()).read_text()
         self.assertIn("read-only", prompt)
         self.assertIn("test suite cannot be run", prompt)
+        self.assertIn("If mcp__scope__inspect_path is available", prompt)
+        self.assertIn("Ignore the CLI working directory", prompt)
+        self.assertIn("inspect_path(entry='.')", prompt)
         self.assertIn("recorded-validation.json", prompt)
 
     def test_a_managed_result_cannot_overwrite_a_newer_native_round(self):

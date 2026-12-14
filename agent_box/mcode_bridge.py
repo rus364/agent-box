@@ -177,7 +177,7 @@ def update_registry(path, doc, data, info, *, publishing, check, compact=False):
         atomicio.write_shared_json(path, doc, data, info, compact=compact)
 
 
-def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, *, check=False):
+def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, *, check=False):
     report = []
     if names or events:
         # This launcher already runs the client imports with -I -S. Verify that
@@ -220,6 +220,14 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             report.extend(reconcile_skills(directory, skills, retiring, check))
         except (ValueError, OSError) as exc:
             report.append(f"MiniMax: cannot update shared skills in {directory}: {exc}")
+    # A second session may use a different saved list. Leave the first
+    # session's profile in place until the last observer retires it.
+    if retiring and not check and not only_pending:
+        from .agent_profiles import sync_mcode
+        try:
+            report.extend(sync_mcode(directory, scout))
+        except (OSError, ValueError) as exc:
+            report.append(f"MiniMax: cannot reconcile ab-scout in {directory}: {exc}")
     return report
 
 
@@ -494,12 +502,12 @@ def check_profile():
                                 retiring=True, skills=shared_skills(), check=True)
 
 
-def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False):
+def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False, scout=None):
     """An account can be renamed while we hold its lock. Never edit the replacement."""
     from . import runtime
     pinned = Path(f"/proc/self/fd/{folder}")
     try:
-        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills, only_pending))
+        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills, only_pending, scout))
     except SharedFileConflict as exc:
         raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
     return [notice.replace(str(pinned), str(directory)) for notice in report]
@@ -578,7 +586,7 @@ def cleanup_profiles(state_root, config=None):
 
 
 @contextlib.contextmanager
-def registrations(directory, names, events=(), skills=None, *, session=True, launch=None):
+def registrations(directory, names, events=(), skills=None, *, session=True, launch=None, scout=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock), contextlib.ExitStack() as stack:
@@ -600,7 +608,7 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             yield [warning] if warning else []
             return
         retiring = idle(lock)
-        if launch is not None and not (names or events or skills):
+        if launch is not None and not (names or events or skills or scout):
             # A plain client has no observer to retire a sibling's registrations.
             report = apply_profile(directory, folder) if retiring else []
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -611,7 +619,7 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         installed = False
         try:
             source = SKILLS_VIEW if skills and not warning else None
-            report = apply_profile(directory, folder, names, events, retiring, source)
+            report = apply_profile(directory, folder, names, events, retiring, source, scout=scout)
             if warning:
                 report.append(warning)
             installed = True
@@ -738,6 +746,29 @@ def start_observer(directory, settings):
         raise AgentBoxError(result["error"])
 
 
+def scout_models(binary):
+    """Only publish a role for the pinned CLI and the saved, built-in route."""
+    from . import agent_profiles, runtime
+    from .external_launch import BASELINE_ENV
+    if os.environ.get(BASELINE_ENV) or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        return None
+    workflow = runtime.runtime_config_base().workflow
+    if not workflow.enabled or not agent_profiles.mcode_scout(workflow.scout.models):
+        return None
+    # The box was already checked before launch. Probe the actual host command.
+    if binary != mcode.BINARY or not (runtime.inside_box() and runtime.KEEPER_PATH.is_file()):
+        probe = {k: os.environ[k] for k in ("PATH", "HOME", "MISE_DATA_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+                                             "XDG_STATE_HOME", "XDG_CACHE_HOME") if k in os.environ}
+        try:
+            result = subprocess.run([binary, "--version"], env=probe | {"MCODE_OFFLINE": "1"},
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+            if result.returncode or result.stdout.strip() != mcode.VERSION.encode():
+                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return workflow.scout.models
+
+
 def start(options, argv):
     from .runtime import warn
     try:
@@ -751,12 +782,14 @@ def start(options, argv):
         session = mcode.interactive(argv[1:], batch=True)
         skills = settings.get("skills")
         events = session_events(settings, os.getpid())
+        os.environ.pop(mcode.SCOUT_PID, None)
+        scout = scout_models(argv[0]) if session and not settings.get("setup") else None
         # A successful exec leaves the claim on the provider. The observer
         # retires registrations after exit. A failed exec unwinds them here.
-        with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings) as report:
+        with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings, scout=scout) as report:
             for notice in report:
                 warn(notice)
-            if session and not settings.get("setup") and (settings["browsers"] or events or skills):
+            if session and not settings.get("setup") and (settings["browsers"] or events or skills or scout):
                 start_observer(directory, settings)
             for key in notify.BOT_KEYS:
                 os.environ.pop(key, None)
@@ -766,6 +799,9 @@ def start(options, argv):
                         or mcode_account.recovery_policy(Path.cwd(), os.environ, root) != expected):
                     raise AgentBoxError("MiniMax conversation, account or settings changed during Herdr recovery")
             verify_profile(mcode_account.profile_directory(os.environ, argv[1:]), settings["account"])
+            if scout:
+                os.environ[mcode.SCOUT_PID] = str(os.getpid())
+            mcode.remember_account(os.environ)
             os.execvp(argv[0], argv)
     except (OSError, ValueError, AgentBoxError) as exc:
         raise SystemExit(f"agent-box: cannot start MiniMax safely: {exc}") from None

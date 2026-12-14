@@ -1057,7 +1057,8 @@ def main() -> None:
         from . import completion
         completion.main(sys.argv[2:])
         return
-    from . import launch_options, project_config
+    from . import launch_options, mcode, project_config
+    mcode.restore_account(os.environ)
     try:
         options, args = launch_options.parse(sys.argv[1:])
         if args[:2] == ["workflow", "sync"]:

@@ -46,6 +46,38 @@ VALUE_OPTIONS = frozenset({
 INFO_OPTIONS = frozenset({"--help", "-h", "--version", "-V"})
 DATA_ENV = "MINIMAX_DATA_DIR"
 PROFILE_DIR_ENV = "AGENT_BOX_MCODE_PROFILE_DIR"
+SAVED_DATA = "AGENT_BOX_MCODE_DATA_DIR"
+SAVED_REGION = "AGENT_BOX_MCODE_REGION"
+SCOUT_PID = "AGENT_BOX_MCODE_SCOUT_PID"
+
+
+def remember_account(env):
+    """Bash strips the native directory aliases, region and child-selection marker."""
+    for key in (SAVED_DATA, SAVED_REGION):
+        env.pop(key, None)
+    from .external_launch import BASELINE_ENV
+    if env.get(BASELINE_ENV):
+        return
+    for name in (DATA_ENV, "MAVIS_DATA_DIR"):
+        if env.get(name):
+            env[SAVED_DATA] = env[name]
+            break
+    if env.get("MAVIS_REGION"):
+        env[SAVED_REGION] = env["MAVIS_REGION"]
+
+
+def restore_account(env):
+    """Restore inherited choices before applying explicit nested launch settings."""
+    from .external_launch import BASELINE_ENV
+    if not env.get(BROKER) or env.get(BASELINE_ENV):
+        return
+    directory = env.pop(SAVED_DATA, None)
+    region = env.pop(SAVED_REGION, None)
+    if directory and DATA_ENV not in env and "MAVIS_DATA_DIR" not in env:
+        env[DATA_ENV] = directory
+        env["__MAVIS_RUNTIME_MANAGED"] = "1"
+    if region:
+        env.setdefault("MAVIS_REGION", region)
 
 
 class ProfileError(AgentBoxError):

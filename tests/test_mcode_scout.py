@@ -1,0 +1,155 @@
+"""MiniMax can finish successfully with a failed child, wrong model or incomplete summary."""
+import copy
+import json
+import os
+from pathlib import Path
+import sqlite3
+from unittest.mock import patch
+
+from agent_box import agent_profiles, mcode, mcode_bridge, mcode_scout, text_delivery, workflow
+from agent_box.delegation import profile_instructions
+from agent_box.errors import AgentBoxError
+from test_text_delivery import delivered_bytes
+from workflow_fixtures import WorkflowCase, candidate, routing_session
+
+
+class NativeScoutTests(WorkflowCase):
+    def setUp(self):
+        super().setUp()
+        self.run_as("mcode")
+        self.home = Path(self.directory.name) / "account"
+        self.spec = candidate("mcode", "minimax/MiniMax-M4#thinking", "low")
+        self.models = self.config.workflow.scout.models = [self.spec]
+        self.enterContext(patch.dict(os.environ, {mcode.DATA_ENV: str(self.home), mcode.SCOUT_PID: "123",
+                                                   mcode.BROKER: "local"}))
+        self.profile = self.home / "agents/ab-scout/agent.md"
+        self.enterContext(mcode_bridge.registrations(self.home, (), scout=self.models))
+        database = self.home / "v2/sqlite/runtime-state.sqlite"
+        database.parent.mkdir(parents=True)
+        self.db = sqlite3.connect(database)
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE local_runtime_session_locks(session_id,owner_kind,owner_id,expires_at_ms);
+            INSERT INTO local_runtime_session_locks VALUES ('root','turn','turn-lease:123:fixture',9999999999999);
+            CREATE TABLE local_runtime_sessions(session_id,parent_session_id,workspace_dir,session_kind,
+                archived,status,extra_data_json,agent_name,error_code,history_relative_dir);
+            CREATE TABLE local_runtime_session_agent_definitions(session_id,definition_json);
+            CREATE TABLE local_runtime_background_tasks(kind,owner_session_id,record_json);
+        """)
+        self.settings = dict(effectiveModel="minimax/MiniMax-M4", effectiveModelVariant="thinking",
+                             effectiveModelThinking={"effort": "low"}, toolCallMode="native", advisor={"enabled": False})
+        self.db.execute("INSERT INTO local_runtime_sessions VALUES ('root',NULL,?,'conversation',0,'started',?,NULL,NULL,NULL)",
+                        (str(Path.cwd()), json.dumps(self.settings)))
+        self.db.commit()
+
+    def launch(self, *flags):
+        return self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), *flags)
+
+    def test_only_live_scout_with_exact_role_and_model_can_use_native_task(self):
+        """Role names, a matching fallback or another process's conversation cannot authorize a launch."""
+        self.assertIn('model: "minimax/MiniMax-M4"\n', self.profile.read_text())
+        self.assertIn("mcpServers: []", self.profile.read_text())
+        self.assertEqual(list(self.profile.parent.parent.iterdir()), [self.profile.parent])
+        for role in ("worker", "sync", "reviewer"):
+            self.assertIsNone(workflow.native_profile(self.config, role, None, self.spec))
+        for spec in (dict(self.spec, model="minimax/MiniMax-M3.1-Flash"), dict(self.spec, effort="high"),
+                     dict(self.spec, effort="default"), dict(self.spec, api_provider="lab")):
+            self.assertIsNone(workflow.native_profile(self.config, "scout", None, spec))
+        with routing_session("mcode"):
+            for flags in ((), ("--native",), ("--model", "mcode:minimax/MiniMax-M4#thinking:low")):
+                result = self.launch(*flags)
+                self.assertEqual(result["launch"], "native")
+                self.assertEqual(result["task_call"], dict(agent_name="ab-scout", run_in_background=False,
+                                                           prompt=result["message"], description="ab-scout " + result["input"]["id"]))
+                self.assertLessEqual(len(result["task_call"]["description"]), 50)
+            with patch.dict(os.environ, {mcode.SCOUT_PID: "12"}):
+                self.assertEqual(workflow.execution(self.config, "scout", None, "1")["for_this_session"], "managed")
+            for change in ({"advisor": {"enabled": True}}, {"toolCallMode": "ptc"}, {"effectiveModel": "external/m"}):
+                self.db.execute("UPDATE local_runtime_sessions SET extra_data_json=?", (json.dumps(self.settings | change),))
+                self.db.commit()
+                with self.assertRaisesRegex(AgentBoxError, "managed"):
+                    self.launch("--native")
+
+    def test_observers_keep_a_shared_profile_until_idle_and_leave_edits_alone(self):
+        """An account may serve two sessions whose saved models differ."""
+        original = self.profile.read_bytes()
+        with mcode_bridge.registrations(self.home, (), scout=[dict(self.spec, effort="high")]):
+            self.assertEqual(self.profile.read_bytes(), original)
+        self.assertEqual(self.profile.read_bytes(), original)
+        self.profile.write_text("personal")
+        self.assertFalse(mcode_scout.eligible(self.config, self.spec))
+        agent_profiles.sync_mcode(self.home, None)
+        self.assertEqual(self.profile.read_text(), "personal")
+
+    def test_only_owned_nested_profiles_retire_and_links_are_never_followed(self):
+        """A MiniMax-owned instance ID and a sibling directory must survive retirement."""
+        sibling = self.profile.with_name(".agent-instance-id")
+        sibling.write_text("other")
+        agent_profiles.sync_mcode(self.home, [])
+        self.assertFalse(self.profile.exists())
+        self.assertEqual(sibling.read_text(), "other")
+        target = self.home / "user"
+        self.profile.parent.rename(target)
+        self.profile.parent.symlink_to(target)
+        with self.assertRaises(OSError):
+            agent_profiles.sync_mcode(self.home, self.models)
+        self.assertFalse((target / "agent.md").exists())
+
+    def child(self, launch):
+        artifact = launch["input"]
+        turn = "turn"
+        meta = dict(parentSessionId="root", childSessionId="child", executionMode="foreground", subTurnId=turn,
+                    resolvedAgentName="ab-scout", trustedBuiltin=False)
+        task = dict(description=launch["task_call"]["description"], ownerSessionId="root", status="succeeded",
+                    isDeleted=False, metadata=meta)
+        self.db.execute("INSERT INTO local_runtime_background_tasks VALUES ('subagent','root',?)", (json.dumps(task),))
+        self.db.execute("INSERT INTO local_runtime_sessions VALUES ('child','root',?,'task',0,'idle',?,'ab-scout',NULL,'y/m/d/child')",
+                        (str(Path.cwd()), json.dumps(self.settings)))
+        definition = dict(model=dict(providerId="minimax", modelId="MiniMax-M4", variant="thinking", thinking={"effort": "low"}),
+                          exactOwnerName="ab-scout", systemPrompt=profile_instructions("scout"),
+                          capabilities=dict(tools=["read", "grep", "glob"], mcpServers=[":none"]))
+        self.db.execute("INSERT INTO local_runtime_session_agent_definitions VALUES ('child',?)", (json.dumps(definition),))
+        self.db.commit()
+        self.log = self.home / "v2/sessions/y/m/d/child/messages.jsonl"
+        self.log.parent.mkdir(parents=True)
+        assistant = dict(role="assistant", model="MiniMax-M4", provider="minimax")
+        messages = [dict(role="user", content=[dict(type="text", text=launch["message"])])]
+        for index in range(1, artifact["pages"]+1):
+            page = Path(artifact["path"]).with_name(text_delivery.page_name(index))
+            call = dict(type="toolCall", name="read", id=str(index))
+            file = dict(path=str(page), content=page.read_text(), wholeFileAutoTruncated=False, truncatedByOutputLimit=False)
+            messages.extend([dict(assistant, stopReason="toolUse", content=[dict(type="text", text="progress"), call]),
+                             dict(role="toolResult", isError=False, toolName="read", toolCallId=str(index),
+                                  details={"textFile": file})])
+        self.text = "Δ" * 2000 + "final answer"
+        messages.append(dict(assistant, stopReason="stop", content=[dict(type="thinking"), dict(type="text", text=self.text)]))
+        return [dict(turn_id=turn, message=item) for item in messages]
+
+    def test_foreground_result_uses_final_text_and_proves_page_reads(self):
+        """An outer success or a plausible summary cannot hide a failed or partial child turn."""
+        launch = self.launch("--native")
+        rows = self.child(launch)
+        def record(items):
+            self.log.write_text("".join(json.dumps(row) + "\n" for row in items))
+            return self.run_workflow("delegate-result", "--mcode-scout", launch["input"]["id"])
+        result = record(rows)
+        self.assertEqual(Path(result["response_path"]).read_text(), self.text)
+        self.assertEqual(delivered_bytes(result["response_text"]), self.text.encode())
+        for pos, changes in ((2, {"isError": True}), (2, {"toolName": "write"}), (2, {"details": {}}),
+                             (-1, {"model": "other"}), (-1, {"stopReason": "length"}), (0, {"content": []})):
+            invalid = copy.deepcopy(rows)
+            invalid[pos]["message"].update(changes)
+            with self.subTest(pos=pos, changes=changes), self.assertRaisesRegex(AgentBoxError, "Discard"):
+                record(invalid)
+        for invalid in (rows[:-1], [rows[0], rows[-1]], rows + [rows[-1]]):
+            with self.assertRaisesRegex(AgentBoxError, "Discard"):
+                record(invalid)
+        self.db.execute("UPDATE local_runtime_sessions SET extra_data_json=? WHERE session_id='child'",
+                        (json.dumps(dict(self.settings, effectiveModelThinking={"effort": "high"})),))
+        self.db.commit()
+        with self.assertRaisesRegex(AgentBoxError, "Discard"):
+            record(rows)
+        with self.assertRaisesRegex(AgentBoxError, "verify the child"):
+            self.run_workflow("delegate-result")
+        with self.assertRaisesRegex(AgentBoxError, "managed independent"):
+            self.run_workflow("review", "1", "--provider", "codex", "--model", "m", "--result", str(self.report))

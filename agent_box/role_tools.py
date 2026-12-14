@@ -327,7 +327,9 @@ def tools(role):
             properties={k: {"type": v} for k, v in fields.items()}))
     # MiniMax classifies a field named "path" as a native write even for
     # read-only MCP tools. The server resolves each entry under its own grants.
-    result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. For agent-box pages supply only entry to read the complete page. Start at line 1. Resume with start and character offset.",
+    result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Use . for the project root and relative paths for "
+                   "source, ignoring the CLI working directory. For evidence pages pass only the supplied absolute entry. "
+                   "Start at line 1. Resume with start and character offset.",
                    ["entry"], entry="string", start="integer", limit="integer", offset="integer")]
     if role == "worker":
         result.append(tool("save_file", "Create or replace a project text file. Preserve original line endings when editing. Parent directories may be new.",
@@ -336,8 +338,9 @@ def tools(role):
         result.append(tool("move_file", "Move a regular project file to a new path.",
                            ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
-        source = " Or pass only entry and paging fields to read a file at the recorded review head." if role == "reviewer" else ""
-        result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs reachable from HEAD, branches, remotes or tags. "
+        source = " Or read a recorded file with project-relative entry and optional paging fields only. No directories." if role == "reviewer" else ""
+        result.append(tool("history", "List commits with no arguments. Pass both base and head for a range or commit for one patch. "
+                           "Use full reachable commit IDs (40 or 64 lowercase hex digits). HEAD, ref names and short IDs are invalid. "
                            "Skip commits with skip. Page with start (line 1), limit and character offset." + source,
                            [], base="string", head="string", commit="string", skip="integer", start="integer",
                            limit="integer", offset="integer", **({"entry": "string"} if source else {})))

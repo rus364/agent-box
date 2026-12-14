@@ -85,8 +85,8 @@ still need separate evidence before claiming parity.
 | --- | --- | --- | --- | --- |
 | Select an agent or set a default | `claude` | `codex` | `mcode` | Host CLI and built rootless image. Checked defaults, nested host mode, worktree subdirectories and missing tools. |
 | Install and update the box | Rebuild and relaunch | Rebuild and relaunch | Image-owned pinned npm package | Verified amd64 build and digest. Arm64 CLI and SQLite ran under emulation. Native arm64 image remains open. |
-| Sign in and return later | Native Claude home | Native Codex home | Device login, `--region global`, `--profile NAME` | Local TLS device authorization and revocation. Checked profile separation and persistence. Live subscription, region and model eligibility remain open. |
-| Run a batch task | `-p` | `exec` | `exec --output-format json` | Checked piped output, exit codes, ACP and stdio app-server. Managed stream fixtures cover denied tools, model changes, incomplete turns, exit failures and authentication, quota and model errors. Live account and provider error checks remain open. |
+| Sign in and return later | Native Claude home | Native Codex home | Device login, `--region global`, `--profile NAME` | Local TLS device authorization and revocation. Checked profile separation and persistence. Verified a Global Token Plan on the host. Live device login, other regions and box billing remain open. |
+| Run a batch task | `-p` | `exec` | `exec --output-format json` | Checked piped output, exit codes, ACP and stdio app-server. Managed stream fixtures cover denied tools, model changes, incomplete turns, exit failures and authentication, quota and model errors. Live host arithmetic passed. Provider failures used synthetic responses. |
 | Share a workspace | Join compatible box | Join compatible box | Start with `mcode` or `--mcode-state` | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
 | Select credentials and proxy | Explicit grants | Explicit grants | Explicit grants by name | Synthetic keys and changed, cleared and inherited proxies checked in direct and tmux launches. Live cloud, k3s and registry operations remain open. |
 | Load [skills](skills.md) and instructions | Skill links, CLAUDE.md | Shared tree, AGENTS.md | Shared tree, temporary links for custom roots, AGENTS.md | Real requests contained the fixture skill and project guidance, including a relocated skills directory with Claude links disabled. |
@@ -97,10 +97,45 @@ still need separate evidence before claiming parity.
 | Paste images | Native host or box Ctrl+V | Same | Same | Two distinct PNGs reached a box TUI across detach and attach with a test clipboard. Physical host clipboard remains open. |
 | Receive [Telegram](telegram.md) notices | Permissions, input and results | Completion | Permission request and turn finish | A v2 rule blocked a write. Real events reached a local sink with the `exec --cwd` project on host and in Podman. In both modes `--env AGENT_BOX_NOTIFY_OFF=` cleared an inherited opt-out, while `--no-notify` still suppressed delivery. With `--no-notify`, host help, version, login and exec received no inherited bot keys. Live bot delivery remains open. |
 | Control a session from a phone | Native Remote Control and optional Telegram channel | Native Remote Control | Local launch, attach and outbound notices | Accepted Linux limitation. [Reproduction and upstream requirements](remote-control.md#minimax-code). |
-| See budget and status | Claude status line and usage | Native UI and usage | Native UI and `usage mcode --json` | Tested region, cache, expired login and unlimited windows with fixtures. Real plan limits remain open. [Optional aggregate display](../usage.md#usage-limits-and-the-status-line). |
+| See budget and status | Claude status line and usage | Native UI and usage | Native UI and `usage mcode --json` | Tested region, cache, expired login and unlimited windows with fixtures. The host Token Plan reported both usage windows. [Optional aggregate display](../usage.md#usage-limits-and-the-status-line). |
 | Open [Herdr Desktop](herdr.md) and switch terminals | Desktop profiles and hooks | Desktop profiles and hooks | Native program status and observer hooks | Core 0.1.23 showed completion and two simultaneous permission requests. Reattach transferred one pane and its status. Denial left its sibling blocked. Graphical App interaction remains open. |
 | Recover a lost provider | Exact `--resume` | Exact `resume` | Exact `--session` | With synthetic subscription and native API-key profiles, killed a host process and a whole box. Both restored the original prompt. SQLite recorded the second prompt under the same ID. Changed account, policy or worktree refused in tests. |
-| Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Managed roles and four API formats | Loopback and mixed-route fixtures checked. Native roles, live account checks and landing remain open. |
+| Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Managed roles and four API formats | Loopback protocol tests and mixed routes passed. Live named endpoints remain open. |
+| Delegate a research question | Native or managed scout | Native or managed scout | [Foreground scout](#native-scout) or managed | Global host account and synthetic file verified. Host and offline image matched on tool and role controls. |
+| Coordinate a tracked change | Local and PR flows | Same | Same | Eight disposable runs, two directions in each mode on host and image. GitHub and model services simulated. Live PR and bot judgment remain open. |
+| Keep one writer and an independent reviewer | Native profiles or scoped managed tools | Same | Managed workers, reviewers and sync | All 18 managed writer pairs refused overlap. A denied scout save left the sample unchanged. |
+
+## Native scout
+
+Save a built-in scout with explicit effort in `workflow.scout.models`, for
+example `mcode:minimax/MiniMax-M4:low`. Launch MiniMax Code 0.8.8 through
+agent-box with the advisor off and native tool calls. A reproducible batch
+configuration is `mcode exec --advisor off --no-ptc`. Run
+`agent-box workflow inspect TASK` from the session. Use the returned route.
+
+Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
+during the session. The last observer retires the owned file and marker.
+A conflicting profile, ambiguous active turn, different model, default
+effort, external connection or unsupported tool mode keeps the run managed.
+An overlapping session cannot replace a live profile. MiniMax resolves the
+directory key and a bare model ID. In 0.8.8 putting `#thinking` in the native
+profile could select the parent model. Agent-box checks the actual thinking
+variant and effort separately.
+
+Pass the returned `task_call` unchanged to `task`. Run `result_command`
+without stdin in the same session and working directory. Follow all
+`response_text` pages. The command matches the foreground task to its active
+parent, checks the child model, role, read-only tools, page contents and tool
+results, then archives the terminal answer. An outer success can conceal
+a denied read. A summary can include progress, and a 65,536-byte reply
+can be replaced by a reference. Discard unverified results. Use `--managed`
+before dispatch if the native tool is unavailable.
+
+Standalone MiniMax sessions retain their own task tools. An agent-box
+coordinator follows the workflow route. Assigned roles cannot delegate.
+A separate task ID leaves the parent's memory policy in effect in 0.8.8.
+Internal helpers and sibling judgments cannot supply independent review.
+Workers and Plan sync run managed to share grants and writer exclusion.
 
 ## Managed workflow roles
 
@@ -116,6 +151,11 @@ is off to keep the assignment on the selected model.
 The selected profile supplies its active API key or a current file login.
 Host launches carry `--profile` into managed roles and quota checks.
 Both billing modes use `MAVIS_REGION` or the profile's saved region.
+MiniMax Bash drops the data directory and region. Nested agent-box
+commands restore these choices before applying explicit overrides.
+Named connections restore their built-in baseline for built-in commands.
+Usage retains distinct input, output, cache read, cache write and total
+counters when both terminal events agree. Missing counters remain unknown.
 For key billing, use `minimaxModelSource: minimax_api_key` and a string
 `apiKey` under `minimax_api`. The reader accepts JSON, YAML block mappings
 and single-entry inline mappings such as `minimax_api: {apiKey: "${TEAM_KEY}"}`.
@@ -184,3 +224,31 @@ can correct it. Usage counters describe the CLI report and do not establish cost
 The workflow preserves the reported `totalTokens` as `total_tokens` when
 both terminal events agree on a valid numeric counter. A boolean cannot
 confirm a numeric value. Missing totals stay unknown.
+
+### Workflow verification
+
+On Linux amd64 the host and disposable rootless image used the installed
+CLIs against local protocol fixtures. MiniMax coordinated a Claude worker,
+a separate managed MiniMax reviewer and Codex sync. Claude coordinated
+a MiniMax worker, Codex review and MiniMax sync. In local and PR modes the
+review fixture required the final reading marker and the added line. Sync
+updated, reread and journaled the sample task once. Each run ended with a
+closed Done issue and the reviewed commit on the local bare origin's main.
+The GitHub API and PR transport were fixtures. No public push occurred.
+
+A ninth disposable host run used the same local workflow and a live
+M3.1-Flash thinking reviewer at low effort. The managed review returned
+PASS and the workflow applied it before sync and landing. The other roles
+still used fixtures. Earlier trials stopped before sync on denied tools.
+One used Bash, Glob and absolute paths under the private CLI directory.
+For scoped review use only the two scope tools. List the project with
+`inspect_path(entry='.')`, read source relative to it and use the supplied
+absolute evidence paths. A refused operation invalidates a run even on
+exit zero.
+
+On one Global Token Plan, a short host arithmetic check exercised
+M3.1-Flash thinking alone and with an M4 advisor tool call. In a separate
+run a foreground M4 thinking scout at low effort read the synthetic file
+and returned the verified answer. This is CLI evidence for that account.
+It does not establish other account types, an all-live workflow or
+user acceptance of the desktop and device integrations.

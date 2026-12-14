@@ -17,6 +17,8 @@ def _usage(usage):
     if not isinstance(usage, dict):
         return None
     return response_metadata({"usage": {"input_tokens": usage.get("inputTokens"),
+                                        "cached_input_tokens": usage.get("cacheReadTokens"),
+                                        "cache_write_input_tokens": usage.get("cacheWriteTokens"),
                                         "total_tokens": usage.get("totalTokens"),
                                         "output_tokens": usage.get("outputTokens")}})["usage"]
 

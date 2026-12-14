@@ -1,6 +1,8 @@
 """Owned native-agent definitions; provider CLIs remain the portable fallback."""
+import contextlib
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -73,6 +75,15 @@ def body(provider, role, tier, spec, position=None):
                       '[permissions.agent_box_sync.filesystem]\n":tmpdir" = "write"\n":slash_tmp" = "write"\n'
                       '[permissions.agent_box_sync.filesystem.":workspace_roots"]\n"." = "read"\n')
         return "\n".join(f"{key} = {_codex_field(value)}" for key, value in fields.items()) + "\n" + suffix
+    if provider == "mcode":
+        # Native task resolves a source/model key. The exec-only #thinking
+        # spelling can silently launch the parent model on CLI 0.8.8.
+        model = spec["model"].partition("#")[0]
+        return (f"---\nname: {name}\ndescription: {json.dumps(description)}\n"
+                f"model: {json.dumps(model)}\neffort: {spec['effort']}\n"
+                "tools: [read, glob, grep]\nmcpServers: []\nskills: []\n"
+                "features:\n  delegation: false\n  webSearch: false\n  mavis: false\n"
+                f"---\n{instructions}\n")
     tools = ("Read, Grep, Glob, Bash, Edit, Write" if role == "worker" else
              "Read, Grep, Glob, Bash" if role == "sync" else "Read, Grep, Glob")
     effort = "" if spec["effort"] == "default" else f"effort: {json.dumps(spec['effort'])}\n"
@@ -126,7 +137,13 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
     """A preserved or stale profile may pin a different model or role contract."""
     home = Path(home)
     directory = home / "agents"
-    path = directory / (profile_name(role, tier) + PROFILE_SUFFIXES[provider])
+    if provider == "mcode":
+        if directory.is_symlink():
+            return False
+        directory = directory / profile_name(role, tier)
+        path = directory / "agent.md"
+    else:
+        path = directory / (profile_name(role, tier) + PROFILE_SUFFIXES[provider])
     # Claude requires frontmatter at the start, so ownership uses a sidecar.
     marker = path.with_name(path.name + ".agent-box")
     try:
@@ -140,6 +157,78 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
     except (OSError, UnicodeError):
         return False
     return current == expected and hashlib.sha256(current).hexdigest() in digests
+
+
+def reconcile_file(path, content, messages):
+    """All providers share two-phase ownership, including MiniMax's nested profile."""
+    directory = path.parent
+    marker = directory / (path.name + ".agent-box")
+    digests = ownership_digests(marker)
+    current = None
+    if path.is_file() and not path.is_symlink():
+        current = hashlib.sha256(path.read_bytes()).hexdigest()
+    # A marker without its file is an interrupted creation/removal.
+    intact = bool(digests) and (current in digests or not path.exists())
+    if path.is_symlink() or marker.is_symlink() or (path.exists() or marker.exists()) and not intact:
+        messages.append(f"Preserved user-owned or edited agent profile: {path}")
+        return
+    if content is None:
+        if intact:
+            path.unlink(missing_ok=True)
+            marker.unlink()
+        return
+    if not has_toml_spelling(content):
+        # Any configured field can carry a lone surrogate, which
+        # no UTF-8 write can encode: report the profile as
+        # uninstalled instead of raising out of the write. Checking
+        # the composed text keeps this from being a field list.
+        messages.append(f"{path.name}: the profile would carry text no UTF-8 file can hold; "
+                        "native profile not installed")
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    # Prepare ownership first: interruption at either later write
+    # leaves both the old and the new complete file recognizable.
+    prepared = [current, digest] if current and current != digest else [digest]
+    atomic_write_text(marker, "\n".join(prepared) + "\n", 0o644)
+    atomic_write_text(path, content, 0o644)
+    atomic_write_text(marker, digest + "\n", 0o644)
+
+
+def mcode_scout(models):
+    from . import mcode
+    spec = profile_candidate(models, "mcode")
+    if (not mcode.model_error(spec["model"], spec["effort"]) and spec["effort"] != "default"
+            and not configuration_error("mcode", spec)):
+        return spec
+    return None
+
+
+def sync_mcode(home, models):
+    """The caller holds the account lock. Pin both nested directories against retargeting."""
+    from .workflow_state import open_directory
+    spec = mcode_scout(models)
+    content = content_for("mcode", "scout", None, spec, models) if spec else None
+    messages = []
+    with contextlib.ExitStack() as stack:
+        directory = home
+        for name in ("agents", profile_name("scout")):
+            if content is not None:
+                try:
+                    os.mkdir(directory / name, 0o700)
+                except FileExistsError:
+                    pass
+            try:
+                fd = stack.enter_context(open_directory(directory / name))
+            except FileNotFoundError:
+                if content is None:
+                    return []
+                raise
+            directory = Path(f"/proc/self/fd/{fd}")
+        if content is None and not ownership_digests(directory / "agent.md.agent-box"):
+            return []
+        reconcile_file(directory / "agent.md", content, messages)
+        return [line.replace(str(directory), str(home / "agents/ab-scout")) for line in messages]
 
 
 def sync(config, codex_home, claude_home):
@@ -161,42 +250,12 @@ def sync(config, codex_home, claude_home):
             role, tier, models = desired.get(name, (None, None, []))
             spec = profile_candidate(models, provider) if models is not None else None
             path = directory / name
-            marker = directory / (path.name + ".agent-box")
-            digests = ownership_digests(marker)
-            current = None
-            if path.is_file() and not path.is_symlink():
-                current = hashlib.sha256(path.read_bytes()).hexdigest()
-            # A marker without its file is an interrupted creation/removal.
-            intact = bool(digests) and (current in digests or not path.exists())
-            if path.is_symlink() or marker.is_symlink() or (path.exists() or marker.exists()) and not intact:
-                messages.append(f"Preserved user-owned or edited agent profile: {path}")
-                continue
             enabled = config.workflow.enabled and (spec is None or bool(spec["model"]))
             if enabled and spec is not None:
                 limitation = configuration_error(provider, spec) or native_limitation(provider, spec.get("speed", "inherit"))
                 if limitation:
                     messages.append(f"{path.name}: {limitation}; native profile disabled")
                     enabled = False
-            if not enabled:
-                if intact:
-                    path.unlink(missing_ok=True)
-                    marker.unlink()
-                continue
-            content = content_for(provider, role, tier, spec, models)
-            if not has_toml_spelling(content):
-                # Any configured field can carry a lone surrogate, which
-                # no UTF-8 write can encode: report the profile as
-                # uninstalled instead of raising out of the write. Checking
-                # the composed text keeps this from being a field list.
-                messages.append(f"{path.name}: the profile would carry text no UTF-8 file can hold; "
-                                "native profile not installed")
-                continue
-            directory.mkdir(parents=True, exist_ok=True)
-            digest = hashlib.sha256(content.encode()).hexdigest()
-            # Prepare ownership first: interruption at either later write
-            # leaves both the old and the new complete file recognizable.
-            prepared = [current, digest] if current and current != digest else [digest]
-            atomic_write_text(marker, "\n".join(prepared) + "\n", 0o644)
-            atomic_write_text(path, content, 0o644)
-            atomic_write_text(marker, digest + "\n", 0o644)
+            content = content_for(provider, role, tier, spec, models) if enabled else None
+            reconcile_file(path, content, messages)
     return messages

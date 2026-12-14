@@ -154,10 +154,11 @@ Each role has its own ordered **candidate list** under **Workflow** in
 [external API provider](external-providers.md#workflow). The lists start
 empty.
 
-MiniMax candidates use [managed roles](minimax.md#managed-workflow-roles).
+MiniMax uses [managed roles](minimax.md#managed-workflow-roles) and can run
+a [native read-only scout](minimax.md#native-scout) in eligible sessions.
 For example, pin a built-in scout with `--scout mcode:minimax/MiniMax-M4:high`
 or use `--reviewer mcode@lab:org/model:high` with an enabled external API.
-A MiniMax coordinator needs configured managed candidates for delegated work.
+A MiniMax coordinator needs a configured managed reviewer.
 
 - **With balancing off, the first available candidate runs**; the rest are fallbacks, used only
   when a CLI or model is unavailable, subscription usage reaches the reserve,
@@ -526,7 +527,10 @@ historical entries may come from another filesystem. In an editable
 installation, managed workers and automatic follow-up scouts use the
 pre-edit package for scoped tools, lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
-names may be outside the assignment. History accepts only commits reachable
+names may be outside the assignment. History takes full 40- or 64-digit lowercase hexadecimal commit IDs. Omit all
+arguments to list commits, pass both `base` and `head` for a range, or pass
+`commit` for one patch. Symbolic names such as `HEAD` and abbreviated hashes
+invalidate the run. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
 including both ends of a range. Replacement refs and other administrative
 refs do not grant access. Scoped patches and recorded files exclude Git
@@ -713,6 +717,9 @@ session fails explicitly rather than storing a hidden local copy. `text locate`
 checks integrity, expiry and the current limit without cleanup or write privileges.
 There is no dedicated read command: use the file tool available to the recipient.
 
+MiniMax sessions default to 1,800 source bytes per page. The built-in `read`
+tool can lose a long line while preserving the final marker. Other clients
+and managed `inspect_path` evidence pages keep the 4,096-byte default.
 Each page contains at most 4,096 source bytes plus at most 2,048 metadata bytes,
 identifies the byte range/total and gives the next sibling path or `END OF TEXT`.
 Resolve sibling paths in the current page's directory, so shared pages also work
@@ -724,17 +731,18 @@ line counts or reopen an unbounded original. Missing, changed or truncated conte
 requires an explicit incomplete-delivery report. Markers and hashes cannot prove
 that a model complied with these instructions.
 
-`--output reference` keeps reports of at most 4,096 bytes inline. For larger reports
+`--output reference` keeps reports up to the reader’s default page size inline. For larger reports
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
 When the original exceeded the total limit, these pages contain the labelled scout summary.
-Each checkout keeps up to 20 original worker and scout replies for seven days. For a native reply, the coordinator
-runs the handoff’s `result_command` from the launching checkout with the unchanged answer on stdin. A fresh local
+Each checkout keeps up to 20 original worker and scout replies for seven days. For native Claude and Codex replies, run `result_command` from the launching checkout
+with the unchanged answer on stdin. For MiniMax, run it without stdin in the
+same session to verify the scout and retrieve the final text from its own turn. A fresh local
 agent-box Codex launch prunes each archive independently, including those of retired
 checkouts. Busy archives are retried on a later launch. Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
 Delegate CLI stdout remains the answer/instruction; metadata stays on stderr.
 Managed stdout/final-file capture and the saved original are unchanged. Managed
-review results add protected `report_text` pages above 4,096 bytes; `result_path` keeps
+review results add protected `report_text` pages above the reader’s default size. `result_path` keeps
 its original receipt meaning. Read the pages for the report instead of the raw receipt.
 
 **Input size and summaries.** Workflow → Delegation has positive global-only

@@ -352,6 +352,9 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         profile.mkdir(mode=0o700)
         custom_env.update({mcode.DATA_ENV: str(profile), mcode.PROFILE_DIR_ENV: '', 'MINIMAX_PROFILE': '',
                            'MAVIS_DATA_DIR': ''})
+        # Bash drops the region even when the connection did not override it.
+        if 'MAVIS_REGION' in original:
+            custom_env.setdefault('MAVIS_REGION', original['MAVIS_REGION'])
     baseline = directory / 'api-baseline.json'
     atomic_write_json(baseline, {**{k: v for k, v in original.items() if auth_name(k)},
                                  **{k: original.get(k) for k in custom_env}}, 0o600)

@@ -1,9 +1,11 @@
 """Read the public production CLI's file-backed login without refreshing it."""
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -195,14 +197,19 @@ def windows(row):
     return result
 
 
+@contextlib.contextmanager
+def session_database(directory):
+    database = directory / "v2/sqlite/runtime-state.sqlite"
+    with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        yield db
+
+
 def session_model(directory, cwd, session):
     """Only the exact root conversation in the admitted workspace may be resumed."""
-    import contextlib
-    import sqlite3
-    database = directory / "v2/sqlite/runtime-state.sqlite"
     try:
-        with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            db.execute("PRAGMA trusted_schema=OFF")
+        with session_database(directory) as db:
             row = db.execute(
                 "SELECT workspace_dir, extra_data_json FROM local_runtime_sessions "
                 "WHERE session_id=? AND parent_session_id IS NULL AND archived=0 AND session_kind='conversation'",

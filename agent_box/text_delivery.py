@@ -25,6 +25,13 @@ METADATA_BYTES = 2048
 IDENTIFIER = re.compile(r"(?:(?P<checkout>[0-9a-f]{24})-)?[0-9a-f]{16}")
 
 
+def reader_bytes():
+    # MiniMax read truncates long lines and dense files independently, even
+    # when it returns the footer. The managed inspect_path tool has no such limit.
+    from . import mcode
+    return 1800 if os.environ.get(mcode.BROKER) else PAGE_BYTES
+
+
 def text_store(key):
     store = scratch(WORKFLOW_TEXTS.parent, key) / "texts" if key else WORKFLOW_TEXTS
     if store.is_symlink():
@@ -213,7 +220,9 @@ def prepare(config):
             cleanup()
 
 
-def publish(text, config, *, page_bytes=PAGE_BYTES, protected=False):
+def publish(text, config, *, page_bytes=None, protected=False):
+    if page_bytes is None:
+        page_bytes = reader_bytes()
     raw = text.encode("utf-8")
     check_size(len(raw), config.workflow)
     days = config.workflow.text_retention_days
@@ -257,6 +266,11 @@ def publish(text, config, *, page_bytes=PAGE_BYTES, protected=False):
 
 def locate(ident, config):
     """Issue a checked locator without locks, writes or cleanup from a read-only role."""
+    return verified_pages(ident, config)[0]
+
+
+def verified_pages(ident, config):
+    """Readers comparing delivery receipts need the checked bytes without a second path lookup."""
     match = IDENTIFIER.fullmatch(ident)
     if not match:
         raise AgentBoxError("Invalid text ID")
@@ -281,7 +295,7 @@ def locate(ident, config):
                 page = read_record_file(record, name, len(expected) + 1, f"Text {ident} has missing or invalid pages")
                 if page != expected:
                     raise AgentBoxError(f"Text {ident} has changed or incomplete pages")
-            return descriptor(directory, metadata)
+            return descriptor(directory, metadata), pages
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read text {ident}: {exc}") from exc
 
@@ -301,8 +315,8 @@ def parser():
     p = argparse.ArgumentParser(prog="agent-box text", description="Temporary UTF-8 pages in shared workflow storage")
     sub = p.add_subparsers(dest="command", required=True)
     write = sub.add_parser("write", help="Read UTF-8 stdin and return an ID and generated page path; never a path argument")
-    write.add_argument("--page-bytes", type=int, default=PAGE_BYTES,
-                       help=f"Content bytes per page, 256..{PAGE_BYTES} (default {PAGE_BYTES})")
+    write.add_argument("--page-bytes", type=int, default=reader_bytes(),
+                       help=f"Content bytes per page, 256..{PAGE_BYTES} (default {reader_bytes()})")
     locate_parser = sub.add_parser("locate", help="Check an ID and return its page path; no content, deletion or writes")
     locate_parser.add_argument("id", help="ID returned by text write or a workflow handoff")
     return p

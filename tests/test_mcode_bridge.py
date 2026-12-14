@@ -13,7 +13,7 @@ import unittest
 
 from unittest import mock
 
-from agent_box import cli, herdr_identity, mcode_bridge as bridge, notify, personal_browser, pidfd, runtime
+from agent_box import cli, herdr_identity, mcode, mcode_bridge as bridge, notify, personal_browser, pidfd, runtime
 
 ISOLATED = runtime.BROWSER_MCP_SERVER_NAME
 PERSONAL = personal_browser.SERVER
@@ -65,6 +65,39 @@ class MiniMaxBridgeTests(unittest.TestCase):
             self.assertIn(ISOLATED, json.loads(self.registry.read_bytes())["mcpServers"])
         self.assertIsNone(plain.poll())
         self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
+
+    def test_saved_scout_profile_exists_only_during_a_matching_cli_launch(self):
+        """A stale CLI, setup or external session must never inherit another launch's native route."""
+        from agent_box.config import Config
+        from agent_box.external_launch import BASELINE_ENV
+        config = Config()
+        config.workflow.enabled = True
+        config.workflow.scout.models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low",
+                                               speed="inherit", api_provider="")]
+        snapshot = self.root / "snapshot"
+        runtime.sync_tracker_runtime(config, directory=snapshot, container=False)
+        profile = self.root / "agents/ab-scout/agent.md"
+        for version, setup, external in ((mcode.VERSION, False, False), ("unknown", False, False),
+                                         (mcode.VERSION, True, False), (mcode.VERSION, False, True)):
+            expected = version == mcode.VERSION and not (setup or external)
+
+            def launched(*args):
+                self.assertEqual(profile.exists(), expected)
+                self.assertEqual(os.environ.get(mcode.SCOUT_PID), str(os.getpid()) if expected else None)
+                raise SystemExit
+
+            env = {mcode.DATA_ENV: str(self.root), mcode.SCOUT_PID: "stale",
+                   "AGENT_BOX_RUNTIME_CONFIG": str(snapshot / "config.json")}
+            if external:
+                env[BASELINE_ENV] = "external"
+            with (self.subTest(version=version, setup=setup, external=external), mock.patch.dict(os.environ, env),
+                  mock.patch.object(bridge, "start_observer") as observer,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, version.encode())),
+                  mock.patch.object(os, "execvp", side_effect=launched), self.assertRaises(SystemExit)):
+                options = json.dumps({"browsers": {}, "notifications": False, "setup": setup})
+                bridge.start(options, ["/local/mcode", "exec", "prompt"])
+            self.assertEqual(observer.call_count, int(expected))
+            self.assertFalse(profile.exists())
 
     def test_missing_browser_executable_reports_an_error_to_the_registered_client(self):
         """An enabled browser that failed to start should not look like an empty tool set."""

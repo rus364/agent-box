@@ -884,6 +884,30 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             with self.subTest(args=args):
                 self.assertTrue(runtime.host_interactive_invocation("mcode", args))
 
+    def test_bash_restores_directory_and_region_before_nested_account_selection(self):
+        """Native Bash removes aliases even when a different named profile remains visible."""
+        from agent_box.external_launch import BASELINE_ENV
+        for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
+            values = {key: "/parent account", "MAVIS_REGION": "cn", "MINIMAX_PROFILE": "other"}
+            mcode.remember_account(values)
+            stripped = {k: v for k, v in values.items() if k not in (key, "MAVIS_REGION")}
+            for overlay in ({}, {mcode.DATA_ENV: "/explicit", "MAVIS_REGION": "en"}, {"MAVIS_DATA_DIR": "/alias"}):
+                env = stripped | {mcode.BROKER: "local"} | overlay
+                mcode.restore_account(env)
+                self.assertEqual(env["MAVIS_REGION"], overlay.get("MAVIS_REGION", "cn"))
+                self.assertEqual(mcode.account_environment(env, Path.cwd(), {}),
+                                 {mcode.DATA_ENV: overlay.get(mcode.DATA_ENV, overlay.get("MAVIS_DATA_DIR", "/parent account"))})
+                self.assertEqual(mcode.selects_native_profile(env, mcode.invocation(["--profile=child"])), not overlay)
+            for extra in ({}, {mcode.BROKER: "local", BASELINE_ENV: "/baseline"}):
+                env = stripped | extra
+                mcode.restore_account(env)
+                self.assertNotIn(mcode.DATA_ENV, env)
+                self.assertNotIn("MAVIS_REGION", env)
+            values[BASELINE_ENV] = "/baseline"
+            mcode.remember_account(values)
+            self.assertNotIn(mcode.SAVED_DATA, values)
+            self.assertNotIn(mcode.SAVED_REGION, values)
+
     def test_managed_host_child_honors_an_explicit_directory_with_profile(self):
         """The managed-child marker makes MiniMax ignore directory overrides with --profile."""
         with (mock.patch.object(runtime, "inside_box", return_value=False),

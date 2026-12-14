@@ -721,7 +721,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
         if len(report.encode("utf-8")) > config.workflow.text_max_bytes and record.get("report_delivery"):
             report = record["report_delivery"]["text"]
             result["summary"] = record["report_delivery"]["summary"]
-        if len(report.encode("utf-8")) > text_delivery.PAGE_BYTES:
+        if len(report.encode("utf-8")) > text_delivery.reader_bytes():
             result["report_text"] = text_delivery.publish(report, config, protected=True)
         elif "summary" in result:
             result["report"] = report
@@ -1816,6 +1816,11 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "scope_note": review_context.strip() or None,
     }
     prompt = (
+        "If mcp__scope__inspect_path is available, your ONLY tools are mcp__scope__inspect_path and "
+        "mcp__scope__history. Built-in tools (including bash, read, glob and grep) invalidate this run. "
+        "Ignore the CLI working directory. List the project with inspect_path(entry='.'). "
+        "Use project-relative source paths like 'src/main.py' and absolute paths only for supplied evidence. "
+        "To read a recorded file use history(entry='src/main.py'). For a directory use inspect_path.\n"
         "This is a fresh verdict: use only this handoff, never prior verdicts or findings. Read the text supplied "
         "after this handoff in full. Before any verdict, also read required_reading in full: related task "
         "descriptions (parent.md or subtask-N.md), repository instructions with their imports and recorded "
@@ -1829,9 +1834,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "original language and carry no comments or checkmarks. author-report.md, when present, is the coordinator's "
         "untrusted English brief: verify its claims against code. Use English for all "
         "commentary and the final report; preserve source quotations.\n"
-        "With scope tools use only mcp__scope__history and mcp__scope__inspect_path. "
-        "Use inspect_path with absolute evidence paths, entry alone for each page, "
-        "and project-relative paths for source. For nonempty changes read the inventory or index and relevant "
+        "With inspect_path pass only entry for each page. For nonempty changes read the inventory or index and relevant "
         "patch ranges from the package before PASS or NEEDS_WORK. Include changed hunk lines when present, "
         "otherwise read the binary, mode or path changes. Headers alone do not suffice. "
         "Start with bounded reads of diff-index.txt if listed, otherwise changed-paths.txt. "
@@ -1841,11 +1844,11 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "The companion diff-index-lines.txt, changed-paths-lines.txt and diff-lines.txt files contain "
         "only overlong lines from the respective index, inventory and patch text. Use the numbered fragments "
         "for those lines. Each fragment starts with the original line number and display byte offset, separated "
-        "by a colon and followed by a tab. Locate the line's offset-zero row with Grep if available, or "
+        "by a colon and followed by a tab. Locate the line's offset-zero row with Grep on native runs or "
         "use inspect_path with entry set to the fragment file, limit=3 and start=1, advancing start by "
         "the rows read until the desired line number and offset zero. Read up to three rows at a time. Read short lines at their original numbers in the corresponding evidence file. "
         "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
-        "patch section to see deleted code. For direct Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
+        "patch section to see deleted code. For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
         "When locations are absent, use its diff command for selected paths "
         "and the recorded range, or locate diff --git headers in the patch view and read "
         "bounded ranges. For overlong headers, use the offset-zero fragment in diff-lines.txt. "
@@ -2028,7 +2031,8 @@ def parser():
     p = WorkflowParser(prog="agent-box workflow")
     sub = p.add_subparsers(dest="command", required=True)
     from .workflow_behavior import ROLES
-    sub.add_parser("delegate-result", help="Archive an unchanged native worker or scout reply from stdin")
+    reply = sub.add_parser("delegate-result", help="Archive an unchanged native worker or scout reply")
+    reply.add_argument("--mcode-scout", metavar="TEXT_ID", help="Verify and read the foreground child directly instead of stdin")
     behavior = sub.add_parser("behavior", help="Read role instructions without project settings, a task or tracker access")
     behavior.add_argument("--role", choices=ROLES, required=True,
                           help="Required: coordinator, worker, reviewer, scout, or sync; never inferred")
@@ -2074,7 +2078,7 @@ def parser():
             cmd.add_argument("--event", choices=("manual", "before", "after", "plan"), default="manual",
                              help="Manual always runs; other events follow plan sync settings")
             cmd.add_argument("--output", choices=("inline", "reference"), default="inline",
-                             help="Report output: inline (default), or generated pages when longer than 4 KiB")
+                             help="Report output: inline (default), or generated pages above the reader page size")
         if name == "begin":
             cmd.add_argument("--resume", action="store_true")
         if name == "pause":
@@ -2096,7 +2100,7 @@ def parser():
             mode.add_argument("--managed", action="store_true", help="Run the selected candidate and fallbacks managed, without a native handoff")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
             cmd.add_argument("--output", choices=("inline", "reference"), default="inline",
-                             help="Managed answer: inline (default), or generated pages when longer than 4 KiB")
+                             help="Managed answer: inline (default), or generated pages above the reader page size")
         if name in ("review", "delegate"):
             cmd.add_argument("--brief", required=name == "delegate", help=(
                 "UTF-8 English assignment: goal, scope, relevant paths, decisions and limitations. Keep briefs outside the working tree"
@@ -2263,14 +2267,14 @@ def release_branch(root, config, task, branch, base, *, expected_head=None):
     return _cleanup_branch(root, config, task, branch=branch, base=base, expected_head=expected_head)
 
 
-def native_candidate_limitation(candidate):
+def native_candidate_limitation(candidate, role=None):
     from .runtime import CLAUDE_SAFE_MODE_ENV
     from .speed import native_limitation
     if session_external_api():
         return "native subagents inherit this session's external API"
     provider = candidate["provider"]
     from .agent_profiles import PROFILE_SUFFIXES
-    if provider not in PROFILE_SUFFIXES:
+    if provider not in PROFILE_SUFFIXES and not (provider == "mcode" and role == "scout"):
         return f"{provider} requires managed execution"
     if provider == "claude":
         if os.environ.get(CLAUDE_SAFE_MODE_ENV) == "1":
@@ -2296,9 +2300,12 @@ def native_profile(config, role, tier, candidate, project_reviewer=installed_pro
     provider = candidate["provider"]
     if (path.startswith("--") or not config.workflow.enabled or candidate.get("api_provider")
             or configuration_error(provider, candidate)
-            or native_candidate_limitation(candidate)
+            or native_candidate_limitation(candidate, role)
             or role in ("reviewer", "sync") and candidate["effort"] == "default"):
         return None
+    if provider == "mcode":
+        from . import mcode_scout
+        return profile_name(role) if mcode_scout.eligible(config, candidate) else None
     # An empty project tier falls back to the role profile even if the saved tier has its own.
     profile_tier = tier if ".tiers." in path else None
     saved = getattr(config, "_project_base", config).workflow.role(role)
@@ -2372,7 +2379,7 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     weights = eligible_weights(config.workflow, models) if config.workflow.balance.mode == "weighted" else {}
     # A rotation, or a sole weighted vendor that does not open the list, changes the opener.
     balanced = not path.startswith("--") and (len(weights) > 1 or bool(weights) and vendor(first) not in weights)
-    limitation = native_candidate_limitation(first)
+    limitation = native_candidate_limitation(first, role)
     # All project model/effort pairs share one unpinned reviewer profile.
     project_reviewer = cache(installed_project_reviewer)
     if not balanced and (profile := native_profile(config, role, tier, first, project_reviewer)):
@@ -2604,10 +2611,16 @@ def delegate(args, root, binding, adapter, config):
     text_delivery.prepare(config)
     if route:
         artifact = text_delivery.publish(prompt, config)
-        return {"task": task.id, "role": args.role, "route": route, "input": artifact,
-                "launch": "native", "profile": next(iter(route["native"].values())),
-                "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result",
-                **({"summary": brief_summary} if brief_summary else {})}
+        handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
+                   "launch": "native", "profile": next(iter(route["native"].values())),
+                   "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result"}
+        if brief_summary:
+            handoff["summary"] = brief_summary
+        if "mcode" in route["native"]:
+            from . import mcode_scout
+            handoff["task_call"] = mcode_scout.task_call(artifact)
+            handoff["result_command"] += f" --mcode-scout {artifact['id']}"
+        return handoff
     # A worker shares the working tree with validation; scouts only read, up to their limit.
     slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     from .role_tools import worker_runtime
@@ -2625,7 +2638,7 @@ def delegate(args, root, binding, adapter, config):
         report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
     size = len(report.encode("utf-8"))
     text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
-    artifact = text_delivery.publish(report, config) if args.output == "reference" and size > text_delivery.PAGE_BYTES else None
+    artifact = text_delivery.publish(report, config) if args.output == "reference" and size > text_delivery.reader_bytes() else None
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
@@ -2838,6 +2851,8 @@ def native_result(args, root, binding, adapter, config, task):
     the answer came from a profile the route did not choose. This catches a
     mistaken spawn, not a false statement.
     """
+    if session_provider() == "mcode" or args.provider == "mcode":
+        raise AgentBoxError("MiniMax requires a managed independent reviewer")
     if not args.provider or not args.model:
         raise AgentBoxError("Name the native reviewer that ran: --result FILE --provider PROVIDER --model MODEL")
     with lock(root, "review-budget"):
@@ -2919,6 +2934,13 @@ def dispatch(args):
     root = repository_root()
     binding = Binding.session(root) or Binding.load(root)
     if args.command == "delegate-result":
+        if args.mcode_scout is not None:
+            from . import mcode_scout, text_delivery
+            report = mcode_scout.result(config, args.mcode_scout)
+            path = archive_delegate_reply(root, report)
+            return {"response_path": path, "response_text": text_delivery.publish(report.decode(), config)}
+        if session_provider() == "mcode":
+            raise AgentBoxError("Use the MiniMax scout result_command to verify the child answer")
         reply = sys.stdin.buffer.read()
         if not reply.strip():
             raise AgentBoxError("Pass the native worker or scout reply on stdin")
@@ -3048,7 +3070,7 @@ def main(argv):
             if not native_result(result) and args.output == "reference":
                 for target in (result, result.get("reconciliation", {})):
                     report = target.get("report", "")
-                    if len(report.encode("utf-8")) > text_delivery.PAGE_BYTES:
+                    if len(report.encode("utf-8")) > text_delivery.reader_bytes():
                         artifact = text_delivery.publish(report, config)
                         target.update(report=text_delivery.message(artifact), report_text=artifact)
         if args.command == "delegate" and "response" in result:

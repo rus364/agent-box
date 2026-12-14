@@ -66,6 +66,18 @@ class TextStoreTests(unittest.TestCase):
                     self.assertEqual(delivered_bytes(artifact), text.encode())
                     self.assertEqual(text_delivery.locate(artifact["id"], self.config), artifact)
 
+    def test_native_minimax_pages_fit_both_line_and_character_limits(self):
+        """Seeing END OF TEXT alone cannot rule out loss inside a long line."""
+        from agent_box.mcode import BROKER
+        for marker, size in (("CLAUDECODE", 4096), ("CODEX_THREAD_ID", 4096), (BROKER, 1800)):
+            with patch.dict(os.environ, {marker: "active"}, clear=True):
+                for unit in ("X", "\n", "я"):
+                    text = unit * (size // len(unit.encode())) + "!"
+                    item = text_delivery.publish(text, self.config)
+                    self.assertEqual(item["pages"], 2)
+                    self.assertEqual(delivered_bytes(item), text.encode())
+                    self.assertEqual(text_delivery.parser().parse_args(["write"]).page_bytes, size)
+
     def test_total_limit_applies_before_publication_and_does_not_reset_per_page(self):
         """Many individually small pages may still constitute one refused assignment."""
         self.config.workflow.text_max_bytes = 1024
