@@ -194,8 +194,8 @@ A MiniMax coordinator needs a configured managed reviewer.
   selects after reserve filtering and any balancing. When the pick belongs to
   the session's detected CLI and exactly matches the candidate (model, effort,
   speed, built-in API) in an intact agent-box-owned profile, it returns a
-  `launch: native` handoff (`profile`, `message`, and for review or plan sync,
-  `result_command`) on any route, including a reserve fallback after inspection
+  `launch: native` [handoff](#text-delivery) with `profile`, `message` and
+  `result_command`, plus `task_call` for a MiniMax scout. This includes a reserve fallback after inspection
   reported `managed`. An undetected session or one launched through `ext` uses
   managed execution. If native spawning fails before work starts, rerun with
   `--managed` to select again and run the pick and fallbacks managed, following
@@ -693,13 +693,17 @@ and `--no-push` override them for one session; see
 
 `workflow delegate TASK --role worker|scout --brief FILE --native` prepares the
 same full task requirements, separate assignment scope, repository guidance and
-effective role behavior as managed execution. Pass its returned `message` unchanged
-to the configured fresh native profile. Native review and plan sync use the same
-file bootstrap. Native profiles set the role boundary. Each assignment supplies
+effective role behavior as managed execution. Always get the generated handoff
+before spawning. For a [MiniMax scout](minimax.md#native-scout), pass the entire
+`task_call` unchanged to one foreground `task`. Its unique description identifies
+the response. Run its `result_command` without stdin from the same session and
+directory. Follow `response_text.path` through the final page. For Claude Code
+and Codex pass only the generated `message` to the specified fresh profile.
+Native review and plan sync use the same file bootstrap. Native profiles set the role boundary. Each assignment supplies
 the full contract once. The sync agent can read a task journal for missing evidence
 or an uncertain write. Restricted Claude readers keep Read/Grep/Glob; no shell permission
 is added. Managed processes still receive the canonical text directly on stdin;
-native final answers still return through the provider's native transport.
+MiniMax reads the verified native answer from the child transcript.
 
 ```bash
 agent-box text write < input.txt          # UTF-8 stdin; generated ID and first path
@@ -747,7 +751,7 @@ its original receipt meaning. Read the pages for the report instead of the raw r
 
 **Input size and summaries.** Workflow → Delegation has positive global-only
 settings `text_max_bytes` (65,536) and `text_retention_days` (7). The limit covers
-stored texts, complete role assignments and managed report deliveries. Required
+ordinary stored texts, complete role assignments and managed report deliveries. Required
 task text, role instructions and repository instructions remain exact. Root
 AGENTS.md/CLAUDE.md imports are collected recursively, counted once and checked
 before launch; missing, symlinked or more than four-hop imports fail explicitly.
@@ -801,7 +805,10 @@ may summarize the original managed report. A verified plan sync recovery
 gets the full delivery budget and may itself need a summary. If the previous
 report or its saved summary no longer fits alongside it, the response sets
 `original_report_omitted`. The original stays in the private record.
-Native final answers remain direct and are exempt from this report guard.
+Native final answers are exempt from this report guard. The verified MiniMax
+answer is paged in full, including when it exceeds `text_max_bytes`. The child
+transcript must fit the 4 MiB capture bound. Keep the returned page path and
+archive path. A separate `text locate` request still checks the current text limit.
 
 `text write` always preserves exact UTF-8 and refuses excess input; it never calls
 a model. Streaming writes read at most limit+1 bytes, so the error may report a

@@ -221,10 +221,23 @@ def prepare(config):
 
 
 def publish(text, config, *, page_bytes=None, protected=False):
-    if page_bytes is None:
-        page_bytes = reader_bytes()
     raw = text.encode("utf-8")
     check_size(len(raw), config.workflow)
+    return _publish(raw, config, page_bytes, protected)
+
+
+def native_answer(raw, config):
+    """Page an already verified native reply. The transcript bound applies before extraction."""
+    from .provider_runner import RESPONSE_LIMIT
+    if len(raw) > RESPONSE_LIMIT:
+        raise AgentBoxError("Native answer exceeds the transcript bound")
+    raw.decode("utf-8")
+    return _publish(raw, config, None, False)
+
+
+def _publish(raw, config, page_bytes, protected):
+    if page_bytes is None:
+        page_bytes = reader_bytes()
     days = config.workflow.text_retention_days
     if type(days) is not int or days < 1:
         raise AgentBoxError("workflow.text_retention_days must be a positive integer")

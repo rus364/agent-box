@@ -49,6 +49,8 @@ class NativeScoutTests(WorkflowCase):
         """Role names, a matching fallback or another process's conversation cannot authorize a launch."""
         self.assertIn('model: "minimax/MiniMax-M4"\n', self.profile.read_text())
         self.assertIn("mcpServers: []", self.profile.read_text())
+        self.assertIn("workflow delegate", self.profile.read_text())
+        self.assertIn("task_call", self.profile.read_text())
         self.assertEqual(list(self.profile.parent.parent.iterdir()), [self.profile.parent])
         for role in ("worker", "sync", "reviewer"):
             self.assertIsNone(workflow.native_profile(self.config, role, None, self.spec))
@@ -129,6 +131,34 @@ class NativeScoutTests(WorkflowCase):
         self.text = "Δ" * 2000 + "final answer"
         messages.append(dict(assistant, stopReason="stop", content=[dict(type="thinking"), dict(type="text", text=self.text)]))
         return [dict(turn_id=turn, message=item) for item in messages]
+
+    def test_long_native_answer_returns_every_byte_without_relaxing_the_assignment_limit(self):
+        """A successful child may outgrow both the provider summary and the input budget."""
+        launch = self.launch("--native")
+        rows = self.child(launch)
+        limit = self.config.workflow.text_max_bytes
+        answer = "Ω" * (limit // 2 + 1) + " last line  "
+        rows[-1]["message"]["content"][-1]["text"] = answer
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
+            text_delivery.publish(answer, self.config)
+        result = self.run_workflow("delegate-result", "--mcode-scout", launch["input"]["id"])
+        self.assertEqual(Path(result["response_path"]).read_bytes(), answer.encode())
+        self.assertEqual(delivered_bytes(result["response_text"]), answer.encode())
+        self.assertEqual(self.config.workflow.text_max_bytes, limit)
+        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
+            text_delivery.publish(answer, self.config)
+
+    def test_page_storage_failure_identifies_the_verified_original(self):
+        """An unavailable page store must not force a second paid turn."""
+        launch = self.launch("--native")
+        rows = self.child(launch)
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with (patch.object(text_delivery, "native_answer", side_effect=OSError("full")),
+              self.assertRaisesRegex(AgentBoxError, "archived at .*Cannot deliver pages") as error):
+            self.run_workflow("delegate-result", "--mcode-scout", launch["input"]["id"])
+        saved = str(error.exception).partition("archived at ")[2].partition(". Cannot deliver")[0]
+        self.assertEqual(Path(saved).read_text(), self.text)
 
     def test_foreground_result_uses_final_text_and_proves_page_reads(self):
         """An outer success or a plausible summary cannot hide a failed or partial child turn."""

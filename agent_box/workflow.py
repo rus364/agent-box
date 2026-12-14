@@ -2931,7 +2931,11 @@ def dispatch(args):
             from . import mcode_scout, text_delivery
             report = mcode_scout.result(config, args.mcode_scout)
             path = archive_delegate_reply(root, report)
-            return {"response_path": path, "response_text": text_delivery.publish(report.decode(), config)}
+            try:
+                pages = text_delivery.native_answer(report, config)
+            except (OSError, AgentBoxError) as exc:
+                raise AgentBoxError(f"Verified MiniMax answer archived at {path}. Cannot deliver pages: {exc}") from exc
+            return {"response_path": path, "response_text": pages}
         # Plain archival follows the issuing handoff across coordinator changes.
         # It never attests a MiniMax child or records a reviewer verdict.
         reply = sys.stdin.buffer.read()

@@ -119,8 +119,9 @@ with existing-only branch switching. It never recreates lost work from base.
   launched through agent-box, including print sessions.
   Review and plan sync also require non-default effort. A reserve fallback can
   therefore run natively although static inspection reported `managed`. The
-  handoff names `profile`, `message` and, for review or plan sync, `result_command`; it
-  has no automatic fallback, so a spawn failing before work starts is rerun
+  handoff names `profile`, `message` and `result_command`. MiniMax scouts require
+  the complete foreground `task_call` to identify and verify the child result.
+  There is no automatic fallback, so a spawn failing before work starts is rerun
   with `--managed`. Unknown sessions and `--managed` run managed.
 - With workflow enabled, interactive `agent-box codex` and `--host codex`
   launches derive Codex's native capacity from the effective scout limit:

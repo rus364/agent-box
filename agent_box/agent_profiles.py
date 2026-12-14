@@ -42,8 +42,11 @@ def describe(provider, role, tier, spec, position=None):
     later, fallback candidate and the route was managed.
     """
     where = f", candidate {position[0]} of {position[1]}" if position else ""
-    return (f"agent-box {role}" + (f" tier {tier}" if tier is not None else "")
-            + f" on {provider} {spec['model']}{where}. Spawn only when agent-box workflow inspect lists it "
+    label = (f"agent-box {role}" + (f" tier {tier}" if tier is not None else "")
+             + f" on {provider} {spec['model']}{where}. ")
+    if provider == "mcode":
+        return label + "Use only the exact foreground task_call returned by agent-box workflow delegate."
+    return (label + "Spawn only when agent-box workflow inspect lists it "
             f"under native.{provider} for this role or a workflow launch returns it; otherwise run the route's managed command")
 
 
