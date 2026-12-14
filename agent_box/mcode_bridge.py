@@ -586,7 +586,7 @@ def cleanup_profiles(state_root, config=None):
 
 
 @contextlib.contextmanager
-def registrations(directory, names, events=(), skills=None, *, session=True, launch=None, scout=None):
+def registrations(directory, names, events=(), skills=None, *, session=True, launch=None, scout=None, observer=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with profile_lock(directory, create=True) as (folder, lock), contextlib.ExitStack() as stack:
@@ -625,11 +625,28 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             installed = True
             verify_profile(directory, profile_identity(folder, lock))
             fcntl.flock(folder, fcntl.LOCK_UN)
-            yield report
+            try:
+                if observer:
+                    observer(directory, launch)
+            except (OSError, ValueError, AgentBoxError) as exc:
+                if not scout or names or events or skills:
+                    raise
+                report.append(f"MiniMax: scout observer unavailable, using managed scouting: {exc}")
+            else:
+                if observer and scout:
+                    os.environ[mcode.SCOUT_PID] = str(os.getpid())
+                yield report
+                return
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
             if installed and idle(lock):
-                apply_profile(directory, folder)
+                report.extend(apply_profile(directory, folder))
+
+        # Without an observer we must not hold a sibling's registrations
+        # alive. Keep the same account and namespace/skill byte locks through exec.
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        fcntl.flock(folder, fcntl.LOCK_UN)
+        yield report
 
 
 def serve(pid, life, server, browsers, events):
@@ -742,8 +759,9 @@ def start_observer(directory, settings):
     if not line:
         raise AgentBoxError(f"check MiniMax settings and access to {directory}")
     result = json.loads(line)
-    if isinstance(result, dict):
-        raise AgentBoxError(result["error"])
+    if result != []:
+        error = result.get("error") if isinstance(result, dict) else None
+        raise AgentBoxError(error or "invalid MiniMax observer acknowledgement")
 
 
 def scout_models(binary):
@@ -786,11 +804,10 @@ def start(options, argv):
         scout = scout_models(argv[0]) if session and not settings.get("setup") else None
         # A successful exec leaves the claim on the provider. The observer
         # retires registrations after exit. A failed exec unwinds them here.
-        with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings, scout=scout) as report:
+        with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings,
+                           scout=scout, observer=start_observer) as report:
             for notice in report:
                 warn(notice)
-            if session and not settings.get("setup") and (settings["browsers"] or events or skills or scout):
-                start_observer(directory, settings)
             for key in notify.BOT_KEYS:
                 os.environ.pop(key, None)
             if "replacement" in settings:
@@ -799,8 +816,6 @@ def start(options, argv):
                         or mcode_account.recovery_policy(Path.cwd(), os.environ, root) != expected):
                     raise AgentBoxError("MiniMax conversation, account or settings changed during Herdr recovery")
             verify_profile(mcode_account.profile_directory(os.environ, argv[1:]), settings["account"])
-            if scout:
-                os.environ[mcode.SCOUT_PID] = str(os.getpid())
             mcode.remember_account(os.environ)
             os.execvp(argv[0], argv)
     except (OSError, ValueError, AgentBoxError) as exc:

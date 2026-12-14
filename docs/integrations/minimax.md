@@ -117,7 +117,10 @@ Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
 during the session. The last observer retires the owned file and marker.
 A conflicting profile, ambiguous active turn, different model, default
 effort, external connection or unsupported tool mode keeps the run managed.
-An overlapping session cannot replace a live profile. MiniMax resolves the
+An overlapping session cannot replace a live profile. If only the scout
+needs an observer and startup fails, the session continues with managed
+scouting. Other requested integrations still require their observer.
+MiniMax resolves the
 directory key and a bare model ID. In 0.8.8 putting `#thinking` in the native
 profile could select the parent model. Agent-box checks the actual thinking
 variant and effort separately.

@@ -99,6 +99,47 @@ class MiniMaxBridgeTests(unittest.TestCase):
             self.assertEqual(observer.call_count, int(expected))
             self.assertFalse(profile.exists())
 
+    def test_scout_observer_failure_keeps_admission_without_prolonging_a_sibling(self):
+        """A missing optional observer must neither block managed use nor retire another session's role."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low", speed="inherit", api_provider="")]
+        profile = self.root / "agents/ab-scout/agent.md"
+        options = json.dumps({"browsers": {}, "notifications": False})
+        for sibling in (False, True):
+            for error in (bridge.AgentBoxError("timeout"), OSError("no process")):
+                def launched(*args):
+                    self.assertNotIn(mcode.SCOUT_PID, os.environ)
+                    self.assertEqual(profile.exists(), sibling)
+                    with bridge.profile_lock(self.root, create=True) as (_, lock):
+                        self.assertEqual(bridge.idle(lock), not sibling)
+                    raise SystemExit(0)
+
+                with (self.subTest(sibling=sibling, error=error),
+                      bridge.registrations(self.root, {}, scout=models) if sibling else contextlib.nullcontext(),
+                      mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+                      mock.patch.object(bridge, "scout_models", return_value=models),
+                      mock.patch.object(bridge, "start_observer", side_effect=error),
+                      mock.patch.object(runtime, "warn") as warn,
+                      mock.patch.object(bridge, "claim_byte", wraps=bridge.claim_byte) as claims,
+                      mock.patch.object(os, "execvp", side_effect=launched) as launch, self.assertRaises(SystemExit)):
+                    bridge.start(options, ["mcode", "exec", "prompt"])
+                launch.assert_called_once()
+                self.assertEqual(claims.call_count, 2)
+                self.assertIn("managed", str(warn.call_args))
+                self.assertFalse(profile.exists())
+
+    def test_required_observer_failure_cannot_be_downgraded_by_a_scout(self):
+        """A failed browser observer cannot silently remove a requested integration."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low", speed="inherit", api_provider="")]
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+              mock.patch.object(bridge, "scout_models", return_value=models),
+              mock.patch.object(bridge, "start_observer", side_effect=bridge.AgentBoxError("timeout")),
+              mock.patch.object(os, "execvp") as launch, self.assertRaisesRegex(SystemExit, "timeout")):
+            options = json.dumps({"browsers": {ISOLATED: ["fixture"]}, "notifications": False})
+            bridge.start(options, ["mcode", "exec", "prompt"])
+        launch.assert_not_called()
+        self.assertFalse((self.root / "agents/ab-scout/agent.md").exists())
+        self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
+
     def test_missing_browser_executable_reports_an_error_to_the_registered_client(self):
         """An enabled browser that failed to start should not look like an empty tool set."""
         probe = PROVIDER.replace("check=True", "check=False").replace(
