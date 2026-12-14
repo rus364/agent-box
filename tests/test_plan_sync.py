@@ -1,5 +1,6 @@
 """Plan sync changes tracker text through a separate role without rewriting code."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -31,6 +32,39 @@ class PlanSyncTests(WorkflowCase):
         self.adapter.subtree.return_value = ["1"]
         self.binding = BINDING
         self.run_as("codex")
+
+    def test_unbound_sync_recovery_blocks_replay_without_claiming_the_current_tracker(self):
+        """A task-only receipt can outlive a checkout rebind or a lost response from another runtime."""
+        directory = workflow.WORKFLOW_STATE / "plan-sync" / workflow.repository_key(self.root)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (hashlib.sha256(self.task.id.encode()).hexdigest()[:24] + ".json")
+        bound = plan_sync.record_path(self.root, self.task, self.sync_scope)
+        self.report.write_text("Checked the current tracker.\nSync: UPDATED\n")
+        with patch.object(workflow, "execute") as execute, patch.object(workflow, "candidates") as select:
+            for status in ("RUNNING", "NATIVE", "ERROR", "BLOCKED", None, [], "unexpected"):
+                original = json.dumps({"status": status, "report": "private text"})
+                path.write_text(original)
+                for flags in (["--managed"], ["--native"], ["--result", str(self.report)],
+                              ["--reconcile", str(self.report)]):
+                    with self.subTest(status=status, flags=flags), self.assertRaises(AgentBoxError) as caught:
+                        self.run_workflow("sync", "1", *flags)
+                    self.assertIn(str(path), str(caught.exception))
+                    self.assertNotIn("private text", str(caught.exception))
+                self.assertEqual(path.read_text(), original)
+                self.assertFalse(bound.exists())
+            execute.assert_not_called()
+            select.assert_not_called()
+        for status in ("UPDATED", "UNCHANGED", "REQUIRED"):
+            path.write_text(json.dumps({"status": status}))
+            self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED"})
+        saved = bound.read_bytes()
+        for raw in ('{"status":"ERROR"}', '{"format_version":999,"status":"UPDATED"}', '{'):
+            path.write_text(raw)
+            with self.assertRaisesRegex(AgentBoxError, str(path)):
+                plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "manual")
+            self.assertEqual(path.read_text(), raw)
+            self.assertEqual(bound.read_bytes(), saved)
 
     def test_another_tracker_binding_cannot_reconcile_or_reuse_a_sync_receipt(self):
         """A checkout and task number can remain the same after switching tracker projects or repositories."""

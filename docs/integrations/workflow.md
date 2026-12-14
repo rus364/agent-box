@@ -549,6 +549,12 @@ after rereading that task. An uncertain write requires reconciliation.
 Reread affected tasks and comments before reconciliation.
 For every managed sync route the tracker CLI checks the assigned checkout,
 tracker binding and, for GitHub, the repository owning local issue numbers.
+Plan sync records use the same scope. An unresolved task-only record
+blocks a new run even if a scoped result exists. Its tracker is unknown,
+so `--reconcile` cannot attribute it to the current project. Stop or await
+the original agent, verify the affected tasks and comments on the original
+tracker, then archive the indicated file privately outside `plan-sync`.
+Leave it in place if the outcome is uncertain.
 The last task read before a journal entry must still match the authorized
 task. This cannot prevent concurrent edits after that read. Writes require
 an open task and description edits require a matching revision. Edits must preserve checklist

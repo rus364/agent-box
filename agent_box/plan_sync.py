@@ -44,9 +44,26 @@ def record_path(root, task, scope):
     return workflow.WORKFLOW_STATE / "plan-sync" / workflow.repository_key(root) / f"{ident}.json"
 
 
-def last_result(root, task, scope):
+def check_unbound_record(directory, task):
+    """A task-only receipt can block replay but cannot identify a tracker to reconcile."""
+    path = directory / (hashlib.sha256(task.id.encode()).hexdigest()[:24] + ".json")
     try:
-        result = migrations.read(record_path(root, task, scope), migrations.PLAN_SYNC)
+        record = migrations.read(path, migrations.PLAN_SYNC)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError, AgentBoxError) as exc:
+        raise AgentBoxError(f"Cannot check unbound plan sync record {path}: {exc}") from exc
+    if record.get("status") not in ("UPDATED", "UNCHANGED", "REQUIRED"):
+        raise AgentBoxError(
+            f"Unresolved plan sync record without tracker binding: {path}. Stop or await the original agent, "
+            "verify writes and comments on its original tracker, then archive this file outside plan-sync before retrying.")
+
+
+def last_result(root, task, scope):
+    path = record_path(root, task, scope)
+    check_unbound_record(path.parent, task)
+    try:
+        result = migrations.read(path, migrations.PLAN_SYNC)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as exc:

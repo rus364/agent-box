@@ -253,7 +253,7 @@ class MigrationTests(unittest.TestCase):
                 patch.object(plan_sync, "record_path", return_value=self.path):
             readers = (lambda: workflow.read_evidence(None, None),
                        lambda: workflow.read_review_state(None, None, None),
-                       lambda: plan_sync.last_result(None, None, None),
+                       lambda: plan_sync.last_result(None, SimpleNamespace(id="1"), "scope"),
                        lambda: adoption.load(self.path, self.root),
                        lambda: ImportState(self.path, "fixture"))
             for read in readers:
