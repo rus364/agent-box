@@ -356,8 +356,16 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
                       "scope": tracker_scope(root, binding, adapter)}
         workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
         save(root, task, result)
+
+        def checkpoint(writes):
+            # RUNNING still blocks a replay if the coordinator exits before
+            # parsing the answer. Keep the task IDs needed to reconcile it.
+            result.update(writes)
+            save(root, task, result)
+
         try:
-            output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment)
+            output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
+                                      on_sync_writes=checkpoint)
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
             for key in ("outstanding_updates", "confirmed_updates"):

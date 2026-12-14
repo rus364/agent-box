@@ -312,6 +312,22 @@ def mcode_profile_names():
             yield path.name.removeprefix(".minimax-")
 
 
+def private_mcode_paths():
+    """A project can contain an inactive native profile or the target of a profile link."""
+    from . import mcode
+    yield HOST_PRIVATE_STATE_ROOT
+    yield CONTAINER_MCODE_ROOT
+    if MCODE_PROFILES_HOME.is_dir():
+        for home in mcode.native_profile_directories():
+            yield from mcode_private_files(home)
+
+
+def mcode_private_files(home):
+    yield home
+    for filename in ("auth", "config.yaml", "mcp.json"):
+        yield home / filename
+
+
 def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(launch_state(state_root), "launch-env", workspace_id)
 
@@ -438,9 +454,7 @@ def cli_private_paths(environ, minimax=None):
     if minimax is not None:
         homes.add(minimax)
     for home in homes:
-        yield home
-        for filename in ("auth", "config.yaml", "mcp.json"):
-            yield home / filename
+        yield from mcode_private_files(home)
 
 
 # Registry and Helm logins, read where podman and Helm read them: their own

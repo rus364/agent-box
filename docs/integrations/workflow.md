@@ -535,7 +535,10 @@ available provider or correct the reported configuration error and rerun the sam
 If the CLI failed after possible tracker writes, the sync records `ERROR`.
 Managed sync keeps confirmed task and comment IDs in `confirmed_updates`,
 unfinished task verification or journaling in `outstanding_updates` and
-a write awaiting confirmation in `unconfirmed_write` when available.
+a write awaiting confirmation in `unconfirmed_write` when available. The
+coordinator saves these IDs when the CLI exits, before parsing its answer.
+An interruption can leave them in a `RUNNING` record. An earlier stop can
+leave no IDs even if a write reached the tracker.
 The run remains pending recovery: inspect the report, stop or await the sync agent
 and reread affected tasks before `workflow sync TASK --reconcile FILE`.
 Recovery requires checked-write evidence plus one standalone outcome line;

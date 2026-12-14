@@ -958,6 +958,36 @@ class PlanSyncTests(WorkflowCase):
                              [{"task": "APP-3", "stage": "verified"}, {"task": "owner/repo#4", "stage": "updated"}])
             self.assertNotIn("private", result["reason"])
 
+    def test_interruption_during_answer_parsing_keeps_the_tracker_checkpoint(self):
+        """A stopped coordinator cannot depend on the provider's temporary directory for recovery."""
+        from agent_box import config, role_tools
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            replies = [dict(id="1"), dict(id="2"), dict(id="2", description="saved"), dict(id=71)]
+            with patch.object(role_tools.subprocess, "run",
+                              side_effect=[Mock(returncode=0, stdout=json.dumps(item)) for item in replies]):
+                for action, task in (("get", "1"), ("update", "2"), ("get", "2"), ("comment", "2")):
+                    role_tools.tracker(self.root, scope, dict(action=action, task=task, revision="r", text="saved"))
+            kwargs["stdout"].write(json.dumps({"result": "Sync: UPDATED"}))
+            return Mock(returncode=0)
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner, \
+                patch.object(provider_runner, "parse_result", side_effect=KeyboardInterrupt):
+            runner.Popen.side_effect = launch
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_workflow("sync", "1", "--managed")
+            with self.assertRaisesRegex(AgentBoxError, "reconcile"):
+                self.run_workflow("sync", "1", "--managed")
+            runner.Popen.assert_called_once()
+        result = plan_sync.last_result(self.root, self.task)
+        self.assertEqual(result["status"], "RUNNING")
+        self.assertEqual(result["confirmed_updates"], [{"task": "2", "comment": "71"}])
+        self.assertNotIn("saved", str(result))
+
     def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
         """Recovery must cover journaled tasks even without a provider transcript or final answer."""
         from agent_box import config, role_tools

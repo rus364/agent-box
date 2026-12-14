@@ -529,14 +529,7 @@ def cleanup_profiles(state_root, config=None):
     if selected is not None:
         report.extend(cleanup_profile(selected))
     try:
-        for name in paths.mcode_profile_names():
-            try:
-                mcode.check_profile(name)
-            except AgentBoxError:
-                continue
-            profile = paths.mcode_profile_home(name)
-            if not profile.is_dir():
-                continue
+        for profile in mcode.native_profile_directories():
             # An unselected native alias may point outside the profile tree.
             # Require per-file publication evidence as well as exact ownership.
             linked = profile.is_symlink()

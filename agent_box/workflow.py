@@ -1353,7 +1353,8 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
             return scoped
 
 
-def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None):
+def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
+            on_sync_writes=None):
     from .role_tools import uses_scope
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
@@ -1369,6 +1370,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             delivery = scoped_prompt if scoped else prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
+                         **({"on_sync_writes": on_sync_writes} if on_sync_writes else {}),
                          **({"on_completed": lambda report: on_completed(completed(report))} if on_completed else {}))
             return completed(report)
         except ProviderFailure as exc:

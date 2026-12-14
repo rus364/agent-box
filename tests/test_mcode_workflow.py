@@ -1646,6 +1646,32 @@ open('consumed', 'w').close()
                         role_tools.file_tool(root, [], "inspect_path", dict(path=path), [], protected)
                 self.assertIn("ordinary", role_tools.file_tool(root, [], "inspect_path", dict(path="source"), [], protected))
 
+    def test_scoped_roles_exclude_inactive_native_and_workspace_profiles(self):
+        """A home checkout can expose other accounts even when the reviewer uses a named connection."""
+        from agent_box import paths
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "home"
+            private = root / "private"
+            homes = [root / ".minimax", root / ".minimax-other", root / "linked",
+                     private / "profile/mcode/workspace/secondary"]
+            for home in homes:
+                (home / "auth").mkdir(parents=True)
+                (home / "auth/auth.json").write_text("fixture")
+            (root / ".minimax-alias").symlink_to(root / "linked")
+            ordinary = root / "project/.minimax/hooks.json"
+            ordinary.parent.mkdir(parents=True)
+            ordinary.write_text("project")
+            with patch.object(paths, "MCODE_PROFILES_HOME", root), patch.object(paths, "HOST_PRIVATE_STATE_ROOT", private), \
+                    patch.dict(os.environ, MINIMAX_DATA_DIR=str(homes[0])):
+                for role in ("reviewer", "worker", "scout", "sync"):
+                    role_tools.server({}, role, base, root, [])
+                    protected = json.loads((base / "scope.json").read_text())["protected"]
+                    for home in homes:
+                        with self.subTest(role=role, home=home), self.assertRaises(ValueError):
+                            role_tools.file_tool(root, [], "inspect_path", dict(path=home / "auth/auth.json"), [], protected)
+                    self.assertIn("project", role_tools.file_tool(root, [], "inspect_path", dict(path=ordinary), [], protected))
+
     def test_nested_relocated_git_metadata_is_protected_even_after_role_launch(self):
         """A separate nested Git directory may sit anywhere beneath a worker's broad grant."""
         import subprocess

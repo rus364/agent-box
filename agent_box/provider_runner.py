@@ -869,7 +869,7 @@ def _managed_group(process):
 
 
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
-        streams=None):
+        streams=None, on_sync_writes=None):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
 
     ``streams()`` returns a private directory that receives the raw stdout, stderr
@@ -962,6 +962,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if len(parts) == 2:
                     secrets.add(parts[1].strip())
             return redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
+
+        def sync_writes():
+            writes = role_tools.sync_evidence(private, clean_report)
+            # The CLI may have no terminal message after a tool error.
+            # Keep just the operation and task for reconciliation.
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ProviderFailure):
+                pending = json.loads((private / "tracker-pending").read_text())
+                target = pending["task"]
+                if (pending["action"] in ("update", "comment")
+                        and re.fullmatch(r"(?:[\w.-]+/[\w.-]+#|[A-Za-z][\w]*-)?[0-9]+", target)):
+                    writes["unconfirmed_write"] = {"action": pending["action"], "task": clean_report(target)}
+            return writes
 
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
@@ -1090,6 +1102,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
+                    finally:
+                        # The provider is gone. Checkpoint its writes before
+                        # restoring signal handlers or parsing any response.
+                        if scoped and role == "sync" and on_sync_writes and (writes := sync_writes()):
+                            on_sync_writes(writes)
                 except (Interrupted, KeyboardInterrupt):
                     raise ProviderFailure("Managed execution was interrupted by a signal before a provider response",
                                           "interrupted") from None
@@ -1164,7 +1181,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
                     if scoped and role == "sync":
-                        diagnostics.update(role_tools.sync_evidence(private, clean_report))
+                        diagnostics.update(sync_writes())
                 if on_completed is not None:
                     on_completed(report)
                 return report
@@ -1174,15 +1191,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if scoped and role == "sync" and ((private / "tracker-attempted").exists()
                         or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
                     exc.stage = "execution"
-                    metadata.update(role_tools.sync_evidence(private, clean_report))
-                    # The CLI may have no terminal message after a tool error.
-                    # Keep just the operation and task for reconciliation.
-                    with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ProviderFailure):
-                        pending = json.loads((private / "tracker-pending").read_text())
-                        target = pending["task"]
-                        if (pending["action"] in ("update", "comment")
-                                and re.fullmatch(r"(?:[\w.-]+/[\w.-]+#|[A-Za-z][\w]*-)?[0-9]+", target)):
-                            metadata["unconfirmed_write"] = {"action": pending["action"], "task": clean_report(target)}
+                    metadata.update(sync_writes())
                 stdout.flush()
                 stderr.flush()
                 record(exc, stdout, stderr)

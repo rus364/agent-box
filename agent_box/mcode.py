@@ -229,6 +229,19 @@ def check_profile(profile):
         raise AgentBoxError("Invalid MiniMax Code profile name")
 
 
+def native_profile_directories():
+    """Keep aliases intact so callers can apply their own link ownership checks."""
+    from . import paths
+    for name in paths.mcode_profile_names():
+        try:
+            check_profile(name)
+        except AgentBoxError:
+            continue
+        directory = paths.mcode_profile_home(name)
+        if directory.is_dir():
+            yield directory
+
+
 def managed_binary(provider):
     """A keeper distinguishes admitted workspaces from unrelated development containers."""
     if provider == "mcode":

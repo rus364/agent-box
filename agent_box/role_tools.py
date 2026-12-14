@@ -76,7 +76,8 @@ def private_profile_paths(original, config):
     """Use the launcher's account selection without reading credentials or starting a CLI."""
     from . import mcode_account
     from .errors import AgentBoxError
-    from .paths import cli_private_paths
+    from .paths import cli_private_paths, private_mcode_paths
+    yield from private_mcode_paths()
     yield from cli_private_paths(original)
     account = original
     try:
