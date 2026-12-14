@@ -5160,7 +5160,7 @@ def _host_main(
                 if any(key in explicit and env.get(key) for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR")):
                     env.pop("__MAVIS_RUNTIME_MANAGED", None)
                 elif mcode.selects_native_profile(env, mcode.invocation(rest)):
-                    # Herdr checks the account without replaying the CLI arguments.
+                    # Account observers do not replay the CLI arguments.
                     # Do not let inherited aliases select the parent's database.
                     env.pop(mcode.DATA_ENV, None)
                     data = {}
@@ -5255,10 +5255,13 @@ def _host_main(
         if agent == "mcode":
             command = mcode_bridge.command(command, browsers, notifications=mcode_notify, desktop=herdr_terminal,
                                             skills=mcode_bridge.shared_skills() if session_tools else None)
-            if herdr_terminal:
-                _, profile = mcode.recovery_arguments(rest)
-                if profile:
-                    env["MINIMAX_PROFILE"] = profile
+            # Quota, managed roles and Herdr inherit the account without argv.
+            call = mcode.invocation(rest)
+            if call.profile is not None:
+                mcode.check_profile(call.profile)
+                env["MINIMAX_PROFILE"] = call.profile
+            if call.data_dir:
+                env[mcode.DATA_ENV] = str(workspace.cwd / call.data_dir)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex" and not api_provider and not (remote and config.agents.codex.remote_control):

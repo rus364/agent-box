@@ -1310,6 +1310,29 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertNotIn("fixture-only", str(failure))
             launch.assert_not_called()
 
+    def test_api_roles_preserve_the_region_and_reject_an_unknown_destination(self):
+        """A disposable API profile must not silently change the billing region."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.yaml").write_text("minimaxModelSource: minimax_api_key\nminimax_api: {apiKey: fixture}\n")
+            prefs = root / "preferences/mcode-region.json"
+            prefs.parent.mkdir()
+            source = dict(MINIMAX_DATA_DIR=tmp)
+            def launch():
+                env = {}
+                with patch.object(mcode_account, "configured_environment", return_value=source):
+                    mcode_launch.builtin(root / "role", None, env, "minimax/MiniMax-M4", set())
+                return env.get("MAVIS_REGION")
+            self.assertIsNone(launch())
+            prefs.write_text('{"version":1,"regions":{"prod":"cn"}}')
+            self.assertEqual(launch(), "cn")
+            source["MAVIS_REGION"] = "en"
+            self.assertEqual(launch(), "en")
+            source["MAVIS_REGION"] = "unknown"
+            with self.assertRaises(provider_runner.ProviderFailure) as error:
+                launch()
+            self.assertEqual(error.exception.category, "configuration")
+
     def test_native_account_billing_and_role_grants_are_isolated(self):
         """One managed worker must never load project servers or mutate a live database."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1322,6 +1345,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 private = root / role
                 private.mkdir()
                 account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key", NODE_OPTIONS="--require=./project",
+                               MAVIS_REGION="cn",
                                AGENT_BOX_NOTIFY_TOKEN="bot", AGENT_BOX_NOTIFY_CHAT_ID="id",
                                NODE_PATH="/project", LD_PRELOAD="unsafe", BASH_ENV="/project/script",
                                NODE_EXTRA_CA_CERTS="/trust/roots")
@@ -1334,6 +1358,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertFalse({"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "BASH_ENV",
                                   "AGENT_BOX_NOTIFY_TOKEN", "AGENT_BOX_NOTIFY_CHAT_ID"} & env.keys())
                 self.assertEqual(env["NODE_EXTRA_CA_CERTS"], "/trust/roots")
+                self.assertEqual(env["MAVIS_REGION"], "cn")
                 self.assertEqual(expected["providerKind"], "minimax-api-key")
                 self.assertEqual("mcp__scope__save_file" in allowed, role == "worker")
                 self.assertEqual("mcp__scope__history" in allowed, role in ("reviewer", "sync"))
@@ -1486,6 +1511,38 @@ open('consumed', 'w').close()
                     selected = json.loads((base / "scope.json").read_bytes())["git"]
                     self.assertNotIn("GIT_CONFIG_COUNT", selected)
                     self.assertIn(oid, role_tools.history(root, {"commit": oid}, selected))
+
+    def test_review_history_pages_source_only_at_the_assigned_head(self):
+        """A moved checkout and a later empty patch cannot hide unchanged source from review."""
+        import subprocess
+        from agent_box import workflow_state
+        source = self.root / "source"
+        state = self.root / "local-state"
+        source.write_text("original\ncontext\n")
+        state.mkdir()
+        (state / "private").write_text("hidden")
+        workflow.gw.git(self.root, "add", "source", "local-state")
+        workflow.gw.git(self.root, "commit", "-m", "Initial source")
+        workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Review head")
+        head = workflow.gw.head_sha(self.root)
+        source.write_text("replacement")
+        workflow.gw.git(self.root, "commit", "-am", "Later checkout")
+        other = workflow.gw.head_sha(self.root)
+        for role in ("reviewer", "sync"):
+            with (tempfile.TemporaryDirectory() as tmp, patch.object(workflow_state, "WORKFLOW_STATE", state)):
+                route = {"assignment": {"review_head": head}}
+                server, _ = role_tools.server(route, role, Path(tmp), self.root, [])
+                calls = [dict(entry="source", limit=1), dict(entry="source", start=2),
+                         dict(entry="source", commit=other), dict(entry="source", head=other),
+                         dict(entry="../source"), dict(entry=str(source)), dict(entry="local-state/private")]
+                payload = "".join(json.dumps(dict(id=i, method="tools/call",
+                                  params=dict(name="history", arguments=args))) + "\n" for i, args in enumerate(calls))
+                output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
+                replies = [json.loads(line)["result"] for line in output.splitlines()]
+                if role == "reviewer":
+                    self.assertEqual(replies.pop(0)["content"][0]["text"], "1\toriginal\n[more at line 2]")
+                    self.assertEqual(replies.pop(0)["content"][0]["text"], "2\tcontext\n")
+                self.assertTrue(all(reply.get("isError") for reply in replies))
 
     def test_scoped_history_requires_reachable_commits_even_in_a_shared_store(self):
         """An alternate can contain another project's commits as well as this repository's HEAD."""
@@ -1947,7 +2004,9 @@ open('consumed', 'w').close()
             self.assertEqual((self.root / "change").read_text(), "done")
             workflow.gw.git(self.root, "add", "change")
             workflow.gw.git(self.root, "commit", "-m", "Fixture change")
-            result = self.run_workflow("review", "1", "--managed", "--author", "claude")
+            with patch.object(role_tools, "server", wraps=role_tools.server) as server:
+                result = self.run_workflow("review", "1", "--managed", "--author", "claude")
+                self.assertEqual(server.call_args.args[0]["assignment"]["review_head"], workflow.gw.head_sha(self.root))
             self.assertEqual(result["reconciliation"]["status"], "applied")
             self.assertEqual(result["usage"]["total_tokens"], 16)
             saved = workflow.read_evidence(self.root, self.task)["review"]

@@ -349,6 +349,10 @@ class MiniMaxUsageTests(unittest.TestCase):
                         self.assertEqual(binding, policy(env))
                         self.assertIsNone(policy(os.environ))
                         self.assertNotEqual(binding, policy(dict(env, TEST_KEY="changed")))
+                        prefs = config.parent / "preferences/mcode-region.json"
+                        prefs.write_text('{"version":1,"regions":{"prod":"cn"}}')
+                        self.assertNotEqual(binding, policy(env))
+                        prefs.write_text('{"version":1,"regions":{"prod":"en"}}')
                         self.assertNotIn("fixture", binding)
 
     def test_live_quota_decoder_failure_keeps_the_json_contract(self):

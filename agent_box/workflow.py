@@ -2736,6 +2736,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                          settings=settings, final_review=final)
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, delivered,
+                        assignment={"review_head": saved["head"]},
                         read_paths=[review_evidence_path(root, task.id, round_id)], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, repository, task.id, round_id)))
             except ProviderFailures as exc:

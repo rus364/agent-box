@@ -173,6 +173,15 @@ class LoadTests(unittest.TestCase):
                     models, error = api_models.load(draft, require_complete=True)
                     self.assertEqual(models, {})
                     self.assertIn('Google', error)
+        embedding = {'name': 'models/embedding', 'supportedGenerationMethods': ['embedContent']}
+        routes[first] = (200, {'models': [embedding, valid], 'total_count': 2})
+        self.assertEqual(api_models.load(draft, require_complete=True), ({'generator': {}}, None))
+        routes[first] = (200, {'models': [embedding], 'total_count': 2, 'nextPageToken': 'more'})
+        routes[second] = (200, {'models': [valid]})
+        self.assertEqual(api_models.load(draft, require_complete=True), ({'generator': {}}, None))
+        for bad, error in (([], 'incomplete'), ([embedding], 'duplicate')):
+            routes[second] = (200, {'models': bad})
+            self.assertIn(error, api_models.load(draft, require_complete=True)[1])
         routes[first] = (200, {'models': []})
         self.assertEqual(api_models.load(draft, require_complete=True), ({}, None))
         self.assertTrue(all(headers.get('x-goog-api-key') == KEY for _, headers in server.requests))

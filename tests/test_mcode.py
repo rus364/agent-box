@@ -896,20 +896,28 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertNotIn("__MAVIS_RUNTIME_MANAGED", env.keys())
             self.assertEqual(env[mcode.DATA_ENV], "/selected")
 
-    def test_desktop_child_selects_the_same_account_for_launch_and_root_events(self):
-        """A named child leaves its managed parent's login behind even when Core has no argv."""
+    def test_host_children_and_observers_share_the_selected_profile_without_argv(self):
+        """Managed roles, quota checks and Herdr must follow the CLI's profile selection."""
+        account = runtime.mcode_bridge.mcode_account
         with (mock.patch.object(runtime, "inside_box", return_value=False),
               mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
-              mock.patch.object(runtime, "desktop_launch", return_value=123),
-              mock.patch.dict(os.environ, {"__MAVIS_RUNTIME_MANAGED": "1", "MAVIS_DATA_DIR": "/parent",
-                                          "MINIMAX_DATA_DIR": "/parent", "HOME": str(paths.HOST_HOME)}),
+              mock.patch.dict(os.environ, {"HOME": str(paths.HOST_HOME), "MINIMAX_PROFILE": "prior"}),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
-            for args, expected in ((["--profile", "work"], paths.mcode_profile_home("work")),
-                                   ([], Path("/parent"))):
-                runtime.host_main("mcode", args, runtime.LaunchOptions(tmux=False))
-                env = call.call_args.kwargs["env"]
-                for selector in (args, []):
-                    self.assertEqual(runtime.mcode_bridge.mcode_account.profile_directory(env, selector), expected)
+            for name in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED"):
+                os.environ.pop(name, None)
+            managed = {"__MAVIS_RUNTIME_MANAGED": "1", "MAVIS_DATA_DIR": "/parent", "MINIMAX_DATA_DIR": "/parent"}
+            for desktop in (False, 123):
+                for inherited, args, expected in (({}, ["--profile=work"], paths.mcode_profile_home("work")),
+                                                   (managed, ["--profile", "work"], paths.mcode_profile_home("work")),
+                                                   (managed, [], Path("/parent")),
+                                                   ({}, ["app-server", "--data-dir=/selected"], Path("/selected"))):
+                    with (self.subTest(args=args, desktop=desktop), mock.patch.dict(os.environ, inherited),
+                          mock.patch.object(runtime, "desktop_launch", return_value=desktop)):
+                        runtime.host_main("mcode", args, runtime.LaunchOptions(tmux=False))
+                        env = call.call_args.kwargs["env"]
+                        self.assertEqual(account.profile_directory(env, args), expected)
+                        with mock.patch.dict(os.environ, env, clear=True):
+                            self.assertEqual(account.profile_directory(account.configured_environment(self.config)), expected)
 
     def test_host_uses_native_home_and_preserves_exit_status(self):
         """Host account selection belongs to the installed CLI even with a workspace default."""

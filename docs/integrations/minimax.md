@@ -114,6 +114,8 @@ thinking, also selectable as `#thinking`. Speed must be inherit. The advisor
 is off to keep the assignment on the selected model.
 
 The selected profile supplies its active API key or a current file login.
+Host launches carry `--profile` into managed roles and quota checks.
+Both billing modes use `MAVIS_REGION` or the profile's saved region.
 For key billing, use `minimaxModelSource: minimax_api_key` and a string
 `apiKey` under `minimax_api`. The reader accepts JSON, YAML block mappings
 and single-entry inline mappings such as `minimax_api: {apiKey: "${TEAM_KEY}"}`.
@@ -130,7 +132,9 @@ default. A running box without the mount needs a stop and relaunch.
 A fresh profile and working directory isolate each role from live sessions,
 project MCP servers and project hooks. MiniMax uses the supplied scope tools
 to read project text and review evidence. Reviewers and sync can list commits
-and inspect patches. Only workers can save, move or remove regular files.
+and inspect patches. A reviewer can pass `entry` to `history` to read a
+file at the recorded review head even if the checkout changes.
+Only workers can save, move or remove regular files.
 For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
 relative to the checkout. End a new directory with `/`. Other new paths

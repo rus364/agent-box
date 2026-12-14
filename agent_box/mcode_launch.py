@@ -84,6 +84,7 @@ def builtin(profile, config, env, model, redactions):
         raw, _ = read_shared_file(directory / "config.yaml")
         key = account.billing_key(raw or b"", source)
         login = None if key else account.login(directory, source)
+        region = account.selected_region(directory, source) if key else login.region
     except account.MissingProfiles:
         raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
     except account.UnsupportedBillingFormat as exc:
@@ -94,6 +95,8 @@ def builtin(profile, config, env, model, redactions):
     expected = dict(providerId="minimax", modelId=base.removeprefix("minimax/"), variant=variant or "thinking",
                     providerSource="provider")
     settings = dict(defaultModel=model, dataContribution={"enabled": False})
+    if region:
+        env["MAVIS_REGION"] = region
     if key:
         expected.update(providerKind="minimax-api-key", protocol="anthropic-messages")
         settings.update(minimaxModelSource="minimax_api_key", minimax_api={"apiKey": "${" + API_ENV + "}"})
@@ -102,7 +105,6 @@ def builtin(profile, config, env, model, redactions):
         redactions.add(login.token)
         expected.update(providerKind="minimax-managed")
         settings.update(minimaxModelSource="token_plan")
-        env["MAVIS_REGION"] = login.region
         store = profile / "auth" / "prod" / login.region / "mcode-public"
         store.mkdir(parents=True, mode=0o700)
         fields = dict(clientId="mcode-public", audience="agent-backend", scopes=["agent.default"],

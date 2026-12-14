@@ -215,9 +215,11 @@ def tools(role):
         result.append(tool("move_file", "Move a regular project file to a new path.",
                            ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
+        source = " Or pass only entry and paging fields to read a file at the recorded review head." if role == "reviewer" else ""
         result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs reachable from this repository's refs. "
-                           "Skip commits with skip. Page with start (line 1) and character offset.",
-                           [], base="string", head="string", commit="string", skip="integer", start="integer", offset="integer"))
+                           "Skip commits with skip. Page with start (line 1), limit and character offset." + source,
+                           [], base="string", head="string", commit="string", skip="integer", start="integer",
+                           limit="integer", offset="integer", **({"entry": "string"} if source else {})))
     if role == "sync":
         result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision). "
                            "Use get with #number, title or URL. For ambiguity set retry_for to the original reference. "
@@ -227,9 +229,8 @@ def tools(role):
     return result
 
 
-def history(root, args, git=None):
-    def oid(key):
-        value = args[key]
+def history(root, args, git=None, *, review_head=None, protected=()):
+    def oid(value):
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
             raise ValueError
         return value
@@ -238,13 +239,21 @@ def history(root, args, git=None):
     if type(skip) is not int or skip < 0:
         raise ValueError
     requested = []
-    if "commit" in args:
-        requested = [oid("commit")]
+    if "entry" in args:
+        # Only the coordinator's recorded head remains authorized after a ref moves.
+        path = Path(args["entry"])
+        if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
+                or path.is_absolute() or not path.parts or ".." in path.parts or ".git" in path.parts
+                or any((root / path).is_relative_to(p) for p in protected)):
+            raise ValueError
+        options = ["cat-file", "blob", f"{oid(review_head)}:{path}"]
+    elif "commit" in args:
+        requested = [oid(args["commit"])]
         options = ["-1", "-p", "--diff-merges=first-parent", *requested]
     else:
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
-            requested = [oid("base"), oid("head")]
+            requested = [oid(args["base"]), oid(args["head"])]
             options.append("..".join(requested))
     # Use the coordinator's Git. Ambient Git settings could redirect even a
     # read-only query to a different checkout or trigger an external helper.
@@ -258,8 +267,10 @@ def history(root, args, git=None):
         check = [*prefix, "rev-list", "-1", *requested, "--not", "--all", "--"]
         if subprocess.check_output(check, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20):
             raise ValueError
-    command = [*prefix, "log",
-               "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s", *options, "--"]
+    if "entry" not in args:
+        options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s",
+                   *options, "--"]
+    command = [*prefix, *options]
     with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           encoding="utf-8", errors="replace", env=env) as process:
         # The deadline covers both a blocked pipe read and waiting for Git to exit.
@@ -767,7 +778,8 @@ def serve(config):
                 if name == "tracker":
                     text = tracker(root, config, args)
                 elif name == "history":
-                    text = history(root, args, config.get("git"))
+                    head = config["assignment"].get("review_head") if role == "reviewer" else None
+                    text = history(root, args, config.get("git"), review_head=head, protected=config["protected"])
                 else:
                     try:
                         paths = list(map(Path, config["paths"]))

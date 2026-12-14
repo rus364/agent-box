@@ -793,7 +793,9 @@ input()
         with mock.patch.object(os, "rename", side_effect=replace), self.assertRaises(bridge.SharedFileConflict) as error:
             bridge.reconcile_skills(self.root, None, True, False)
         self.assertEqual(os.readlink(link), "second")
-        saved, = skills.glob(".agent-box-retire-*/" + link.name)
+        # Python 3.11 skips dangling symlinks in a literal final glob component.
+        directory, = skills.glob(".agent-box-retire-*")
+        saved = directory / link.name
         self.assertEqual(os.readlink(saved), "first")
         self.assertIn(str(saved), str(error.exception))
 

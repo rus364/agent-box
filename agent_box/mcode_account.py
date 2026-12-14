@@ -91,16 +91,30 @@ def credential_key(directory, region):
     return f"com.minimax.mcode.oauth.prod.{region}\0{account}"
 
 
-def login(directory, environment):
-    """The native credential key includes the absolute path as seen by the CLI."""
+def selected_region(directory, environment):
+    """Only an unconfigured profile may leave the choice to the CLI."""
     try:
         region = environment.get("MAVIS_REGION")
         if not region:
-            prefs = _document(directory / "preferences/mcode-region.json")
-            if prefs["version"] != 1:
+            raw, _ = read_shared_file(directory / "preferences/mcode-region.json")
+            if raw is None:
+                return None
+            prefs = json.loads(raw)
+            if type(prefs["version"]) is not int or prefs["version"] != 1:
                 raise ValueError
             region = prefs["regions"]["prod"]
         if region not in ("en", "cn"):
+            raise ValueError
+        return region
+    except (OSError, KeyError, TypeError, ValueError, RecursionError):
+        raise UnsupportedBillingFormat("Check MAVIS_REGION or the MiniMax profile region (en or cn)") from None
+
+
+def login(directory, environment):
+    """The native credential key includes the absolute path as seen by the CLI."""
+    try:
+        region = selected_region(directory, environment)
+        if region is None:
             raise ValueError
         auth = directory / "auth"
         store = auth / "prod" / region / "mcode-public"
@@ -143,7 +157,7 @@ def login(directory, environment):
             raise ValueError
         identity = hashlib.sha256(json.dumps([key, epoch, *principal]).encode()).hexdigest()
         return Login(identity, region, token, expires)
-    except SharedFileConflict:
+    except (SharedFileConflict, UnsupportedBillingFormat):
         raise
     except (OSError, KeyError, TypeError, ValueError, RecursionError, AgentBoxError):
         raise AgentBoxError("MiniMax file login missing, expired or inconsistent. Sign in with mcode login.") from None
@@ -318,7 +332,8 @@ def recovery_policy(cwd, environment, session=None, *, report_contention=False):
             return None
         raw, _ = read_shared_file(directory / "config.yaml")
         api_key = billing_key(raw or b"", environment)
-        account = (["api", api_key] if api_key else ["subscription", login(directory, environment).identity])
+        account = (["api", api_key, selected_region(directory, environment)] if api_key
+                   else ["subscription", login(directory, environment).identity])
         selected = {k: v for k, v in environment.items() if k.startswith(("MCODE_", "MINIMAX_", "MAVIS_"))}
         selection = [account, selected]
         if session is not None:

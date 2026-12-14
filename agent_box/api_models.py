@@ -60,6 +60,7 @@ def _items(base, protocol, key, require_complete):
         query = {'pageSize': 1000}
     page, items = first + ('?' + urlencode(query) if query else ''), []
     total = None
+    google_ids = set()
     cursor_paging = False
     for index in range(PAGES):
         try:
@@ -82,6 +83,10 @@ def _items(base, protocol, key, require_complete):
                 name = item.get('name')
                 if not isinstance(name, str) or not name.startswith('models/') or not valid_model(name[7:]):
                     raise ListError('invalid Google model ID')
+                # The endpoint counts all models, including embeddings.
+                if require_complete and name in google_ids:
+                    raise ListError('duplicate Google model ID')
+                google_ids.add(name)
                 if 'generateContent' not in item['supportedGenerationMethods']:
                     continue
                 rows.append(dict(id=name[7:], display_name=item.get('displayName'),
@@ -139,8 +144,9 @@ def _items(base, protocol, key, require_complete):
             page = first + '?' + urlencode({**query, 'after_id': data['last_id']})
             cursor_paging = True
         else:
-            if total is not None and len(items) != total:
-                raise ListError(f'incomplete model list: received {len(items)} of {total} entries')
+            received = len(google_ids) if protocol is GOOGLE else len(items)
+            if total is not None and received != total:
+                raise ListError(f'incomplete model list: received {received} of {total} entries')
             return items
     raise ListError(f'more than {PAGES} pages; showing none rather than a partial list')
 
