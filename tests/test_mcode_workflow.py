@@ -1187,10 +1187,10 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual({str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file()},
                                  {source + "/file": "original", moved + "/file": "replacement"})
 
-    def test_concurrent_editor_save_survives_scoped_replacement_or_removal(self):
+    def test_concurrent_editor_save_survives_scoped_replacement_removal_or_move(self):
         """A different inode claimed at the final rename belongs back at the live name."""
         from agent_box import atomicio
-        for action in ("remove_file", "save_file"):
+        for action in ("remove_file", "save_file", "move_file"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "file").write_text("original")
@@ -1204,9 +1204,45 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                     rename(*args, **kwargs)
 
                 with patch.object(atomicio, "_rename_shared_file", side_effect=publish), self.assertRaises(ValueError):
-                    role_tools.file_tool(root, [], action, dict(path="file", text="edit"), ["file"])
+                    role_tools.file_tool(root, [], action, dict(path="file", text="edit", destination="new/to"),
+                                         ["file", "new/"])
                 self.assertEqual(list(root.iterdir()), [root / "file"])
                 self.assertEqual((root / "file").read_text(), "concurrent")
+
+    def test_failed_move_does_not_reclaim_a_destination_edit_or_replace_a_second_source_save(self):
+        """Only a private staging name can distinguish the two writers during rollback."""
+        from agent_box import atomicio
+        for conflict in ("source", "destination", "published"):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source, destination = root / "file", root / "to"
+                source.write_text("original")
+                draft = root / "draft"
+                draft.write_text("editor")
+                rename = atomicio._rename_shared_file
+                def publish(old, new, **kwargs):
+                    if old.name == "file" and conflict == "source":
+                        draft.replace(source)
+                    if new.name == "to" and conflict == "destination":
+                        draft.replace(destination)
+                    rename(old, new, **kwargs)
+                    if old.name == "file" and conflict == "source":
+                        source.write_text("later")
+                    if new.name == "to" and conflict == "published":
+                        draft.replace(destination)
+
+                with patch.object(atomicio, "_rename_shared_file", side_effect=publish), self.assertRaises((OSError, ValueError)):
+                    role_tools.file_tool(root, [], "move_file", dict(path="file", destination="to"), ["."])
+                if conflict == "source":
+                    self.assertEqual(source.read_text(), "later")
+                    saved, = root.glob(".agent-box-move-*")
+                    self.assertEqual(saved.read_text(), "editor")
+                    self.assertFalse(destination.exists())
+                else:
+                    self.assertEqual(destination.read_text(), "editor")
+                    self.assertFalse(list(root.glob(".agent-box-move-*")))
+                    if conflict == "destination":
+                        self.assertEqual(source.read_text(), "original")
 
     def test_scoped_save_failure_rolls_back_only_its_own_empty_directories(self):
         """Concurrent additions or replacements survive cleanup, even if the replacement is empty."""

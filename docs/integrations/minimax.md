@@ -140,7 +140,8 @@ For a managed MiniMax worker (including a fallback), pass one
 relative to the checkout. End a new directory with `/`. Other new paths
 grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
-prevents rollback, inspect the affected paths before retrying.
+prevents rollback, inspect both paths and any `.agent-box-move-*` recovery
+file in the source directory before retrying.
 Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git

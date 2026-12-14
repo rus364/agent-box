@@ -97,7 +97,7 @@ _BARE_LABEL = re.compile(r"[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<l
                          + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
 # Consume adjacent punctuation together, so repeated list markers cannot
 # force a fresh scan of the same prefix for every bullet.
-_JOINED_START = re.compile(_BULLET + r"[\W\d_]*|(?<![^\W\d_])(?=severity[\W_])", re.I)
+_JOINED_START = re.compile(_BULLET + r"(?:\[x\][ \t]+)?[\W\d_]*|(?<![^\W\d_])(?=severity[\W_])", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
 
@@ -297,7 +297,8 @@ def joined_labels(line):
 
 
 def bracketed_severities(line, *, filename=None, source=None, problem=None):
-    prefixes = set(joined_labels(line)) if filename is not None or source is not None else ()
+    prefixes = set(joined_labels(line))
+    leading = len(line) - len(line.lstrip(" \t*_~>#"))
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
@@ -314,6 +315,13 @@ def bracketed_severities(line, *, filename=None, source=None, problem=None):
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
             target = filename is None and not escaped(line, match.start()) and INLINE_TARGET.match(line, match.end())
+            # A bullet linking the severity itself is still a finding, even
+            # if its only coordinate is in the URL. Keep multiword evidence
+            # captions such as "high effort" distinct from severity labels.
+            if target and words[1:] in ([], ["SEVERITY"]) and (
+                    explicit or match.start() == leading and _COORDINATE.search(target[0])):
+                yield words[0]
+                continue
             if target or (not explicit and problem is not None and match.start() >= problem):
                 # An explanation can mention a label, e.g. "missing [HIGH]
                 # marker in f:1". A source immediately after it is ambiguous.

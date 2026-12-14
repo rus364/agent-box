@@ -585,7 +585,7 @@ def at_location(fd, expected):
     check_location(fd, expected)
 
 
-def checked_rename(source, destination, original, parents, *, replaced=None, retire=False):
+def checked_rename(source, destination, original, parents, *, replaced=None, retire=False, claim=False):
     """Keep both files recoverable until the pinned parents and entries are verified."""
     from agent_box.atomicio import _rename_shared_file
 
@@ -611,8 +611,23 @@ def checked_rename(source, destination, original, parents, *, replaced=None, ret
         # A concurrent save displaced to our private staging name belongs
         # back at the live name, provided our staged file is still there.
         # Moves and removals restore only into a vacant name.
-        if retire or matches(destination, original):
+        if retire or claim or matches(destination, original):
             _rename_shared_file(destination, source, exchange=exchange)
+        raise
+
+
+def move_file(source, destination, original, parents):
+    from agent_box.atomicio import _rename_shared_file
+    # A different inode at a public destination could be an editor's save
+    # on either side of the move. Verify the source under a private name
+    # before publishing it, so rollback never takes a destination edit.
+    staged = source.with_name(".agent-box-move-" + secrets.token_hex(16))
+    checked_rename(source, staged, original, parents, claim=True)
+    try:
+        checked_rename(staged, destination, original, parents)
+    except (ValueError, OSError):
+        if os.path.lexists(staged):
+            _rename_shared_file(staged, source, exchange=False)
         raise
 
 
@@ -686,8 +701,10 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)), writes, protected)
             return "Moved"
         if name == "destination":
+            if info is not None:
+                raise FileExistsError
             source, old, original, opened = args["source"]
-            checked_rename(original, entry, opened, [(source, old), *parents])
+            move_file(original, entry, opened, [(source, old), *parents])
             return
         if write:
             tmp, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{fd}")

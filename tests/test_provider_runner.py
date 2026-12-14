@@ -325,6 +325,21 @@ class ProviderRunnerTests(unittest.TestCase):
                 with self.subTest(finding=finding), self.assertRaises(runner.ProviderFailure):
                     runner.review_report(f"Verdict: {verdict}\n- {finding}")
 
+    def test_a_severity_bullet_cannot_hide_its_only_source_in_the_label_url(self):
+        """A higher severity must block incremental acceptance even with no separator after the link."""
+        from agent_box import provider_runner as runner
+        for first in ("Verdict: PASS\n", "Verdict: NEEDS_WORK\n- [LOW] a:1 — typo. "):
+            for label in ("2. [HIGH]", "- **[High]({})**", "1) [Critical severity]", "* [Severity: HIGH]", "- [x] [HIGH]"):
+                for url in ("https://example.org/auth.py#L31", "<auth check.py:31>", "docs#L3 'title'", "guide"):
+                    link = label.format(url) if "{}" in label else label + "(" + url + ")"
+                    text = first + link + " Missing authorization"
+                    with self.subTest(text=text), self.assertRaises(runner.ProviderFailure):
+                        runner.review_report(text)
+                    with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+                        runner.redact_report(text, set(), {"HIGH", "High", "Critical"}, set())
+            for sample in ("The [HIGH](a#L3) setting was checked.", "- [Low latency](a#L32)"):
+                self.assertEqual(runner.review_report(first + sample), runner.review_report(first))
+
     def test_inline_severity_examples_are_prose_but_quoted_finding_prefixes_still_fail(self):
         """A valid report may describe the review format without adding a second finding."""
         from agent_box import provider_runner as runner
