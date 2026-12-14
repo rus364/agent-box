@@ -13,6 +13,7 @@ _PUSH_CONFIG_OVERRIDES = {"push.followTags": "false", "push.recurseSubmodules": 
 # Object IDs must name the same trees and parents across validation, review
 # and integration. Disabling replace refs alone still honors info/grafts.
 ORIGINAL_OBJECTS = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": ""}
+PROJECT_REFS = ("--branches", "--remotes", "--tags", "HEAD")
 # Eligibility, summary and patch describe the same parent tree, including
 # gitlinks but never the contents of another repository.
 COMMITTED_DIFF = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -193,11 +194,11 @@ def private_specs(root, protected, home):
 def private_blobs(read, head, specs):
     if not specs:
         return set()
-    # Path exclusions alone cannot recognize an old login after a move,
-    # a copy or a later deletion. Request object IDs only, never contents.
+    # A login can be copied across unrelated branches. Include the recorded
+    # head even if the ref moved, but never scan private administrative refs.
     paths = [f":(top,{kind}){name}" for kind, name in specs]
     return set(read("rev-list", "--objects", "--no-object-names", "--full-history", "--filter-provided-objects",
-                    "--filter=object:type=blob", head, "--", *paths).splitlines())
+                    "--filter=object:type=blob", head, *PROJECT_REFS, "--", *paths).splitlines())
 
 
 def private_patch_paths(read, head, blobs, *, span=None):

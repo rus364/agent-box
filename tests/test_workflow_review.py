@@ -140,6 +140,28 @@ class ReviewWorkflowTests(WorkflowCase):
             workflow.repository_instruction_evidence(self.root, config=self.config)
         self.assertEqual(self.budget()["used"], 0)
 
+    def test_private_blob_on_a_sibling_branch_stays_out_of_history_and_review(self):
+        """An unchanged credential copy can cross branches without a rename in either history."""
+        from agent_box import role_tools
+        login = self.root / "login"
+        self.config.box.env.set = {"KUBECONFIG": str(login)}
+        branch = gw.git(self.root, "branch", "--show-current")
+        gw.git(self.root, "switch", "-c", "account")
+        login.write_text("synthetic-only\n")
+        gw.git(self.root, "add", "login")
+        gw.git(self.root, "commit", "-m", "Login")
+        data = login.read_bytes()
+        gw.git(self.root, "switch", branch)
+        (self.root / "alias").write_bytes(data)
+        gw.git(self.root, "add", "alias")
+        gw.git(self.root, "commit", "-m", "Copy")
+        head = gw.head_sha(self.root)
+        with self.assertRaisesRegex(AgentBoxError, "private integration content"):
+            self.native_round()
+        self.assertNotIn("synthetic-only", role_tools.history(self.root, {"commit": head}, protected=[login]))
+        with self.assertRaises(ValueError):
+            role_tools.history(self.root, {"entry": "alias"}, review_head=head, protected=[login])
+
     def test_removed_profile_is_private_in_review_evidence_and_history_without_a_live_directory(self):
         """A removed native login must not become readable through the patch or the old tree."""
         from agent_box import paths, role_tools

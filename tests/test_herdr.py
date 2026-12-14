@@ -315,6 +315,51 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(list(herdr.private_root().iterdir()), [])
         observe.assert_not_called()
 
+    def test_interrupted_recovery_cannot_reserve_a_mount_without_a_receipt(self):
+        """A crash before the receipt is published must leave unrelated projects launchable."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        tool = self.root / "provider"
+        self.enterContext(mock.patch.dict(os.environ, HERDR_APP_HOME=str(self.root / "app")))
+        with (mock.patch.object(paths, "STATE_ROOT", self.root),
+              mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t1"}),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(herdr, "native_policy", return_value="fixture"),
+              mock.patch.object(herdr, "protected_launchers", return_value=(None, None, [str(tool)])),
+              mock.patch.object(herdr, "atomic_write_json", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            herdr.start_record("a" * 32, "codex", Workspace(self.root, self.root), config,
+                               LaunchOptions(host=True), [], "", created_ms=123)
+        self.assertEqual(list(herdr.all_recovery_scopes()), [])
+        runtime.protect_mounts({"/tool": (tool, False)})
+
+    def test_a_scope_collision_preserves_the_old_reservation_and_discards_the_new_receipt(self):
+        """A retry must neither overwrite a reservation nor supply it with a different launch policy."""
+        from agent_box.launch_options import LaunchOptions
+        from agent_box.workspace import Workspace
+        config = Config()
+        workspace = Workspace(self.root, self.root)
+        key = "b" * 32
+        with (mock.patch.object(paths, "STATE_ROOT", self.root),
+              mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/core/socket", "HC_TERMINAL_ID": "t1"}),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(herdr, "native_policy", return_value="fixture")):
+            scope = herdr.recovery_scope(dict(host=True, agent="codex", workspace=runtime.workspace_identity(workspace)), key)
+            publish = atomicio._rename_shared_file
+
+            def concurrent_write(staged, target, *, exchange):
+                if target == scope:
+                    self.assertEqual(herdr.read_receipt(herdr.private_root() / key)["agent"], "codex")
+                    scope.write_text('["/previous"]')
+                publish(staged, target, exchange=exchange)
+
+            with (mock.patch.object(atomicio, "_rename_shared_file", side_effect=concurrent_write),
+                  self.assertRaises(herdr.HerdrStateUnavailable)):
+                herdr.start_record(key, "codex", workspace, config, LaunchOptions(host=True), [], "", created_ms=123)
+            self.assertEqual(scope.read_text(), '["/previous"]')
+            self.assertEqual(list(herdr.private_root().iterdir()), [])
+
     def test_live_container_with_a_broad_mount_blocks_first_recovery_write(self):
         """Creating a receipt must not expose it through an already admitted box or browser mount."""
         from agent_box import browser

@@ -350,7 +350,7 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         # --all also includes administrative refs such as refs/replace, even
         # with substitution disabled. They can name a foreign object store's
         # commits. Only ordinary project history may authorize either end.
-        if read("rev-list", "-1", *requested, "--not", "--branches", "--remotes", "--tags", "HEAD", "--"):
+        if read("rev-list", "-1", *requested, "--not", *gw.PROJECT_REFS, "--"):
             raise ValueError
     specs = list(gw.private_specs(root, protected, home))
     if "entry" in args:

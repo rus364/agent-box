@@ -95,7 +95,7 @@ def atomic_write_chunks(path: Path, chunks: Iterable[bytes], mode: int | None = 
 
 
 def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int | None = None,
-                      *, before_replace: Callable[[], None] | None = None) -> None:
+                      *, before_replace: Callable[[], None] | None = None, exclusive=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -121,7 +121,10 @@ def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int |
                 os.fchmod(f.fileno(), mode)
             if before_replace is not None:
                 before_replace()
-            os.replace(tmp, path)
+            if exclusive:
+                _rename_shared_file(tmp, path, exchange=False)
+            else:
+                os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -139,13 +142,13 @@ def json_bytes(value: Any, *, compact=False) -> bytes:
 
 
 def atomic_write_json(path: Path, value: Any, mode: int | None = None,
-                      *, before_replace: Callable[[], None] | None = None) -> None:
+                      *, before_replace: Callable[[], None] | None = None, exclusive=False) -> None:
     data = json_bytes(value)
 
     def write(stream):
         stream.write(data)
 
-    atomic_write_file(path, write, mode, before_replace=before_replace)
+    atomic_write_file(path, write, mode, before_replace=before_replace, exclusive=exclusive)
 
 
 def _invalid_json_constant(value):

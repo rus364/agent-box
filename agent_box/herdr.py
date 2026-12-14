@@ -1667,7 +1667,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                 "conflicting mount or use --no-tmux as the first option and resume manually.")
     directory = private_root()
     identity = identity_path(agent, key)
-    created_identity = created_scope = False
+    created_identity = created_receipt = False
     helper_paths = (package.parent,) if package else ()
     try:
         with runtime.private_host_state(protected_writable_sources=helper_paths) as mounts:
@@ -1768,22 +1768,25 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 # Codex can restore a transcript before firing its next prompt hook.
                 if previous and exact:
                     handle.write(identity_bytes(args[1], previous["binding_policy"]))
-            # A stop can revoke its own receipt without reading the recovery policy.
+            # Mount checks and recovery both require the scope. Publish it
+            # last, so even a killed launcher cannot strand a partial or
+            # irrevocable reservation. Never replace another session's files.
             scope.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with scope.open("x", encoding="utf-8") as handle:
-                created_scope = True
-                os.fchmod(handle.fileno(), 0o600)
-                json.dump([*dependencies, *map(str, helper_paths)], handle)
-            atomic_write_json(directory / key, record, 0o600)
-    except AgentBoxError as exc:
-        raise HerdrStateUnavailable(str(exc)) from exc
-    except OSError as exc:
+            if os.path.lexists(scope):
+                raise FileExistsError("Herdr recovery scope already exists")
+            atomic_write_json(directory / key, record, 0o600, exclusive=True)
+            created_receipt = True
+            atomic_write_json(scope, [*dependencies, *map(str, helper_paths)], 0o600, exclusive=True)
+            created_identity = created_receipt = False
+    except (AgentBoxError, OSError) as exc:
+        if created_receipt:
+            with suppress(OSError):
+                (directory / key).unlink(missing_ok=True)
         if created_identity:
             with suppress(OSError):
                 identity.unlink(missing_ok=True)
-        if created_scope:
-            with suppress(OSError):
-                scope.unlink(missing_ok=True)
+        if isinstance(exc, AgentBoxError):
+            raise HerdrStateUnavailable(str(exc)) from exc
         raise state_unavailable(directory, exc) from exc
     gate = None
     try:
