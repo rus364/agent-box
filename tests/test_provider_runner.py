@@ -294,6 +294,19 @@ class ProviderRunnerTests(unittest.TestCase):
                         parse(sample + marker + "\n</blockquote>")
                     parse(sample + "</blockquote>\n" + marker)
 
+    def test_a_collapsed_or_hidden_example_cannot_issue_a_decision(self):
+        """A sample verdict or status stays inert until the enclosing example closes."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UNCHANGED", plan_sync.outcome)):
+            for tag in ("details", "DETAILS", "template", "kbd"):
+                opening = f'<{tag} title="x > y">\n<summary>Example output</summary>\n\n'
+                closing = f"\n</{tag}>\n"
+                block = opening + "<details open>Nested</details>\n<!-- </details> -->\n"
+                with self.subTest(tag=tag, label=label), self.assertRaises(AgentBoxError):
+                    parse(block + label + closing)
+                parse(block + closing + label)
+
     def test_a_multiline_title_or_quoted_paragraph_cannot_decide_a_workflow(self):
         """A title can hide a whole line, while a quoted heading ends before the next paragraph."""
         from agent_box import plan_sync, provider_runner as runner

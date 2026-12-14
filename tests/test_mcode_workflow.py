@@ -1779,7 +1779,7 @@ open('consumed', 'w').close()
         workflow.gw.git(self.root, "commit", "-m", "Source bytes")
         route = {"assignment": {"review_head": workflow.gw.head_sha(self.root)}}
         with tempfile.TemporaryDirectory() as tmp:
-            server, _ = role_tools.server(route, "reviewer", Path(tmp), self.root, [])
+            server, failed = role_tools.server(route, "reviewer", Path(tmp), self.root, [])
             for name in ("inspect_path", "history"):
                 calls = [dict(entry="mixed"), dict(entry="mixed", start=2, limit=1), dict(entry="invalid")]
                 payload = "".join(json.dumps(dict(id=i, method="tools/call",
@@ -1788,8 +1788,11 @@ open('consumed', 'w').close()
                 first, page, bad = [json.loads(line)["result"] for line in output.splitlines()]
                 self.assertEqual(first["content"][0]["text"], "1\tfirst\r\n2\tsecond\r3\tthird\n4\tlast")
                 self.assertEqual(page["content"][0]["text"], "2\tsecond\r[more at line 3]")
-                self.assertTrue(bad["isError"])
+                self.assertFalse(bad.get("isError"))
                 self.assertIn("UTF-8", bad["content"][0]["text"])
+                self.assertIn("INCONCLUSIVE", bad["content"][0]["text"])
+                self.assertFalse(failed.exists())
+                failed.with_name("unreadable-source").unlink()
 
     def test_scoped_history_requires_reachable_commits_even_in_a_shared_store(self):
         """An alternate can contain another project's commits as well as this repository's HEAD."""
@@ -2594,7 +2597,8 @@ open('consumed', 'w').close()
             worker = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
             self.assertEqual(worker["route"]["provider"], "claude")
             self.assertEqual((self.root / "change").read_text(), "done")
-            workflow.gw.git(self.root, "add", "change")
+            (self.root / "binary").write_bytes(b"\xff")
+            workflow.gw.git(self.root, "add", "change", "binary")
             workflow.gw.git(self.root, "commit", "-m", "Fixture change")
             with self.assertRaisesRegex(workflow.ProviderFailures, "invalid-report"):
                 self.run_workflow("review", "1", "--managed", "--author", "claude")
@@ -2607,13 +2611,25 @@ prompt = sys.stdin.read()
 handoff = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])[0]
 pages = handoff["required_reading"]
 root = Path(pages["path"]).parent
-entries = [f"page-{i:06d}.txt" for i in range(1, pages["pages"] + 1)] + ["changed-paths.txt", "full.diff"]
+patch = "diff-text.txt" if (root / "diff-text.txt").is_file() else "full.diff"
+entries = [f"page-{i:06d}.txt" for i in range(1, pages["pages"] + 1)] + ["changed-paths.txt", patch] + extra
 calls = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(name="inspect_path",
                 arguments=dict(entry=str(root / name))))) + "\n" for i, name in enumerate(entries))
 replies = subprocess.check_output([server["command"], *server["args"]], input=calls, text=True)
 assert all(not json.loads(line)["result"].get("isError") for line in replies.splitlines())
 """
-            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + reader + answer)
+            incomplete = f"extra = {[str(self.root / 'binary')]!r}\n" + reader
+            reason = "Verdict: INCONCLUSIVE\n\nCannot decode binary as UTF-8."
+            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + incomplete
+                                          + "sys.stdout.buffer.write(" + repr(stream(events(model, reason))) + ")")
+            refused = self.run_workflow("review", "1", "--managed", "--author", "claude")
+            self.assertEqual(refused["verdict"], "INCONCLUSIVE")
+            self.assertEqual(refused["reconciliation"]["status"], "applied")
+            self.assertEqual(workflow.read_evidence(self.root, self.task)["review"]["verdict"], "INCONCLUSIVE")
+            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + incomplete + answer)
+            with self.assertRaisesRegex(workflow.ProviderFailures, "unreadable source"):
+                self.run_workflow("review", "1", "--managed", "--author", "claude")
+            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + "extra = []\n" + reader + answer)
             with patch.object(role_tools, "server", wraps=role_tools.server) as server:
                 result = self.run_workflow("review", "1", "--managed", "--author", "claude")
                 self.assertEqual(server.call_args.args[0]["assignment"]["review_head"], workflow.gw.head_sha(self.root))

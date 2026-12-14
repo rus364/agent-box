@@ -148,7 +148,7 @@ DEFINITION = re.compile(
 
 _LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|</([a-z][a-z0-9-]*)\s*>|<([a-z][a-z0-9-]*)(?=[\s/>]|$)")
 _TAG_DELIMITER = re.compile(r"""['">]""")
-_QUOTES = {"blockquote", "q", "pre", "code", "samp"}
+_QUOTES = {"blockquote", "q", "pre", "code", "samp", "kbd", "details", "template"}
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
 _TICKS = re.compile(r"`+")
@@ -365,7 +365,7 @@ def standalone_controls(text, *patterns, sync=False):
         literals.feed(body, index, columns[-1])
         if not literals.quotes:
             raw_quote = False
-        elif re.match(r"<(?:blockquote|pre)(?=[\s>]|$)", body, re.I):
+        elif re.match(r"<(?:blockquote|pre|details|template)(?=[\s>]|$)", body, re.I):
             raw_quote = True
     return True
 

@@ -1017,8 +1017,17 @@ def serve(config):
                         text = "Not found"
                 result = {"content": [{"type": "text", "text": text}]}
             except UnicodeDecodeError:
-                Path(config["failed"]).touch()
-                result = {"isError": True, "content": [{"type": "text", "text": "Cannot read source as UTF-8"}]}
+                failed = Path(config["failed"])
+                message = "Cannot read source as UTF-8"
+                if role == "reviewer":
+                    # A tool error ends the MiniMax turn. Keep the missing
+                    # evidence explicit while allowing a reasoned refusal.
+                    failed.with_name("unreadable-source").touch()
+                    message += ". Explain the limitation and report INCONCLUSIVE."
+                    result = {"content": [{"type": "text", "text": message}]}
+                else:
+                    failed.touch()
+                    result = {"isError": True, "content": [{"type": "text", "text": message}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 Path(config["failed"]).touch()
                 result = {"isError": True, "content": [{"type": "text", "text": "Operation failed or outside scope"}]}

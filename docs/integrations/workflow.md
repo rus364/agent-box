@@ -409,12 +409,14 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
 
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
   Put the verdict and each finding on separate lines outside quotes,
-  code blocks, link titles and HTML comments. A quoted example cannot authorize acceptance.
+  code blocks, link titles, HTML comments and collapsible `<details>` examples.
   Managed reviewers on all three CLIs use the same read-only scope tools.
   They must fetch every required page in order with
   `inspect_path` using only `entry`. For nonempty changes they must also
   read the index or path inventory and relevant patch ranges from the
   evidence package. Without those reads only INCONCLUSIVE is accepted.
+  If a permitted source read fails UTF-8 decoding, explain the limitation
+  and return INCONCLUSIVE. An out-of-scope operation still fails the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also

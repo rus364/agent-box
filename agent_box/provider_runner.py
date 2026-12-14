@@ -1315,9 +1315,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if reviewer:
                     report = {**review_report(report), "text": report}
                     assignment = route.get("assignment", {})
-                    if (scoped and "review_reads" in assignment and report["verdict"] != "INCONCLUSIVE"
-                            and not role_tools.review_delivered(private, assignment["review_reads"])):
-                        invalid("verdict", "scoped reviewer did not read required pages or change evidence")
+                    if scoped and report["verdict"] != "INCONCLUSIVE":
+                        if (private / "unreadable-source").exists():
+                            invalid("verdict", "reviewer encountered unreadable source and must report INCONCLUSIVE")
+                        if "review_reads" in assignment and not role_tools.review_delivered(private, assignment["review_reads"]):
+                            invalid("verdict", "scoped reviewer did not read required pages or change evidence")
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
                     if scoped and role == "sync":
