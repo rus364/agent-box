@@ -94,6 +94,10 @@ class DeltaReviewTests(WorkflowCase):
         """A lost newline cannot turn a mixed report into approval after only the LOW fix."""
         self.check_hidden_finding("- [HIGH] change.py:31 — missing authorization check", separator=". ")
 
+    def test_linked_caption_cannot_hide_a_joined_finding_from_the_incremental_gate(self):
+        """The caption alone can carry the line number of the second defect."""
+        self.check_hidden_finding("- [HIGH] [change.py:31](https://example.com/change.py) — wrong account", separator=". ")
+
     def check_hidden_finding(self, finding, separator="\n"):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):

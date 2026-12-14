@@ -94,6 +94,7 @@ _JOINED_LEVEL = re.compile(r"(?<!\S)" + _BULLET + r"(?:severity[\W_]+)?[*_~]*("
                            + "|".join(SEVERITIES) + r")[*_~:]*\s+", re.I)
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
+_LINK_WITH_TARGET = re.compile(r"\[[^\[\]]*(" + INLINE_TARGET.pattern + r")", re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
                          + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
@@ -104,10 +105,17 @@ def finding_markers(line):
     start = 0
     spans = code_spans(line)
     span = next(spans, None)
+    targets = (m.span(1) for m in _LINK_WITH_TARGET.finditer(line) if not escaped(line, m.start()))
+    target = None
     for boundary in _BREAK.finditer(line):
         while span and span[1] <= boundary.start():
             span = next(spans, None)
         if (span and span[0] <= boundary.start()) or escaped(line, boundary.start()):
+            continue
+        # Angle-delimited destinations and quoted titles are not HTML.
+        while not target or target[1] <= boundary.start():
+            target = next(targets, (len(line), len(line)))
+        if target[0] <= boundary.start():
             continue
         yield from severity_labels(line[start:boundary.start()])
         start = boundary.end()
@@ -154,8 +162,8 @@ def report_prose(line, *, explanation=False):
         for start, end in code_spans(line):
             if not explanation and (not word or word.start() >= start or "[" not in line[start:end]):
                 continue
-            if (explanation and (source := _SOURCE_END.search(line, start, end))
-                    and ("[" in line[start:source.start()] or _JOINED_LEVEL.search(line[start:source.start()]))):
+            if (explanation and _COORDINATE.search(line, start, end)
+                    and (any(bracketed_severities(line[start:end])) or _JOINED_LEVEL.search(line[start:end]))):
                 parts.extend((line[cursor:start], " "))
                 cursor = end
                 continue
@@ -168,19 +176,29 @@ def report_prose(line, *, explanation=False):
     return decode_entities(line)
 
 
+def joined_severities(explanation):
+    """A second severity needs both a source and a problem, in either order.
+
+    The line number may be in a link caption, destination or trailing citation.
+    Search once for each boundary instead of guessing what lies between them.
+    """
+    text = report_prose(explanation, explanation=True)
+    source = max((m.start() for m in _COORDINATE.finditer(text)), default=0)
+    if not source:
+        return
+    problem = max((m.start() for m in _PROBLEM.finditer(text)), default=0)
+    limit = min(source, problem)
+    if limit:
+        yield from bracketed_severities(text, before=limit)
+        if joined := _JOINED_LEVEL.search(text, 0, limit):
+            yield joined[1].upper()
+
+
 def severity_labels(line):
     finding = FINDING.match(line)
     if finding:
         yield finding[1]
-        # A second finding can start in the first explanation. Only reserve
-        # labels before another source/problem boundary, so an explanation
-        # can still quote a bare label or a complete inline code example.
-        explanation = report_prose(line[finding.end():], explanation=True)
-        boundary = max((m.end() for m in _SOURCE_END.finditer(explanation)), default=0)
-        if boundary:
-            yield from bracketed_severities(explanation[:boundary])
-            if joined := _JOINED_LEVEL.search(explanation, 0, boundary):
-                yield joined[1].upper()
+        yield from joined_severities(line[finding.end():])
         # A second leading label is ambiguous. Once the filename starts,
         # even a space-delimited [HIGH] is part of the location.
         line = re.sub(r"<[^<>]*>", "", decode_entities(finding[2]))
@@ -196,8 +214,10 @@ def severity_labels(line):
     yield from bracketed_severities(line)
 
 
-def bracketed_severities(line, *, location=False):
+def bracketed_severities(line, *, location=False, before=None):
     for match in _LABEL.finditer(line):
+        if before is not None and match.start() >= before:
+            break
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
         # An explicit severity field can have its own decoration or prefix.

@@ -378,6 +378,21 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.subTest(example=example):
                 self.assertEqual(runner.review_report(first + example), runner.review_report(first))
 
+    def test_joined_findings_keep_their_severity_across_source_link_formats(self):
+        """Link formatting must not change whether a second defect is recognized or a code example is ignored."""
+        from agent_box import provider_runner as runner
+        first = "Verdict: NEEDS_WORK\n- [LOW] ui.py:12 — typo. "
+        for source in ("[change.py:31](https://example.com/change.py)", "[file name:31](<a b> 'link')",
+                       "[source](file#L31-L32 \"title\")", "[file:31][source]", "`file:31`", "file:31:7",
+                       '[file:31](<dir with space> "title")', '[source](file:31 "<br>")'):
+            for marker in ("- [HIGH]", "2. [Critical]", "1) **HIGH**"):
+                for detail in (source + " — wrong account", "— wrong account (" + source + ")"):
+                    second = marker + " " + detail
+                    with self.subTest(second=second):
+                        with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                            runner.review_report(first + second)
+                        self.assertEqual(runner.review_report(first + "``" + second + "``"), runner.review_report(first))
+
     def test_literal_html_in_a_code_span_does_not_create_another_finding(self):
         """Only rendered line breaks can separate findings in an explanation."""
         from agent_box import provider_runner as runner
