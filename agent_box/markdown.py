@@ -1,4 +1,4 @@
-"""Line-local Markdown boundaries shared by reports, tracker claims and notifications."""
+"""Markdown boundaries shared by reports, tracker claims and notifications."""
 import re
 
 
@@ -38,6 +38,87 @@ def escaped(line, index):
     while start and line[start - 1] == "\\":
         start -= 1
     return (index - start) % 2 == 1
+
+
+def fence_marker(text):
+    match = re.match(r"(`{3,}|~{3,})", text)
+    if match and (match[1][0] == "~" or "`" not in text[match.end():]):
+        return match[1]
+
+
+_LIST_PREFIX = re.compile(r"(?:[-+*]|[0-9]{1,9}[.)]) +")
+_LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<\?|<(pre|code|blockquote|script|style|textarea)(?=[\s>]|$)")
+_NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
+_END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
+
+
+def standalone_controls(text, *patterns, sync=False):
+    """Reject ambiguous report controls instead of promoting examples to decisions.
+
+    Count every attempted marker separately in the caller. This scan only
+    checks its context, including delimiters that redaction might remove.
+    """
+    # splitlines also splits on characters that Markdown treats as text.
+    if _NON_BREAK.search(text):
+        return False
+    fence = end = None
+    limit = 4
+    quoted = False
+    ticks = 0
+    for raw in text.splitlines(keepends=True):
+        line = raw.rstrip("\r\n")
+        expanded = line.removeprefix("\ufeff").expandtabs(4)
+        body = expanded.lstrip(" ")
+        indent = len(expanded) - len(body)
+        if any(pattern.match(line) for pattern in patterns):
+            # Sync explicitly permits tab padding and a whole-line code span.
+            if (fence or end or quoted or ticks or body.startswith(">")
+                    or indent >= 4 and not (sync and line.lstrip(" ").startswith("\t"))):
+                return False
+        if fence:
+            if indent < limit and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
+                fence = None
+            continue
+        if not body:
+            quoted = False
+            ticks = 0
+            continue
+        if not end:
+            if body.startswith(">"):
+                quoted = True
+                continue
+            offset = 0
+            while bullet := _LIST_PREFIX.match(body, offset):
+                offset = bullet.end()
+            fence = fence_marker(body[offset:])
+            if fence:
+                limit = 4 + offset
+                quoted = False
+                ticks = 0
+                continue
+        # Comments and raw HTML can begin mid-line. Inside literal text
+        # only its own closing delimiter counts.
+        lower = body.lower()
+        pos = 0
+        while pos < len(lower):
+            if end:
+                close = lower.find(end, pos)
+                if close < 0:
+                    break
+                pos = close + len(end)
+                end = None
+            elif token := _LITERAL.search(lower, pos):
+                pos = token.end()
+                if token[0].startswith("`"):
+                    if not ticks and not escaped(lower, token.start()):
+                        ticks = len(token[0])
+                    elif ticks == len(token[0]):
+                        ticks = 0
+                elif not ticks:
+                    end = _END.get(token[0], f"</{token[1]}>")
+            else:
+                break
+    return True
 
 
 def link_targets(text):

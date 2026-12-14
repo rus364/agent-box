@@ -187,12 +187,32 @@ def _expired(value: str) -> bool:
         return True
 
 
-def _cache(kind: str, key: str, values: dict[str, str]) -> tuple[str, bytes | None, str]:
+def _cache_source(found, values):
+    if key := values.get('login_session'):
+        kind = 'login'
+    elif key := values.get('sso_session') or values.get('sso_start_url'):
+        kind = 'sso'
+        if values.get('sso_session'):
+            values = found.sections[f"sso-session {key}"]
+    else:
+        return None
     # These are AWS CLI v2's SSOTokenLoader and generate_login_cache_key conventions.
     digest = hashlib.sha1(key.encode()).hexdigest() if kind == 'sso' else hashlib.sha256(key.encode()).hexdigest()
-    filename = digest + '.json'
+    return kind, AWS_CONFIG_DIR / kind / 'cache' / (digest + '.json'), values
+
+
+def private_cache_paths(selected):
+    """Resolve only the cache names sync can follow, without reading any tokens."""
+    if selected:
+        found = read()
+        for name in closure(found, selected)[0]:
+            if source := _cache_source(found, found.values(name)):
+                yield source[1]
+
+
+def _cache(kind: str, path: Path, values: dict[str, str]) -> tuple[bytes | None, str]:
     try:
-        data = (AWS_CONFIG_DIR / kind / 'cache' / filename).read_bytes()
+        data = path.read_bytes()
         token = json.loads(data)
         if not isinstance(token, dict):
             raise ValueError()
@@ -211,11 +231,11 @@ def _cache(kind: str, key: str, values: dict[str, str]) -> tuple[str, bytes | No
                 raise ValueError()
             expiry = access['expiresAt']
         warning = 'cached token expired or expiry unreadable; CLI refresh or interactive login is required' if _expired(expiry) else ''
-        return filename, data, warning
+        return data, warning
     except FileNotFoundError:
-        return filename, None, 'cache missing; sign in on the host and relaunch, or sign in inside the box'
+        return None, 'cache missing; sign in on the host and relaunch, or sign in inside the box'
     except (OSError, ValueError, TypeError):
-        return filename, None, 'cache unreadable or invalid; not forwarded, sign in again'
+        return None, 'cache unreadable or invalid; not forwarded, sign in again'
 
 
 def sync(config, workspace_id: str) -> list[str]:
@@ -251,18 +271,11 @@ def sync(config, workspace_id: str) -> list[str]:
                     sections[f'{prefix} {shlex.quote(values[key])}'] = found.sections[section]
             if values.get('ca_bundle'):
                 warnings.append(f'AWS profile {name}: ca_bundle refers to a host file; it is not copied')
-            kind, cache_key, settings = '', '', values
-            if values.get('login_session'):
-                kind, cache_key = 'login', values['login_session']
-            elif values.get('sso_session') or values.get('sso_start_url'):
-                kind = 'sso'
-                cache_key = values.get('sso_session', values.get('sso_start_url', ''))
-                if values.get('sso_session'):
-                    settings = found.sections[f"sso-session {values['sso_session']}"]
-            if kind:
-                filename, data, warning = _cache(kind, cache_key, settings)
+            if source := _cache_source(found, values):
+                kind, path, settings = source
+                data, warning = _cache(kind, path, settings)
                 if data is not None:
-                    caches[kind][filename] = data
+                    caches[kind][path.name] = data
                 if warning:
                     warnings.append(f'AWS profile {name}: {kind} {warning}')
         cloud._write(root, 'config', _encode(sections))

@@ -408,6 +408,8 @@ and retain their original model and effort pins.
 Review launches follow the shared [delegation approval rule](#delegation-approvals).
 
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
+  Put the verdict and each finding on separate lines outside quotes,
+  code blocks and HTML comments. A quoted example cannot authorize acceptance.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
   preserve severity. Use one finding per line with a plain bracketed
@@ -475,7 +477,8 @@ request, which the coordinator runs through `ab-sync`. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
-(`` `Sync: UPDATED` ``) and surrounding whitespace are accepted. Missing,
+(`` `Sync: UPDATED` ``) and surrounding whitespace are accepted.
+Keep it outside quotes, code blocks and HTML comments. Missing,
 unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
@@ -490,7 +493,9 @@ dedicated CLI profiles inside the checkout. If a CLI home is the checkout
 itself, its credential and configuration files remain excluded. This includes
 MiniMax `config.yaml`, Codex `config.toml` and Claude Code `settings.json`.
 Session snapshots retain private path exclusions across account overrides
-and nested launches without copying the environment. Default accounts
+and nested launches without copying the environment. Selected kubeconfigs,
+YC credentials and AWS login and SSO caches retain these exclusions at
+their resolved link targets too. Default accounts
 and workflow storage remain private when redirected. Private names
 also exclude case variants, even on a case-sensitive checkout, since
 historical entries may come from another filesystem. In an editable

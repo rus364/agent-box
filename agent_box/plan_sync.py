@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import migrations
 from .errors import AgentBoxError
+from .markdown import standalone_controls
 from .tracker.core import root_task
 from .workflow_state import lock
 
@@ -205,7 +206,7 @@ def outcome(report, *, reconciliation=False):
             break
     match = re.fullmatch(r"Sync:[ \t]+(\w+)", text)
     allowed = ("UPDATED", "UNCHANGED", "BLOCKED", "ERROR") + (("REQUIRED",) if reconciliation else ())
-    if not match or match[1] not in allowed:
+    if not match or match[1] not in allowed or not standalone_controls(report, SYNC_LINE, sync=True):
         raise AgentBoxError("Invalid plan sync report: malformed or unknown Sync outcome; "
                             f"expected Sync: {'|'.join(allowed)} on a standalone line")
     if reconciliation and not any(line.strip() for line in report.splitlines() if line != lines[0]):

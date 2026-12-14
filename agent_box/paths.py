@@ -568,8 +568,14 @@ def cli_private_paths(environ, minimax=None, *, overrides_only=False):
 
 def private_path_overrides(config, original):
     """A later launch can override an account without declassifying its files."""
+    from .aws_cloud import private_cache_paths
     base = getattr(config, "_project_base", config)
     paths = set(map(Path, getattr(base, "_private_paths", ())))
+    # A directory exclusion alone misses the target of a selected file link.
+    for layer in (base, config):
+        paths.update(KUBECONFIG_DIR / name for name in layer.credentials.kubernetes.files)
+        paths.update(YC_CONFIG_DIR / "credentials" / name for name in layer.credentials.cloud.yc)
+    paths.update(private_cache_paths(list(dict.fromkeys([*base.credentials.cloud.aws, *config.credentials.cloud.aws]))))
     for assignments in ({}, base.box.env.set, base.box.env.overlay().set, config.box.env.set):
         env = {**original, **assignments}
         paths.update(launcher_private_paths(env, overrides_only=True))

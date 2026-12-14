@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
-from ..markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped
+from ..markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, fence_marker
 
 NORMALIZED_LABEL = "ab:normalized"
 
@@ -325,14 +325,8 @@ def _html_end(text, paragraph):
             return _BLANK
 
 
-def _fence(text):
-    match = re.match(r"(`{3,}|~{3,})", text)
-    if match and (match[1][0] == "~" or "`" not in text[match.end():]):
-        return match[1]
-
-
 def _interrupts(text, *, paragraph=True):
-    return (_LIST_MARKER.match(text) or _fence(text) or _thematic_break(text)
+    return (_LIST_MARKER.match(text) or fence_marker(text) or _thematic_break(text)
             or re.match(r"#{1,6}(?: |$)|>", text) or _html_end(text, paragraph))
 
 
@@ -464,7 +458,7 @@ def _checklist(body, definitions=None):
                         and (definition := _DEFINITION.match(body, offset))):
                     definitions.setdefault(_reference_key(definition[1]), []).append(definition[0])
                     definition_end = definition.end() + 1
-                fence = _fence(stripped)
+                fence = fence_marker(stripped)
                 html_end = _html_end(stripped, continuing and not quoted)
                 if html_end and html_end.search(stripped):
                     html_end = None

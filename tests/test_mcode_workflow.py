@@ -1945,6 +1945,52 @@ open('consumed', 'w').close()
                     with self.subTest(role=role, name=name), self.assertRaises(ValueError):
                         role_tools.file_tool(home, [], "inspect_path", {"path": name}, protected=protected)
 
+    def test_selected_file_links_protect_checkout_targets_after_rendering(self):
+        """A role must not recover a forwarded login by addressing the host link's target directly."""
+        import hashlib
+        from agent_box import aws_cloud, paths, runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aws = base / "aws"
+            aws.mkdir()
+            (aws / "config").write_text("[profile role]\nrole_arn = test\nsource_profile = user\n"
+                                        "[profile user]\nlogin_session = sample\n"
+                                        "[profile team]\nsso_session = corp\nsso_account_id = 1\nsso_role_name = test\n"
+                                        "[sso-session corp]\nsso_start_url = https://example.invalid\nsso_region = test\n")
+            links = (base / "kube/dev", base / "yc/credentials/local",
+                     aws / "login/cache" / (hashlib.sha256(b"sample").hexdigest() + ".json"),
+                     aws / "sso/cache" / (hashlib.sha1(b"corp").hexdigest() + ".json"))
+            targets = [self.root / f"ordinary-{i}" for i in range(len(links))]
+            for link, target in zip(links, targets):
+                target.write_text("synthetic")
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+            saved = config.Config()
+            saved.credentials.kubernetes.files = ["dev"]
+            saved.credentials.cloud.aws = ["role"]
+            launch = config.effective_config(saved)
+            launch.credentials.kubernetes.files = []
+            launch.credentials.cloud.yc = ["local"]
+            launch.credentials.cloud.aws = ["team"]
+            with (patch.object(paths, "KUBECONFIG_DIR", base / "kube"),
+                  patch.object(paths, "YC_CONFIG_DIR", base / "yc"),
+                  patch.object(aws_cloud, "AWS_CONFIG_DIR", aws)):
+                for rendered in (False, True):
+                    if rendered:
+                        runtime.sync_tracker_runtime(launch, base, policy=True, container=True)
+                        for link in links:
+                            link.unlink()
+                        with patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(base / "config.json")):
+                            launch = config.effective_config()
+                    private = workflow.private_inputs(self.root, launch)
+                    role_tools.server({}, "reviewer", base, self.root, [], config=launch)
+                    hidden = json.loads((base / "scope.json").read_bytes())["protected"]
+                    for target in targets:
+                        with self.subTest(rendered=rendered, target=target):
+                            self.assertTrue(workflow.private_input(target, private))
+                            with self.assertRaises(ValueError):
+                                role_tools.file_tool(self.root, [], "inspect_path", {"path": target.name}, protected=hidden)
+
     def test_rendered_sessions_keep_saved_and_overridden_login_paths_without_environment_values(self):
         """Changing accounts at launch must not authorize a role to read the previous login."""
         from agent_box import runtime

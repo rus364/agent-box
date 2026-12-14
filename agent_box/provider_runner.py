@@ -24,7 +24,7 @@ from urllib.parse import unquote, urlsplit
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets
+from .markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets, standalone_controls
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -114,8 +114,8 @@ def invalid(stage, reason):
                           "invalid-report", stage=stage, reason=reason)
 
 
-VERDICT_LINE = re.compile(r"^[ \t>#*_]*Verdict[*_]*:")
-VERDICT = re.compile(r"^[ \t>#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
+VERDICT_LINE = re.compile(r"^[ \t>#*_`]*Verdict[*_`]*[ \t]*:")
+VERDICT = re.compile(r"^[ \t#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
@@ -441,6 +441,8 @@ def redact_report(report, urls, secrets, custom):
         return clean(line)
 
     def controls(text):
+        yield standalone_controls(text, VERDICT_LINE, FINDING)
+        yield standalone_controls(text, SYNC_LINE, sync=True)
         for line in marker_lines(text):
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
@@ -468,6 +470,8 @@ def review_report(text):
     verdict = VERDICT.match(lines[0])
     if not verdict:
         invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
+    if not standalone_controls(text, VERDICT_LINE, FINDING):
+        invalid("verdict", "Verdict and findings must be standalone lines outside examples or quotes")
     findings = []
     for line in marker_lines(text):
         match = FINDING.match(line)

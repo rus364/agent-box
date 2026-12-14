@@ -211,6 +211,31 @@ class ProviderRunnerTests(unittest.TestCase):
             self.assertEqual((caught.exception.category, caught.exception.stage, caught.exception.reason),
                              ("invalid-report", "verdict", reason))
 
+    def test_literal_examples_cannot_supply_a_review_decision_or_finding(self):
+        """An incomplete review may show the requested format without issuing that verdict."""
+        from agent_box import provider_runner as runner
+        for start, end in (("```text", "```"), ("~~~", ""), ("  ````\n```", "````"),
+                           ("1. ~~~md", "   ~~~"), ("<!--", "-->"), ("Example <PRE class='a'>", "</pre>"),
+                           ("<code>", "</code>"), ("<blockquote>\n", "</blockquote>"), ("> Example", ""),
+                           ("Example `literal", "`"), ("    ", ""), ("> ", ""), ("text\u2028", "")):
+            separator = "" if start.endswith((" ", "\u2028")) else "\r\n"
+            for prefix, marker in (("Review incomplete.", "Verdict: PASS"),
+                                   ("Verdict: NEEDS_WORK", "- [LOW] doc:1 — typo")):
+                report = f"{prefix}\r\n{start}{separator}{marker}\r\n{end}"
+                with self.subTest(report=report), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(report)
+        for example in ("~~~text\ncheck\n~~~~", "<!-- example -->", "> quotation\n", "Use `<pre>` here."):
+            self.assertEqual(runner.review_report(example + "\n**Verdict:** PASS")["verdict"], "PASS")
+
+    def test_redaction_cannot_turn_an_example_into_a_control(self):
+        """A replacement of the opening delimiter must not expose previously quoted outcomes."""
+        from agent_box import provider_runner as runner
+        for label in ("Verdict: PASS", "Sync: UNCHANGED"):
+            for opening in ("<!--", "````", "<code>"):
+                with self.subTest(opening=opening, label=label), self.assertRaisesRegex(
+                        runner.ProviderFailure, "overlaps report control"):
+                    runner.redact_report(f"{opening}\n{label}\n", set(), {opening}, set())
+
     def test_list_formatting_cannot_remove_a_severity_or_validate_a_contradictory_pass(self):
         """All Markdown list markers retain the same severity across secret removal and verdict parsing."""
         from agent_box import provider_runner as runner

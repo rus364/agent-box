@@ -758,6 +758,18 @@ class PlanSyncTests(WorkflowCase):
                     self.assertEqual(result["report"], report)
                     self.assertEqual(plan_sync.outcome(report, reconciliation=True), "UPDATED")
 
+    def test_sync_example_leaves_possible_tracker_writes_pending_reconciliation(self):
+        """A quoted outcome cannot settle uncertain writes or allow an automatic retry."""
+        for example in ("~~~\nSync: UNCHANGED\n~~~", "```text\n**Sync: UPDATED**\n```",
+                        "<!--\nSync: UPDATED\n-->", "> Example\nSync: UPDATED", "    Sync: UPDATED"):
+            report = "Could not verify the write.\n" + example
+            result = {}
+            with self.subTest(example=example), self.assertRaisesRegex(AgentBoxError, "--reconcile"):
+                plan_sync.complete(self.root, self.task, result, report)
+            self.assertEqual((result["status"], result["report"]), ("ERROR", report))
+            with self.assertRaises(AgentBoxError):
+                plan_sync.outcome(report, reconciliation=True)
+
     def test_missing_unknown_or_repeated_outcomes_are_never_guessed(self):
         """One valid marker must not conceal a second malformed or contradictory status."""
         cases = (("No drift found.", "missing standalone"),
