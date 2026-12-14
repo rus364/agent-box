@@ -268,6 +268,7 @@ class ResolutionTests(unittest.TestCase):
             self.assertEqual(read("get", "400")["comments"], ["note"])
             comments.assert_called_once_with("400")
             self.assertEqual(read("get", self.client.url + "/tasks/400", "--no-comments")["id"], "400")
+            self.assertEqual(read("get", "  " + self.client.url + "/tasks/400\t", "--no-comments")["id"], "400")
             with self.assertRaises(TrackerError):
                 read("get", "https://elsewhere.example/tasks/400")
             with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="21"):
@@ -345,6 +346,11 @@ class ResolutionTests(unittest.TestCase):
             def read(task, **options):
                 return role_tools.tracker(root, settings, dict(action="get", task=task, **options))
 
+            linked = self.client.url + "/tasks/400"
+            self.assertIn("Retry", read("  " + linked + "\t"))
+            self.client.tasks[21]["related_tasks"] = {"related": [{"id": 400}]}
+            self.assertEqual(json.loads(read(linked))["id"], "400")
+            self.assertFalse(list(root.glob("pending-read-*")))
             self.assertIn("Ambiguous", read("21", comments=True))
             self.assertEqual(json.loads(read("Resolution", comments=True))["id"], "322")
             self.assertEqual(json.loads(read("#21"))["id"], "319")

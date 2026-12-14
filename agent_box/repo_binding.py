@@ -191,7 +191,7 @@ def alternate_object_dirs(root, environ):
                 paths.append((Path(root) / os.fsdecode(raw)).resolve())
         return paths
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        raise AgentBoxError("Cannot verify Git alternate object directories before granting worker writes") from None
+        raise AgentBoxError("Cannot verify Git alternate object directories before granting project access") from None
 
 
 def block_text(body, name):

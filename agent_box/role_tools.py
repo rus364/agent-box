@@ -89,22 +89,28 @@ def server(route, role, private, root, read_paths):
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
     stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
     probe = git_environment() | selected | stores
-    if role in ("worker", "sync", "reviewer"):
+    explicit_history = role in ("sync", "reviewer") and (selected or stores)
+    # A summary scout receives only supplied pages, never a checkout.
+    if not (role == "scout" and route.get("assignment", {}).get("pages_only")):
         probe["PATH"] = git_path(private, original)
-    if role == "worker":
-        if os.path.lexists(Path(root) / ".git") or selected:
+        dotgit = Path(root) / ".git"
+        if os.path.lexists(dotgit) or selected or explicit_history:
             from .repo_binding import alternate_object_dirs, git_dir
-            common = git_dir(root, common=True, environ=probe).resolve()
-            protected = [str(git_dir(root, environ=probe).resolve()), str(common)]
+            # The usual layout needs no subprocess. Git resolves pointer
+            # files, linked worktrees and explicit directory selections.
+            if not selected and dotgit.is_dir() and not os.path.lexists(dotgit / "commondir"):
+                local = common = dotgit.resolve()
+            else:
+                local = git_dir(root, environ=probe).resolve()
+                common = git_dir(root, common=True, environ=probe).resolve()
+            protected = [str(local)]
+            if common != local:
+                protected.append(str(common))
             objects = Path(root) / (os.environ.get("GIT_OBJECT_DIRECTORY") or common / "objects")
             if objects.is_symlink():
                 protected.append(str(objects.resolve()))
             if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or os.path.lexists(objects / "info/alternates"):
                 protected.extend(map(str, alternate_object_dirs(root, probe)))
-        from .workflow_state import WORKFLOW_STATE
-        store = WORKFLOW_STATE.resolve()
-        if store.is_relative_to(Path(root).resolve()):
-            protected.append(str(store))
         # Git allows both to live outside either metadata directory.
         for key in ("GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
             if value := os.environ.get(key):
@@ -112,16 +118,20 @@ def server(route, role, private, root, read_paths):
                 protected.append(str(path.resolve()))
                 if key == "GIT_INDEX_FILE":
                     protected.append(str(path.resolve()) + ".lock")
-    if role in ("sync", "reviewer") and (selected or stores):
-        from .repo_binding import git_dir, repository_root
+    if role == "worker":
+        from .workflow_state import WORKFLOW_STATE
+        store = WORKFLOW_STATE.resolve()
+        if store.is_relative_to(Path(root).resolve()):
+            protected.append(str(store))
+    if explicit_history:
+        from .repo_binding import repository_root
         from .errors import AgentBoxError
         # Resolve the coordinator's selection before the role changes cwd.
         # Never forward arbitrary Git configuration or a different checkout.
         if repository_root(root, environ=probe) != Path(root).resolve():
             raise AgentBoxError("Selected Git worktree does not match the role assignment")
         # Git decodes quoted alternate lists relative to the assigned root.
-        git = dict(stores, GIT_DIR=str(git_dir(root, environ=probe)), GIT_WORK_TREE=str(Path(root).resolve()),
-                   GIT_COMMON_DIR=str(git_dir(root, common=True, environ=probe)))
+        git = dict(stores, GIT_DIR=str(local), GIT_WORK_TREE=str(Path(root).resolve()), GIT_COMMON_DIR=str(common))
     if role in ("sync", "reviewer"):
         git["PATH"] = probe["PATH"]
     failed = private / "tool-failed"
@@ -235,6 +245,9 @@ def tracker(root, config, args):
         return failed.with_name("journal-" + hashlib.sha256(task_id.encode()).hexdigest())
 
     action, task = args["action"], args["task"]
+    if action == "get" and isinstance(task, str) and not args.get("canonical_id"):
+        # A successful retry with the same reference must clear its failed read.
+        task = task.strip()
     if not isinstance(task, str) or action != "search" and not task:
         raise ValueError
     cmd = [*config["launcher"], "tracker", action]
@@ -467,7 +480,9 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         if not os.path.samestat(info, os.fstat(src)):
             raise ValueError
         if stat.S_ISDIR(info.st_mode):
-            lines = (entry + "\n" for entry in sorted(os.listdir(src)) if entry != ".git")
+            hidden = {Path(p).name for p in protected if Path(p).parent == target}
+            hidden.add(".git")
+            lines = (entry + "\n" for entry in sorted(os.listdir(src)) if entry not in hidden)
         else:
             if re.fullmatch(r"page-[0-9]{6}\.txt", leaf) and not args.keys() & {"start", "limit", "offset"}:
                 # Required pages must fit one call even for a page of blank lines.

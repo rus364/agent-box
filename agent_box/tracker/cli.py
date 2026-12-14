@@ -312,10 +312,11 @@ def sync_task(adapter, binding, args):
 
     if args.command == "comments" or args.canonical_id:
         return read(args.task)
-    if args.task.startswith(("https://", "http://")):
-        return read(adapter.task_url_id(args.task), url=True)
+    reference = args.task.strip()
+    if reference.startswith(("https://", "http://")):
+        return read(adapter.task_url_id(reference), url=True)
     try:
-        resolved = adapter.resolve(args.task, binding.project, binding.recursive, canonical=True, evidence=True,
+        resolved = adapter.resolve(reference, binding.project, binding.recursive, canonical=True, evidence=True,
                                    preserve_collisions=True)
     except AmbiguousReference as exc:
         visible = []

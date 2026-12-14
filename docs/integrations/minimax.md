@@ -128,8 +128,10 @@ For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
 relative to the checkout. Both sides of a move need permission.
 Use `executable: true` on save to grant owner execution. Use `.` for
-project-wide assignments. The worker cannot edit Git metadata, alternate
-object stores, `.agent-box.json` or workflow storage inside the project.
+project-wide assignments. Scoped file tools exclude Git metadata and
+alternate object stores from reads and writes, including relocated Git
+directories. Workers also cannot edit `.agent-box.json` or workflow storage
+inside the project.
 With explicit paths, all worker candidates use these same managed file
 tools, including Codex and Claude Code after a preflight failure.
 

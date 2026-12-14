@@ -585,6 +585,16 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 quoted = body.replace("[staging]", "`[staging]`", 1)
                 self.assertEqual(sync_progress(quoted), sync_progress(quoted.replace("https://staging", "https://production")))
 
+    def test_quoted_reference_continuations_preserve_completed_destinations(self):
+        """Nested blockquote markers on a wrapped line are not part of the link label."""
+        from agent_box.tracker.core import sync_progress
+        for quote in ("> ", ">> ", "> > "):
+            for body in ("- [x] [release target]\n\n{0}[Release\n{0}target]: staging",
+                         "- [x] Proof\n  {0}[Release\n  {0}target]\n\n[release target]: staging"):
+                original = body.format(quote)
+                with self.subTest(original=original):
+                    self.assertNotEqual(sync_progress(original), sync_progress(original.replace("staging", "production")))
+
     def test_completed_scope_tracks_only_active_headings_and_list_labels(self):
         """Earlier sibling sections, examples and later headings may still be clarified."""
         from agent_box.tracker.core import sync_progress
@@ -1333,8 +1343,8 @@ open('consumed', 'w').close()
                     role_tools.file_tool(root, [], "save_file", dict(path=first / "pack/new", text="x"), ["."], protected)
                 self.assertEqual(subprocess.check_output(["git", "cat-file", "blob", oid], cwd=root), b"history")
 
-    def test_worker_cannot_replace_relocated_worktree_or_common_metadata(self):
-        """A project-wide grant excludes both Git roots even without a .git component."""
+    def test_scoped_roles_exclude_relocated_worktree_and_common_metadata(self):
+        """Git settings must stay outside file tools even without a .git component."""
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1347,10 +1357,17 @@ open('consumed', 'w').close()
             (local / "commondir").write_text("../metadata\n")
             (local / "HEAD").write_text("ref: refs/heads/main\n")
             (root / ".git").write_text("gitdir: local\n")
-            with patch.dict(os.environ, PATH="/missing", GIT_CONFIG_COUNT="invalid"):
-                role_tools.server({}, "worker", base, root, [])
-            protected = json.loads((base / "scope.json").read_bytes())["protected"]
-            self.assertEqual(set(protected), {str(local), str(common)})
+            (root / "source").write_text("public")
+            for role in ("reviewer", "scout", "sync", "worker"):
+                with patch.dict(os.environ, PATH="/missing", GIT_CONFIG_COUNT="invalid"):
+                    role_tools.server({}, role, base, root, [])
+                protected = json.loads((base / "scope.json").read_bytes())["protected"]
+                for entry in ("local/HEAD", "metadata/config"):
+                    with self.subTest(role=role, entry=entry), self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], "inspect_path", dict(path=entry), [], protected)
+                listing = role_tools.file_tool(root, [], "inspect_path", dict(path="."), [], protected)
+                self.assertEqual(listing.splitlines(), ["1\tsource"])
+                self.assertIn("public", role_tools.file_tool(root, [], "inspect_path", dict(path="source"), [], protected))
             def apply(tool, path, **extra):
                 role_tools.file_tool(root, [], tool, dict(path=path, **extra), ["."], protected)
             apply("save_file", "ordinary", text="safe")

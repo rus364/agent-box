@@ -504,6 +504,8 @@ _DEFINITION = re.compile(
 
 
 def _reference_key(label):
+    # Continuation quote markers belong to the container, not the label.
+    label = re.sub(r"\n[ \t>]*", " ", label)
     return " ".join(label.casefold().split())
 
 
