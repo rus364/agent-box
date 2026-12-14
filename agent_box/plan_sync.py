@@ -370,7 +370,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     from . import text_delivery
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
-    with lock(root, "work", handoff=True):
+    with lock(root, "work", handoff=True) as work_fds:
         prior = last_result(root, task, scope)
         if prior and prior.get("status") in PENDING:
             raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
@@ -405,7 +405,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
 
         try:
             output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
-                                      on_sync_checkpoint=checkpoint)
+                                      on_sync_checkpoint=checkpoint, work_fds=work_fds)
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
             for key in ("outstanding_updates", "confirmed_updates"):

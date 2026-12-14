@@ -8,6 +8,7 @@ import re
 import secrets
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -35,6 +36,41 @@ def worker_runtime(root):
             yield
         finally:
             agent_box.__path__ = original
+
+
+@contextlib.contextmanager
+def work_socket(private, *, listen=False):
+    """The CLI starts stdio servers with fresh descriptors, sometimes more than once."""
+    from agent_box.workflow_state import open_directory
+    with socket.socket(socket.AF_UNIX) as channel:
+        # Keep long private paths within the Unix socket name limit.
+        with open_directory(private) as directory:
+            address = f"/proc/self/fd/{directory}/work.sock"
+            if listen:
+                channel.bind(address)
+                channel.listen()
+                channel.setblocking(False)
+            else:
+                channel.settimeout(5)
+                channel.connect(address)
+        yield channel
+
+
+@contextlib.contextmanager
+def writer_locks(config):
+    """No new writer may start after the launcher and its private listener disappear."""
+    count = config.get("work_locks", 0)
+    if not count:
+        yield ()
+        return
+    with contextlib.ExitStack() as held:
+        with work_socket(Path(config["failed"]).parent) as channel:
+            _, descriptors, flags, _ = socket.recv_fds(channel, 1, count)
+            for fd in descriptors:
+                held.callback(os.close, fd)
+            if len(descriptors) != count or flags & socket.MSG_CTRUNC:
+                raise OSError("Missing checkout lock")
+        yield tuple(descriptors)
 
 
 def names(role):
@@ -260,7 +296,7 @@ def server(route, role, private, root, read_paths, *, config=None):
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
                                   protected=protected + workflow_paths, evidence_protected=protected,
-                                  profiles=str(MCODE_PROFILES_HOME),
+                                  profiles=str(MCODE_PROFILES_HOME), work_locks=route.get("work_locks", 0),
                                   assignment=route.get("assignment", {})), 0o600)
     import agent_box
     script = Path(agent_box.__path__[0]) / "role_tools.py"
@@ -403,7 +439,7 @@ def sync_environment(assignment):
     return env
 
 
-def tracker(root, config, args):
+def tracker(root, config, args, work_fds=()):
     from agent_box.atomicio import atomic_write_json
 
     failed = Path(config["failed"])
@@ -474,7 +510,8 @@ def tracker(root, config, args):
         key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
         pending = Path(config["failed"]).with_name("pending-read-" + key)
     try:
-        result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True, timeout=90)
+        result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True, timeout=90,
+                                pass_fds=work_fds if action in ("comment", "update") else ())
         if result.returncode:
             if action in ("get", "comment", "update") and isinstance(result.stderr, str):
                 try:
@@ -1041,7 +1078,7 @@ def reading_delivered(private, reading):
     return not reading["changes"] or all((private / name).exists() for name in ("read-inventory", "read-patch"))
 
 
-def serve(config):
+def serve(config, work_fds=()):
     role = config["role"]
     root = Path(config["root"])
     catalog = tools(role)
@@ -1069,7 +1106,7 @@ def serve(config):
                 if name not in [tool["name"] for tool in catalog]:
                     raise ValueError
                 if name == "tracker":
-                    text = tracker(root, config, args)
+                    text = tracker(root, config, args, work_fds)
                 elif name == "history":
                     head = config["assignment"].get("review_head") if role == "reviewer" else None
                     text = history(root, args, config.get("git"), review_head=head, protected=config["protected"],
@@ -1133,4 +1170,6 @@ if __name__ == "__main__":
         os.setpgid(0, os.getsid(0))
     # Under -I the installed package root must be explicit, never the caller's cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    serve(json.loads(Path(sys.argv[1]).read_text()))
+    config = json.loads(Path(sys.argv[1]).read_text())
+    with writer_locks(config) as work_fds:
+        serve(config, work_fds)

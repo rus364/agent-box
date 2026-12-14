@@ -1118,6 +1118,37 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(result["confirmed_updates"], [{"task": "2", "comment": "71"}])
         self.assertNotIn("saved", str(result))
 
+    def test_reconciliation_waits_for_outliving_tracker_mutations(self):
+        """A killed sync server may still have an active tracker child finishing its write."""
+        from agent_box import config, role_tools
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+
+            def exchange(*args, **options):
+                with role_tools.writer_locks(scope) as fds, patch.object(role_tools.subprocess, "run") as tracker:
+                    tracker.return_value = Mock(returncode=0, stdout='{"id":"1"}')
+                    role_tools.tracker(self.root, scope, dict(action="get", task="1"), fds)
+                    self.assertFalse(tracker.call_args.kwargs.get("pass_fds"))
+                    role_tools.tracker(self.root, scope, dict(action="update", task="1", text="edit", revision="r"), fds)
+                    for fd in tracker.call_args.kwargs.get("pass_fds", ()):
+                        child.callback(os.close, os.dup(fd))
+                raise KeyboardInterrupt
+            return Mock(pid=None, returncode=0, communicate=exchange)
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        self.report.write_text("Checked the saved update.\nSync: UPDATED\n")
+        with contextlib.ExitStack() as child, patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
+            runner.Popen.side_effect = launch
+            runner.TimeoutExpired = subprocess.TimeoutExpired
+            with self.assertRaisesRegex(AgentBoxError, "interrupted"):
+                self.run_workflow("sync", "1", "--managed")
+            with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                self.run_workflow("sync", "1", "--reconcile", str(self.report))
+        self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
+
     def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
         """Recovery must cover journaled tasks even without a provider transcript or final answer."""
         from agent_box import config, role_tools

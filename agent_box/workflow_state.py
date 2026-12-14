@@ -192,13 +192,17 @@ def balance_vendor(role, tier, weights):
 
 @contextmanager
 def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
-    """A None scope shares one lock even when host and box mount state at different paths."""
+    """Yield all locked descriptors so child writers can retain the same checkout.
+
+    A None scope shares one lock across different host and box mount paths.
+    """
     state = state or WORKFLOW_STATE
     path = _lock_path(state, scope, purpose)
     key = checkout_key() if handoff else ""
     wait = 0 if blocking else fcntl.LOCK_NB
     with ExitStack() as locks:
         fd = locks.enter_context(_open_lock(path, read_only=bool(key)))
+        descriptors = [fd]
         try:
             if key:
                 # Earlier runtimes and protected actions take this inode exclusively. A shared
@@ -206,10 +210,11 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
                 fcntl.flock(fd, fcntl.LOCK_SH | wait)
                 directory = scratch(state, key if scope == "/" else repository_key(scope))
                 fd = locks.enter_context(_open_lock(directory / f".{path.name}"))
+                descriptors.append(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | wait)
         except BlockingIOError:
             raise AgentBoxError(f"Another local {purpose} operation owns {scope}") from None
-        yield
+        yield tuple(descriptors)
 
 
 @contextmanager

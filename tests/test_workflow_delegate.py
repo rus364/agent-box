@@ -11,8 +11,11 @@ import copy
 import io
 import json
 import os
+import select
 import shlex
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -643,6 +646,67 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
         self.assertEqual(workflow.read_evidence(self.root, self.task), before)
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
+
+    def test_checkout_stays_exclusive_until_the_last_writer_exits(self):
+        """An orphaned CLI or restarted stdio server can still write after the launcher loses its locks."""
+        from agent_box import config
+
+        def launch(command, **kwargs):
+            def exchange(*args, **options):
+                # Keep real writers alive past the runner's return without
+                # killing the test launcher or leaving unowned processes.
+                if scoped:
+                    server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
+                    argv = [server["command"], *server["args"]]
+                else:
+                    argv = [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"]
+                for _ in range(2 if scoped else 1):
+                    child = writers.enter_context(subprocess.Popen(
+                        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                        pass_fds=() if scoped else kwargs.get("pass_fds", ())))
+                    if scoped:
+                        child.stdin.write('{"id":1,"method":"ping"}\n')
+                        child.stdin.flush()
+                    self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                    self.assertIn('"result"' if scoped else "ready", child.stdout.readline())
+                kwargs["stdout"].write(json.dumps({"result": ANSWER}))
+            return unittest.mock.Mock(pid=None, returncode=0, communicate=exchange)
+
+        key = workflow_state.repository_key(self.root)
+        workflow_state.prepare_checkout(workflow_state.WORKFLOW_STATE, self.root)
+        with patch.object(workflow_state, "checkout_key", return_value=key), \
+                patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
+            runner.Popen.side_effect = launch
+            for scoped in (False, True):
+                with self.subTest(scoped=scoped), contextlib.ExitStack() as writers:
+                    flags = ["--write-path", "change.py"] if scoped else []
+                    self.assertEqual(self.delegate("worker", "--managed", *flags)["response"], ANSWER)
+                    for handoff in (True, False):
+                        with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                            with workflow_state.lock(self.root, "work", handoff=handoff):
+                                self.fail("A second writer acquired the checkout")
+                with workflow_state.lock(self.root, "work"):
+                    pass
+                with workflow_state.lock(self.root, "work", handoff=True):
+                    pass
+
+    def test_delayed_worker_server_cannot_use_a_dead_launchers_grant(self):
+        """An abrupt exit leaves private files behind but cannot admit a fresh writer."""
+        from agent_box import role_tools
+        target = self.root / "change.py"
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory)
+            with role_tools.work_socket(private, listen=True):
+                route = {"work_locks": 1, "assignment": {"writes": [target.name]}}
+                server, _ = role_tools.server(route, "worker", private, self.root, [])
+            request = dict(id=1, method="tools/call", params=dict(name="save_file",
+                           arguments=dict(entry=target.name, text="stale")))
+            with workflow_state.lock(self.root, "work"):
+                launched = subprocess.run([server["command"], *server["args"]], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(launched.returncode, 0)
+            self.assertFalse(target.exists())
 
     def test_command_prints_the_answer_and_puts_its_route_beside_it(self):
         with patch.object(workflow, "run", return_value=ANSWER), \

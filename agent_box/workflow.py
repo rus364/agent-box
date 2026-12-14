@@ -1402,7 +1402,7 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
 
 
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
-            on_sync_checkpoint=None):
+            on_sync_checkpoint=None, work_fds=()):
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
     candidates = [selected, *selected["fallbacks"]]
@@ -1422,6 +1422,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             delivery = scoped_prompt if scoped_prompt is not None else prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
+                         **({"work_fds": work_fds} if work_fds else {}),
                          **({"on_sync_checkpoint": on_sync_checkpoint} if on_sync_checkpoint else {}),
                          **({"on_completed": lambda report: on_completed(completed(report))} if on_completed else {}))
             return completed(report)
@@ -2616,10 +2617,11 @@ def delegate(args, root, binding, adapter, config):
     from .role_tools import worker_runtime
     with contextlib.ExitStack() as delivery:
         try:
-            with slot:
+            with slot as work_fds:
                 if args.role == "worker":
                     delivery.enter_context(worker_runtime(root))
-                output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment)
+                output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment,
+                                 work_fds=work_fds)
         except ProviderFailures as exc:
             exc.failures = [diagnostic_path(item) for item in exc.failures]
             raise

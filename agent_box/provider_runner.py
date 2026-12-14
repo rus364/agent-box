@@ -11,6 +11,7 @@ import math
 import os
 import re
 import signal
+import socket
 import stat
 import shutil
 import subprocess
@@ -999,8 +1000,8 @@ def _check_captures(stdout, stderr, result):
 
 
 @contextlib.contextmanager
-def _watch_captures(process, stdout, stderr, result):
-    """Keep direct crash evidence without imposing a file-size limit on project edits."""
+def _monitor_provider(process, stdout, stderr, result, listener, work_fds):
+    """Bound crash captures and hand off locks while the owner waits for the CLI."""
     stopped = threading.Event()
     errors = []
 
@@ -1008,6 +1009,13 @@ def _watch_captures(process, stdout, stderr, result):
         while not stopped.wait(0.1):
             try:
                 _check_captures(stdout, stderr, result)
+                if listener is not None:
+                    # A scoped writer must hold the checkout itself before
+                    # serving requests, even if the CLI closes inherited fds.
+                    with contextlib.suppress(BlockingIOError, BrokenPipeError, ConnectionResetError):
+                        client, _ = listener.accept()
+                        with client:
+                            socket.send_fds(client, [b"1"], work_fds)
             except (OSError, ProviderFailure) as exc:
                 errors.append(exc)
                 # Wake communicate. The owner reaps the entire pinned group.
@@ -1026,7 +1034,7 @@ def _watch_captures(process, stdout, stderr, result):
 
 
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
-        streams=None, on_sync_checkpoint=None):
+        streams=None, on_sync_checkpoint=None, work_fds=()):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
 
     ``streams()`` returns a private directory that receives the raw stdout, stderr
@@ -1179,6 +1187,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         from . import role_tools
         mini = route["provider"] == "mcode"
         scoped = role_tools.uses_scope(route, role)
+        listener = None
         assignment = route.get("assignment", {})
         summary = role == "scout" and assignment.get("pages_only")
         reading = assignment.get("required_reads")
@@ -1203,6 +1212,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if scoped or key and route.get("api_provider"):
                 # Do not start a scoped CLI in a caller-selected project.
                 private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
+            if scoped and work_fds:
+                listener = temporary.enter_context(role_tools.work_socket(private, listen=True))
+                route = dict(route, work_locks=len(work_fds))
             if scoped and summary:
                 root, = read_paths
                 read_paths = ()
@@ -1276,14 +1288,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 with _managed_signals() as communicate:
                     try:
                         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout,
-                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
+                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True,
+                                                   pass_fds=() if scoped else work_fds)
                     except ValueError:
                         raise ProviderFailure("Invalid managed CLI arguments or environment", "configuration",
                                               stage="launch") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
                     try:
-                        with _managed_group(process), _watch_captures(process, stdout, stderr, result):
+                        with _managed_group(process), _monitor_provider(process, stdout, stderr, result, listener, work_fds):
                             communicate(process, prompt, timeout)
                             if scoped and reading is not None and not process.returncode:
                                 _finish_delivery(private)

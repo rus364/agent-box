@@ -86,8 +86,14 @@ with existing-only branch switching. It never recreates lost work from base.
   asks for `## Done`, `## Evidence` and `## Limitations`; nothing parses the
   answer. Workflow records nothing about the run, so editing the task or
   committing while a delegate works affects no later command.
-- A managed worker needs the task branch checked out and holds the local work
-  lock, so validation cannot run under it. When a failed worker could have
+- A managed worker needs the task branch checked out. The writer keeps the
+  checkout locks even if the launcher dies. Direct writers inherit them.
+  Scoped workers and Plan sync acquire the same open file descriptions over
+  a private Unix socket before serving requests. This also covers clients
+  that restart tool servers or close inherited descriptors. A new server
+  cannot acquire the grant after the launcher exits. Tracker updates and
+  comments hold the locks until their subprocess exits.
+  When a failed worker could have
   edited files, the [model routing rules](#model-routing) require a clean tree before retrying.
 - `workflow.worker.delegate` and `workflow.scout.delegate` (on by default)
   switch a role to `self` without emptying its list, which was the only switch
