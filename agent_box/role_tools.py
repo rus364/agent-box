@@ -733,7 +733,23 @@ def move_file(source, destination, original, parents):
         raise
 
 
-def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *, with_source=False):
+class SourcePermissionError(PermissionError):
+    """Only access to a source file that passed scope checks can fail this way."""
+
+
+@contextlib.contextmanager
+def source_access():
+    try:
+        yield
+    except PermissionError as exc:
+        raise SourcePermissionError from exc
+
+
+PATCH_VIEWS = ("full.diff", "diff-text.txt", "diff-lines.txt")
+
+
+def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
+              with_source=False, patch_receipt=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
     path = Path(args["path"])
@@ -848,7 +864,12 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                         os.unlink(temp)
             return "Saved"
         stack.enter_context(at_location(fd, parent))
-        src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        # Reject aliases before interpreting an access denial as missing evidence.
+        regular = stat.S_ISREG(info.st_mode)
+        if regular and info.st_nlink != 1:
+            raise ValueError
+        with source_access() if regular else contextlib.nullcontext():
+            src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         stack.callback(os.close, src)
         stack.enter_context(at_location(src, target))
         opened = os.fstat(src)
@@ -856,9 +877,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             raise ValueError
         # The other names of a hard-linked file can belong to an excluded
         # profile or another checkout. The directory grant cannot prove otherwise.
-        if stat.S_ISREG(opened.st_mode) and (info.st_nlink != 1 or opened.st_nlink != 1):
+        if regular and opened.st_nlink != 1:
             raise ValueError
-        patch = with_source and leaf in ("full.diff", "diff-text.txt", "diff-lines.txt")
+        patch = with_source and leaf in PATCH_VIEWS
         if stat.S_ISDIR(info.st_mode):
             if git_metadata(src):
                 raise ValueError
@@ -871,7 +892,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 from agent_box.text_delivery import METADATA_BYTES, PAGE_BYTES
                 bound = PAGE_BYTES + METADATA_BYTES
                 if info.st_size <= bound:
-                    raw = os.read(src, bound + 1)
+                    with source_access():
+                        raw = os.read(src, bound + 1)
                     if raw.startswith(b"agent-box text ") and len(raw) == info.st_size:
                         text = raw.decode("utf-8")
                         return (text, True) if with_source else text
@@ -880,19 +902,24 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             # a source contains a lone CR followed by patch-like text.
             newline = "\n" if patch else ""
             lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline=newline, closefd=False))
-        if with_source:
+        with source_access() if regular else contextlib.nullcontext():
+            if not with_source:
+                return page(lines, args)
             selected = set() if patch else None
             text, _, source = _read_page(lines, args, selected=selected, fragments=leaf.endswith("-lines.txt"))
-            if patch and source:
-                raw = os.open("full.diff", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
-                with os.fdopen(raw, "rb") as stream:
-                    info = os.fstat(raw)
-                    check_entry(info)
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        raise ValueError
-                    source = _patch_delivered(stream, selected)
-            return text, source and stat.S_ISREG(opened.st_mode)
-        return page(lines, args)
+        if patch and source:
+            # Keep LF numbering in every view. Only the first delivery needs
+            # a second pass through the original patch to qualify the slice.
+            if patch_receipt is not None and patch_receipt.exists():
+                return text, False
+            raw = os.open("full.diff", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+            with os.fdopen(raw, "rb") as stream:
+                info = os.fstat(raw)
+                check_entry(info)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError
+                source = _patch_delivered(stream, selected)
+        return text, source and regular
 
 
 def page(lines, args):
@@ -1003,7 +1030,7 @@ def record_delivery(private, reading, entry, text):
             (private / f"read-page-{index}").touch()
     elif entry in ("changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt"):
         (private / "read-inventory").touch()
-    elif entry in ("full.diff", "diff-text.txt", "diff-lines.txt"):
+    elif entry in PATCH_VIEWS:
         (private / "read-patch").touch()
 
 
@@ -1058,20 +1085,22 @@ def serve(config):
                         track = (name == "inspect_path" and reading is not None and (
                             role == "reviewer" and evidence and target.parent == paths[0]
                             or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
+                        private = Path(config["failed"]).parent
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
-                                           with_source=track)
+                                           with_source=track, patch_receipt=private / "read-patch")
                         text, source = output if track else (output, False)
                         if source:
-                            delivered = (Path(config["failed"]).parent, reading, target.name, text)
+                            delivered = (private, reading, target.name, text)
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise
                         text = "Not found"
                 result = {"content": [{"type": "text", "text": text}]}
-            except UnicodeDecodeError:
+            except (UnicodeDecodeError, SourcePermissionError) as exc:
                 failed = Path(config["failed"])
-                message = "Cannot read source as UTF-8"
+                message = ("Cannot read source as UTF-8" if isinstance(exc, UnicodeDecodeError)
+                           else "Cannot read source (permission denied)")
                 if role == "reviewer":
                     # A tool error ends the MiniMax turn. Keep the missing
                     # evidence explicit while allowing a reasoned refusal.

@@ -1803,6 +1803,43 @@ open('consumed', 'w').close()
             inspect(package / "full.diff", start=6, limit=2, offset=999)
             self.assertTrue(role_tools.reading_delivered(private, reading))
 
+    @staticmethod
+    def inspect_reply(server, entry, **options):
+        import sys
+        scope = json.loads(Path(server["args"][-1]).read_bytes())
+        args = dict(entry=str(entry), **options)
+        call = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=args))
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(call) + "\n")), \
+                patch.object(sys, "stdout", io.StringIO()) as output:
+            role_tools.serve(scope)
+        return json.loads(output.getvalue())["result"]
+
+    def test_patch_receipt_skips_repeat_scans_without_changing_line_numbers(self):
+        """A later view still uses LF boundaries, even across a new server for the same attempt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            package.mkdir()
+            raw = package / "full.diff"
+            raw.write_bytes(b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\r+fake\n+new\n")
+            (package / "diff-text.txt").write_bytes(raw.read_bytes())
+            (package / "diff-lines.txt").write_bytes(b"4:0\t+new\n")
+            route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+            def inspect(entry, start):
+                reply = self.inspect_reply(server, package / entry, start=start, limit=1)
+                return reply["content"][0]["text"]
+            with patch.object(role_tools, "_patch_delivered", wraps=role_tools._patch_delivered) as scan:
+                inspect("full.diff", 1)
+                self.assertFalse((private / "read-patch").exists())
+                inspect("full.diff", 3)
+                self.assertTrue((private / "read-patch").exists())
+                for view in ("full.diff", "diff-text.txt"):
+                    self.assertEqual(inspect(view, 4), "4\t+new\n")
+                self.assertEqual(inspect("diff-lines.txt", 1), "1\t4:0\t+new\n")
+                self.assertEqual(scan.call_count, 2)
+                self.assertFalse(failed.exists())
+
     def test_patch_credit_follows_changed_lines_across_all_display_views(self):
         """A header, context or fragment label must not substitute for the changed source."""
         from agent_box.review_navigation import escaped_patch, fragment_lines
@@ -1844,6 +1881,34 @@ open('consumed', 'w').close()
                     args = dict(path="full.diff", start=start, limit=1)
                     self.assertEqual(role_tools.file_tool(self.root, [], "inspect_path", args,
                                                           with_source=True)[1], start == 2)
+
+    def test_only_authorized_review_reads_can_report_permission_denied_as_inconclusive(self):
+        """Unverified paths and other roles must still produce a failed operation."""
+        nested = self.root / "nested"
+        nested.mkdir()
+        source = nested / "AGENTS.md"
+        source.write_text("instructions")
+        (self.root / "linked").mkdir()
+        (self.root / "linked/AGENTS.md").write_text("other")
+        (self.root / "alias").hardlink_to(self.root / "linked/AGENTS.md")
+        original = os.open
+        def deny(name, *args, **kwargs):
+            if name == "AGENTS.md":
+                raise PermissionError
+            return original(name, *args, **kwargs)
+        for role, entry, allowed in (("reviewer", "nested/AGENTS.md", True),
+                                     ("scout", "nested/AGENTS.md", False),
+                                     ("reviewer", "../AGENTS.md", False),
+                                     ("reviewer", ".git/AGENTS.md", False),
+                                     ("reviewer", "linked/AGENTS.md", False)):
+            with self.subTest(role=role, entry=entry), tempfile.TemporaryDirectory() as tmp:
+                server, failed = role_tools.server({}, role, Path(tmp), self.root, [])
+                with patch.object(os, "open", deny):
+                    reply = self.inspect_reply(server, entry)
+                self.assertEqual(reply.get("isError", False), not allowed)
+                self.assertEqual("INCONCLUSIVE" in reply["content"][0]["text"], allowed)
+                self.assertEqual(failed.with_name("unreadable-source").exists(), allowed)
+                self.assertEqual(failed.exists(), not allowed)
 
     def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
         """An immutable source page must not silently normalize bytes under review."""

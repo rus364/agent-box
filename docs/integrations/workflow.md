@@ -421,8 +421,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   text hunks. Otherwise read the binary, mode or path changes. File headers,
   context and line numbers alone do not count. Without those reads only
   INCONCLUSIVE is accepted.
-  If a permitted source read fails UTF-8 decoding, explain the limitation
-  and return INCONCLUSIVE. An out-of-scope operation still fails the run.
+  If an authorized source file cannot be opened or read due to permissions,
+  or its contents fail UTF-8 decoding, identify the file and return
+  INCONCLUSIVE. Scope check failures still stop the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS must have no findings. NEEDS_WORK requires at least one finding
   in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
