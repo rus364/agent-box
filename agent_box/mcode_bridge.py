@@ -220,9 +220,9 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             report.extend(reconcile_skills(directory, skills, retiring, check))
         except (ValueError, OSError) as exc:
             report.append(f"MiniMax: cannot update shared skills in {directory}: {exc}")
-    # A second session may use a different saved list. Leave the first
-    # session's profile in place until the last observer retires it.
-    if retiring and not check and not only_pending:
+    # Wait for the last observer. Even through a native alias, the scout's
+    # digest marker supplies its own publication evidence.
+    if retiring and not check:
         from .agent_profiles import sync_mcode
         try:
             report.extend(sync_mcode(directory, scout))

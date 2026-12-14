@@ -165,20 +165,50 @@ class UninstallTests(UninstallTestCase):
         path.write_text(json.dumps(user))
         runtime.apply_config(None, mcode_session=(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"]))
         self.assertIn("--mcode-event", path.read_text())
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        scout = original / "agents/ab-scout/agent.md"
+        marker = scout.with_name("agent.md.agent-box")
         with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "other")),
               mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root),
               mock.patch.object(runtime, "managed_container_names", return_value=[]),
               mock.patch.object(runtime.k3s, "all_workspaces", return_value=[]),
               mock.patch.object(runtime, "nested_podman_workspaces", return_value=[])):
-            with bridge.registrations(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"]):
+            with bridge.registrations(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"], scout=models):
                 self.assertEqual(bridge.cleanup_profiles(self.state), [])
                 self.assertIn("--mcode-event", path.read_text())
-            runtime.apply_config(None, mcode_session=(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"]))
+                self.assertTrue(scout.is_file())
+            runtime.apply_config(None, mcode_session=(original, {runtime.BROWSER_MCP_SERVER_NAME}, ["Stop"],
+                                                       True, None, False, models))
+            self.assertTrue(scout.is_file() and marker.is_file())
             self.assertEqual(self._uninstall(podman="/bin/true"), 0)
         self.assertTrue(alias.is_symlink())
+        self.assertFalse(scout.exists())
+        self.assertFalse(marker.exists())
         self.assertEqual(json.loads(path.read_text()), user)
         self.assertEqual(json.loads((original / "mcp.json").read_bytes())["mcpServers"], {})
         self.assertFalse(list(original.glob(".agent-box-*.pending")))
+
+    def test_linked_scout_cleanup_is_independent_of_shared_file_markers(self):
+        """An idle scout-only launch leaves no pending hooks, and an edited role belongs to the user."""
+        bridge = runtime.mcode_bridge
+        account = self.root / "account"
+        account.mkdir()
+        (account / bridge.LOCK).touch()
+        (self.root / ".minimax-work").symlink_to(account)
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        scout = account / "agents/ab-scout/agent.md"
+        session = (account, (), (), True, None, False, models)
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "other")),
+              mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root)):
+            runtime.apply_config(None, mcode_session=session)
+            self.assertTrue(scout.is_file())
+            self.assertFalse(list(account.glob(".agent-box-*.pending")))
+            self.assertEqual(bridge.cleanup_profiles(self.state), [])
+            self.assertFalse(scout.exists())
+            runtime.apply_config(None, mcode_session=session)
+            scout.write_text("edited")
+            self.assertIn("Preserved", " ".join(bridge.cleanup_profiles(self.state)))
+            self.assertEqual(scout.read_text(), "edited")
 
     @staticmethod
     def _idle_mcode_hooks(profile):
