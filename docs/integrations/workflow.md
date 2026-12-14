@@ -106,6 +106,11 @@ moved base retires them; editing the task description does not. Put every
 decision that matters into the task description, because that is what the
 reviewer reads — never comments or conversation.
 
+Workflow Git operations and validation commands ignore local `git replace`
+overrides and `info/grafts`. The review patch, source reads and ancestry checks use the
+original objects. A checkout matching only a replacement tree must be
+reconciled with the original commit before validation.
+
 ## Roles
 
 | Role | Does | Never |

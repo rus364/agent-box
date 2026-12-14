@@ -547,6 +547,16 @@ class PlanSyncTests(WorkflowCase):
         workflow.save_evidence(self.root, self.task, {"base_head": base, "head": workflow.gw.head_sha(self.root)})
         self.config.workflow.sync.policy = "auto"
 
+    def test_replaced_instructions_cannot_hide_a_committed_project_decision(self):
+        """A local blob replacement must not disguise project edits as a managed block refresh."""
+        old = block_text("Old workflow\n", "workflow").encode()
+        new = block_text("New workflow\n", "workflow").encode()
+        self.source_instructions(old, new + b"\nA project decision.\n")
+        git = workflow.gw.git
+        git(self.root, "replace", "HEAD:AGENTS.md", "HEAD^:AGENTS.md")
+        self.assertEqual(subprocess.check_output(["git", "show", "HEAD:AGENTS.md"], cwd=self.root), old)
+        self.assertTrue(plan_sync.decision(self.root, self.task, self.config.workflow.sync, "after")[0])
+
     def test_managed_workflow_refresh_never_launches_auto_after_sync(self):
         """Refreshing shipped instructions has no project decision to propagate or model work to pay for."""
         outside = "\n# Entscheidungen\r\nUse project authority.\r\n".encode()
@@ -606,14 +616,14 @@ class PlanSyncTests(WorkflowCase):
         """A failed blob read leaves the matched path eligible; absence of proof is not no drift."""
         self.source_instructions(block_text("Old\n", "workflow").encode(),
                                  block_text("New\n", "workflow").encode())
-        run = plan_sync.subprocess.run
+        run = subprocess.run
 
         def unreadable(args, **kwargs):
             if args[:3] == ["git", "cat-file", "blob"]:
                 raise OSError("blob read unavailable")
             return run(args, **kwargs)
 
-        with patch.object(plan_sync.subprocess, "run", side_effect=unreadable):
+        with patch.object(subprocess, "run", side_effect=unreadable):
             self.assertTrue(plan_sync.decision(self.root, self.task, self.config.workflow.sync, "after")[0])
 
     def test_only_completed_after_event_is_reused_at_the_same_head(self):

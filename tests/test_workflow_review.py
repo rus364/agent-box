@@ -54,6 +54,46 @@ class ReviewWorkflowTests(WorkflowCase):
         super().setUp()
         self.config.workflow.review.policy = "always"
 
+    def test_local_replacements_cannot_change_review_evidence_or_its_recorded_fork(self):
+        """A local alternate tree must not earn acceptance for the original commit at the same ID."""
+        from agent_box import role_tools
+        base = gw.head_sha(self.root)
+        (self.root / "actual").write_text("original change\n")
+        gw.git(self.root, "add", "actual")
+        gw.git(self.root, "commit", "-m", "Task")
+        head = gw.head_sha(self.root)
+        empty = gw.git(self.root, "commit-tree", base + "^{tree}", "-p", base, "-m", "Hidden change")
+        gw.git(self.root, "replace", head, empty)
+        self.assertEqual(subprocess.check_output(["git", "diff", base, head], cwd=self.root), b"")
+        self.run_workflow("validate", "1", "--", "git", "cat-file", "-e", "HEAD:actual")
+        opened = self.native_round()
+        manifest, _ = package(payload_of(self.delegation_input(opened).read_text()))
+        artifacts = manifest["artifacts"]
+        self.assertIn("actual", Path(artifacts["changed-paths.txt"]["path"]).read_text())
+        self.assertIn("+original change", Path(artifacts["full.diff"]["path"]).read_text())
+        self.assertIn("original change", role_tools.history(self.root, dict(entry="actual"), review_head=head))
+        # Changing local ancestry during the round must not move the recorded fork.
+        unrelated = gw.git(self.root, "commit-tree", "HEAD^{tree}", "-m", "No parent")
+        gw.git(self.root, "replace", "-f", head, unrelated)
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/grafts").write_text(head + "\n")
+        self.assertEqual(gw.base_commit(self.root, "main"), base)
+        self.assertEqual(self.native_result()["reconciliation"]["status"], "applied")
+        self.assertEqual(gw.git(self.root, "rev-parse", "refs/replace/" + head), unrelated)
+
+    def test_checkout_matching_only_a_replacement_tree_is_dirty_for_review(self):
+        """An apparently clean replacement checkout lacks the code being submitted."""
+        base = gw.head_sha(self.root)
+        (self.root / "actual").write_text("change\n")
+        gw.git(self.root, "add", "actual")
+        gw.git(self.root, "commit", "-m", "Task")
+        empty = gw.git(self.root, "commit-tree", base + "^{tree}", "-p", base, "-m", "Empty")
+        gw.git(self.root, "replace", "HEAD", empty)
+        subprocess.run(["git", "read-tree", "--reset", "-u", "HEAD"], cwd=self.root, check=True)
+        self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=self.root), b"")
+        with self.assertRaisesRegex(AgentBoxError, "clean working tree"):
+            self.native_round()
+
     def test_private_change_blocks_both_review_backends_before_writing_a_patch(self):
         """A deleted login still appears in a patch, including the old side of a rename."""
         old, new = self.root / "original\nlogin", self.root / "renamed login"

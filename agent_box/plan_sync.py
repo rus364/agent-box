@@ -3,7 +3,6 @@ import fnmatch
 import hashlib
 import json
 import re
-import subprocess
 from pathlib import Path
 
 from . import migrations
@@ -65,19 +64,16 @@ def save(root, task, result):
 
 def managed_workflow_only(root, base, head):
     """Normalize verified owned blocks, preserving surrounding bytes and uncertain changes."""
+    from .git_workflow import git
     from .repo_binding import update_block
     versions = []
     for revision in (base, head):
         try:
-            result = subprocess.run(["git", "cat-file", "blob", f"{revision}:AGENTS.md"],
-                                    cwd=root, capture_output=True, timeout=30)
-            if result.returncode:
-                return False
-            original = result.stdout.decode("utf-8")
+            original = git(root, "cat-file", "blob", f"{revision}:AGENTS.md", raw=True).decode("utf-8")
             if "<!-- BEGIN AGENT-BOX workflow" not in original:
                 return False
             versions.append(update_block(original, "", "workflow", root / "AGENTS.md"))
-        except (AgentBoxError, OSError, UnicodeError, subprocess.TimeoutExpired):
+        except (AgentBoxError, OSError, UnicodeError):
             return False
     return versions[0] == versions[1]
 

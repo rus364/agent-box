@@ -10,6 +10,9 @@ from .errors import AgentBoxError
 
 REMOTE_QUERY_TIMEOUT = 15
 _PUSH_CONFIG_OVERRIDES = {"push.followTags": "false", "push.recurseSubmodules": "no"}
+# Object IDs must name the same trees and parents across validation, review
+# and integration. Disabling replace refs alone still honors info/grafts.
+ORIGINAL_OBJECTS = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": ""}
 
 
 def _push_config_args() -> list[str]:
@@ -33,7 +36,7 @@ def _url_push_config_args(root, url) -> list[str]:
 
 def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10, *,
          text: bool=True, stdout=subprocess.PIPE) -> subprocess.CompletedProcess:
-    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    env = {**os.environ, **ORIGINAL_OBJECTS, "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(args, cwd=str(cwd) if cwd else None, stdout=stdout, stderr=subprocess.PIPE,
                           text=text, timeout=timeout, check=False, env=env)
 
@@ -480,7 +483,7 @@ def _update_direct_ref(root, target, head, old, *, reflog=None):
     """Inspect symrefs under Git's ref lock: OID CAS alone resolves symbolic refs."""
     log_args = ["--create-reflog", "-m", reflog] if reflog else []
     with subprocess.Popen(["git", "update-ref", "--no-deref", "--stdin", *log_args], cwd=root,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env={**os.environ, **ORIGINAL_OBJECTS}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, bufsize=0) as process:
         try:
             process.stdin.write(f"start\nupdate {target} {head} {old}\nprepare\n".encode())
@@ -571,16 +574,9 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None):
     if (state is None or state.default_branch != base or state.branch_symbolic or not state.branch_sha
             or state.default_branch_sha != state.branch_sha):
         raise AgentBoxError("Cannot establish origin's live default/base and published head")
-    if reviewed_fork is None:
-        fast_forward = _is_ancestor(root, state.branch_sha, accepted_head)
-    else:
-        if state.branch_sha not in (reviewed_fork, accepted_head):
-            raise AgentBoxError("Origin's base differs from the reviewed fork; align the local and remote bases")
-        # An explicit expected-old lease pins the remote advertisement. Check
-        # the immutable ancestry without replace refs before using it.
-        fast_forward = _run(["git", "--no-replace-objects", "merge-base", "--is-ancestor",
-                             state.branch_sha, accepted_head], cwd=root).returncode == 0
-    if not fast_forward:
+    if reviewed_fork is not None and state.branch_sha not in (reviewed_fork, accepted_head):
+        raise AgentBoxError("Origin's base differs from the reviewed fork; align the local and remote bases")
+    if not _is_ancestor(root, state.branch_sha, accepted_head):
         raise AgentBoxError("Remote base is unknown or diverged; refusing automatic repair")
     if local_branch_head(root, base) != accepted_head or push_destination(root) != url:
         raise AgentBoxError("Local base or origin destination changed before publication")

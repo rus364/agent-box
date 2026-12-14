@@ -1681,9 +1681,13 @@ open('consumed', 'w').close()
                 git(repo, "commit", "-qm", repo.name)
             head, foreign = (git(repo, "rev-parse", "HEAD") for repo in (root, other))
             store = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(other / ".git/objects")}
+            # Local grafts can otherwise make a foreign object look like an ancestor.
+            (root / ".git/info").mkdir(exist_ok=True)
+            (root / ".git/info/grafts").write_text(f"{head} {foreign}\n")
             for args in (dict(commit=foreign), dict(base=head, head=foreign), dict(base=foreign, head=head)):
                 with self.subTest(args=args), self.assertRaises(ValueError):
                     role_tools.history(root, args, store)
+            (root / ".git/info/grafts").unlink()
             git(root, "checkout", "--detach", "-q")
             git(root, "commit", "--allow-empty", "-qm", "detached")
             detached = git(root, "rev-parse", "HEAD")

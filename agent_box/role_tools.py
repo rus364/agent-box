@@ -298,6 +298,7 @@ def tools(role):
 
 
 def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
+    from agent_box.git_workflow import ORIGINAL_OBJECTS
     from agent_box.paths import MCODE_PROFILES_HOME, native_profile_entry
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     def oid(value):
@@ -331,7 +332,8 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
     env = git_environment()
     env.update({"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
     env.update(git or {})
-    prefix = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false"]
+    env.update(ORIGINAL_OBJECTS)
+    prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false"]
     if requested:
         # Object stores can be shared across unrelated repositories. Subtract
         # the assigned repository's refs and HEAD from both sides of a range.

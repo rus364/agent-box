@@ -1806,7 +1806,8 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "use inspect_path with entry set to the fragment file, limit=3 and start=1, advancing start by "
         "the rows read until the desired line number and offset zero. Read up to three rows at a time. Read short lines at their original numbers in the corresponding evidence file. "
         "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
-        "patch section to see deleted code. When locations are absent, use git diff for selected paths "
+        "patch section to see deleted code. For direct Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
+        "When locations are absent, use its diff command for selected paths "
         "and the recorded range, or locate diff --git headers in the patch view and read "
         "bounded ranges. For overlong headers, use the offset-zero fragment in diff-lines.txt. "
         "Keep all changed paths in scope, including renames. "
@@ -2978,7 +2979,7 @@ def dispatch(args):
         if not command:
             raise AgentBoxError(f"Pass the project validation command after --: {VALIDATE_FORM}")
         with lock(root, "work"):
-            result = subprocess.run(command, cwd=root, stdout=sys.stderr,
+            result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                     timeout=config.workflow.timeout_seconds)
         with lock(root, "review-budget"):
             if result.returncode or scope(root, base) != fingerprint:

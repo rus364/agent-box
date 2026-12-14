@@ -919,6 +919,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     """
     from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, effective_config
     from .external_launch import API_ENV, builtin_environment, prepare
+    from .git_workflow import ORIGINAL_OBJECTS
     from .runtime import agent_proxy_environment
     from .herdr import PRIVATE_ENV
     env = builtin_environment(os.environ)
@@ -1088,6 +1089,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                                        private, env, model=route["model"], private_names=private_names)
             if not mini:
                 env = managed_environment(env)
+            env.update(ORIGINAL_OBJECTS)
             for name in PRIVATE_ENV:
                 env.pop(name, None)
             if role == "sync":
