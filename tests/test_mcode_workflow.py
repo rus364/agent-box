@@ -1209,6 +1209,66 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual(list(root.iterdir()), [root / "file"])
                 self.assertEqual((root / "file").read_text(), "concurrent")
 
+    def test_in_place_edits_survive_scoped_removal_and_replacement_even_with_restored_mtime(self):
+        """A pinned inode can change both before and after the name is exchanged."""
+        from agent_box import atomicio
+        for action in ("save_file", "remove_file"):
+            for after in (False, True):
+                with self.subTest(action=action, after=after), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    path = root / "file"
+                    path.write_bytes(b"original")
+                    before = path.stat()
+                    rename = atomicio._rename_shared_file
+                    with path.open("r+b") as editor:
+                        def publish(*args, **kwargs):
+                            def edit():
+                                editor.write(b"modified")
+                                editor.flush()
+                                os.utime(editor.fileno(), ns=(before.st_atime_ns, before.st_mtime_ns))
+                            if not after and not editor.tell():
+                                edit()
+                            rename(*args, **kwargs)
+                            if after and not editor.tell():
+                                edit()
+                        with patch.object(atomicio, "_rename_shared_file", side_effect=publish), self.assertRaises(ValueError):
+                            role_tools.file_tool(root, [], action, dict(path="file", text="worker"), ["file"])
+                    self.assertEqual(path.read_bytes(), b"modified")
+                    self.assertTrue(os.path.samestat(path.stat(), before))
+                    self.assertEqual(list(root.iterdir()), [path])
+
+    def test_scoped_save_preserves_named_acl_without_granting_its_mask_to_the_group(self):
+        """Existing mode bits may express a named reader's mask rather than owning group access."""
+        import errno
+        import struct
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "file"
+            path.write_text("before")
+            acl = "system.posix_acl_access"
+            entries = [(1, 6, 0xffffffff), (2, 4, os.getuid()), (4, 0, 0xffffffff),
+                       (16, 4, 0xffffffff), (32, 0, 0xffffffff)]
+            data = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+            try:
+                os.setxattr(path, acl, data)
+                os.setxattr(path, "user.example", b"keep")
+            except OSError as exc:
+                if exc.errno == errno.EOPNOTSUPP:
+                    self.skipTest("fixture filesystem does not support ACLs or extended attributes")
+                raise
+            before = path.stat()
+            def save():
+                role_tools.file_tool(root, [], "save_file", dict(path="file", text="worker"), ["file"])
+            with patch.object(os, "setxattr", side_effect=PermissionError), self.assertRaises(PermissionError):
+                save()
+            self.assertTrue(os.path.samestat(path.stat(), before))
+            self.assertEqual(path.read_text(), "before")
+            save()
+            self.assertEqual(path.read_text(), "worker")
+            self.assertEqual(path.stat().st_mode, before.st_mode)
+            self.assertEqual(os.getxattr(path, acl), data)
+            self.assertEqual(os.getxattr(path, "user.example"), b"keep")
+
     def test_failed_move_does_not_reclaim_a_destination_edit_or_replace_a_second_source_save(self):
         """Only a private staging name can distinguish the two writers during rollback."""
         from agent_box import atomicio

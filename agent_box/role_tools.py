@@ -602,7 +602,32 @@ def at_location(fd, expected):
     check_location(fd, expected)
 
 
-def checked_rename(source, destination, original, parents, *, replaced=None, retire=False, claim=False):
+def file_revision(path, expected, *, renamed=False):
+    """A rename changes ctime, and an editor may restore both size and mtime."""
+    from agent_box.atomicio import _access_identity, _shared_attributes
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (not os.path.samestat(opened, expected) or _access_identity(opened) != _access_identity(expected)
+                or opened.st_mtime_ns != expected.st_mtime_ns or opened.st_size != expected.st_size
+                or not renamed and opened.st_ctime_ns != expected.st_ctime_ns):
+            raise ValueError
+        digest = hashlib.file_digest(stream, "sha256").digest()
+        attributes = _shared_attributes(stream.fileno())
+        after = os.lstat(path)
+        if not os.path.samestat(opened, after) or opened.st_ctime_ns != after.st_ctime_ns:
+            raise ValueError
+        return digest, attributes
+
+
+def same_revision(path, expected, revision):
+    try:
+        return file_revision(path, expected, renamed=True) == revision
+    except (OSError, ValueError):
+        return False
+
+
+def checked_rename(source, destination, original, parents, *, replaced=None, retire=False, claim=False,
+                   displaced=None, candidate=None):
     """Keep both files recoverable until the pinned parents and entries are verified."""
     from agent_box.atomicio import _rename_shared_file
 
@@ -610,7 +635,9 @@ def checked_rename(source, destination, original, parents, *, replaced=None, ret
         for fd, expected in parents:
             check_location(fd, expected)
 
-    def matches(path, info):
+    def matches(path, info, revision=None):
+        if revision is not None:
+            return same_revision(path, info, revision)
         return os.path.samestat(os.lstat(path), info)
 
     exchange = replaced is not None
@@ -620,15 +647,19 @@ def checked_rename(source, destination, original, parents, *, replaced=None, ret
     _rename_shared_file(source, destination, exchange=exchange)
     try:
         check_parents()
-        if not matches(destination, original) or exchange and not matches(source, replaced):
+        if not matches(destination, original, candidate) or exchange and not matches(source, replaced):
             raise ValueError
         if retire or exchange:
-            os.unlink(destination if retire else source)
+            old = destination if retire else source
+            if not same_revision(old, original if retire else replaced, displaced):
+                raise ValueError
+            check_parents()
+            os.unlink(old)
     except (OSError, ValueError):
         # A concurrent save displaced to our private staging name belongs
         # back at the live name, provided our staged file is still there.
         # Moves and removals restore only into a vacant name.
-        if retire or claim or matches(destination, original):
+        if retire or claim or matches(destination, original, candidate):
             _rename_shared_file(destination, source, exchange=exchange)
         raise
 
@@ -712,7 +743,7 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         parents = [(fd, parent)]
         if name == "remove_file":
             retired = entry.with_name(".agent-box-retire-" + secrets.token_hex(16))
-            checked_rename(entry, retired, info, parents, retire=True)
+            checked_rename(entry, retired, info, parents, retire=True, displaced=file_revision(entry, info))
             return "Removed"
         if name == "move_file":
             file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)), writes, protected)
@@ -724,21 +755,32 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             move_file(original, entry, opened, [(source, old), *parents])
             return
         if write:
-            tmp, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{fd}")
+            from agent_box.atomicio import _shared_attributes, preserve_access
+            displaced = file_revision(entry, info) if info else None
+            if info and (info.st_mode & (stat.S_ISUID | stat.S_ISGID) or "security.capability" in displaced[1]):
+                raise ValueError
+            tmp, temp = tempfile.mkstemp(prefix=".agent-box-edit-", dir=f"/proc/self/fd/{fd}")
             staged = os.fstat(tmp)
+            candidate = None
             try:
                 with os.fdopen(tmp, "w", encoding="utf-8", newline="") as out:
                     out.write(args["text"])
-                    mode = info.st_mode & 0o777 if info else 0o600
+                    out.flush()
+                    if info:
+                        preserve_access(tmp, info, displaced[1])
                     if "executable" in args:
                         if type(args["executable"]) is not bool:
                             raise ValueError
+                        mode = info.st_mode & 0o777 if info else 0o600
                         mode = mode | stat.S_IXUSR if args["executable"] else mode & ~0o111
-                    os.fchmod(out.fileno(), mode)
-                checked_rename(temp, entry, staged, parents, replaced=info)
+                        os.fchmod(tmp, mode)
+                    staged = os.fstat(tmp)
+                    candidate = (hashlib.sha256(args["text"].encode()).digest(), _shared_attributes(tmp))
+                checked_rename(temp, entry, staged, parents, replaced=info, displaced=displaced, candidate=candidate)
             finally:
                 with contextlib.suppress(FileNotFoundError):
-                    if os.path.samestat(staged, os.lstat(temp)):
+                    if (os.path.samestat(staged, os.lstat(temp))
+                            and (candidate is None or same_revision(temp, staged, candidate))):
                         os.unlink(temp)
             return "Saved"
         stack.enter_context(at_location(fd, parent))

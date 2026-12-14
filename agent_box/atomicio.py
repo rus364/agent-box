@@ -244,31 +244,31 @@ def _exchange_files(staged, path):
 
 
 def _shared_attributes(path):
-    return {name: os.getxattr(path, name, follow_symlinks=False)
-            for name in os.listxattr(path, follow_symlinks=False)}
+    options = {} if isinstance(path, int) else {"follow_symlinks": False}
+    return {name: os.getxattr(path, name, **options)
+            for name in os.listxattr(path, **options)}
 
 
 def _access_identity(info):
     return info.st_uid, info.st_gid, info.st_mode
 
 
-def _preserve_access(path, original, attributes):
-    current = path.stat()
+def preserve_access(fd, original, attributes):
+    """Apply access controls to the open staged file before publication."""
+    current = os.fstat(fd)
     if (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid):
-        os.chown(path, original.st_uid, original.st_gid)
-    os.chmod(path, stat.S_IMODE(original.st_mode))
+        os.fchown(fd, original.st_uid, original.st_gid)
     # A mode with an ACL carries its mask, which would grant the owning
-    # group those bits if the ACL were lost on replacement.
-    inherited = _shared_attributes(path)
+    # group those bits if published before installing the ACL.
+    inherited = _shared_attributes(fd)
     for name in inherited.keys() - attributes.keys():
-        os.removexattr(path, name, follow_symlinks=False)
+        os.removexattr(fd, name)
     for name, value in attributes.items():
         if inherited.get(name) != value:
-            os.setxattr(path, name, value, follow_symlinks=False)
-    if _access_identity(path.stat()) != _access_identity(original) or _shared_attributes(path) != attributes:
-        raise AgentBoxError(f"cannot preserve file permissions or extended attributes at {path}")
-    with path.open("rb") as staged:
-        os.fsync(staged.fileno())
+            os.setxattr(fd, name, value)
+    os.fchmod(fd, stat.S_IMODE(original.st_mode))
+    if _access_identity(os.fstat(fd)) != _access_identity(original) or _shared_attributes(fd) != attributes:
+        raise PermissionError("cannot preserve file permissions or extended attributes")
 
 
 def _matches_exchanged_file(path, expected, contents, attributes):
@@ -332,7 +332,9 @@ def write_shared_json(path, data, original, original_stat, *, compact=False):
         except RecursionError:
             raise AgentBoxError(f"cannot update {path}: JSON nesting is too deep to rewrite safely") from None
         if original_stat is not None:
-            _preserve_access(staged, original_stat, attributes)
+            with staged.open("rb") as stream:
+                preserve_access(stream.fileno(), original_stat, attributes)
+                os.fsync(stream.fileno())
         candidate = staged.stat()
         candidate_attributes = _shared_attributes(staged)
         proposed = staged.read_bytes()

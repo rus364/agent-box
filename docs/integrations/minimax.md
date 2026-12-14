@@ -141,8 +141,13 @@ For a managed MiniMax worker (including a fallback), pass one
 relative to the checkout. End a new directory with `/`. Other new paths
 grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
-prevents rollback, inspect both paths and any `.agent-box-move-*` recovery
-file in the source directory before retrying.
+prevents rollback, inspect both paths and any `.agent-box-move-*`,
+`.agent-box-edit-*` or `.agent-box-retire-*` recovery files before retrying.
+Save and removal verify the displaced content and access controls before
+discarding it. Coordinate concurrent editors, since a writer with an open
+descriptor can still write after that check. Saving preserves ownership,
+permissions, ACLs and extended attributes. Files with setuid, setgid or
+file capabilities cannot be replaced by a worker.
 Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git
