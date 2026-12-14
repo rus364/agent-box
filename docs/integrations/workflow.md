@@ -490,7 +490,10 @@ The reader refuses files with multiple hard links because their other
 names may be outside the assignment. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
 including both ends of a range. Replacement refs and other administrative
-refs do not grant access.
+refs do not grant access. Scoped patches and recorded files exclude Git
+blobs previously stored at known private paths, including unchanged copies
+and moves. A review refuses a diff containing these blobs. This check
+cannot identify arbitrary edits to copied credentials.
 Keep secrets out of Git history and supplied evidence.
 
 All managed Plan sync candidates use a private stdio MCP server for

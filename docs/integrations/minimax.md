@@ -153,7 +153,8 @@ project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git
 directories and nested repositories discovered at assignment time.
 File tools and history exclude known credential paths for integrations
-such as GitHub CLI, glab, Git, registries and cloud profiles. Keep
+such as GitHub CLI, glab, Git, registries and cloud profiles. This includes
+paths from the launching shell, `box.env.set` and invocation overrides. Keep
 unrelated secrets out of the checkout, commit messages and review inputs.
 When the checkout is also the MiniMax data directory, profile settings,
 session stores and the launch lock stay private. Project files under

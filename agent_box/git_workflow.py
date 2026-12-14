@@ -175,6 +175,51 @@ def changed_paths(root, *revisions):
     return [os.fsdecode(name) for name in names.split(b"\0") if name]
 
 
+def private_specs(root, protected, home):
+    """Use the same literal names and profile patterns for exclusions and historical object lookup."""
+    for entry in protected:
+        path = Path(entry)
+        if path.is_relative_to(root) and path != root:
+            relative = path.relative_to(root)
+            if ".git" not in relative.parts:
+                yield "literal", str(relative)
+    if home.is_relative_to(root):
+        # A deleted profile is absent from the launcher's live inventory.
+        prefix = re.sub(r"([\\*?\[])", r"\\\1", (home / ".minimax").relative_to(root).as_posix())
+        for suffix in ("/**", "-*/**"):
+            yield "glob", prefix + suffix
+
+
+def private_blobs(read, head, specs):
+    if not specs:
+        return set()
+    # Path exclusions alone cannot recognize an old login after a move,
+    # a copy or a later deletion. Request object IDs only, never contents.
+    paths = [f":(top,{kind}){name}" for kind, name in specs]
+    return set(read("rev-list", "--objects", "--no-object-names", "--full-history", "--filter-provided-objects",
+                    "--filter=object:type=blob", head, "--", *paths).splitlines())
+
+
+def private_patch_paths(read, head, blobs, *, span=None):
+    """Inspect both ends before a pathspec can turn a rename into an ordinary addition."""
+    if not blobs:
+        return
+    diff = (*COMMITTED_DIFF, span) if span else (
+        "diff-tree", "--root", "--no-commit-id", "-r", "--diff-merges=first-parent",
+        "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--find-renames", head)
+    raw = read(*diff, "--raw", "--no-abbrev", "-z", "--")
+    fields = iter(raw.split(b"\0"))
+    for header in fields:
+        if not header:
+            break
+        _, _, old, new, status = header.split()
+        names = [next(fields)]
+        if status.startswith((b"R", b"C")):
+            names.append(next(fields))
+        if old in blobs or new in blobs:
+            yield from map(os.fsdecode, names)
+
+
 def worktree_changes(root):
     """Keep Git's quoted paths and XY columns; diagnostics must not refresh the index."""
     try:

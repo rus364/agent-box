@@ -93,16 +93,25 @@ def private_profile_paths(original, config):
     yield from cli_private_paths(account, profile)
 
 
-def private_locations(original, config):
+def private_locations(original, config, root):
     """Use the same private names for live tools, deleted paths and review inputs."""
     from .external_launch import BASELINE_ENV
-    from .paths import launcher_private_paths
+    from .paths import cli_private_paths, launcher_private_paths
     paths = set(launcher_private_paths(original))
+    if config is not None:
+        # An invocation override does not make the saved login public.
+        saved = config.box.env.set
+        effective = config.box.env.overlay().set
+        for assignments in ([saved, effective] if saved != effective else [saved]):
+            overlay = {**original, **assignments}
+            paths.update(launcher_private_paths(overlay))
+            paths.update(cli_private_paths(overlay))
     paths.update(private_profile_paths(original, config))
     if baseline := os.environ.get(BASELINE_ENV):
         paths.add(Path(baseline))
     # A deleted file can have no current target. Keep both spellings.
     # realpath also tolerates inactive profile link cycles on Python 3.11.
+    paths.update(Path(root) / path for path in tuple(paths) if not path.is_absolute())
     return {Path(name) for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
 
 
@@ -196,7 +205,7 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
-    for location in sorted(private_locations(original, config)):
+    for location in sorted(private_locations(original, config, root)):
         if (roots is None or any(base in location.parents for base in roots)) and str(location) not in protected:
             protected.append(str(location))
     if not pages_only:
@@ -284,7 +293,7 @@ def tools(role):
                            ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
         source = " Or pass only entry and paging fields to read a file at the recorded review head." if role == "reviewer" else ""
-        result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs reachable from this repository's refs. "
+        result.append(tool("history", "List commits, optionally base..head, or show one commit patch. Full IDs reachable from HEAD, branches, remotes or tags. "
                            "Skip commits with skip. Page with start (line 1), limit and character offset." + source,
                            [], base="string", head="string", commit="string", skip="integer", start="integer",
                            limit="integer", offset="integer", **({"entry": "string"} if source else {})))
@@ -298,7 +307,7 @@ def tools(role):
 
 
 def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
-    from agent_box.git_workflow import ORIGINAL_OBJECTS
+    from agent_box import git_workflow as gw
     from agent_box.paths import MCODE_PROFILES_HOME, native_profile_entry
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     def oid(value):
@@ -332,24 +341,27 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
     env = git_environment()
     env.update({"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
     env.update(git or {})
-    env.update(ORIGINAL_OBJECTS)
+    env.update(gw.ORIGINAL_OBJECTS)
     prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false"]
+    def read(*arguments):
+        return subprocess.check_output([*prefix, *arguments], cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20)
+
     if requested:
         # --all also includes administrative refs such as refs/replace, even
         # with substitution disabled. They can name a foreign object store's
         # commits. Only ordinary project history may authorize either end.
-        check = [*prefix, "rev-list", "-1", *requested, "--not", "--branches", "--remotes", "--tags", "HEAD", "--"]
-        if subprocess.check_output(check, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20):
+        if read("rev-list", "-1", *requested, "--not", "--branches", "--remotes", "--tags", "HEAD", "--"):
             raise ValueError
-    if "entry" not in args:
-        # Never reintroduce a private path through a tracked patch or a
-        # rename. Keep empty commits and the original graph for pagination.
-        exclusions = [":(top,exclude,literal)" + str(Path(p).relative_to(root))
-                      for p in protected if Path(p).is_relative_to(root)]
-        if home.is_relative_to(root):
-            # The live inventory cannot enumerate deleted, inactive accounts.
-            profile_prefix = re.sub(r"([\\*?\[])", r"\\\1", (home / ".minimax").relative_to(root).as_posix())
-            exclusions.extend(":(top,exclude,glob)" + profile_prefix + suffix for suffix in ("/**", "-*/**"))
+    specs = list(gw.private_specs(root, protected, home))
+    if "entry" in args:
+        blobs = gw.private_blobs(read, review_head, specs)
+        if blobs and read("rev-parse", "--verify", options[-1]).strip() in blobs:
+            raise ValueError
+    else:
+        if "commit" in args:
+            blobs = gw.private_blobs(read, requested[0], specs)
+            specs.extend(("literal", name) for name in gw.private_patch_paths(read, requested[0], blobs))
+        exclusions = [f":(top,exclude,{kind}){name}" for kind, name in specs]
         options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--submodule=short",
                    "--ignore-submodules=none", "--format=%H %s",
                    *(["--no-renames", "--full-history", "--sparse"] if exclusions else []), *options, "--", *exclusions]

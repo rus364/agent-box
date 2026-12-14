@@ -1635,6 +1635,14 @@ def write_review_evidence(root, task_id, delegation, boundaries,
         for name in gw.changed_paths(root, span):
             if private_input(project / name, private):
                 raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
+        def read(*args):
+            return gw.git(root, *args, raw=True)
+
+        specs = list(gw.private_specs(project, private, MCODE_PROFILES_HOME))
+        head = boundaries["head_commit"]
+        blobs = gw.private_blobs(read, head, specs)
+        if any(gw.private_patch_paths(read, head, blobs, span=span)):
+            raise AgentBoxError("Review changes reuse private integration content. Keep credential files out of the review diff.")
     try:
         path.mkdir(mode=0o700, parents=True)
     except OSError as exc:

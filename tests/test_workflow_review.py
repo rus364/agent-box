@@ -119,6 +119,27 @@ class ReviewWorkflowTests(WorkflowCase):
                     self.assertEqual(self.budget()["used"], 0)
                     self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
 
+    def test_box_only_credentials_cannot_enter_a_review_or_its_instruction_imports(self):
+        """A workflow launched from a plain shell must still respect the box's integration paths."""
+        login = self.root / "integration"
+        login.write_text("synthetic-only\n")
+        self.config.box.env.set = {"KUBECONFIG": str(login)}
+        gw.git(self.root, "add", "integration")
+        gw.git(self.root, "commit", "-m", "Fixture")
+        for launch in ("--managed", "--native"):
+            with self.subTest(launch=launch), self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                self.run_workflow("review", "1", launch)
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        (self.root / "alias").write_bytes(login.read_bytes())
+        gw.git(self.root, "add", "alias")
+        gw.git(self.root, "commit", "-m", "Copy")
+        with self.assertRaisesRegex(AgentBoxError, "private integration content"):
+            self.native_round()
+        (self.root / "AGENTS.md").write_text("@integration\n")
+        with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+            workflow.repository_instruction_evidence(self.root, config=self.config)
+        self.assertEqual(self.budget()["used"], 0)
+
     def test_removed_profile_is_private_in_review_evidence_and_history_without_a_live_directory(self):
         """A removed native login must not become readable through the patch or the old tree."""
         from agent_box import paths, role_tools

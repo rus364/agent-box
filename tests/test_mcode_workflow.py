@@ -1890,6 +1890,64 @@ open('consumed', 'w').close()
                     self.assertIn("+public", diff)
                     self.assertNotIn("hosts.yml", role_tools.history(root, {}, protected=protected))
 
+    def test_roles_protect_both_inherited_and_box_specific_integration_paths(self):
+        """A box override changes the active path without making the shell's credentials public."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self.root
+            config_dir = home / "hub"
+            config_dir.mkdir()
+            paths = ("shell", "box", "second", "hub/hosts.yml", "registry", "override")
+            for name in paths:
+                (home / name).write_text("synthetic")
+            conf = config.Config()
+            conf.box.env.set = dict(KUBECONFIG=os.pathsep.join((str(home / "box"), "second")),
+                                    GH_CONFIG_DIR=str(config_dir), REGISTRY_AUTH_FILE=str(home / "registry"))
+            for role in ("scout", "reviewer", "worker", "sync"):
+                with patch.dict(os.environ, KUBECONFIG=str(home / "shell"),
+                                AGENT_BOX_ENV_KUBECONFIG=str(home / "override")):
+                    role_tools.server({}, role, Path(tmp), home, [], config=conf)
+                protected = json.loads((Path(tmp) / "scope.json").read_bytes())["protected"]
+                for name in paths:
+                    with self.subTest(role=role, name=name), self.assertRaises(ValueError):
+                        role_tools.file_tool(home, [], "inspect_path", {"path": name}, protected=protected)
+
+    def test_history_keeps_private_content_hidden_across_renames_copies_and_later_removal(self):
+        """A destination outside a private directory must not turn a login into a public patch."""
+        home = self.root
+        login = home / "login[1]"
+        alias = home / "public\nname"
+        login.write_text("synthetic-only\n" * 10)
+        def commit(message):
+            workflow.gw.git(home, "add", "-A")
+            workflow.gw.git(home, "commit", "-m", message)
+            return workflow.gw.head_sha(home)
+        commit("Initial")
+        (home / "temporary").write_bytes(login.read_bytes())
+        duplicate = commit("Duplicate")
+        (home / "temporary").unlink()
+        commit("Drop duplicate")
+        login.rename(alias)
+        (home / "ordinary").write_text("unrelated\n")
+        moved = commit("Move")
+        login.write_bytes(alias.read_bytes())
+        copied = commit("Copy")
+        login.unlink()
+        alias.unlink()
+        removed = commit("Remove")
+        alias.write_text("synthetic-only\n" * 10 + "edit\n")
+        commit("Prior")
+        alias.rename(login)
+        login.write_text("synthetic-only\n" * 10)
+        reverse = commit("Reverse with edit")
+        for head in (duplicate, moved, copied, removed, reverse):
+            with self.subTest(head=head):
+                patch_text = role_tools.history(home, {"commit": head}, protected=[login])
+                self.assertNotIn("synthetic-only", patch_text)
+                if head == moved:
+                    self.assertIn("+unrelated", patch_text)
+        with self.assertRaises(ValueError):
+            role_tools.history(home, dict(entry=alias.name), review_head=moved, protected=[login])
+
     def test_checkout_as_profile_keeps_state_private_and_project_settings_editable(self):
         """A grant to the whole checkout cannot authorize edits to live session policy or its locks."""
         with tempfile.TemporaryDirectory() as tmp:
