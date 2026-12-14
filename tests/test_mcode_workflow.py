@@ -2367,6 +2367,56 @@ open('consumed', 'w').close()
             self.assertEqual((root / "source").read_text(), "original")
             role_tools.file_tool(root, [], "save_file", dict(path="child/readme", text="ok"), ["."], protected)
 
+    def test_tracker_keeps_the_callers_profile_when_sync_changes_directory(self):
+        """A different config at the worktree root must never select another tracker account."""
+        import sys
+        from contextlib import chdir
+        from agent_box import paths
+        probe = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from agent_box import config, launch_options, paths
+print(json.dumps([config.load_config().tracker.enabled, launch_options.session_overrides(),
+                  str(paths.WORKFLOW_STATE), str(paths.AGENTS_DIR)]))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            root = private / "repo"
+            caller = root / "working dir"
+            for base in (root, caller):
+                profile = base / "profile"
+                profile.mkdir(parents=True)
+                settings = config.Config()
+                settings.tracker.enabled = base == caller
+                (profile / "config.json").write_text(json.dumps(settings.to_dict()))
+                (base / "snapshot").write_text(json.dumps({"launch": {"source": base.name}}))
+            overrides = dict(AGENT_BOX_CONFIG_DIR="./profile", AGENT_BOX_RUNTIME_CONFIG="snapshot",
+                             AGENT_BOX_STATE_DIR="data", AGENT_BOX_AGENTS_DIR="agents",
+                             AGENT_BOX_WORKFLOW_STATE="workflow", XDG_CONFIG_HOME="etc", XDG_DATA_HOME="share",
+                             XDG_CACHE_HOME="cache", XDG_STATE_HOME="state")
+            with chdir(caller), patch.dict(os.environ, overrides):
+                role_tools.server({"assignment": {"parent": "1"}}, "sync", private, root, [])
+            scope = json.loads((private / "scope.json").read_bytes())
+            for name, relative in overrides.items():
+                self.assertEqual(Path(scope["environment"][name]), caller / relative)
+            scope["launcher"] = [sys.executable, "-I", "-S", "-c", probe, str(Path(paths.__file__).resolve().parents[1])]
+            read = role_tools.tracker(root, scope, dict(action="get", task="1"))
+            self.assertEqual(json.loads(read), [True, {"source": caller.name}, str(caller / "workflow"),
+                                                str(caller / "agents")])
+            for entry in ("profile/config.json", "snapshot"):
+                with self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], "inspect_path", dict(path=caller / entry),
+                                         protected=scope["protected"])
+
+    def test_sync_path_anchoring_matches_the_launcher_tilde_and_blank_rules(self):
+        """Only launcher directory settings expand tilde, and blank directories use their defaults."""
+        from agent_box import paths
+        result = paths.tracker_paths(dict(AGENT_BOX_CONFIG_DIR="~/config", AGENT_BOX_STATE_DIR="  ",
+                                          HOME="/wrong", AGENT_BOX_RUNTIME_CONFIG="~/snapshot",
+                                          XDG_DATA_HOME="/data", AGENT_BOX_WORKFLOW_STATE=""))
+        self.assertEqual(result, dict(AGENT_BOX_CONFIG_DIR=str(paths.HOST_HOME / "config"), XDG_DATA_HOME="/data",
+                                      AGENT_BOX_RUNTIME_CONFIG=str(Path.cwd() / "~/snapshot")))
+
     def test_relative_ca_locations_survive_the_private_role_working_directory(self):
         """The CLI and tracker use coordinator-relative trust roots even when they run in different directories."""
         with tempfile.TemporaryDirectory() as tmp:

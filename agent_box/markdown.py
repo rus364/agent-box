@@ -298,8 +298,8 @@ def standalone_controls(text, *patterns, sync=False):
     literals = _ReportLiterals(lines)
     columns = [0]
     paragraph = empty_item = False
-    quoted = ambiguous = False
-    raw_html = quote_line = False
+    quoted = quote_line = False
+    raw_html = None
     indented = padded = False
     for index, line in enumerate(lines):
         expanded = line.removeprefix("\ufeff").expandtabs(4)
@@ -311,7 +311,9 @@ def standalone_controls(text, *patterns, sync=False):
         continuing, paragraph = paragraph, False
         previous_quote, quote_line = quote_line, False
         if not body:
-            quoted = raw_html = False
+            quoted = False
+            if raw_html is _BLANK:
+                raw_html = None
             quote_fence = None
             literals.ticks = 0
             continue
@@ -331,7 +333,7 @@ def standalone_controls(text, *patterns, sync=False):
             return False
         padded = False
         if any(pattern.match(line) for pattern in patterns):
-            if (fence or quoted or ambiguous or body.startswith(">")
+            if (fence or quoted or body.startswith(">")
                     or literals.quotes or literals.end or literals.tag or literals.ticks):
                 return False
             if indent >= 4:
@@ -361,16 +363,15 @@ def standalone_controls(text, *patterns, sync=False):
             while indent + offset < columns[-1] + 4 and (bullet := LIST_MARKER.match(body, offset)):
                 empty = bullet.end() == len(body)
                 if continuing and (empty or bullet["number"] and int(bullet["number"]) != 1):
-                    # A numbered example other than 1 cannot interrupt a
-                    # paragraph. Never infer a decision from its delimiters.
-                    ambiguous |= "~~~" in body or "```" in body
+                    # A non-interrupting marker belongs to the paragraph.
+                    # Its backticks use the same inline rules as prose.
                     break
                 empty_item, continuing = empty, False
                 padding = len(bullet["space"])
                 columns.append(indent + bullet.start("space") + (padding if not empty and padding <= 4 else 1))
                 offset = bullet.end()
-            # A raw HTML block keeps indentation literal through the
-            # next blank, even after a heading-like line inside it.
+            # Indentation stays literal until the HTML block terminates,
+            # even after a heading-like line inside it.
             if (indent + offset >= columns[-1] + 4 and not raw_html
                     and not (previous_quote and body.startswith(">", offset))):
                 continue
@@ -383,9 +384,13 @@ def standalone_controls(text, *patterns, sync=False):
                 quoted = False
                 literals.ticks = 0
                 continue
-            raw_html |= html_end(body[offset:], continuing) is _BLANK
-            paragraph = not empty_item and not re.match(r"#{1,6}(?: |$)", body[offset:])
+            raw_html = raw_html or html_end(body[offset:], continuing)
+            # A list may start at any number after a completed HTML block.
+            # Only ordinary prose restricts paragraph interruption to 1.
+            paragraph = not (empty_item or raw_html or re.match(r"#{1,6}(?: |$)", body[offset:]))
         literals.feed(body, index, columns[-1])
+        if raw_html and raw_html.search(body):
+            raw_html = None
     return True
 
 

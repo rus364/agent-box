@@ -241,17 +241,15 @@ def server(route, role, private, root, read_paths, *, config=None):
     from . import runtime
     from .atomicio import atomic_write_json
     from .external_launch import builtin_environment, tracker_transport
-    from .paths import MCODE_PROFILES_HOME, anchor_ca_paths
+    from .paths import MCODE_PROFILES_HOME, anchor_ca_paths, tracker_paths
     # The CLI can reapply endpoint settings before it starts this server.
     # Capture the tracker's own settings before crossing that boundary.
     original = builtin_environment(os.environ)
     environment = {}
     if role == "sync":
-        keys = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-                "XDG_DATA_HOME", "AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_CONFIG_DIR", "AGENT_BOX_STATE_DIR",
-                "AGENT_BOX_WORKFLOW_STATE", "AGENT_BOX_AGENTS_DIR"}
+        keys = {"HOME", "LANG", "LC_ALL", "LC_CTYPE"}
         environment = {k: v for k, v in original.items() if k in keys or tracker_transport(k)}
-        environment = anchor_ca_paths(environment)
+        environment = anchor_ca_paths(environment) | tracker_paths(original)
     pages_only = role == "scout" and route.get("assignment", {}).get("pages_only")
     roots = {Path(p).resolve() for p in (root, *read_paths)}
     protected, workflow_paths, git = project_scope(

@@ -938,7 +938,7 @@ class PlanSyncTests(WorkflowCase):
             stub = private / "tracker.py"
             stub.write_text(
                 "import json, os, sys\nfrom pathlib import Path\n"
-                "assert os.environ['AGENT_BOX_RUNTIME_CONFIG'] == 'fixture'\n"
+                f"assert os.environ['AGENT_BOX_RUNTIME_CONFIG'] == {str(Path.cwd() / 'fixture')!r}\n"
                 "assert os.environ['AGENT_BOX_SYNC_SCOPE'] == 'same-assignment'\n"
                 "assert 'ANTHROPIC_API_KEY' not in os.environ\n"
                 "assert os.environ['https_proxy'] == 'http://coordinator'\n"

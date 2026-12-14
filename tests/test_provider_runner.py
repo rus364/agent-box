@@ -326,6 +326,23 @@ class ProviderRunnerTests(unittest.TestCase):
                            '<div><div hidden>example</div>', '<hr hidden>', '<img hidden src=x>'):
                 parse(prefix + "\n" + label)
 
+    def test_numbered_inline_examples_do_not_poison_later_report_blocks(self):
+        """A number other than one inside prose cannot start a list or a lasting fence."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            for marker in ("2.", "12)", "0.", "999999999."):
+                for ticks in ("```", "````"):
+                    start = f"Paragraph\n{marker} {ticks}"
+                    for separator in ("\n", "\n\n", "\n\t\n", "\n# Result\n"):
+                        parse(start + "literal" + ticks + separator + label)
+                    with self.assertRaises(AgentBoxError):
+                        parse(start + "literal\n" + label + "\nend " + ticks)
+            for block in ("Paragraph\n", "<!-- -->", "<pre>\n</pre>"):
+                for fence in ("```", "~~~"):
+                    with self.assertRaises(AgentBoxError):
+                        parse(f"{block}\n2. {fence}text\n\n        {fence}\n   {label}\n   {fence}")
+
     def test_indent_inside_a_paragraph_keeps_inline_examples_active(self):
         """Only a new block can start indented code that makes the following delimiter literal."""
         from agent_box import plan_sync, provider_runner as runner
