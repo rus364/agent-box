@@ -1900,6 +1900,50 @@ open('consumed', 'w').close()
                     self.assertEqual(role_tools.file_tool(self.root, [], "inspect_path", args,
                                                           with_source=True)[1], start == 2)
 
+    def test_untraversable_private_override_does_not_block_unrelated_source_or_evidence(self):
+        """A missing identity for an inactive profile cannot make every role's inputs unreadable."""
+        import errno
+        source = self.root / "AGENTS.md"
+        source.write_text("Project instructions")
+        inactive = self.root / "inactive" / "private"
+        inactive.parent.mkdir()
+        inactive.write_text("unused marker")
+        original = os.lstat
+
+        def lookup(path, *args, **kwargs):
+            if path in (inactive, str(inactive)):
+                raise OSError(failure, "inactive path")
+            return original(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            evidence = private / "evidence"
+            evidence.mkdir()
+            page = evidence / "page-000001.txt"
+            page.write_text("Assigned page")
+            with patch.dict(os.environ, {"CODEX_AUTH_PATH": str(inactive)}):
+                server, failed = role_tools.server({}, "reviewer", private, self.root, [evidence])
+            protected = json.loads(Path(server["args"][-1]).read_bytes())["protected"]
+            self.assertIn(str(inactive), protected)
+            with patch.object(os, "lstat", lookup):
+                for failure in (errno.EACCES, errno.EPERM):
+                    instructions = workflow.repository_instruction_evidence(self.root, private={inactive})
+                    self.assertIn(("AGENTS.md", "Project instructions"), instructions)
+                    for path in (source, page):
+                        with self.subTest(errno=failure, path=path):
+                            reply = self.inspect_reply(server, path)
+                            self.assertIn(path.read_text(), reply["content"][0]["text"])
+                            self.assertFalse(failed.exists())
+                            self.assertFalse(failed.with_name("unreadable-source").exists())
+                    for entry in ("inactive/private", "INACTIVE/PRIVATE"):
+                        with self.assertRaises(ValueError):
+                            role_tools.file_tool(self.root, [], "inspect_path", dict(path=entry), protected=protected)
+                    self.assertEqual(role_tools.file_tool(self.root, [], "save_file", dict(path="work", text="ok"),
+                                                          ["work"], protected), "Saved")
+                failure = errno.EIO
+                with self.assertRaises(OSError):
+                    role_tools.file_tool(self.root, [], "inspect_path", dict(path="AGENTS.md"), protected=protected)
+
     def test_only_authorized_review_reads_can_report_permission_denied_as_inconclusive(self):
         """Unverified paths and other roles must still produce a failed operation."""
         nested = self.root / "nested"

@@ -1,6 +1,5 @@
 """Private stdio MCP server for a single managed workflow role. Runs under python -I -S."""
 import contextlib
-import errno
 import hashlib
 import json
 import os
@@ -788,7 +787,7 @@ PATCH_VIEWS = ("full.diff", "diff-text.txt", "diff-lines.txt")
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
               with_source=False, patch_receipt=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
-    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
+    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     path = Path(args["path"])
     target = root / path
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
@@ -806,25 +805,12 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise ValueError
     # The same entry can have another spelling on a case-insensitive mount.
     # Compare identities before descending into a directory or changing a leaf.
-    excluded = set()
-
-    def exclude(entry, parent=None):
-        try:
-            item = os.stat(entry, dir_fd=parent, follow_symlinks=False)
-        except OSError as exc:
-            # A stale home may be a file or link cycle. Its inaccessible
-            # children have no inode to alias. Keep the path exclusions.
-            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                raise
-            return
-        excluded.add((item.st_dev, item.st_ino))
+    excluded = private_identities(protected)
 
     def check_entry(info):
         if (info.st_dev, info.st_ino) in excluded:
             raise ValueError
 
-    for metadata in protected:
-        exclude(metadata)
     create = name in ("save_file", "destination")
     # Keep the directory open across replacement. Never follow a project link
     # or truncate an inode that could have another name outside the checkout.
@@ -846,9 +832,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             check_entry(os.fstat(fd))
             if git_metadata(fd):
                 raise ValueError
-            exclude(".git", fd)
-            if write:
-                exclude(".agent-box.json", fd)
+            excluded.update(private_identities((".git", ".agent-box.json") if write else (".git",), dir_fd=fd))
         leaf = parts[-1] if parts else "."
         try:
             info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)

@@ -6,6 +6,7 @@ home layout.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import pwd
@@ -361,6 +362,25 @@ def private_entry(path, folded, home):
     path = folded_path(path)
     return (".git" in path.parts or home is not None and native_profile_entry(path, folded_path(home))
             or path in folded or not folded.isdisjoint(path.parents))
+
+
+def private_identities(locations, *, dir_fd=None):
+    """Supplement private names with the identities of reachable files and directories."""
+    excluded = set()
+    for path in locations:
+        try:
+            info = os.lstat(path, dir_fd=dir_fd)
+        except OSError as exc:
+            # Inactive profiles can be missing, cyclic or below an
+            # untraversable parent. Their names remain excluded. A denial
+            # inside the requested directory still belongs to that request.
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                continue
+            if dir_fd is None and isinstance(exc, PermissionError):
+                continue
+            raise
+        excluded.add((info.st_dev, info.st_ino))
+    return excluded
 
 
 def mcode_profile_names():

@@ -156,7 +156,7 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
     reading, so its instructions are bounded by that reading instead.
     """
     from .config import WorkflowConfig
-    from .paths import HOST_HOME
+    from .paths import HOST_HOME, private_identities
     from .text_delivery import check_size
     settings = settings or WorkflowConfig()
     bound = REVIEW_READING_MAX_BYTES if reading else settings.text_max_bytes
@@ -166,11 +166,7 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
         private = private_inputs(root, config)
     # An imported file may have another name on the current mount.
     # Check the opened inode and enclosing directories as well as spelling.
-    excluded = set()
-    for location in private or ():
-        with contextlib.suppress(OSError):
-            info = os.lstat(location)
-            excluded.add((info.st_dev, info.st_ino))
+    excluded = private_identities(private or ())
     result, seen, size = [], set(), 0
     for path, depth in pending:
         path = Path(os.path.abspath(path))
