@@ -90,7 +90,7 @@ _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:-L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
-_LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
+_LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|:\s|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
 _BARE_LABEL = re.compile(r"[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
                          + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
@@ -180,11 +180,24 @@ def decode_entities(line):
     return _ENTITY.sub(lambda m: html.unescape(m[0]), line) if "&" in line else line
 
 
-def joined_level(text):
+def joined_starts(text):
+    # Preserve offsets for comparison with coordinates in link targets.
+    plain = re.sub(r"<[^<>]*>", lambda tag: " " * len(tag[0]), text)
+    return _JOINED_START.finditer(plain)
+
+
+def joined_level(text, *, source=None, problem=None):
     """A list marker or explicit field can introduce the same label as at line start."""
-    plain = re.sub(r"<[^<>]*>", "", _BREAK.sub(" ", text))
-    for start in _JOINED_START.finditer(plain):
-        if label := _BARE_LABEL.match(plain, start.start()):
+    for start in joined_starts(text):
+        if label := _BARE_LABEL.match(start.string, start.start()):
+            prefix = start.string[start.start():label.start("level")]
+            if prefix.rfind("[") > prefix.rfind("]"):
+                continue  # bracketed_severities distinguishes links from labels
+            if source is not None and label.start("level") >= source:
+                break
+            if problem is not None and label.start("level") >= problem and not (
+                    label["field"] or label["suffix"] or label["level"].isupper() or location_follows(text, label.end())):
+                continue
             return label["level"].upper()
     return None
 
@@ -213,21 +226,15 @@ def report_prose(line, *, explanation=False):
 
 
 def joined_severities(explanation):
-    """A second severity needs both a source and a problem, in either order.
-
-    The line number may be in a link caption, destination or trailing citation.
-    Search once for each boundary instead of guessing what lies between them.
-    """
+    """An explicit second finding remains ambiguous even with a malformed separator."""
     text = report_prose(explanation, explanation=True)
     source = max((m.start() for m in _COORDINATE.finditer(text)), default=0)
     if not source:
         return
     problem = max((m.start() for m in _PROBLEM.finditer(text)), default=0)
-    limit = min(source, problem)
-    if limit:
-        yield from bracketed_severities(text, before=limit)
-        if level := joined_level(text[:limit]):
-            yield level
+    yield from bracketed_severities(text, before=source, problem=problem)
+    if level := joined_level(text, source=source, problem=problem):
+        yield level
 
 
 def severity_labels(line):
@@ -251,7 +258,16 @@ def severity_labels(line):
     yield from bracketed_severities(line)
 
 
-def bracketed_severities(line, *, location=False, before=None):
+def joined_labels(line):
+    """Find list-prefixed labels in one pass, including decorated and wrapped bullets."""
+    for start in joined_starts(line):
+        index = start.string.rfind("[", start.start(), start.end())
+        if index >= 0:
+            yield index
+
+
+def bracketed_severities(line, *, location=False, before=None, problem=None):
+    prefixes = set(joined_labels(line)) if problem is not None else ()
     for match in _LABEL.finditer(line):
         if before is not None and match.start() >= before:
             break
@@ -264,8 +280,11 @@ def bracketed_severities(line, *, location=False, before=None):
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
-            if not location and not escaped(line, match.start()) and (target := INLINE_TARGET.match(line, match.end())):
-                gap = _AFTER_LINK.match(line, target.end())
+            target = not location and not escaped(line, match.start()) and INLINE_TARGET.match(line, match.end())
+            if target or (problem is not None and match.start() >= problem and match.start() not in prefixes):
+                # An explanation can mention a label, e.g. "missing [HIGH]
+                # marker in f:1". A source immediately after it is ambiguous.
+                gap = _AFTER_LINK.match(line, target.end() if target else match.end() + 1)
                 if not gap or not (location_follows(line, gap.end()) or _PROBLEM.match(line, gap.end())):
                     continue
             yield words[0]

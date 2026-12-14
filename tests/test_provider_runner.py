@@ -383,6 +383,21 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.subTest(example=example):
                 self.assertEqual(runner.review_report(first + example), runner.review_report(first))
 
+    def test_appended_finding_is_ambiguous_with_any_problem_separator(self):
+        """Only the first finding can use a canonical separator to establish a valid line."""
+        from agent_box import provider_runner as runner
+        first = "Verdict: NEEDS_WORK\n- [LOW] ui.py:12 — typo. "
+        for label in ("2. [HIGH]", "- <b>[High]</b>", "1) **Critical**", "Severity: HIGH", "[HIGH]", "[High](levels)"):
+            for source in ("auth.py:31", "[auth.py:31](file)", "[source](code#L31)", "`auth.py:31`"):
+                for suffix in (": Missing check", " | wrong account", " missing check", ""):
+                    item = f"{label} {source}{suffix}"
+                    with self.subTest(item=item):
+                        with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                            runner.review_report(first + item)
+                        self.assertEqual(runner.review_report(first + "``" + item + " ``"), runner.review_report(first))
+        for evidence in ("model - high effort in auth.py:31", "missing [HIGH] marker in auth.py:31"):
+            self.assertEqual(runner.review_report(first + evidence), runner.review_report(first))
+
     def test_joined_findings_keep_their_severity_across_source_link_formats(self):
         """Link formatting must not change whether a second defect is recognized or a code example is ignored."""
         from agent_box import provider_runner as runner
