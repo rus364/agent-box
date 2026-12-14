@@ -5,6 +5,7 @@ import json
 import fcntl
 import os
 import re
+import signal
 import stat
 import tempfile
 import time
@@ -248,10 +249,10 @@ def _retire_shared_entry(path, matches):
 
 
 def retire_shared_file(path, original, original_stat):
-    conflict = f"{path} changed during removal; retry"
+    conflict = f"{path} changed or could still be open for writing; close editors and retry removal"
     attributes = _shared_attributes(path)
     _require_shared_snapshot(path, original_stat, conflict)
-    if not _retire_shared_entry(path, lambda claimed: _matches_exchanged_file(
+    if not _retire_shared_entry(path, lambda claimed: _can_discard_profile(
             claimed, original_stat, original, attributes)):
         raise SharedFileConflict(conflict)
 
@@ -301,13 +302,29 @@ def _matches_exchanged_file(path, expected, contents, attributes):
     return os.path.samestat(current, after) and current.st_ctime_ns == after.st_ctime_ns
 
 
-def _restore_displaced_file(staged, path, candidate, contents, attributes):
+def _can_discard_profile(path, expected, contents, attributes):
+    # Only probe a private name, after removing the public one. An editor
+    # holding the old inode for a later flush prevents a Linux read lease.
+    if not stat.S_ISREG(path.lstat().st_mode):
+        return False
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as held:
+            # A lease break via another hard link must not terminate this process with SIGIO.
+            fcntl.fcntl(held, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            return os.path.samestat(os.fstat(held.fileno()), expected) and _matches_exchanged_file(
+                path, expected, contents, attributes)
+    except (AttributeError, OSError):
+        return False
+
+
+def _restore_displaced_file(staged, path, candidate, contents, attributes, can_discard):
     # The editor may save between the destination check and the rollback.
     # Claim the exact file then restore it or the previous edit into a vacant
     # name. Any new save made after the claim keeps the live name.
     claimed = staged.with_name(staged.name + ".rollback")
     os.rename(path, claimed)
-    ours = _matches_exchanged_file(claimed, candidate, contents, attributes)
+    ours = can_discard(claimed, candidate, contents, attributes)
     try:
         _rename_shared_file(staged if ours else claimed, path, exchange=False)
     except FileExistsError:
@@ -341,15 +358,22 @@ def write_shared_json(path, data, original, original_stat, *, compact=False):
 
 
 def write_shared_text(path, text, original, original_stat, mode=0o600):
-    _write_shared_file(path, original, original_stat, lambda staged: atomic_write_text(staged, text, mode))
+    if original == text.encode():
+        _require_shared_snapshot(path, original_stat, f"{path} changed during apply; retry")
+        return
+    _write_shared_file(path, original, original_stat, lambda staged: atomic_write_text(staged, text, mode),
+                       protect_writers=True)
 
 
-def _write_shared_file(path, original, original_stat, stage):
+def _write_shared_file(path, original, original_stat, stage, *, protect_writers=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
     staged = directory / path.name
     disposable = True
     conflict = f"{path} changed during apply; retry"
+    can_discard = _can_discard_profile if protect_writers else _matches_exchanged_file
+    if protect_writers:
+        conflict = f"{path} changed or could still be open for writing; close editors and retry"
     try:
         attributes = {}
         if original_stat is not None:
@@ -366,6 +390,8 @@ def _write_shared_file(path, original, original_stat, stage):
         candidate = staged.stat()
         candidate_attributes = _shared_attributes(staged)
         proposed = staged.read_bytes()
+        if protect_writers and not can_discard(staged, candidate, proposed, candidate_attributes):
+            raise SharedFileConflict(f"Cannot check for open writers on {path}; preserved the original")
         if original_stat is not None:
             _require_shared_snapshot(path, original_stat, conflict)
         # Once publication may have happened, an interrupt must leave both
@@ -386,13 +412,13 @@ def _write_shared_file(path, original, original_stat, stage):
         # editor saved after our staging write had already been flushed.
         if _matches_exchanged_file(staged, original_stat, original, attributes):
             installed = _matches_exchanged_file(path, candidate, proposed, candidate_attributes)
-            if _matches_exchanged_file(staged, original_stat, original, attributes):
+            if can_discard(staged, original_stat, original, attributes):
                 disposable = True
                 if not installed:
                     raise SharedFileConflict(conflict)
                 return
         if _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
-            disposable = _restore_displaced_file(staged, path, candidate, proposed, candidate_attributes)
+            disposable = _restore_displaced_file(staged, path, candidate, proposed, candidate_attributes, can_discard)
         if disposable:
             raise SharedFileConflict(conflict)
         raise SharedFileConflict(f"{conflict}; concurrent files preserved in {directory}")

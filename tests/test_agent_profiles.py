@@ -1,5 +1,6 @@
 """Native profile pins and local edits survive the apply/remove lifecycle."""
 import contextlib
+import fcntl
 import json
 import os
 import tempfile
@@ -18,6 +19,52 @@ def entry(provider, model, effort, **fields):
 
 
 class AgentProfileTests(unittest.TestCase):
+    def test_open_writer_keeps_the_inode_for_a_late_save_during_upgrade_or_removal(self):
+        """A successful flush after cleanup must still be readable by name."""
+        for content in ("replacement", None):
+            for sidecar in (False, True):
+                with self.subTest(content=content, sidecar=sidecar), tempfile.TemporaryDirectory() as directory:
+                    profile = Path(directory) / "agent.md"
+                    agent_profiles.reconcile_file(profile, "initial", [])
+                    target = profile.with_name("agent.md.agent-box") if sidecar else profile
+                    with target.open("r+b") as editor:
+                        with contextlib.suppress(SharedFileConflict):
+                            agent_profiles.reconcile_file(profile, content, [])
+                        editor.write(b"late save")
+                        editor.truncate()
+                    self.assertEqual(target.read_bytes(), b"late save")
+
+    def test_reader_does_not_prevent_owned_profile_replacement_or_retirement(self):
+        """A provider may still be reading the previous profile during a normal update."""
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "agent.md"
+            agent_profiles.reconcile_file(profile, "initial", [])
+            with profile.open() as first:
+                agent_profiles.reconcile_file(profile, "replacement", [])
+                with profile.open() as second:
+                    agent_profiles.reconcile_file(profile, None, [])
+                    self.assertFalse(profile.exists())
+                    self.assertEqual((first.read(), second.read()), ("initial", "replacement"))
+
+    def test_unavailable_writer_check_preserves_the_original_profile_and_marker(self):
+        """Failure to establish a lease must leave the live pair available for retry."""
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "agent.md"
+            agent_profiles.reconcile_file(profile, "initial", [])
+            before = {path: path.read_bytes() for path in profile.parent.iterdir()}
+            control = fcntl.fcntl
+
+            def unavailable(file, cmd, *args):
+                if cmd == fcntl.F_SETLEASE:
+                    raise PermissionError("leases unavailable")
+                return control(file, cmd, *args)
+
+            with mock.patch.object(fcntl, "fcntl", unavailable):
+                for content in ("replacement", None):
+                    with self.subTest(content=content), self.assertRaises(SharedFileConflict):
+                        agent_profiles.reconcile_file(profile, content, [])
+                    self.assertEqual({path: path.read_bytes() for path in profile.parent.iterdir()}, before)
+
     def test_editor_save_at_publication_or_retirement_keeps_the_users_file(self):
         """The editor does not participate in the account lock, even during automatic cleanup."""
         for action in ("create", "upgrade", "retire"):
