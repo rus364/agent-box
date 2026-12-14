@@ -71,7 +71,27 @@ def git_path(private, environment):
     return str(directory) + os.pathsep + os.defpath
 
 
-def server(route, role, private, root, read_paths):
+def private_profile_paths(original, config):
+    """Use the launcher's account selection without reading credentials or starting a CLI."""
+    from . import mcode_account
+    from .errors import AgentBoxError
+    from .paths import cli_private_paths
+    yield from cli_private_paths(original)
+    account = original
+    try:
+        if config is not None:
+            account = mcode_account.configured_environment(config)
+        profile = mcode_account.profile_directory(account)
+    except AgentBoxError:
+        # An unavailable MiniMax account need not block an unrelated CLI.
+        # Still cover explicit home overrides, even without a mounted profile.
+        profile = None
+        if config is not None:
+            account = {**original, **config.box.env.overlay().set}
+    yield from cli_private_paths(account, profile)
+
+
+def server(route, role, private, root, read_paths, *, config=None):
     from . import runtime
     from .atomicio import atomic_write_json
     from .external_launch import BASELINE_ENV, builtin_environment, tracker_transport
@@ -129,6 +149,7 @@ def server(route, role, private, root, read_paths):
     # checkout just because it doubles as the configuration directory.
     roots = {Path(p).resolve() for p in (root, *read_paths)}
     private_paths = set(launcher_private_paths(original))
+    private_paths.update(private_profile_paths(original, config))
     if baseline := os.environ.get(BASELINE_ENV):
         private_paths.add(Path(baseline))
     for path in sorted(private_paths):

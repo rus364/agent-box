@@ -466,7 +466,9 @@ model settings but cannot register extra tools or MCP servers through
 endpoint `config`.
 
 Scoped file tools exclude launcher configuration, runtime snapshots and
-CLI credential files even when their configured paths lie inside the checkout.
+dedicated CLI profiles inside the checkout. If a CLI home is the checkout
+itself, its credential and configuration files remain excluded. This includes
+MiniMax `config.yaml`, Codex `config.toml` and Claude Code `settings.json`.
 Keep secrets out of Git history and supplied evidence.
 
 All managed Plan sync candidates use a private stdio MCP server for

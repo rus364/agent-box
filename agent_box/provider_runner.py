@@ -945,7 +945,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if scoped and not mini:
                 cwd = private / "work"
                 cwd.mkdir(mode=0o700)
-                server, failed = role_tools.server(route, role, private, root, read_paths)
+                server, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
                 if route["provider"] == "codex":
                     # Shell and native tools would bypass the assignment's file grants.
                     command[command.index("-C") + 1] = str(cwd)

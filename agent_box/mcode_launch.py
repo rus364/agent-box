@@ -217,7 +217,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
               "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke").split()
     atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
         dict(tool_name=name, matcher=dict(kind="tool")) for name in denied]), 0o600)
-    server, failed = role_tools.server(route, role, private, root, read_paths)
+    server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server["enabled"] = True
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
     allowed = role_tools.names(role)

@@ -1426,7 +1426,8 @@ open('consumed', 'w').close()
             (root / "source").write_text("public")
             entries = ("state/runtime/tracker/sessions/id/config.json", "state/runtime/notify.json",
                        "state/runtime/policy/config.json", "settings/config.json", "active.json",
-                       "codex/auth.json", "claude/.credentials.json", "mini/auth/prod/en/mcode-public/auth.json")
+                       "codex/auth.json", "codex/config.toml", "claude/.credentials.json", "claude/settings.json",
+                       "mini/config.yaml", "mini/mcp.json", "mini/auth/prod/en/mcode-public/auth.json")
             for entry in entries:
                 path = root / entry
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1457,6 +1458,38 @@ open('consumed', 'w').close()
                 with self.assertRaises(ValueError):
                     invoke("save_file", entry, text="changed")
             self.assertIn("public", invoke("inspect_path", "source"))
+
+    def test_named_minimax_reviewer_cannot_read_the_builtin_key_from_the_selected_profile(self):
+        """The native account selector honors saved overrides before inherited directory aliases."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            (root / "source").write_text("ordinary")
+            conf = config.Config()
+            conf.agents.external_apis = connection()
+            route = parse_spec("--reviewer", "mcode@fixture:org/model:high")[0]
+            for index, home in enumerate((root / "profile", root)):
+                home.mkdir(exist_ok=True)
+                settings = home / "config.yaml"
+                settings.write_text("minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: fixture-only\n")
+                alias = root / f"other-name-{index}"
+                alias.hardlink_to(settings)
+                private = base / f"private-{index}"
+                private.mkdir()
+                conf.box.env.set = {"MAVIS_DATA_DIR": str(home), "CODEX_HOME": str(home),
+                                    "CLAUDE_CONFIG_DIR": str(home)}
+                with patch.dict(os.environ, MINIMAX_DATA_DIR=str(base / "inherited")), \
+                        patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"):
+                    account = mcode_account.configured_environment(conf)
+                    self.assertEqual(mcode_account.profile_directory(account), home)
+                    self.assertEqual(mcode_account.billing_key(settings.read_bytes(), account), "fixture-only")
+                    mcode_launch.managed(route, "reviewer", conf, private, os.environ, root, [])
+                protected = json.loads((private / "scope.json").read_bytes())["protected"]
+                for path in (settings, alias, home / "auth", home / "config.toml", home / "settings.json"):
+                    with self.subTest(path=path), self.assertRaises(ValueError):
+                        role_tools.file_tool(root, [], "inspect_path", dict(path=path), [], protected)
+                self.assertIn("ordinary", role_tools.file_tool(root, [], "inspect_path", dict(path="source"), [], protected))
 
     def test_scoped_roles_exclude_relocated_worktree_and_common_metadata(self):
         """Git settings must stay outside file tools even without a .git component."""

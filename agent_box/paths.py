@@ -403,15 +403,29 @@ def launcher_private_paths(environ):
                 CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS)
     if snapshot := environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         yield Path(snapshot)
-    for home, variable, home_var, filename in (
-            (CODEX_HOME, "CODEX_AUTH_PATH", "CODEX_HOME", "auth.json"),
-            (CLAUDE_HOME, "CLAUDE_CREDENTIALS_PATH", "CLAUDE_CONFIG_DIR", ".credentials.json")):
-        yield home / filename
-        yield env_path(home_var, home, environ) / filename
-        yield env_path(variable, home / filename, environ)
-    for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
-        if value := environ.get(key, "").strip():
-            yield expand_user(value) / "auth"
+
+
+def cli_private_paths(environ, minimax=None):
+    """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
+    yield DEFAULT_CLAUDE_SIDECAR
+    yield env_path("CODEX_AUTH_PATH", CODEX_HOME / "auth.json", environ)
+    yield env_path("CLAUDE_CREDENTIALS_PATH", CLAUDE_HOME / ".credentials.json", environ)
+    for home in {CODEX_HOME, env_path("CODEX_HOME", CODEX_HOME, environ)}:
+        yield home
+        yield home / "auth.json"
+        yield home / "config.toml"
+    for home in {CLAUDE_HOME, env_path("CLAUDE_CONFIG_DIR", CLAUDE_HOME, environ)}:
+        yield home
+        for filename in (".credentials.json", "settings.json", "settings.local.json", ".claude.json", ".mcp.json"):
+            yield home / filename
+    homes = {expand_user(value) for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR")
+             if (value := environ.get(key, "").strip())}
+    if minimax is not None:
+        homes.add(minimax)
+    for home in homes:
+        yield home
+        for filename in ("auth", "config.yaml", "mcp.json"):
+            yield home / filename
 
 
 # Registry and Helm logins, read where podman and Helm read them: their own
