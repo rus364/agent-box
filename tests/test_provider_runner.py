@@ -345,6 +345,35 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.assertRaises(AgentBoxError):
                 parse("Text\n    <!DOCTYPE html\n" + label + "\n>")
 
+    def test_table_headers_and_short_rows_cannot_decide_a_workflow(self):
+        """GFM fills missing cells, even when a row looks like a complete report."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UNCHANGED", plan_sync.outcome)):
+            for example in ("Name | Status\n--- | ---\n{}", "| A | B |\n| :- | -: |\nrow\n{}",
+                            "A\\|B\n:---\n{}", "Intro\n{}\n|---|", "Title\n---|\n===\n{}",
+                            "- Intro\nName\n  |--|\n    example\n  {}", "- Title\n  :--\n  {}",
+                            "<table><tr><td>\n{}\n</td></tr></table>", "<TABLE>\n\n{}\n\n</TABLE>"):
+                with self.subTest(example=example, label=label), self.assertRaises(AgentBoxError):
+                    parse(example.format(label))
+            for boundary in ("\n", "## Result", "---", "    code", "2. item", "> # Heading"):
+                parse(f"Name | Status\n--- | ---\nrow\n{boundary}\n{label}")
+            for prose in ("Title\n---", "A|B\n|---|", "- Title\n  :--", "- Title\n:--", "<table></table>"):
+                parse(f"{prose}\n{label}")
+
+    def test_numbered_findings_can_follow_a_quote_or_table_but_cannot_be_examples(self):
+        """GFM starts a new list outside a quote even if numbering resumes above one."""
+        from agent_box import provider_runner as runner
+        verdict = "Verdict: NEEDS_WORK\n\n"
+        for marker in ("2.", "12)"):
+            finding = f"{marker} [HIGH] src:2 — issue"
+            for block in ("> sample", "> > nested", "A|B\n-|-"):
+                self.assertEqual(runner.review_report(verdict + block + "\n" + finding),
+                                 runner.review_report(verdict + finding))
+            for example in ("> sample\n> " + finding, finding + "\n    |---|"):
+                with self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(verdict + example)
+
     def test_numbered_inline_examples_do_not_poison_later_report_blocks(self):
         """A number other than one inside prose cannot start a list or a lasting fence."""
         from agent_box import plan_sync, provider_runner as runner

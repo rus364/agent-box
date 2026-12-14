@@ -409,7 +409,7 @@ and retain their original model and effort pins.
 Review launches follow the shared [delegation approval rule](#delegation-approvals).
 
 - **Verdicts.** The reviewer returns PASS, NEEDS_WORK or INCONCLUSIVE.
-  Put the verdict and each finding on separate lines outside quotes,
+  Put the verdict and each finding on separate lines outside tables, quotes,
   code blocks, link titles, HTML comments and collapsible `<details>` examples.
   Keep decisions outside elements with `hidden`, `inert`, `aria-hidden`
   or inline `style`. The parser does not evaluate CSS or visibility values.
@@ -494,8 +494,9 @@ request, which the coordinator runs through `ab-sync`. A run reports
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
 (`` `Sync: UPDATED` ``) and surrounding whitespace are accepted.
-Keep it outside quotes, code blocks, link titles and HTML comments. A tab-padded
-outcome next to another indented line counts as code. Missing,
+Keep it outside tables, quotes, code blocks, link titles and HTML comments.
+Leave a blank line after a table, since even a line without pipes can be a row.
+A tab-padded outcome next to another indented line counts as code. Missing,
 unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 

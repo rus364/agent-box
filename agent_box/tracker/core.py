@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
-from ..markdown import INLINE_TARGET, code_spans, escaped, fence_marker
+from ..markdown import INLINE_TARGET, code_spans, escaped, fence_marker, table_line
 from ..markdown import REFERENCE as _REFERENCE, DEFINITION as _DEFINITION, reference_key as _reference_key
 from ..markdown import html_end as _html_end, interrupts as _interrupts, quoted_block, quoted_fence_line
 from ..markdown import LIST_MARKER as _LIST_MARKER, thematic_break as _thematic_break
@@ -298,17 +298,6 @@ def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None 
     return sorted(ready, key=lambda t: (-t.priority, t.project, t.id))
 
 
-def _table_delimiter(header, text):
-    """GFM requires one alignment cell per column of the preceding line."""
-    if text[0] not in "|:-" or _LIST_MARKER.match(text):
-        return False
-    cells = text.rstrip(" ").removeprefix("|").removesuffix("|").split("|")
-    if not all(re.fullmatch(r" *:?-+:? *", cell) for cell in cells):
-        return False
-    columns = header.replace("\\|", "x").rstrip(" ").removeprefix("|").removesuffix("|")
-    return len(cells) == columns.count("|") + 1
-
-
 def _checkbox(line, offset, index):
     # Only the prefix was expanded for indentation. Keep literal tabs
     # and offsets in the text that the tracker will edit.
@@ -364,16 +353,13 @@ def _checklist(body, definitions=None):
         continuing, paragraph = paragraph, False
         quoted = quoted and continuing
         block_indent = containers[-1].indent <= indent < containers[-1].indent + 4
-        if table and (not stripped or not block_indent or _interrupts(stripped, paragraph=False)):
-            table = False
+        table = block_indent and table_line(table, previous if continuing and not quoted else "", stripped)
         if continuing and not quoted and block_indent and stripped:
             # Setext takes precedence over a single empty dash marker.
             if re.fullmatch(r"(?:=+|-+) *", stripped):
                 containers[-1].heading(1 if stripped.startswith("=") else 2,
                                        body[paragraph_start:offset + len(line)].rstrip("\r\n"))
                 stripped = ""
-            elif _table_delimiter(previous, stripped):
-                table = True
         if quote_fence:
             inside, quote_fence = quoted_fence_line(expanded[containers[-1].indent:], quote_fence)
             if inside:

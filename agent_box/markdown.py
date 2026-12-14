@@ -82,6 +82,23 @@ def interrupts(text, *, paragraph=True):
             or re.match(r"#{1,6}(?: |$)|>", text) or html_end(text, paragraph))
 
 
+def table_line(active, header, text):
+    """Inside one container, GFM rows need no pipes once the columns match."""
+    if not text:
+        return False
+    if active:
+        return not interrupts(text, paragraph=False)
+    # A setext underline or list takes precedence over alignment cells.
+    if (not header or header.rstrip(" ") == "|" or text[0] not in "|:-"
+            or LIST_MARKER.match(text) or re.fullmatch(r"-+ *", text)):
+        return False
+    cells = text.rstrip(" ").removeprefix("|").removesuffix("|").split("|")
+    if not all(re.fullmatch(r" *:?-+:? *", cell) for cell in cells):
+        return False
+    columns = header.replace("\\|", "x").rstrip(" ").removeprefix("|").removesuffix("|")
+    return len(cells) == columns.count("|") + 1
+
+
 def quoted_block(text):
     """Return lazy paragraph eligibility and any fence with its enclosing quote/list prefixes."""
     pos = 0
@@ -150,7 +167,8 @@ _LITERAL = re.compile(r"`+|<!--|<!\[cdata\[|<!(?=[a-z])|<\?|</([a-z][a-z0-9-]*)\
 _TAG_DELIMITER = re.compile(r"""['">]""")
 _ATTRIBUTE = re.compile(r"""([^\s=/>]+)(?:\s*=\s*[^\s>]*)?""")
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-_QUOTES = {"blockquote", "q", "pre", "code", "samp", "kbd", "details", "template", "dialog", "noscript", "head"}
+_QUOTES = {"blockquote", "q", "pre", "code", "samp", "kbd", "details", "template", "dialog", "noscript",
+           "head", "table"}
 _PRESENTATION = {"hidden", "inert", "aria-hidden", "style"}
 _NON_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
 _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>", "<!": ">"}
@@ -329,6 +347,8 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
     quoted = quote_line = False
     raw_html = None
     raw_fences = None
+    table = control = False
+    header = ""
     indented = padded = False
     for index, line in enumerate(lines):
         expanded = line.removeprefix("\ufeff").expandtabs(4)
@@ -341,8 +361,10 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
         empty_item = False
         continuing, paragraph = paragraph, False
         previous_quote, quote_line = quote_line, False
+        previous_header, header = header, ""
+        previous_control, control = control, any(pattern.match(line) for pattern in patterns)
         if not body:
-            quoted = False
+            quoted = table = False
             if raw_html is _BLANK:
                 raw_html = None
                 raw_fences = None
@@ -357,19 +379,24 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
             quoted = False
         # A dedent ends a list's fenced block implicitly. The same line
         # can open another fence in the parent, even with identical marks.
-        if indent < columns[-1]:
+        if indent < columns[-1] and (not continuing or interrupts(body, paragraph=False)):
             while indent < columns[-1]:
                 columns.pop()
             fence = quote_fence = None
             if not continuing:
                 literals.ticks = 0
-            continuing = False
+            continuing = table = False
         if padded and indent >= 4:
             return False
         padded = False
         literal_block = raw_html is not None and raw_html is not _BLANK
-        if any(pattern.match(line) for pattern in patterns):
-            if (fence or quoted or literal_block or body.startswith(">")
+        was_table = table
+        table = columns[-1] <= indent < columns[-1] + 4 and table_line(table, previous_header, original_body)
+        if table and not was_table and previous_control:
+            # The delimiter retroactively turns the previous line into a header.
+            return False
+        if control:
+            if (table or fence or quoted or literal_block or body.startswith(">")
                     or literals.quotes or literals.end or literals.tag or literals.ticks):
                 return False
             if indent >= 4:
@@ -388,7 +415,10 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
             continue
-        if continuation and not literal_block and not (raw and raw_html):
+        offset = 0
+        if table:
+            literals.ticks = 0
+        elif continuation and not literal_block and not (raw and raw_html):
             # Indented code cannot interrupt prose. Keep scanning inline
             # literals even when the text resembles a heading or fence.
             paragraph = True
@@ -397,7 +427,6 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
             # interrupt the search for its HTML terminator.
             if thematic_break(body) or continuing and re.fullmatch(r"(?:=+|-+) *", body):
                 continue
-            offset = 0
             while indent + offset < columns[-1] + 4 and (bullet := LIST_MARKER.match(body, offset)):
                 empty = bullet.end() == len(body)
                 if continuing and (empty or bullet["number"] and int(bullet["number"]) != 1):
@@ -433,9 +462,13 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
             # A list may start at any number after a completed HTML block.
             # Only ordinary prose restricts paragraph interruption to 1.
             paragraph = not (empty_item or raw_html or re.match(r"#{1,6}(?: |$)", body[offset:]))
+        if paragraph and not quoted:
+            header = original_body[offset:]
         if raw_html:
             body = original_body
         literals.feed(body, index, columns[-1], raw=raw and bool(raw_html))
+        if table:
+            literals.ticks = 0
         if raw_html and raw_html.search(body):
             raw_html = None
     return True
