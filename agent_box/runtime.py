@@ -50,7 +50,7 @@ from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, Share
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
-from .mounts import MountError, MountSpec, check_mount_boundaries, inspected_bind_mounts, plan_mounts
+from .mounts import MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts
 from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
     AGENT_SKILLS_DIR,
@@ -2626,10 +2626,13 @@ def active_mount_reservations():
 def protect_mounts(binds):
     from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
     sources, destinations = herdr.host_mount_boundaries()
+    reservations = dict(herdr.recovery_reservations())
     try:
         check_mount_boundaries(binds, protected_sources=sources.union((HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT)),
                                reserved_destinations=destinations, protected_writable_sources=(
-                                   *herdr.recovery_launch_dependencies(), *active_mount_reservations()))
+                                   *reservations, *active_mount_reservations()))
+    except RecoveryOverlap as exc:
+        raise AgentBoxError(f"{exc}. {herdr.reservation_hint(reservations, exc.dependency)}") from exc
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
 
@@ -3187,7 +3190,8 @@ class TmuxSession:
         recorder = 'status=$1; shift; "$@"; printf %s "$?" >"$status"'
         if desktop_session(self.name):
             prefix = helper(container=not host_root)
-            run = [*prefix, "_herdr-record", str(self.status_path), *command]
+            scope = ["--host-scope", str(herdr.workspace_recovery_scope(self.workspace_id, True, self.name))] if host_root else []
+            run = [*prefix, "_herdr-record", *scope, str(self.status_path), *command]
         else:
             # A shared server may pass another client's BASH_ENV, imported
             # functions or PATH to the recorder before the private runner.

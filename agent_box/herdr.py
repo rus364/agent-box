@@ -510,10 +510,10 @@ def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
     return report, None
 
 
-def identity_path(agent, key):
+def identity_path(agent, key, *, directory=None):
     if agent not in DESKTOP_RECOVERY_AGENTS or not re.fullmatch(r"[0-9a-f]{32}", key):
         raise AgentBoxError("Invalid Herdr session reference")
-    return private_root() / (key + ".identity")
+    return (directory or private_root()) / (key + ".identity")
 
 
 def conversation(value, agent):
@@ -1094,10 +1094,10 @@ def profile_ready(marker, codex_home, claude_home):
     return True
 
 
-def attachment_owner(key, record):
+def attachment_owner(key, record, *, scope=None):
     names = ("socket", "terminal", "created_ms")
     try:
-        owner = read_receipt(recovery_scope(record, key).with_suffix(".terminal"))
+        owner = read_receipt((scope or recovery_scope(record, key)).with_suffix(".terminal"))
     except FileNotFoundError:
         owner = record
     except RecursionError:
@@ -1967,8 +1967,8 @@ def confirmed_start(agent, rollback):
         previous["release_status"]()
 
 
-def retire(agent, key, *, scope=None):
-    receipt = private_root() / key
+def retire(agent, key, *, scope=None, directory=None):
+    receipt = (directory or private_root()) / key
     if scope is None:
         with suppress(OSError, ValueError, AgentBoxError, RecursionError):
             scope = recovery_scope(read_receipt(receipt), key)
@@ -1979,8 +1979,9 @@ def retire(agent, key, *, scope=None):
             # A pane name from an untrusted workspace can match another receipt.
             return
         except OSError as exc:
-            raise AgentBoxError(f"Could not revoke Herdr recovery scope {scope}: {exc}") from exc
-    identity = identity_path(agent, key)
+            raise AgentBoxError(f"Could not revoke Herdr recovery {reservation_id(scope)}: "
+                                f"{exc.strerror or type(exc).__name__}") from exc
+    identity = identity_path(agent, key, directory=directory)
     failures = []
     paths = [receipt, identity, identity.with_suffix(".grant")]
     if scope is not None:
@@ -1991,9 +1992,10 @@ def retire(agent, key, *, scope=None):
         except OSError as exc:
             if scope is None:
                 raise
-            failures.append(f"{path} ({exc.strerror or exc})")
+            failures.append(f"{path.suffix.lstrip('.') or 'receipt'} ({exc.strerror or type(exc).__name__})")
     if failures:
-        print(f"agent-box: Herdr recovery revoked; could not remove {', '.join(failures)}", file=sys.stderr)
+        print(f"agent-box: Herdr recovery {reservation_id(scope)} revoked. Could not remove {', '.join(failures)}",
+              file=sys.stderr)
 
 
 def read_receipt(path):
@@ -2093,9 +2095,93 @@ def require_no_foreign_recovery(workspace_id=None):
                             "stop them from their original profiles before uninstalling")
 
 
-def recovery_launch_dependencies():
+def all_recovery_scopes(*, host=None):
     for base in (paths.herdr_scope_root(), *other_recovery_profiles()):
-        yield from recovery_dependencies(recovery_entries(base))
+        yield from recovery_entries(base, host=host)
+
+
+def recovery_reservations():
+    for scope in all_recovery_scopes():
+        for dependency in recovery_dependencies((scope,)):
+            yield dependency, scope
+
+
+def reservation_id(scope):
+    # The session key also authorizes recovery. Only show an opaque selector.
+    return hashlib.sha256(os.fsencode(scope)).hexdigest()[:16]
+
+
+def reservation_hint(reservations, dependency):
+    for source, scope in reservations.items():
+        with suppress(OSError, RuntimeError):
+            if source == dependency or source.resolve() == dependency:
+                if scope.parent.name == "host":
+                    return ("Stop the original host session or inspect abandoned recovery with "
+                            f"agent-box workspaces revoke-recovery {reservation_id(scope)}")
+                return "Stop the original box from its state profile before retrying"
+    return "A launch or recovery operation is still using this path. Retry after it finishes"
+
+
+@contextmanager
+def pin_recovery_file(path, *, pane=False):
+    # Attach and restore pin the receipt, ownership transfer pins the
+    # scope, and the host pane holds an independent POSIX lock on it.
+    fd = os.open(path, (os.O_RDWR if pane else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            raise AgentBoxError("Unsafe Herdr recovery state")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if pane:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(info, path.lstat()):
+            raise AgentBoxError("Herdr recovery changed. Retry the original launch")
+        yield handle
+
+
+def revoke_abandoned_host(selector, *, confirm):
+    """Explicitly give up one parked authorization even after its original profile was removed."""
+    from . import runtime
+    if runtime.inside_box():
+        raise AgentBoxError("Revoke Herdr host recovery on the host")
+    matches = [s for s in all_recovery_scopes(host=True) if reservation_id(s) == selector]
+    if len(matches) != 1:
+        raise AgentBoxError("No unique host recovery matches this ID. Retry the original launch")
+    scope, = matches
+    workspace = scope.parent.parent.name
+    agent, key = scope.name.split("-", 1)
+    try:
+        receipt = paths.herdr_receipt_for_scope(scope)
+        with (runtime.host_k3s.admission_lock(),
+              runtime.host_coordination_lock(paths.shared_workspace_lock_path(workspace), timeout=5),
+              runtime.mount_admission_lock(shared=False, timeout=5),
+              pin_recovery_file(scope, pane=True), pin_recovery_file(receipt) as handle):
+            record = json.load(handle)
+            if (not isinstance(record, dict) or record.get("host") is not True or record.get("agent") != agent
+                    or record.get("workspace") != workspace or not isinstance(record.get("root"), str)):
+                raise AgentBoxError("Mismatched Herdr host recovery record")
+            owner = attachment_owner(key, record, scope=scope)
+            for item in (record["root"], owner["socket"]):
+                if not Path(item).is_absolute():
+                    raise AgentBoxError("Invalid Herdr host recovery path")
+                try:
+                    os.lstat(item)
+                except FileNotFoundError:
+                    continue
+                raise AgentBoxError("Original workspace or terminal socket still exists. Use agent-box --host stop "
+                                    "in the original workspace and state profile")
+            if not confirm:
+                return (f"Host {agent} recovery {selector} for missing workspace {json.dumps(record['root'])}. "
+                        "If permanently abandoned, repeat with --yes to revoke only this recovery")
+            retire(agent, key, scope=scope, directory=receipt.parent)
+            return f"Revoked Herdr host recovery {selector}"
+    except AgentBoxError:
+        raise
+    except BlockingIOError:
+        raise AgentBoxError("Herdr pane or recovery is busy. Retry after it exits") from None
+    except (OSError, ValueError, RecursionError, RuntimeError) as exc:
+        raise AgentBoxError(f"Cannot verify Herdr host recovery {selector} ({type(exc).__name__})") from None
 
 
 def recovery_dependencies(scopes):
@@ -2107,7 +2193,8 @@ def recovery_dependencies(scopes):
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as exc:
-            raise AgentBoxError(f"could not verify protected recovery dependencies in {scope}: {exc}") from exc
+            raise AgentBoxError(f"could not verify protected recovery dependencies for {reservation_id(scope)} "
+                                f"({type(exc).__name__})") from exc
 
 
 def keep_recovery_dependencies(scopes):

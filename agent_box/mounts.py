@@ -26,6 +26,12 @@ class MountError(ValueError):
     """A user-supplied ``--mount`` value, or a set of mounts, is invalid."""
 
 
+class RecoveryOverlap(MountError):
+    def __init__(self, source, dependency):
+        super().__init__(f"workspace mount {source} is writable and overlaps a host recovery executable or dependency")
+        self.dependency = dependency
+
+
 @dataclass(frozen=True)
 class MountSpec:
     path: Path          # resolved (symlink-free), absolute
@@ -125,8 +131,10 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             allowed = (private, private.resolve())
         if any(path not in allowed and (_is_within(path, source) or _is_within(source, path)) for path in protected):
             raise MountError(f"workspace mount {source} overlaps private host state; choose a narrower project or mount")
-        if not read_only and any(_is_within(path, source) or _is_within(source, path) for path in executable):
-            raise MountError(f"workspace mount {source} is writable and overlaps a host recovery executable or dependency")
+        if not read_only:
+            for path in executable:
+                if _is_within(path, source) or _is_within(source, path):
+                    raise RecoveryOverlap(source, path)
 
 
 def plan_mounts(specs: list[MountSpec]) -> list[MountSpec]:

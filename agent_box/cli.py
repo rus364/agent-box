@@ -78,6 +78,8 @@ Sessions:
                           Every project's box, k3s cluster, nested Podman data and state on this host;
                           rm deletes all of it for the named workspaces, prune for every workspace
                           whose directory is gone; both confirm first unless --yes
+  workspaces revoke-recovery ID [--yes]
+                          Inspect one abandoned Herdr host recovery. Add --yes to revoke it
 
 Configuration:
   config                  Interactive setup, saved to ~/.config/agent-box/config.json and applied
@@ -997,6 +999,8 @@ def main() -> None:
                 print("gone" if herdr.process_gone(sys.argv[2]) else "unconfirmed")
                 return
             if sys.argv[1] == "_herdr-record" and len(sys.argv) >= 4:
+                if sys.argv[2] == "--host-scope" and len(sys.argv) >= 6:
+                    raise SystemExit(herdr_pane.record(sys.argv[4], sys.argv[5:], scope=sys.argv[3]))
                 raise SystemExit(herdr_pane.record(sys.argv[2], sys.argv[3:]))
             if sys.argv[1] == "_herdr-collect" and len(sys.argv) == 5 and runtime.inside_box():
                 from .herdr_identity import collect

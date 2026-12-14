@@ -107,9 +107,9 @@ def workspaces_words(args):
     """``rm`` takes workspace directories (or ids); ``prune`` only ``--yes``."""
     if len(args) > 1 and args[0] == "rm":
         return files(args)
-    if len(args) > 1 and args[0] == "prune":
+    if len(args) > 1 and args[0] in ("prune", "revoke-recovery"):
         return fixed("--yes")(args[1:])
-    return fixed("rm", "prune")(args)
+    return fixed("rm", "prune", "revoke-recovery")(args)
 
 
 #: Every command ``cli.main`` dispatches, except HIDDEN; a test fails when one is missing.

@@ -166,6 +166,19 @@ selected profile's box and recovery and reports the remaining scope. Shared
 data stays available. Stop the parked recovery from its original profile,
 then retry the original stop or workspace removal to finish cleanup.
 
+A parked host session reserves its executable and dependencies across state
+profiles. A writable mount of a parent directory can therefore block a launch
+in an unrelated project. For a disposable test, run `agent-box --host stop`
+in its isolated workspace and original state profile before removing either.
+
+If the project and terminal socket are permanently gone, use the opaque ID
+in the mount error to inspect the reservation on the host with
+`agent-box workspaces revoke-recovery ID`. Confirm the reported workspace
+and that the original session has ended. Add `--yes` to give up automatic
+recovery for that session. This leaves conversation history, other sessions
+and active mount reservations alone. A missing socket alone never releases a
+reservation. If a directory is temporarily unavailable, restore it instead.
+
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
 launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID`,

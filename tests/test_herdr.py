@@ -1508,6 +1508,123 @@ class HerdrTests(unittest.TestCase):
             scope.unlink()
             runtime.protect_mounts({"/tools": (tools, False)})
 
+    def abandoned_host(self, agent="codex"):
+        key = "a" * 32
+        with mock.patch.object(paths, "STATE_ROOT", self.root / "deleted-profile"):
+            record = dict(agent=agent, workspace="1" * 16, host=True, root=str(self.root / "gone"),
+                          terminal="original", socket=str(self.root / "socket"), created_ms=123)
+            scope = self.register_scope(record, key)
+            scope.chmod(0o600)
+            scope.write_text(json.dumps([str(self.root / "bin" / agent)]))
+            receipt = herdr.private_root() / key
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            atomicio.atomic_write_json(receipt, record, 0o600)
+            receipt.with_suffix(".identity").touch(mode=0o600)
+        return scope, receipt
+
+    def test_abandoned_host_revocation_targets_one_foreign_scope_without_podman(self):
+        """An abandoned test can block unrelated work, but preview and repeat must not remove another scope."""
+        import contextlib
+        import io
+        from agent_box import workspaces
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")}))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(workspaces, "collect", side_effect=AssertionError))
+        for agent in LAUNCH_AGENTS:
+            with self.subTest(agent=agent):
+                scope, receipt = self.abandoned_host(agent)
+                other = self.register_scope(dict(agent=agent, workspace="1" * 16, host=True), "a" * 32)
+                binds = {"/tools": (self.root / "bin", False)}
+                with self.assertRaisesRegex(AgentBoxError, "revoke-recovery") as failure:
+                    runtime.protect_mounts(binds)
+                selector = str(failure.exception).split()[-1]
+                self.assertNotIn(receipt.name, str(failure.exception))
+                cmd = ["revoke-recovery", selector]
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(workspaces.main(cmd), 0)
+                    self.assertIn("--yes", output.getvalue())
+                    self.assertTrue(scope.exists())
+                    with herdr.keep_recovery_dependencies((scope,)):
+                        self.assertEqual(workspaces.main(cmd + ["--yes"]), 0)
+                        with self.assertRaisesRegex(AgentBoxError, "still using"):
+                            runtime.protect_mounts(binds)
+                self.assertFalse(any(p.exists() for p in (receipt, scope, receipt.with_suffix(".identity"))))
+                runtime.protect_mounts(binds)
+                with self.assertRaisesRegex(AgentBoxError, "No unique"):
+                    workspaces.main(cmd + ["--yes"])
+                self.assertTrue(other.exists())
+
+    def test_missing_socket_alone_or_active_ownership_prevents_revocation(self):
+        """Workspace loss cannot invalidate a live or transferred terminal or a restore in progress."""
+        import fcntl
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        scope, receipt = self.abandoned_host()
+        selector = herdr.reservation_id(scope)
+        for path in (scope, receipt):
+            with path.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(AgentBoxError, "busy"):
+                    herdr.revoke_abandoned_host(selector, confirm=True)
+        workspace = self.root / "gone"
+        workspace.mkdir()
+        with self.assertRaisesRegex(AgentBoxError, "still exists"):
+            herdr.revoke_abandoned_host(selector, confirm=True)
+        workspace.rmdir()
+        transferred = self.root / "transferred"
+        transferred.touch()
+        atomicio.atomic_write_json(scope.with_suffix(".terminal"),
+                                   dict(socket=str(transferred), terminal="new", created_ms=124), 0o600)
+        with self.assertRaisesRegex(AgentBoxError, "still exists"):
+            herdr.revoke_abandoned_host(selector, confirm=True)
+        self.assertTrue(scope.exists() and receipt.exists())
+
+    def test_revocation_never_follows_a_redirected_foreign_profile(self):
+        """A linked profile could select another receipt for inspection or deletion."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        scope, receipt = self.abandoned_host()
+        moved = self.root / "other"
+        receipt.parent.rename(moved)
+        receipt.parent.symlink_to(moved)
+        with self.assertRaisesRegex(AgentBoxError, "redirected"):
+            herdr.revoke_abandoned_host(herdr.reservation_id(scope), confirm=True)
+        self.assertTrue((moved / receipt.name).exists() and scope.exists())
+
+    def test_recovery_diagnostics_hide_session_keys_on_read_and_revocation_errors(self):
+        """The recovery key should stay private even if the filesystem reports it in an error."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        scope, receipt = self.abandoned_host()
+        selector = herdr.reservation_id(scope)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "denied", str(scope))):
+            with self.assertRaisesRegex(AgentBoxError, selector) as failure:
+                herdr.revoke_abandoned_host(selector, confirm=True)
+            self.assertNotIn(receipt.name, str(failure.exception))
+        scope.write_text("invalid")
+        with self.assertRaisesRegex(AgentBoxError, selector) as failure:
+            runtime.protect_mounts({})
+        self.assertNotIn(receipt.name, str(failure.exception))
+
+    def test_host_recorder_keeps_recovery_pinned_after_its_status_file_disappears(self):
+        """The live provider must retain protection even if someone discards its temporary state tree."""
+        import sys
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        scope, receipt = self.abandoned_host()
+        status = self.root / "pane.status"
+        command = [*runtime.helper(False), "_herdr-record", "--host-scope", str(scope), str(status), sys.executable,
+                   "-c", "import sys; print('ready', flush=True); sys.stdin.read()"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as pane:
+            try:
+                self.assertEqual(pane.stdout.readline(), b"ready\n")
+                status.unlink()
+                with self.assertRaisesRegex(AgentBoxError, "busy"):
+                    herdr.revoke_abandoned_host(herdr.reservation_id(scope), confirm=True)
+                self.assertTrue(receipt.exists())
+            finally:
+                pane.stdin.close()
+                pane.wait(timeout=5)
+        self.assertEqual(pane.returncode, 0)
+        herdr.revoke_abandoned_host(herdr.reservation_id(scope), confirm=True)
+        self.assertFalse(scope.exists())
+
     def test_status_only_pane_reuses_the_relay_without_recovery_admission(self):
         """The host relay uses the launcher's tmux even when the provider PATH omits it."""
         from agent_box import herdr_identity, herdr_pane

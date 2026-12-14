@@ -1,6 +1,7 @@
 """Carry native program-status reports through a detachable agent-box tmux pane."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import fcntl
 import os
 from pathlib import Path
@@ -140,7 +141,20 @@ def wait_for_provider(command, stop):
             return child.wait()
 
 
-def record(path, command):
+def record(path, command, *, scope=None):
+    with ExitStack() as stack:
+        if scope is not None:
+            # A host status directory can disappear while the pane is live.
+            # Use a POSIX lock independent of the attachment owner's flock.
+            fd = os.open(scope, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            fcntl.lockf(fd, fcntl.LOCK_SH)
+            if not os.path.samestat(os.fstat(fd), os.lstat(scope)):
+                raise AgentBoxError("Herdr host recovery was replaced before pane startup")
+        return _record(path, command)
+
+
+def _record(path, command):
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb", buffering=0) as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)

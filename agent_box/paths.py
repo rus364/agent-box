@@ -145,12 +145,23 @@ def launch_state(state_root: Path | None = None) -> Path:
     return HOST_LOCK_ROOT / _profile_key(state_root)
 
 
-def herdr_state_root() -> Path:
-    return host_private_state() / "herdr-desktop"
+def herdr_state_root(profile: Path | None = None) -> Path:
+    return (profile or host_private_state()) / "herdr-desktop"
 
 
 def herdr_scope_root() -> Path:
     return host_private_state() / "herdr-scopes"
+
+
+def herdr_receipt_for_scope(scope: Path) -> Path:
+    """Derive the profile from a discovered authorization, never from the receipt's contents."""
+    from .errors import AgentBoxError
+    profile = scope.parents[3]
+    receipt = herdr_state_root(profile) / scope.name.partition("-")[2]
+    if not all(_unredirected_private_path(HOST_PRIVATE_STATE_ROOT, path, path.resolve())
+               for path in (scope, receipt)):
+        raise AgentBoxError("Refusing redirected Herdr recovery state")
+    return receipt
 
 
 def _private_workspace_path(profile: Path, kind: str, workspace_id: str) -> Path:

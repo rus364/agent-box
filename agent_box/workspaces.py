@@ -21,7 +21,7 @@ from . import k3s, links, runtime
 from .errors import AgentBoxError
 
 WORKSPACE_ID = re.compile(r"[0-9a-f]{16}")
-USAGE = "usage: agent-box workspaces [rm ID|PATH... | prune] [--yes]"
+USAGE = "usage: agent-box workspaces [rm ID|PATH... | prune | revoke-recovery ID] [--yes]"
 
 
 @dataclass
@@ -247,6 +247,11 @@ def main(args: list[str]) -> int:
     words = [arg for arg in args if arg != "--yes"]
     if any(word.startswith("-") for word in words):
         raise AgentBoxError(USAGE)
+    if words[:1] == ["revoke-recovery"]:
+        if len(words) != 2 or not WORKSPACE_ID.fullmatch(words[1]):
+            raise AgentBoxError(USAGE)
+        print(runtime.herdr.revoke_abandoned_host(words[1], confirm=assume_yes))
+        return 0
     podman = shutil.which("podman") is not None
     if podman:
         runtime.host_podman.require()
