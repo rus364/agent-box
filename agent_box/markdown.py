@@ -299,7 +299,7 @@ def standalone_controls(text, *patterns, sync=False):
     columns = [0]
     paragraph = empty_item = False
     quoted = ambiguous = False
-    raw_quote = False
+    raw_html = quote_line = False
     indented = padded = False
     for index, line in enumerate(lines):
         expanded = line.removeprefix("\ufeff").expandtabs(4)
@@ -309,12 +309,14 @@ def standalone_controls(text, *patterns, sync=False):
             columns.pop()
         empty_item = False
         continuing, paragraph = paragraph, False
+        previous_quote, quote_line = quote_line, False
         if not body:
-            quoted = raw_quote = False
+            quoted = raw_html = False
             quote_fence = None
             literals.ticks = 0
             continue
-        if quoted and interrupts(body, paragraph=False):
+        continuation = indent >= columns[-1] + 4 and (continuing or quoted)
+        if quoted and not continuation and interrupts(body, paragraph=False):
             quoted = False
         # A dedent ends a list's fenced block implicitly. The same line
         # can open another fence in the parent, even with identical marks.
@@ -342,13 +344,18 @@ def standalone_controls(text, *patterns, sync=False):
         if quote_fence:
             inside, quote_fence = quoted_fence_line(expanded[columns[-1]:], quote_fence)
             if inside:
+                quote_line = True
                 continue
         if fence:
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
             continue
-        if not (literals.end or literals.tag):
-            if thematic_break(body):
+        if continuation:
+            # Indented code cannot interrupt prose. Keep scanning inline
+            # literals even when the text resembles a heading or fence.
+            paragraph = True
+        elif not (literals.end or literals.tag):
+            if thematic_break(body) or continuing and re.fullmatch(r"(?:=+|-+) *", body):
                 continue
             offset = 0
             while indent + offset < columns[-1] + 4 and (bullet := LIST_MARKER.match(body, offset)):
@@ -362,11 +369,13 @@ def standalone_controls(text, *patterns, sync=False):
                 padding = len(bullet["space"])
                 columns.append(indent + bullet.start("space") + (padding if not empty and padding <= 4 else 1))
                 offset = bullet.end()
-            # A blank ends the raw HTML block, but not the enclosing
-            # quote. An indented closing tag after it is code again.
-            if indent + offset >= columns[-1] + 4 and not raw_quote:
+            # A raw HTML block keeps indentation literal through the
+            # next blank, even after a heading-like line inside it.
+            if (indent + offset >= columns[-1] + 4 and not raw_html
+                    and not (previous_quote and body.startswith(">", offset))):
                 continue
             if body.startswith(">", offset):
+                quote_line = True
                 quoted, quote_fence = quoted_block(body[offset:])
                 continue
             fence = fence_marker(body[offset:])
@@ -374,12 +383,9 @@ def standalone_controls(text, *patterns, sync=False):
                 quoted = False
                 literals.ticks = 0
                 continue
+            raw_html |= html_end(body[offset:], continuing) is _BLANK
             paragraph = not empty_item and not re.match(r"#{1,6}(?: |$)", body[offset:])
         literals.feed(body, index, columns[-1])
-        if not literals.quotes:
-            raw_quote = False
-        elif re.match(r"<" + BLOCK_TAG_NAME + r"(?=[\s>]|$)", body, re.I):
-            raw_quote = True
     return True
 
 

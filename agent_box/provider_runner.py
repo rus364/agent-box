@@ -973,6 +973,17 @@ def _managed_group(process):
         yield
 
 
+def _finish_review_reads(private):
+    # A client can exit as soon as it reads the last frame. Let the server
+    # finish recording it, but never wait indefinitely for a blocked pipe.
+    from .role_tools import review_reply_lock
+    try:
+        with review_reply_lock(private, timeout=2):
+            pass
+    except (AgentBoxError, OSError) as exc:
+        raise ProviderFailure("Cannot confirm managed review evidence delivery", "invalid-report") from exc
+
+
 def _check_captures(stdout, stderr, result):
     sizes = [os.fstat(stream.fileno()).st_size for stream in (stdout, stderr)]
     with contextlib.suppress(FileNotFoundError):
@@ -1237,6 +1248,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     try:
                         with _managed_group(process), _watch_captures(process, stdout, stderr, result):
                             communicate(process, prompt, timeout)
+                            if reviewer and scoped and not process.returncode and "review_reads" in route.get("assignment", {}):
+                                _finish_review_reads(private)
                         # A fast exit can precede the first sample. Include
                         # trailing tool output after group shutdown.
                         stdout.flush()

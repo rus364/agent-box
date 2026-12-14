@@ -326,6 +326,25 @@ class ProviderRunnerTests(unittest.TestCase):
                            '<div><div hidden>example</div>', '<hr hidden>', '<img hidden src=x>'):
                 parse(prefix + "\n" + label)
 
+    def test_indent_inside_a_paragraph_keeps_inline_examples_active(self):
+        """Only a new block can start indented code that makes the following delimiter literal."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UNCHANGED", plan_sync.outcome)):
+            for prefix in ("<div>\n---", "<section>\n# heading", "> # title\n    > text"):
+                with self.subTest(prefix=prefix), self.assertRaises(AgentBoxError):
+                    parse(f"{prefix}\n    <!--\n{label}\n-->")
+            for start, end in (("<!--", "-->"), ("<code>", "</code>"), ("<span hidden>", "</span>"),
+                               ("<?", "?>"), ("<![CDATA[", "]]>"), ("`", "`")):
+                for indent in ("    ", "\t", "       "):
+                    for prose in ("Intro", "Intro\n    ---", "Intro\n    # sample", "Intro\n    > text",
+                                  "> quoted", "- item", "1. item"):
+                        sample = f"{prose}\n{indent}{start}\n{label}\n{end}"
+                        with self.subTest(sample=sample), self.assertRaises(AgentBoxError):
+                            parse(sample)
+                    for block in ("Intro\n", "Intro\n---", "Intro\n===", "# Heading", "    example"):
+                        parse(f"{block}\n{indent}{start}\n{label}")
+
     def test_a_multiline_title_or_quoted_paragraph_cannot_decide_a_workflow(self):
         """A title can hide a whole line, while a quoted heading ends before the next paragraph."""
         from agent_box import plan_sync, provider_runner as runner
@@ -1686,6 +1705,79 @@ sys.exit(2)
             self.assertFalse((self.root / "written").exists())
         (self.root / "started").unlink()
         (self.root / "released").unlink()
+
+    def test_fast_reviewer_exit_does_not_cancel_a_flushed_page_receipt(self):
+        """A scope server still recording the final read must survive the client's successful exit."""
+        import hashlib
+        from agent_box.text_delivery import page_files
+        evidence = self.root / "evidence"
+        evidence.mkdir()
+        name, data = next(iter(page_files(evidence, b"review", 4096)))
+        (evidence / name).write_bytes(data)
+        reading = dict(pages=[hashlib.sha256(data).hexdigest()], changes=False)
+        cli = r"""
+import json, os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agent_box import role_tools
+config = json.loads(Path(sys.argv[2]).read_bytes())
+request, response = os.pipe(), os.pipe()
+if not os.fork():
+    os.close(request[1])
+    os.close(response[0])
+    sys.stdin = os.fdopen(request[0])
+    sys.stdout = os.fdopen(response[1], "w")
+    original = role_tools.review_read
+    def delay(*args):
+        time.sleep(.25)
+        original(*args)
+    role_tools.review_read = delay
+    role_tools.serve(config)
+    sys.exit()
+os.close(request[0])
+os.close(response[1])
+args = dict(entry=sys.argv[3])
+call = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=args))
+with os.fdopen(request[1], "w") as stream:
+    print(json.dumps(call), file=stream)
+with os.fdopen(response[0]) as stream:
+    assert "agent-box text" in json.loads(stream.readline())["result"]["content"][0]["text"]
+print(json.dumps(dict(result="Verdict: PASS")))
+"""
+        popen = self.r.subprocess.Popen
+        def launch(command, **kwargs):
+            server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            return popen([sys.executable, "-I", "-S", "-c", cli, str(Path(self.r.__file__).resolve().parents[1]),
+                          server["args"][-1], str(evidence / name)], **kwargs)
+        with patch.object(self.r.subprocess, "Popen", side_effect=launch):
+            result = self.r.run(dict(self.route, assignment={"review_reads": reading}), "reviewer", self.root,
+                                "Read the page", read_paths=[evidence], timeout=10)
+        self.assertEqual(result["verdict"], "PASS")
+
+    def test_failed_reply_cannot_grant_credit_or_stall_cleanup(self):
+        """A partial write never marks the page read, and an abandoned pipe has a finite grace period."""
+        import hashlib
+        from agent_box import role_tools, runtime
+        from agent_box.text_delivery import page_files
+        name, data = next(iter(page_files(self.root, b"review", 4096)))
+        (self.root / name).write_bytes(data)
+        reading = dict(pages=[hashlib.sha256(data).hexdigest()], changes=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            route = dict(self.route, assignment={"review_reads": reading})
+            server, _ = role_tools.server(route, "reviewer", private, self.root, [self.root])
+            scope = json.loads(Path(server["args"][-1]).read_bytes())
+            call = dict(id=1, method="tools/call", params=dict(name="inspect_path",
+                        arguments=dict(entry=str(self.root / name))))
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(call))), patch.object(sys, "stdout") as output:
+                output.flush.side_effect = BrokenPipeError
+                with self.assertRaises(BrokenPipeError):
+                    role_tools.serve(scope)
+            self.assertFalse(role_tools.review_delivered(private, reading))
+            with role_tools.review_reply_lock(private), patch.object(runtime.time, "monotonic", side_effect=[0, 3]):
+                with self.assertRaises(self.r.ProviderFailure) as caught:
+                    self.r._finish_review_reads(private)
+                self.assertEqual(caught.exception.category, "invalid-report")
 
     def test_launch_interrupt_waits_for_group_cleanup_before_returning(self):
         """An interrupt at Popen return must not release the worker lock with a live CLI."""

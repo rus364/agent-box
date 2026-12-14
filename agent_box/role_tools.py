@@ -989,6 +989,12 @@ def _read_page(lines, args, *, selected=None, fragments=False):
     return "".join(result), False, source
 
 
+def review_reply_lock(private, *, timeout=None):
+    """Keep a flushed reply and its receipt together across managed shutdown."""
+    from agent_box.runtime import host_coordination_lock
+    return host_coordination_lock(private / "review-reply.lock", timeout=timeout)
+
+
 def review_read(private, reading, entry, text):
     """Only complete pages from this attempt can advance the ordered reading."""
     if match := re.fullmatch(r"page-([0-9]{6})\.txt", entry):
@@ -1081,9 +1087,11 @@ def serve(config):
             reply["error"] = {"code": -32601, "message": "Unknown method"}
             print(json.dumps(reply), flush=True)
             continue
-        print(json.dumps({**reply, "result": result}), flush=True)
-        if delivered:
-            review_read(*delivered)
+        frame = json.dumps({**reply, "result": result})
+        with review_reply_lock(delivered[0]) if delivered else contextlib.nullcontext():
+            print(frame, flush=True)
+            if delivered:
+                review_read(*delivered)
 
 
 if __name__ == "__main__":
