@@ -26,7 +26,8 @@ from . import pidfd
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
-from .markdown import BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets, standalone_controls
+from .markdown import (BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets,
+                       report_fences, standalone_controls)
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
@@ -122,6 +123,7 @@ VERDICT_LINE = re.compile(r"^[ \t>#*_`]*Verdict[*_`]*[ \t]*:")
 VERDICT = re.compile(r"^[ \t#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
+_LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
 FINDING = re.compile(r"^[ \t]*" + _BULLET + _SEVERITY
                      + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+(?=\S)")
@@ -155,11 +157,32 @@ def pending_field(text):
     return _FIELD_END.search(re.sub(r"<[^<>]*>", "", decode_entities(text)))
 
 
-def marker_lines(text):
+def mask_log_level(line):
+    """A fenced log may have a level between a prefix and a diagnostic.
+
+    Keep fields, bullets and possible source references visible, including
+    an additional finding on the same line.
+    """
+    level = _LOG_LEVEL.search(line)
+    if not level:
+        return line
+    prefix = line[:level.start()]
+    if (not re.search(r"\w", prefix) or prefix.lstrip().startswith(("#", ">")) or "<" in prefix
+            or _ENTITY.search(line) or level.start() in joined_labels(line)
+            or _COORDINATE.search(line, level.end()) or _PROBLEM.match(line[level.end():].lstrip())):
+        return line
+    return line[:level.start()] + "..." + line[level.end():]
+
+
+def marker_lines(text, fences):
     """Check a wrapped source against the preceding finding without joining valid bullets."""
     previous = ""
     in_finding = False
-    for line in text.splitlines():
+    closing = -1
+    for index, line in enumerate(text.splitlines()):
+        if index < closing:
+            line = mask_log_level(line)
+        closing = fences.get(index, closing)
         stripped = line.lstrip()
         if not stripped:
             in_finding = False
@@ -461,9 +484,10 @@ def redact_report(report, urls, secrets, custom):
         return clean(line)
 
     def controls(text):
-        yield standalone_controls(text, VERDICT_LINE, FINDING)
+        fences = report_fences(text, VERDICT_LINE, FINDING)
+        yield fences is not None
         yield standalone_controls(text, SYNC_LINE, sync=True)
-        for line in marker_lines(text):
+        for line in marker_lines(text, fences or {}):
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
             else:
@@ -490,10 +514,11 @@ def review_report(text):
     verdict = VERDICT.match(lines[0])
     if not verdict:
         invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
-    if not standalone_controls(text, VERDICT_LINE, FINDING):
+    fences = report_fences(text, VERDICT_LINE, FINDING)
+    if fences is None:
         invalid("verdict", "Verdict and findings must be standalone lines outside examples or quotes")
     findings = []
-    for line in marker_lines(text):
+    for line in marker_lines(text, fences):
         match = FINDING.match(line)
         if list(finding_markers(line)) != ([match[1]] if match else []):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")

@@ -432,7 +432,10 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   Use one finding per line with a plain bracketed
   severity. Its explanation may quote other labels. A second severity bullet
   on the same line invalidates the report even if it lacks a source. Put
-  complete examples of findings in inline code. Ordinary brackets in paths
+  complete examples of findings in inline code within prose. A closed
+  fenced block can include log levels such as `2026-12-14 [HIGH] quota limit hit`.
+  Verdicts, severity fields and finding bullets remain reserved there.
+  Ordinary brackets in paths
   are allowed. If a path contains a severity bullet or field, wrap the path
   in backticks, for example ``- [LOW] `notes 2. [HIGH] draft.md`:7 — typo``.
   An uppercase severity at the start of a bullet is reserved even when

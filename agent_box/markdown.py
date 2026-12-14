@@ -318,27 +318,36 @@ _LINK_LITERAL = str.maketrans("<>`", "xxx")
 
 
 def standalone_controls(text, *patterns, sync=False):
+    return report_fences(text, *patterns, sync=sync) is not None
+
+
+def report_fences(text, *patterns, sync=False):
     """Reject ambiguous report controls instead of promoting examples to decisions.
 
-    Count every attempted marker separately in the caller. This scan only
-    checks its context, including delimiters that redaction might remove.
+    Return None on ambiguity. Only paired fences with the same boundaries
+    in every interpretation can contain unambiguous diagnostic evidence.
     """
     # splitlines also splits on characters that Markdown treats as text.
     if _NON_BREAK.search(text):
-        return False
+        return None
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # Renderers may leave an image with a filtered URI as ordinary
     # text. Never let that difference hide an opening or closing tag.
     inline = _report_links(text, patterns, False)
-    if inline is None or not _report_controls(text, inline, patterns, sync):
-        return False
+    variants = [(inline, False)]
     if "![" in text and _FILTERED_IMAGE.search(text):
-        filtered = _report_links(text, patterns, True)
-        if filtered is None or not _report_controls(text, filtered, patterns, sync):
-            return False
+        variants.append((_report_links(text, patterns, True), False))
     # A raw HTML block can also contain Markdown-looking examples. Check
     # the HTML interpretation without losing the example check above.
-    return "<" not in text or _report_controls(text, inline, patterns, sync, raw=True)
+    if "<" in text:
+        variants.append((inline, True))
+    common = None
+    for rendered, raw in variants:
+        fences = set()
+        if rendered is None or not _report_controls(text, rendered, patterns, sync, fences, raw=raw):
+            return None
+        common = fences if common is None else common & fences
+    return dict(common)
 
 
 def _raw_fence_ends(lines, start):
@@ -353,7 +362,7 @@ def _raw_fence_ends(lines, start):
     return last
 
 
-def _report_controls(source, text, patterns, sync, *, raw=False):
+def _report_controls(source, text, patterns, sync, fences, *, raw=False):
     fence = quote_fence = None
     lines = text.splitlines()
     original = source.splitlines() if text is not source else lines
@@ -428,7 +437,9 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
                 quote_line = True
                 continue
         if fence:
-            if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
+            marker, opening = fence
+            if indent < columns[-1] + 4 and body.startswith(marker) and not body.rstrip(" ").strip(marker[0]):
+                fences.add((opening, index))
                 fence = None
             continue
         offset = 0
@@ -469,13 +480,14 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
                 quote_line = True
                 quoted, quote_fence, _ = quoted_block(body[offset:])
                 continue
-            fence = fence_marker(body[offset:])
-            if fence and raw_html is _BLANK:
+            marker = fence_marker(body[offset:])
+            if marker and raw_html is _BLANK:
                 if raw_fences is None:
                     raw_fences = _raw_fence_ends(lines, index)
-                if raw_fences.get(fence[0], -1) <= index:
-                    fence = None
-            if fence:
+                if raw_fences.get(marker[0], -1) <= index:
+                    marker = None
+            if marker:
+                fence = marker, index
                 quoted = False
                 literals.ticks = 0
                 continue

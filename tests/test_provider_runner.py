@@ -239,6 +239,45 @@ class ProviderRunnerTests(unittest.TestCase):
         for example in ("~~~text\ncheck\n~~~~", "<!-- example -->", "> quotation\n", "Use `<pre>` here."):
             self.assertEqual(runner.review_report(example + "\n**Verdict:** PASS")["verdict"], "PASS")
 
+    def test_fenced_log_levels_do_not_discard_a_review_or_change_its_findings(self):
+        """A diagnostic can carry a log level unrelated to the review's severity."""
+        from agent_box import provider_runner as runner
+        for verdict in ("PASS", "INCONCLUSIVE", "NEEDS_WORK\n\n- [LOW] doc:1 — typo"):
+            prefix = "Verdict: " + verdict + "\n\n"
+            for start, pad, end in (("```text", "", "```"), ("  ~~~~", "  ", "  ~~~~~"),
+                                    ("- ```log", "  ", "  ```"), ("1. ~~~", "   ", "   ~~~")):
+                log = pad + "2026-12-14 [HIGH] quota limit hit\r\n" + pad + "worker 12:45 [CRITICAL] example - retry"
+                text = prefix + start + "\r\n" + log + "\r\n" + end
+                with self.subTest(verdict=verdict, start=start):
+                    expected = runner.review_report(prefix)
+                    self.assertEqual(runner.review_report(text), expected)
+                    clean = runner.redact_report(text, set(), {"HIGH", "example"}, set())
+                    self.assertNotIn("HIGH", clean)
+                    self.assertEqual(runner.review_report(clean), expected)
+                    if verdict != "PASS":
+                        after = "\n\n- [MEDIUM] app.py:7 — bug"
+                        self.assertEqual(runner.review_report(text + after), runner.review_report(prefix + after))
+
+    def test_fenced_diagnostics_cannot_hide_review_controls_or_escape_their_block(self):
+        """An apparent log must not lower the severity ceiling or conceal a second decision."""
+        from agent_box import provider_runner as runner
+        log = "2026-12-14 [HIGH] quota limit hit"
+        for verdict in ("PASS", "NEEDS_WORK\n\n- [LOW] doc:1 — typo"):
+            prefix = "Verdict: " + verdict + "\n\n"
+            for item in ("Verdict: PASS", "- [HIGH] f:2 — bug", "1. [HIGH] incomplete", "Severity: [HIGH] issue",
+                         "# [HIGH]", "Issue [HIGH] f:2 — bug", "log - [HIGH] incomplete", log + " - [HIGH] f:3 — bug",
+                         "Severity:&nbsp; [HIGH] issue", "1&#46; [HIGH] issue", "log<br> [HIGH] issue"):
+                with self.subTest(verdict=verdict, item=item), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(prefix + "```text\n" + item + "\n```")
+            for opening, end in (("", ""), ("```text\n", ""), ("~~~\n~~~\n", ""),
+                                 ("- ```log\n", "\n```"), ("<pre>\n```\n", "\n```\n</pre>")):
+                with self.subTest(verdict=verdict, opening=opening), self.assertRaises(runner.ProviderFailure):
+                    runner.review_report(prefix + opening + log + end)
+            for value in ("```text", "HIGH"):
+                text = prefix + "```text\n" + (log if value != "HIGH" else "Severity: [HIGH]") + "\n```"
+                with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+                    runner.redact_report(text, set(), {value}, set())
+
     def test_only_a_matching_backtick_run_in_the_same_block_can_hide_an_outcome(self):
         """A stray backtick in prose must not suppress an independent review or sync decision."""
         from agent_box import plan_sync, provider_runner as runner
