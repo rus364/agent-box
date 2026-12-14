@@ -1504,6 +1504,38 @@ sys.exit(2)
         (self.root / "started").unlink()
         (self.root / "released").unlink()
 
+    def test_launch_interrupt_waits_for_group_cleanup_before_returning(self):
+        """An interrupt at Popen return must not release the worker lock with a live CLI."""
+        real_popen = self.r.subprocess.Popen
+        command = [sys.executable, "-c", "import time; time.sleep(15)"]
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            started = []
+            previous = signal.getsignal(signum)
+
+            def launch(*args, **kwargs):
+                child = real_popen(*args, **kwargs)
+                started.append(child)
+                signal.raise_signal(signum)
+                return child
+
+            try:
+                with (self.subTest(signal=signum),
+                      patch.object(self.r, "build_command", return_value=command),
+                      patch.object(self.r.subprocess, "Popen", side_effect=launch),
+                      self.assertRaises(self.r.ProviderFailure) as caught):
+                    self.r.run(self.route, "reviewer", self.root, "private prompt", timeout=2)
+                self.assertEqual(caught.exception.category, "interrupted")
+                self.assertEqual(started[0].returncode, -signal.SIGKILL)
+                self.assertTrue(started[0].stdin.closed)
+                self.assertEqual(caught.exception.diagnostic["exit_code"], -signal.SIGKILL)
+                self.assertIs(signal.getsignal(signum), previous)
+            finally:
+                for child in started:
+                    child.kill()
+                    child.wait()
+                    child.stdin.close()
+
     def test_signal_to_the_runner_stops_its_cli_and_records_an_interruption(self):
         """The CLI runs in its own session: a SIGTERM that only reached the runner
         used to leave no failure record, and could leave the CLI spending alone."""

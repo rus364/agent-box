@@ -1590,6 +1590,21 @@ open('consumed', 'w').close()
                 with self.assertRaises(subprocess.CalledProcessError):
                     role_tools.history(root, {})
 
+    def test_initial_patch_ignores_log_showroot_and_still_excludes_private_files(self):
+        """Project log preferences cannot hide the first public change from review or sync."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workflow.gw.git(root, "init", "-q")
+            workflow.gw.git(root, "config", "log.showRoot", "false")
+            (root / "visible").write_text("public change\n")
+            login = root / "login"
+            login.write_text("private change\n")
+            workflow.gw.git(root, "add", ".")
+            workflow.gw.git(root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "First")
+            text = role_tools.history(root, {"commit": workflow.gw.head_sha(root)}, protected=[login])
+            self.assertIn("+public change", text)
+            self.assertNotIn("private change", text)
+
     def test_scoped_history_reads_the_coordinators_selected_object_stores(self):
         """Review and sync need the same commits even if the ordinary object database is empty."""
         import subprocess

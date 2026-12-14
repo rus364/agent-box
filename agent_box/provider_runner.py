@@ -52,8 +52,48 @@ class Interrupted(Exception):
     pass
 
 
-def interrupted(signum, frame):
-    raise Interrupted(signum)
+@contextlib.contextmanager
+def _managed_signals():
+    """Allow interruption of a blocking exchange only after its cleanup is armed."""
+    pending = communicating = False
+    handlers = {}
+
+    def interrupt(signum, frame):
+        nonlocal pending
+        if not pending:
+            pending = True
+            if communicating:
+                raise Interrupted(signum)
+
+    def communicate(process, prompt, timeout):
+        nonlocal communicating
+        try:
+            communicating = True
+            if pending:
+                raise Interrupted
+            process.communicate(prompt, timeout=timeout)
+        finally:
+            communicating = False
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                if signum == signal.SIGINT and signal.getsignal(signum) == signal.SIG_IGN:
+                    continue
+                handlers[signum] = signal.signal(signum, interrupt)
+        yield communicate
+    except (Interrupted, KeyboardInterrupt):
+        pending = True
+    except ProviderFailure:
+        # A cancelled launch must not take a pre-work fallback.
+        if not pending:
+            raise
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+    if pending:
+        raise ProviderFailure("Managed execution was interrupted by a signal before a provider response",
+                              "interrupted") from None
 
 
 class ProviderFailure(AgentBoxError):
@@ -900,6 +940,8 @@ def _managed_group(process):
     with contextlib.ExitStack() as cleanup:
         if isinstance(process.pid, int) and process.pid > 1:
             # If both signal paths fail, cleanup must not wait forever.
+            if process.stdin is not None:
+                cleanup.callback(process.stdin.close)
             cleanup.callback(process.wait, timeout=5)
             if hasattr(signal, "pidfd_send_signal"):
                 with contextlib.suppress(AttributeError, OSError):
@@ -1126,10 +1168,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 # The CLI runs in its own session, so a signal to this process
                 # alone would leave it spending unobserved; the default SIGTERM
                 # would also skip every failure record and cleanup.
-                handlers = {}
-                try:
-                    if threading.current_thread() is threading.main_thread():
-                        handlers = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
+                with _managed_signals() as communicate:
                     try:
                         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout,
                                                    stderr=stderr, text=True, encoding="utf-8", start_new_session=True)
@@ -1140,7 +1179,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
                     try:
                         with _managed_group(process):
-                            process.communicate(prompt, timeout=timeout)
+                            communicate(process, prompt, timeout)
                     except subprocess.TimeoutExpired:
                         raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
@@ -1150,12 +1189,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         # restoring signal handlers or parsing any response.
                         if scoped and role == "sync" and on_sync_writes and (writes := sync_writes()):
                             on_sync_writes(writes)
-                except (Interrupted, KeyboardInterrupt):
-                    raise ProviderFailure("Managed execution was interrupted by a signal before a provider response",
-                                          "interrupted") from None
-                finally:
-                    for signum, handler in handlers.items():
-                        signal.signal(signum, handler)
                 stdout.flush()
                 stderr.flush()
                 if (route["provider"] == "codex" and process.returncode > 0

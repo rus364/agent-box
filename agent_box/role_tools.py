@@ -323,7 +323,7 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         options = ["cat-file", "blob", f"{oid(review_head)}:{path}"]
     elif "commit" in args:
         requested = [oid(args["commit"])]
-        options = ["-1", "-p", "--diff-merges=first-parent", *requested]
+        options = ["-1", "-p", "--root", "--diff-merges=first-parent", *requested]
     else:
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
