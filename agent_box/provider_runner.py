@@ -78,8 +78,9 @@ VERDICT_LINE = re.compile(r"^[ \t>#*_]*Verdict[*_]*:")
 VERDICT = re.compile(r"^[ \t>#*_]*Verdict[*_]*:[*_ \t]*(PASS|NEEDS_WORK|INCONCLUSIVE)[*_ \t.]*$")
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
-FINDING = re.compile(r"^[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+" + _SEVERITY
-                     + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+\S")
+_BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
+FINDING = re.compile(r"^[ \t]*" + _BULLET + _SEVERITY
+                     + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+(?=\S)")
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
@@ -88,6 +89,9 @@ _LEADING_LABEL = re.compile(
 _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
+_SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:-L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
+_JOINED_LEVEL = re.compile(r"(?<!\S)" + _BULLET + r"(?:severity[\W_]+)?[*_~]*("
+                           + "|".join(SEVERITIES) + r")[*_~:]*\s+", re.I)
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
 _BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
@@ -131,24 +135,29 @@ def bare_severity(line):
         return level.upper()
     # Ordinary prose can describe high effort and cite its implementation.
     # A decorated or uppercase label can also put its source after the problem.
-    if (location_follows(plain, label.end()) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest)
+    if (location_follows(plain, label.end()) or _SOURCE_END.search(rest)
             or (suffix or level.isupper()) and _COORDINATE.search(rest)):
         return level.upper()
     return None
 
 
-def severity_labels(line):
-    finding = FINDING.match(line)
-    if finding:
-        yield finding[1]
-        line = finding[2]
-    elif "`" in line:
+def decode_entities(line):
+    return _ENTITY.sub(lambda m: html.unescape(m[0]), line) if "&" in line else line
+
+
+def report_prose(line, *, explanation=False):
+    if "`" in line:
         # Inline examples in prose are data. Preserve a quoted severity
         # at the finding prefix or immediately before a source location.
         word = re.search(r"[^\W\d_]", line)
         parts, cursor = [], 0
         for start, end in code_spans(line):
-            if not word or word.start() >= start or "[" not in line[start:end]:
+            if not explanation and (not word or word.start() >= start or "[" not in line[start:end]):
+                continue
+            if (explanation and (source := _SOURCE_END.search(line, start, end))
+                    and ("[" in line[start:source.start()] or _JOINED_LEVEL.search(line[start:source.start()]))):
+                parts.extend((line[cursor:start], " "))
+                cursor = end
                 continue
             gap = _AFTER_LINK.match(line, end)
             if gap and location_follows(line, gap.end()):
@@ -156,19 +165,38 @@ def severity_labels(line):
             parts.extend((line[cursor:start], line[start:end].replace("[", " ")))
             cursor = end
         line = "".join([*parts, line[cursor:]])
-    if "&" in line:
-        line = _ENTITY.sub(lambda m: html.unescape(m[0]), line)
+    return decode_entities(line)
+
+
+def severity_labels(line):
+    finding = FINDING.match(line)
     if finding:
+        yield finding[1]
+        # A second finding can start in the first explanation. Only reserve
+        # labels before another source/problem boundary, so an explanation
+        # can still quote a bare label or a complete inline code example.
+        explanation = report_prose(line[finding.end():], explanation=True)
+        boundary = max((m.end() for m in _SOURCE_END.finditer(explanation)), default=0)
+        if boundary:
+            yield from bracketed_severities(explanation[:boundary])
+            if joined := _JOINED_LEVEL.search(explanation, 0, boundary):
+                yield joined[1].upper()
         # A second leading label is ambiguous. Once the filename starts,
         # even a space-delimited [HIGH] is part of the location.
-        line = re.sub(r"<[^<>]*>", "", line)
+        line = re.sub(r"<[^<>]*>", "", decode_entities(finding[2]))
         end = 0
         while label := _LEADING_LABEL.match(line, end):
             end = label.end()
-        line = line[:end]
-    if not finding and (level := bare_severity(line)):
+        yield from bracketed_severities(line[:end], location=True)
+        return
+    line = report_prose(line)
+    if level := bare_severity(line):
         yield level
         return
+    yield from bracketed_severities(line)
+
+
+def bracketed_severities(line, *, location=False):
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
@@ -179,7 +207,7 @@ def severity_labels(line):
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
-            if not finding and not escaped(line, match.start()) and (target := INLINE_TARGET.match(line, match.end())):
+            if not location and not escaped(line, match.start()) and (target := INLINE_TARGET.match(line, match.end())):
                 gap = _AFTER_LINK.match(line, target.end())
                 if not gap or not (location_follows(line, gap.end()) or _PROBLEM.match(line, gap.end())):
                     continue

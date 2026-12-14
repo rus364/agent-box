@@ -342,7 +342,7 @@ class ProviderRunnerTests(unittest.TestCase):
             report = f"Verdict: NEEDS_WORK\n- [LOW] {location} — fix"
             self.assertEqual(runner.review_report(report)["findings"], [{"severity": "LOW", "location": location}])
         for duplicate in ("[HIGH]", "[HIGH](guide)", "**[HIGH]**", "[x] [HIGH]", "<b>&lbrack;HIGH&rbrack;</b>",
-                          "- [HIGH]", "> 1. [HIGH]", "\\[HIGH\\]"):
+                          "- [HIGH]", "> 1. [HIGH]", "\\[HIGH\\]", "[P1] `[HIGH]` file"):
             with self.subTest(duplicate=duplicate), self.assertRaises(runner.ProviderFailure):
                 runner.review_report(f"Verdict: NEEDS_WORK\n- [LOW] {duplicate} a:1 — fix")
 
@@ -358,6 +358,25 @@ class ProviderRunnerTests(unittest.TestCase):
         for invalid in (text + "<BR />- **HIGH** other:3 — separate issue", text.replace("f:2", "[HIGH] f:2")):
             with self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
                 runner.review_report(invalid)
+
+    def test_two_findings_on_one_line_cannot_be_saved_as_one(self):
+        """A merged bullet still matters for the ceiling, but quoted examples remain evidence."""
+        from agent_box import provider_runner as runner
+        first = "Verdict: NEEDS_WORK\n- [LOW] ui.py:12 — typo. "
+        for marker in ("- [HIGH]", "1. [HIGH]", "+ **[Critical]**", "[Severity: HIGH]", "`[HIGH]`",
+                       "[High](levels)", "&#91;HIGH&#93;", "- **HIGH**", "2) Severity: High", r"\<br>- [HIGH]"):
+            second = marker + " src/auth check.py:31 — missing check"
+            with self.subTest(marker=marker), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report(first + second)
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(first + "- [HIGH] auth.py:31 — bug", set(), {"HIGH"}, set())
+        for source in ("`auth.py:31 — bug`", "[auth](src#L31-L34) — bug"):
+            with self.subTest(source=source), self.assertRaises(runner.ProviderFailure):
+                runner.review_report(first + "- [HIGH] " + source)
+        for example in ("`- [HIGH] auth.py:31 — bug`", "prints ``[HIGH] `a:1` — bug``", "`- HIGH a:2 — bug`",
+                        "missing [HIGH] marker in auth.py:31", "auth.py:31 — prints [HIGH]"):
+            with self.subTest(example=example):
+                self.assertEqual(runner.review_report(first + example), runner.review_report(first))
 
     def test_literal_html_in_a_code_span_does_not_create_another_finding(self):
         """Only rendered line breaks can separate findings in an explanation."""

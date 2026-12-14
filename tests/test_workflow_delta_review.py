@@ -90,10 +90,14 @@ class DeltaReviewTests(WorkflowCase):
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["independent_verdict"], self.budget_used()), (True, None, 0))
 
-    def check_hidden_finding(self, finding):
+    def test_joined_findings_cannot_lower_the_incremental_ceiling(self):
+        """A lost newline cannot turn a mixed report into approval after only the LOW fix."""
+        self.check_hidden_finding("- [HIGH] change.py:31 — missing authorization check", separator=". ")
+
+    def check_hidden_finding(self, finding, separator="\n"):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
-            self.native_result("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo\n" + finding)
+            self.native_result("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo" + separator + finding)
         self.commit("change.py", 1, "fix typo")
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["delta"], self.budget_used()), (True, None, 0))
