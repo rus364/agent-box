@@ -312,6 +312,22 @@ class ProviderRunnerTests(unittest.TestCase):
                 parse(evidence + "\n" + label)
         self.assertEqual(runner.review_report("> Paragraph\n## Verdict: PASS")["verdict"], "PASS")
 
+    def test_link_fragments_in_separate_examples_cannot_capture_a_real_decision(self):
+        """Only a real caption and title in a single block can quote a standalone result."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            for gap in ("\n", "\n\n", "\n  \t\n"):
+                for ticks in ("`", "``"):
+                    start = ticks + '[example](doc "start' + ticks
+                    end = ticks + 'end")' + ticks
+                    parse(gap.join((start, label, end)))
+            for start in ('[example](doc "start', '[ref]: doc "start'):
+                parse(start + '\n\n' + label + '\n\nend")')
+                parse(start + '\n' + label + '\n# Heading\nend")')
+            with self.assertRaises(AgentBoxError):
+                parse('[label with `]` inside](doc "start\n' + label + '\nend")')
+
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""
         from agent_box import provider_runner as runner

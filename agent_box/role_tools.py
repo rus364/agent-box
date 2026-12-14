@@ -384,7 +384,7 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         timer.start()
         try:
             process.stdout.reconfigure(newline="")
-            text, more = _read_page(process.stdout, args)
+            text, more, _ = _read_page(process.stdout, args)
             if more and process.poll() is None:
                 return text
             if process.wait():
@@ -735,7 +735,8 @@ def move_file(source, destination, original, parents):
         raise
 
 
-def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None):
+def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *, with_source=False):
+    """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
     path = Path(args["path"])
     target = root / path
@@ -873,9 +874,13 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None):
                 if info.st_size <= bound:
                     raw = os.read(src, bound + 1)
                     if raw.startswith(b"agent-box text ") and len(raw) == info.st_size:
-                        return raw.decode("utf-8")
+                        text = raw.decode("utf-8")
+                        return (text, True) if with_source else text
                     os.lseek(src, 0, os.SEEK_SET)
             lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline="", closefd=False))
+        if with_source:
+            text, _, source = _read_page(lines, args)
+            return text, source and stat.S_ISREG(opened.st_mode)
         return page(lines, args)
 
 
@@ -891,6 +896,7 @@ def _read_page(lines, args):
         raise ValueError
     result = []
     size = 0
+    source = False
     def chunks():
         if not hasattr(lines, "readline"):
             yield from enumerate(lines, 1)
@@ -920,7 +926,7 @@ def _read_page(lines, args):
             continue
         if i >= start + count or size == 65536 and i != previous:
             result.append(f"[more at line {i}]")
-            return "".join(result), True
+            return "".join(result), True, source
         if i != previous:
             result.append(f"{i}\t")
             previous, cursor = i, 0
@@ -930,11 +936,12 @@ def _read_page(lines, args):
         if size + len(line) > 65536:
             take = 65536 - size
             result.append(f"{line[:take]}\n[more at line {i}, offset {cursor - len(line) + take}]")
-            return "".join(result), True
+            return "".join(result), True, source or bool(line[:take].strip())
         if line:
+            source = source or bool(line.strip())
             result.append(line)
         size += len(line)
-    return "".join(result), False
+    return "".join(result), False, source
 
 
 def review_read(private, reading, entry, text):
@@ -945,13 +952,10 @@ def review_read(private, reading, entry, text):
                 and (index == 1 or (private / f"read-page-{index - 1}").exists())
                 and hashlib.sha256(text.encode()).hexdigest() == reading["pages"][index - 1]):
             (private / f"read-page-{index}").touch()
-    elif re.search(r"^\d+\t[^\r\n]+", text, re.M):
-        # Empty ranges, directory listings and missing-file notices do
-        # not demonstrate delivery of any part of the assigned changes.
-        if entry in ("changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt"):
-            (private / "read-inventory").touch()
-        elif entry in ("full.diff", "diff-text.txt", "diff-lines.txt"):
-            (private / "read-patch").touch()
+    elif entry in ("changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt"):
+        (private / "read-inventory").touch()
+    elif entry in ("full.diff", "diff-text.txt", "diff-lines.txt"):
+        (private / "read-patch").touch()
 
 
 def review_delivered(private, reading):
@@ -998,9 +1002,11 @@ def serve(config):
                         paths = list(map(Path, config["paths"]))
                         evidence = name == "inspect_path" and any((root / args["entry"]).is_relative_to(p) for p in paths)
                         protected = config["evidence_protected"] if evidence else config["protected"]
-                        text = file_tool(root, paths, name, dict(args, path=args["entry"]),
-                                         config["assignment"].get("writes", ()), protected, config.get("profiles"))
-                        if evidence and role == "reviewer" and "review_reads" in config["assignment"]:
+                        output = file_tool(root, paths, name, dict(args, path=args["entry"]),
+                                           config["assignment"].get("writes", ()), protected, config.get("profiles"),
+                                           with_source=evidence)
+                        text, source = output if evidence else (output, False)
+                        if source and role == "reviewer" and "review_reads" in config["assignment"]:
                             target = root / args["entry"]
                             if target.parent == paths[0]:
                                 delivered = (Path(config["failed"]).parent, config["assignment"]["review_reads"],

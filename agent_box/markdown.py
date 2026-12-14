@@ -154,6 +154,14 @@ _END = {"<!--": "-->", "<![cdata[": "]]>", "<?": "?>"}
 _TICKS = re.compile(r"`+")
 
 
+def _paragraph_break(body, dedent=False):
+    bullet = LIST_MARKER.match(body)
+    return (thematic_break(body) or fence_marker(body) or html_end(body, True)
+            or re.match(r"#{1,6}(?: |$)|>|(?:=+|-+) *$", body)
+            or bullet and (dedent or bullet.end() < len(body)
+                           and (not bullet["number"] or int(bullet["number"]) == 1)))
+
+
 def _tick_block(lines, start, column):
     """Index the last possible closer of each width once per paragraph."""
     last = {}
@@ -164,13 +172,8 @@ def _tick_block(lines, start, column):
         if not body:
             break
         indent = len(line) - len(body)
-        if stop > start and indent < column + 4:
-            bullet = LIST_MARKER.match(body)
-            if (thematic_break(body) or fence_marker(body) or html_end(body, True)
-                    or re.match(r"#{1,6}(?: |$)|>|(?:=+|-+) *$", body)
-                    or bullet and (indent < column or bullet.end() < len(body)
-                                   and (not bullet["number"] or int(bullet["number"]) == 1))):
-                break
+        if stop > start and indent < column + 4 and _paragraph_break(body, indent < column):
+            break
         for run in _TICKS.finditer(body.lower()):
             last[len(run[0])] = (stop, run.start())
         stop += 1
@@ -248,8 +251,7 @@ def _report_links(text, patterns):
         return text
     parts = []
     cursor = 0
-    definitions = (match.span() for match in DEFINITION.finditer(text))
-    for start, stop in heapq.merge(link_targets(text), definitions):
+    for start, stop in link_targets(text, definitions=True):
         if stop <= cursor:
             continue
         start = max(start, cursor)
@@ -368,15 +370,62 @@ def standalone_controls(text, *patterns, sync=False):
     return True
 
 
-def link_targets(text):
+_LINK_TOKEN = re.compile(r"`+|[\[\]]")
+
+
+def _inline_targets(block):
+    """Code in prose hides brackets. Once a link starts its title owns any backticks."""
+    flat = block.replace("\n", " ")
+    last = {len(run[0]): run.start() for run in _TICKS.finditer(flat)}
+    brackets = ticks = end = 0
+    for token in _LINK_TOKEN.finditer(flat):
+        pos = token.start()
+        if pos < end:
+            continue
+        if token[0].startswith("`"):
+            width = len(token[0])
+            if not ticks:
+                width -= int(escaped(flat, pos))
+                if last.get(width, -1) > pos:
+                    ticks = width
+            elif ticks == width:
+                ticks = 0
+        elif not ticks and not escaped(flat, pos):
+            if token[0] == "[":
+                brackets += 1
+            elif brackets:
+                brackets -= 1
+                if target := INLINE_TARGET.match(flat, pos):
+                    end = target.end()
+                    yield pos, end
+
+
+def _link_blocks(text):
+    """Flatten soft breaks only within a paragraph, preserving original offsets."""
+    start = 0
+    heading = False
+    for line in re.finditer(r"[^\n]*\n|[^\n]+$", text):
+        expanded = line[0].rstrip("\n").expandtabs(4)
+        body = expanded.lstrip(" ")
+        if heading or not body or len(expanded) - len(body) < 4 and _paragraph_break(body):
+            yield start, text[start:line.start()]
+            start = line.start()
+        heading = bool(re.match(r"#{1,6}(?: |$)", body))
+    yield start, text[start:]
+
+
+def link_targets(text, *, definitions=False):
     """Destinations and titles can contain literal backticks and angle brackets."""
-    # Locate the suffix independently of nested or escaped caption brackets.
-    # Flatten soft breaks for this scan only, keeping all offsets unchanged.
-    first = text.find("[")
-    if first >= 0:
-        for match in INLINE_TARGET.finditer(text.replace("\n", " "), first + 1):
-            if not escaped(text, match.start()):
-                yield match.span()
+    if "[" not in text:
+        return
+    for offset, block in _link_blocks(text):
+        if "[" not in block:
+            continue
+        targets = _inline_targets(block)
+        if definitions:
+            targets = heapq.merge(targets, (match.span() for match in DEFINITION.finditer(block)))
+        for start, stop in targets:
+            yield offset + start, offset + stop
 
 
 def code_spans(text):
