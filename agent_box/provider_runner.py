@@ -92,8 +92,8 @@ _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + _LINK_TARGET.pattern, re.X)
-_BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?:severity[\W_]+)?(" + "|".join(SEVERITIES)
-                         + r")[*_~:)\x60]*\s+", re.I)
+_BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
+                         + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
 
@@ -116,6 +116,27 @@ def location_follows(line, start):
     # Both the caption and the destination can carry a source coordinate.
     link = _SOURCE_LINK.match(line, start)
     return bool(_LOCATION.match(line, start) or link and _COORDINATE.search(link[0]))
+
+
+def bare_severity(line):
+    """A field or standalone heading can introduce a finding on the next line."""
+    plain = re.sub(r"(?<!\]\()<[^<>]*>", "", line)
+    label = _BARE_LABEL.match(plain)
+    if not label:
+        return None
+    prefix = plain[:label.start("level")]
+    if prefix.rfind("[") > prefix.rfind("]"):
+        return None  # handled as a bracketed label or link
+    rest = plain[label.end():]
+    level, suffix = label["level"], label["suffix"]
+    if label["field"] or not rest or ":" in suffix or _PROBLEM.match(rest):
+        return level.upper()
+    # Ordinary prose can describe high effort and cite its implementation.
+    # A decorated or uppercase label can also put its source after the problem.
+    if (location_follows(plain, label.end()) or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest)
+            or (suffix or level.isupper()) and _COORDINATE.search(rest)):
+        return level.upper()
+    return None
 
 
 def severity_labels(line):
@@ -147,21 +168,9 @@ def severity_labels(line):
         while label := _LEADING_LABEL.match(line, end):
             end = label.end()
         line = line[:end]
-    # A bare label occupies the finding prefix. Evidence can mention high
-    # effort and a source location without reporting a problem.
-    if not finding and (":" in line or "#L" in line):
-        plain = re.sub(r"(?<!\]\()<[^<>]*>", "", line)
-        if ((label := _BARE_LABEL.match(plain))
-                and plain.rfind("[", 0, label.start(1)) <= plain.rfind("]", 0, label.start(1))):
-            # Explicit labels introduce findings even when the author
-            # explains the problem first and cites the source at the end.
-            rest = plain[label.end():]
-            explicit = (plain[label.end(1):label.end()].strip() or _PROBLEM.match(rest)
-                        or label[1].isupper() or "severity" in plain[:label.start(1)].lower())
-            if (explicit and _COORDINATE.search(rest) or location_follows(plain, label.end())
-                    or re.search(r"(?::|#L)[0-9]+\s+[—–-]\s+", rest)):
-                yield label[1].upper()
-                return
+    if not finding and (level := bare_severity(line)):
+        yield level
+        return
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())

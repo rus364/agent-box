@@ -262,6 +262,19 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.redact_report("Verdict: PASS\n- **HIGH** b:2 — bug", set(), {"HIGH"}, set())
         runner.review_report("Verdict: PASS\n- High confidence after checking service.py.\nRead src/high.py:2")
 
+    def test_severity_fields_are_reserved_even_when_the_source_is_on_another_line(self):
+        """Rendered breaks and headings must not hide a reported defect from PASS or incremental review."""
+        from agent_box import provider_runner as runner
+        for label in ("- **Severity:** HIGH", "### Severity = _critical_", "Severity: High.", "1. Low:",
+                      "- Severity: MEDIUM — wrong account", "## HIGH", "- **High**", "Severity: low"):
+            for separator in ("\n  ", "\n\n", "<br>", "</p><p>"):
+                for verdict in ("PASS", "NEEDS_WORK\n- [LOW] a:1 — typo"):
+                    report = f"Verdict: {verdict}\n{label}{separator}service.py:51 — wrong account"
+                    with self.subTest(report=report), self.assertRaises(runner.ProviderFailure):
+                        runner.review_report(report)
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report("Verdict: PASS\n- **Severity:** HIGH\n  b:2 — bug", set(), {"HIGH"}, set())
+
     def test_review_prose_can_describe_effort_and_cite_a_location(self):
         """Words such as high and low in evidence are not severity labels."""
         from agent_box import provider_runner as runner

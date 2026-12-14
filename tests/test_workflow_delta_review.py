@@ -82,6 +82,14 @@ class DeltaReviewTests(WorkflowCase):
         """A severity field in a malformed bullet still prevents accepting just the typo fix."""
         self.check_hidden_finding("- [Severity: HIGH] change.py:51 — concurrent updates overwrite saved work")
 
+    def test_standalone_severity_cannot_authorize_the_reviewed_head(self):
+        """A contradictory PASS leaves acceptance outstanding even before any follow-up commit."""
+        self.native_round()
+        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
+            self.native_result("Verdict: PASS\n- **Severity:** HIGH\n  change.py:51 — wrong account selected")
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual((inspected["required"], inspected["independent_verdict"], self.budget_used()), (True, None, 0))
+
     def check_hidden_finding(self, finding):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
