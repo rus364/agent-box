@@ -108,9 +108,14 @@ still need separate evidence before claiming parity.
 ## Native scout
 
 Save a built-in scout with explicit effort in `workflow.scout.models`, for
-example `mcode:minimax/MiniMax-M4:low`. Launch MiniMax Code 0.8.8 through
-agent-box with the advisor off and native tool calls. A reproducible batch
-configuration is `mcode exec --advisor off --no-ptc`. Run
+example `mcode:minimax/MiniMax-M4:low`. Run the coordinator on the same
+model and effort with native tool calls and the advisor off. For example,
+start a batch prompt with
+`agent-box mcode exec --model minimax/MiniMax-M4#thinking --effort low --advisor off --no-ptc`.
+In MiniMax Code 0.8.8 the session defaults can still say M3.1-Flash and
+default effort. Agent-box checks the active account's actual request in
+`llm-call.json`. Missing evidence or a different selection keeps the scout
+managed before dispatch. Run
 `agent-box workflow inspect TASK` from the session. Use the returned route.
 
 Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
@@ -120,16 +125,17 @@ effort, external connection or unsupported tool mode keeps the run managed.
 An overlapping session cannot replace a live profile. If only the scout
 needs an observer and startup fails, the session continues with managed
 scouting. Other requested integrations still require their observer.
-MiniMax resolves the
-directory key and a bare model ID. In 0.8.8 putting `#thinking` in the native
+MiniMax resolves the directory key and a bare model ID. In 0.8.8 putting
+`#thinking` in the native
 profile could select the parent model. Agent-box checks the actual thinking
 variant and effort separately.
 
 Pass the returned `task_call` unchanged to `task`. Run `result_command`
 without stdin in the same session and working directory. Follow all
 `response_text` pages. The command matches the foreground task to its active
-parent, checks the child model, role, read-only tools, page contents and tool
-results, then archives the terminal answer. An outer success can conceal
+parent and checks the child's request, role and read-only tools. For every
+page it compares both the file bytes and the numbered text shown to the
+model before archiving the terminal answer. An outer success can conceal
 a denied read. A summary can include progress, and a 65,536-byte reply
 can be replaced by a reference. Discard unverified results. Use `--managed`
 before dispatch if the native tool is unavailable.
@@ -251,7 +257,7 @@ exit zero.
 
 On one Global Token Plan, a short host arithmetic check exercised
 M3.1-Flash thinking alone and with an M4 advisor tool call. In a separate
-run a foreground M4 thinking scout at low effort read the synthetic file
-and returned the verified answer. This is CLI evidence for that account.
+run with M4 thinking at low effort for both roles, a foreground scout
+read the synthetic file and returned the verified answer. This is CLI evidence for that account.
 It does not establish other account types, an all-live workflow or
 user acceptance of the desktop and device integrations.

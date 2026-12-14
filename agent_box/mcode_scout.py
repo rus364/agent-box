@@ -31,22 +31,23 @@ def task_call(artifact):
                 agent_name=ROLE, run_in_background=False)
 
 
-def parent(db):
+def parent(db, home, spec):
     # Bash has no session ID. Require a single active root lease owned by the
     # launched CLI in this workspace, even with multiple open conversations.
     pid = os.environ[mcode.SCOUT_PID]
     require(os.environ.get(mcode.BROKER) and not os.environ.get(BASELINE_ENV) and re.fullmatch(r"[1-9][0-9]*", pid))
     rows = db.execute("""
-        SELECT s.session_id, s.extra_data_json FROM local_runtime_sessions s
+        SELECT s.session_id, s.extra_data_json, s.history_relative_dir FROM local_runtime_sessions s
         JOIN local_runtime_session_locks l USING(session_id)
         WHERE s.session_kind='conversation' AND s.archived=0 AND s.parent_session_id IS NULL
           AND s.status='started' AND s.workspace_dir=? AND l.owner_kind='turn'
           AND l.owner_id LIKE ? AND l.expires_at_ms>? LIMIT 2
         """, (str(Path.cwd()), f"turn-lease:{pid}:%", time.time_ns() // 1000000)).fetchall()
-    (session, raw), = rows
+    (session, raw, history), = rows
     settings = parse_shared_json(raw)
     require(settings["effectiveModel"] in mcode.BUILTIN_MODELS and settings["toolCallMode"] == "native"
             and settings["advisor"]["enabled"] is False)
+    require("task" in verified_call(home, history, spec))
     return session
 
 
@@ -65,8 +66,9 @@ def eligible(config, candidate):
     if not os.environ.get(mcode.SCOUT_PID) or not os.environ.get(mcode.BROKER):
         return False
     try:
-        with mcode_account.session_database(profile(config, candidate)) as db:
-            parent(db)
+        home = profile(config, candidate)
+        with mcode_account.session_database(home) as db:
+            parent(db, home, candidate)
         return True
     except (*INVALID, AgentBoxError):
         return False
@@ -105,7 +107,7 @@ def child_turn(db, owner, title, spec):
     return history, child, meta["subTurnId"], actual["modelId"]
 
 
-def messages(home, history):
+def session_file(home, history, name):
     # History paths are relative to the selected account. Follow no links
     # underneath it and never print raw messages or provider diagnostics.
     parts = Path(history).parts
@@ -114,10 +116,18 @@ def messages(home, history):
         folder = stack.enter_context(open_directory(home.resolve(strict=True)))
         for part in ("v2", "sessions", *parts):
             folder = stack.enter_context(open_directory(part, folder))
-        content = text_delivery.read_record_file(folder, "messages.jsonl", RESPONSE_LIMIT + 1, UNVERIFIED)
+        content = text_delivery.read_record_file(folder, name, RESPONSE_LIMIT + 1, UNVERIFIED)
     require(len(content) <= RESPONSE_LIMIT)
-    for line in content.splitlines():
-        yield parse_shared_json(line)
+    return content
+
+
+def verified_call(home, history, spec):
+    # exec --model and --effort can leave the session's saved defaults unchanged.
+    call = parse_shared_json(session_file(home, history, "llm-call.json"))
+    require(call["schemaVersion"] == 1 and call["provider"] == "minimax"
+            and call["model"] == spec["model"].partition("#")[0].split("/")[1]
+            and call["thinkingLevel"] == spec["effort"])
+    return {tool["name"] for tool in call["tools"]}
 
 
 def answer(rows, owner, child, turn, model, artifact, pages):
@@ -147,6 +157,10 @@ def answer(rows, owner, child, turn, model, artifact, pages):
                 name, expected = pages[page]
                 require(Path(data["path"]) == folder / name and data["truncatedByOutputLimit"] is False
                         and data["wholeFileAutoTruncated"] is False and data["content"].encode() == expected)
+                # The model sees numbered lines, which can be clipped independently of textFile.
+                lines = data["content"].removesuffix("\n").split("\n")
+                shown = "".join(f"{n:6}→{line}\n" for n, line in enumerate(lines, 1))
+                require(msg["content"] == [{"type": "text", "text": shown}])
                 page += 1
             continue
         require(not pending and msg["role"] == "assistant" and msg["model"] == model and msg["provider"] == "minimax")
@@ -175,8 +189,12 @@ def result(config, ident):
         spec = agent_profiles.mcode_scout(models)
         home = profile(config, spec)
         with mcode_account.session_database(home) as db:
-            owner = parent(db)
+            owner = parent(db, home, spec)
             history, child, turn, model = child_turn(db, owner, task_call(artifact)["description"], spec)
-        return answer(messages(home, history), owner, child, turn, model, artifact, pages)
+        # 0.8.8 advertises discovery even with no MCP servers. Reject actual use in answer().
+        tools = verified_call(home, history, spec)
+        require("read" in tools and tools <= TOOLS | {"tool_search", "mcp_invoke"})
+        lines = session_file(home, history, "messages.jsonl").splitlines()
+        return answer(map(parse_shared_json, lines), owner, child, turn, model, artifact, pages)
     except (*INVALID, IndexError, AgentBoxError):
         raise AgentBoxError(UNVERIFIED) from None

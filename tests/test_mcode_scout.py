@@ -38,9 +38,16 @@ class NativeScoutTests(WorkflowCase):
         """)
         self.settings = dict(effectiveModel="minimax/MiniMax-M4", effectiveModelVariant="thinking",
                              effectiveModelThinking={"effort": "low"}, toolCallMode="native", advisor={"enabled": False})
-        self.db.execute("INSERT INTO local_runtime_sessions VALUES ('root',NULL,?,'conversation',0,'started',?,NULL,NULL,NULL)",
-                        (str(Path.cwd()), json.dumps(self.settings)))
+        self.parent_settings = dict(self.settings, effectiveModel="minimax/MiniMax-M3.1-Flash",
+                                    effectiveModelThinking={"effort": "default"})
+        self.db.execute("INSERT INTO local_runtime_sessions VALUES ('root',NULL,?,'conversation',0,'started',?,NULL,NULL,'y/m/d/root')",
+                        (str(Path.cwd()), json.dumps(self.parent_settings)))
         self.db.commit()
+        self.call = dict(schemaVersion=1, provider="minimax", model="MiniMax-M4", thinkingLevel="low",
+                         tools=[{"name": "task"}, {"name": "bash"}])
+        self.snapshot = self.home / "v2/sessions/y/m/d/root/llm-call.json"
+        self.snapshot.parent.mkdir(parents=True)
+        self.snapshot.write_text(json.dumps(self.call))
 
     def launch(self, *flags):
         return self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), *flags)
@@ -71,8 +78,20 @@ class NativeScoutTests(WorkflowCase):
             for change in ({"advisor": {"enabled": True}}, {"toolCallMode": "ptc"}, {"effectiveModel": "external/m"}):
                 self.db.execute("UPDATE local_runtime_sessions SET extra_data_json=?", (json.dumps(self.settings | change),))
                 self.db.commit()
-                with self.assertRaisesRegex(AgentBoxError, "managed"):
+                with self.subTest(change=change), self.assertRaisesRegex(AgentBoxError, "managed"):
                     self.launch("--native")
+
+    def test_account_must_be_running_the_requested_model_and_effort(self):
+        """A built-in catalog or saved session default can differ from the active request."""
+        self.db.execute("UPDATE local_runtime_sessions SET extra_data_json=?", (json.dumps(self.settings),))
+        self.db.commit()
+        for change in ({"provider": "other"}, {"model": "MiniMax-M3.1-Flash"}, {"thinkingLevel": "high"},
+                       {"tools": [{"name": "bash"}]}, {"schemaVersion": 2}):
+            self.snapshot.write_text(json.dumps(self.call | change))
+            with self.subTest(change=change), self.assertRaisesRegex(AgentBoxError, "managed"):
+                self.launch("--native")
+        self.snapshot.unlink()
+        self.assertFalse(mcode_scout.eligible(self.config, self.spec))
 
     def test_observers_keep_a_shared_profile_until_idle_and_leave_edits_alone(self):
         """An account may serve two sessions whose saved models differ."""
@@ -116,6 +135,8 @@ class NativeScoutTests(WorkflowCase):
         self.db.commit()
         self.log = self.home / "v2/sessions/y/m/d/child/messages.jsonl"
         self.log.parent.mkdir(parents=True)
+        tools = [{"name": name} for name in ("read", "grep", "glob", "tool_search", "mcp_invoke")]
+        self.log.with_name("llm-call.json").write_text(json.dumps(dict(self.call, tools=tools)))
         assistant = dict(role="assistant", model="MiniMax-M4", provider="minimax")
         wrapper = ("<system-reminder>\n<agent-context>\n  sessionId: child\n  parentSessionId: root\n"
                    "  resultDelivery: runtime-managed. Return your result normally.\n  date: Tue Dec 15 2026\n"
@@ -125,9 +146,10 @@ class NativeScoutTests(WorkflowCase):
             page = Path(artifact["path"]).with_name(text_delivery.page_name(index))
             call = dict(type="toolCall", name="read", id=str(index))
             file = dict(path=str(page), content=page.read_text(), wholeFileAutoTruncated=False, truncatedByOutputLimit=False)
+            shown = "".join(f"{n:6}→{line}" for n, line in enumerate(file["content"].splitlines(keepends=True), 1))
             messages.extend([dict(assistant, stopReason="toolUse", content=[dict(type="text", text="progress"), call]),
                              dict(role="toolResult", isError=False, toolName="read", toolCallId=str(index),
-                                  details={"textFile": file})])
+                                  content=[dict(type="text", text=shown)], details={"textFile": file})])
         self.text = "Δ" * 2000 + "final answer"
         messages.append(dict(assistant, stopReason="stop", content=[dict(type="thinking"), dict(type="text", text=self.text)]))
         return [dict(turn_id=turn, message=item) for item in messages]
@@ -182,7 +204,10 @@ class NativeScoutTests(WorkflowCase):
         extra[0]["message"]["content"].insert(0, dict(type="text", text="prior context"))
         with self.assertRaisesRegex(AgentBoxError, "Discard"):
             record(extra)
+        shown = rows[2]["message"]["content"][0]["text"]
         for pos, changes in ((2, {"isError": True}), (2, {"toolName": "write"}), (2, {"details": {}}),
+                             (2, {"content": []}), (2, {"content": [dict(type="text", text=shown[:-1])]}),
+                             (2, {"content": [dict(type="text", text=shown.replace("1→", "2→", 1))]}),
                              (-1, {"model": "other"}), (-1, {"stopReason": "length"}), (0, {"content": []})):
             invalid = copy.deepcopy(rows)
             invalid[pos]["message"].update(changes)
@@ -191,6 +216,13 @@ class NativeScoutTests(WorkflowCase):
         for invalid in (rows[:-1], [rows[0], rows[-1]], rows + [rows[-1]]):
             with self.assertRaisesRegex(AgentBoxError, "Discard"):
                 record(invalid)
+        call = self.log.with_name("llm-call.json")
+        original = call.read_bytes()
+        for change in (dict(thinkingLevel="high"), dict(tools=[{"name": "read"}, {"name": "write"}])):
+            call.write_text(json.dumps(json.loads(original) | change))
+            with self.subTest(change=change), self.assertRaisesRegex(AgentBoxError, "Discard"):
+                record(rows)
+        call.write_bytes(original)
         self.db.execute("UPDATE local_runtime_sessions SET extra_data_json=? WHERE session_id='child'",
                         (json.dumps(dict(self.settings, effectiveModelThinking={"effort": "high"})),))
         self.db.commit()
