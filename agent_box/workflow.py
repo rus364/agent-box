@@ -2846,8 +2846,6 @@ def native_result(args, root, binding, adapter, config, task):
     the answer came from a profile the route did not choose. This catches a
     mistaken spawn, not a false statement.
     """
-    if session_provider() == "mcode" or args.provider == "mcode":
-        raise AgentBoxError("MiniMax requires a managed independent reviewer")
     if not args.provider or not args.model:
         raise AgentBoxError("Name the native reviewer that ran: --result FILE --provider PROVIDER --model MODEL")
     with lock(root, "review-budget"):

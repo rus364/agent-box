@@ -113,7 +113,10 @@ class NativeScoutTests(WorkflowCase):
         self.log = self.home / "v2/sessions/y/m/d/child/messages.jsonl"
         self.log.parent.mkdir(parents=True)
         assistant = dict(role="assistant", model="MiniMax-M4", provider="minimax")
-        messages = [dict(role="user", content=[dict(type="text", text=launch["message"])])]
+        wrapper = ("<system-reminder>\n<agent-context>\n  sessionId: child\n  parentSessionId: root\n"
+                   "  resultDelivery: runtime-managed. Return your result normally.\n  date: Tue Dec 15 2026\n"
+                   "</agent-context>\n\n<persona_missing>\nProfile instructions\n</persona_missing>\n</system-reminder>\n\n")
+        messages = [dict(role="user", content=[dict(type="text", text=wrapper + launch["message"])])]
         for index in range(1, artifact["pages"]+1):
             page = Path(artifact["path"]).with_name(text_delivery.page_name(index))
             call = dict(type="toolCall", name="read", id=str(index))
@@ -135,6 +138,18 @@ class NativeScoutTests(WorkflowCase):
         result = record(rows)
         self.assertEqual(Path(result["response_path"]).read_text(), self.text)
         self.assertEqual(delivered_bytes(result["response_text"]), self.text.encode())
+        original = rows[0]["message"]["content"][0]["text"]
+        prefix = original.removesuffix(launch["message"])
+        for text in ("prior context\n" + original, prefix + "prior context\n" + launch["message"],
+                     prefix + original, original.replace("parentSessionId: root", "parentSessionId: other")):
+            invalid = copy.deepcopy(rows)
+            invalid[0]["message"]["content"][0]["text"] = text
+            with self.assertRaisesRegex(AgentBoxError, "Discard"):
+                record(invalid)
+        extra = copy.deepcopy(rows)
+        extra[0]["message"]["content"].insert(0, dict(type="text", text="prior context"))
+        with self.assertRaisesRegex(AgentBoxError, "Discard"):
+            record(extra)
         for pos, changes in ((2, {"isError": True}), (2, {"toolName": "write"}), (2, {"details": {}}),
                              (-1, {"model": "other"}), (-1, {"stopReason": "length"}), (0, {"content": []})):
             invalid = copy.deepcopy(rows)
@@ -151,5 +166,5 @@ class NativeScoutTests(WorkflowCase):
             record(rows)
         with self.assertRaisesRegex(AgentBoxError, "verify the child"):
             self.run_workflow("delegate-result")
-        with self.assertRaisesRegex(AgentBoxError, "managed independent"):
+        with self.assertRaisesRegex(AgentBoxError, "No native review round"):
             self.run_workflow("review", "1", "--provider", "codex", "--model", "m", "--result", str(self.report))

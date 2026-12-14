@@ -102,7 +102,7 @@ def child_turn(db, owner, title, spec):
             and actual["variant"] == "thinking" and actual["thinking"]["effort"] == spec["effort"]
             and definition["exactOwnerName"] == ROLE and set(tools["tools"]) == TOOLS and tools["mcpServers"] == [":none"]
             and definition["systemPrompt"].strip() == profile_instructions("scout"))
-    return history, meta["subTurnId"], actual["modelId"]
+    return history, child, meta["subTurnId"], actual["modelId"]
 
 
 def messages(home, history):
@@ -120,10 +120,18 @@ def messages(home, history):
         yield parse_shared_json(line)
 
 
-def answer(rows, turn, model, artifact, pages):
+def answer(rows, owner, child, turn, model, artifact, pages):
     first = next(rows, None)
-    require(first and first["turn_id"] == turn and first["message"]["role"] == "user"
-            and first["message"]["content"][-1]["text"].endswith(bootstrap("scout", artifact)))
+    require(first and first["turn_id"] == turn and first["message"]["role"] == "user")
+    # 0.8.8 prepends a runtime reminder with the session IDs, clock and
+    # optional persona notice. Only the first closing tag delimits its input.
+    block, = first["message"]["content"]
+    require(block["type"] == "text")
+    reminder, separator, prompt = block["text"].partition("\n</system-reminder>\n\n")
+    header = (f"<system-reminder>\n<agent-context>\n  sessionId: {child}\n"
+              f"  parentSessionId: {owner}\n  resultDelivery: runtime-managed. ")
+    require(separator and reminder.startswith(header) and reminder.endswith(("</agent-context>", "</persona_missing>"))
+            and prompt == bootstrap("scout", artifact))
     folder = Path(artifact["path"]).parent
     page = 0
     pending = {}
@@ -167,7 +175,8 @@ def result(config, ident):
         spec = agent_profiles.mcode_scout(models)
         home = profile(config, spec)
         with mcode_account.session_database(home) as db:
-            history, turn, model = child_turn(db, parent(db), task_call(artifact)["description"], spec)
-        return answer(messages(home, history), turn, model, artifact, pages)
+            owner = parent(db)
+            history, child, turn, model = child_turn(db, owner, task_call(artifact)["description"], spec)
+        return answer(messages(home, history), owner, child, turn, model, artifact, pages)
     except (*INVALID, IndexError, AgentBoxError):
         raise AgentBoxError(UNVERIFIED) from None

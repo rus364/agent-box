@@ -923,6 +923,18 @@ class ReviewWorkflowTests(WorkflowCase):
                                                       "--author", "codex", "--brief", str(brief), "--managed"])
                 self.assertEqual(self.native_result()["verdict"], "PASS")
 
+    def test_minimax_can_relay_only_the_reviewer_selected_before_switching_coordinators(self):
+        """The recorded round selects the reviewer even if another CLI submits its answer."""
+        opened = self.native_round()
+        self.run_as("mcode")
+        with self.assertRaisesRegex(AgentBoxError, "expects profile"):
+            self.run_workflow("review", "1", "--result", str(self.report), "--round", opened["round"],
+                              "--provider", "codex", "--model", "m")
+        self.assertEqual(self.budget()["used"], 0)
+        result = self.native_result(round_id=opened["round"])
+        self.assertEqual(result["reconciliation"]["status"], "applied")
+        self.assertEqual(result["route"]["provider"], "claude")
+
     def test_empty_list_in_minimax_requires_managed_review_before_opening_a_round(self):
         """A named API session cannot substitute the coordinator for an independent reviewer."""
         self.config.workflow.review.models = []
