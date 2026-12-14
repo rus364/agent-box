@@ -54,6 +54,66 @@ class ReviewWorkflowTests(WorkflowCase):
         super().setUp()
         self.config.workflow.review.policy = "always"
 
+    def test_private_change_blocks_both_review_backends_before_writing_a_patch(self):
+        """A deleted login still appears in a patch, including the old side of a rename."""
+        old, new = self.root / "original\nlogin", self.root / "renamed login"
+        old.write_text("synthetic-only\n")
+        gw.git(self.root, "add", ".")
+        gw.git(self.root, "commit", "-m", "Before review")
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        old.rename(new)
+        gw.git(self.root, "add", "-A")
+        gw.git(self.root, "commit", "-m", "Relocate")
+        for operation, credential in (("from", old), ("to", new), ("delete", old)):
+            if operation == "delete":
+                gw.git(self.root, "rm", new.name)
+                gw.git(self.root, "commit", "-m", "Remove")
+            for launch in ("--managed", "--native"):
+                with (self.subTest(operation=operation, launch=launch), patch.dict(os.environ, CODEX_AUTH_PATH=str(credential)),
+                      patch.object(workflow, "atomic_write_file", wraps=workflow.atomic_write_file) as write,
+                      patch.object(workflow, "run") as run):
+                    with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                        self.run_workflow("review", "1", launch)
+                    run.assert_not_called()
+                    self.assertFalse(any(call.args[0].name == "full.diff" for call in write.call_args_list))
+                    self.assertEqual(self.budget()["used"], 0)
+                    self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+
+    def test_private_instructions_cannot_reintroduce_an_unchanged_credential(self):
+        """The required instruction pages and inline roles share the same exclusion."""
+        login = self.root / "account"
+        login.write_text("synthetic-only")
+        (self.root / "AGENTS.md").write_text("Read @account\n")
+        with patch.dict(os.environ, CODEX_AUTH_PATH=str(login)):
+            for reading in (True, False):
+                with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                    workflow.repository_instruction_evidence(self.root, reading=reading)
+
+    def test_submodule_patches_show_the_gitlink_without_inlining_private_source(self):
+        """Local diff.submodule configuration must not enlarge the assigned repository."""
+        from agent_box import role_tools
+        sub = self.root / "child"
+        gw.git(self.root, "init", "-q", "child")
+        gw.git(self.root, "config", "diff.submodule", "diff")
+        for value in ("before", "after"):
+            (sub / "login").write_text(f"synthetic-{value}\n")
+            gw.git(sub, "add", ".")
+            gw.git(sub, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", value)
+            gw.git(self.root, "add", "child")
+            gw.git(self.root, "commit", "-m", "Change gitlink")
+            if value == "before":
+                gw.git(self.root, "branch", "-f", "main", "HEAD")
+        self.assertIn("synthetic-after", gw.git(self.root, "diff", "main...HEAD"))
+        with patch.dict(os.environ, CODEX_AUTH_PATH=str(sub / "login")):
+            opened = self.native_round()
+            manifest, _ = package(payload_of(self.delegation_input(opened).read_text()))
+            evidence = Path(manifest["artifacts"]["full.diff"]["path"]).read_text()
+            history = role_tools.history(self.root, dict(commit=gw.head_sha(self.root)), protected=[sub / "login"])
+            for text in (evidence, history):
+                self.assertNotIn("synthetic-", text)
+                self.assertIn("Subproject commit " + gw.head_sha(sub), text)
+            self.native_result()
+
     def test_receipt_write_refusal_preserves_the_round_and_never_calls_the_reviewer(self):
         """A private stream fallback is useful only when the verdict can be saved."""
         from agent_box import review_results
@@ -1805,7 +1865,9 @@ class FinalReviewTests(WorkflowCase):
         settings.final_review = False
         settings.models = []
         self.run_workflow("validate", "1", "--", "true")
-        with routing_session("codex"), patch.dict(os.environ, {BASELINE_ENV: "external"}):
+        baseline = self.root.parent / "api-baseline.json"
+        baseline.write_text("{}")
+        with routing_session("codex"), patch.dict(os.environ, {BASELINE_ENV: str(baseline)}):
             self.native_round()
             first = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
                                       "--model", self.final["model"], "--effort", "high")
@@ -2065,8 +2127,8 @@ class ReviewerInputTests(unittest.TestCase):
             workflow.cleanup_review_evidence(Path(artifacts["full.diff"]["path"]).parent)
             self.assertFalse(Path(artifacts["diff-index-lines.txt"]["path"]).exists())
 
-    def test_submodule_summaries_keep_the_full_patch_without_an_index(self):
-        """A child file's header cannot substitute for the enclosing submodule in the index."""
+    def test_submodule_settings_cannot_expand_the_parent_patch_or_break_its_index(self):
+        """Index the enclosing gitlink without exposing another repository's log or source."""
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as child_directory:
             root = repository(directory)
             child = repository(child_directory, remote=False)
@@ -2095,12 +2157,14 @@ class ReviewerInputTests(unittest.TestCase):
                     self.assertIn(included, expected)
                     prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", mode,
                                                        text_settings=WorkflowConfig(text_max_bytes=1048576))
-                    self.assertIn("diff --git or Submodule headers", prompt)
+                    self.assertIn("diff --git", prompt)
                     manifest, _ = package(payload_of(prompt))
                     artifacts = manifest["artifacts"]
-                    self.assertEqual(Path(artifacts["full.diff"]["path"]).read_bytes(), expected)
+                    actual = Path(artifacts["full.diff"]["path"]).read_bytes()
+                    self.assertNotIn(included, actual)
+                    self.assertEqual(actual, gw.git(root, "diff", "--submodule=short", span, "--", raw=True))
                     self.assertIn("M\tnested", Path(artifacts["changed-paths.txt"]["path"]).read_text())
-                    self.assertNotIn("diff-index.txt", artifacts)
+                    self.assertIn("nested\tpatch=", Path(artifacts["diff-index.txt"]["path"]).read_text())
 
     def test_explicit_larger_limit_keeps_all_required_content_and_compact_metadata_still_has_its_own_bound(self):
         """A deliberate larger budget preserves requirements; a tiny metadata budget still fails early."""

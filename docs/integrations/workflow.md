@@ -690,7 +690,11 @@ and when a result is recorded. Required reading has a fixed 262,144-byte bound
 that `text_max_bytes` does not change; above it the round refuses before it is
 reserved and the user decides how to reduce the scope.
 The complete Git inventory in `changed-paths.txt` and the saved `full.diff`
-remain hashed evidence. For a large patch, an optional bounded `diff-index.txt`
+remain hashed evidence. Review refuses changes touching known private
+integration paths, including deletions and either side of a rename.
+Repository instructions cannot import private inputs. Submodule patches
+show the commit change without including another repository's files.
+For a large patch, an optional bounded `diff-index.txt`
 adds file sections and a preview of hunk locations in
 `patch-line:head-line+count` form. Renames keep both paths. Binary and
 metadata-only changes still have a patch range. Start with the index when

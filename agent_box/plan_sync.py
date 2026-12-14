@@ -321,7 +321,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     prompt += integration(root, adapter, task) + "\n"
     from .workflow_behavior import instructions
     prompt += instructions("sync")
-    guidance = workflow.repository_instructions(root, config.workflow)
+    guidance = workflow.repository_instructions(root, config.workflow, config=config)
     if guidance:
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker

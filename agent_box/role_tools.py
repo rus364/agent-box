@@ -93,6 +93,19 @@ def private_profile_paths(original, config):
     yield from cli_private_paths(account, profile)
 
 
+def private_locations(original, config):
+    """Use the same private names for live tools, deleted paths and review inputs."""
+    from .external_launch import BASELINE_ENV
+    from .paths import launcher_private_paths
+    paths = set(launcher_private_paths(original))
+    paths.update(private_profile_paths(original, config))
+    if baseline := os.environ.get(BASELINE_ENV):
+        paths.add(Path(baseline))
+    # A deleted file can have no current target. Keep both spellings.
+    # realpath also tolerates inactive profile link cycles on Python 3.11.
+    return {Path(name) for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
+
+
 def nested_git_paths(root, search, excluded):
     """An alternate object store can be a sibling of its only referring checkout."""
     from .repo_binding import NoWorktree, alternate_object_dirs, git_dir
@@ -141,8 +154,8 @@ def nested_git_paths(root, search, excluded):
 def server(route, role, private, root, read_paths, *, config=None):
     from . import runtime
     from .atomicio import atomic_write_json
-    from .external_launch import BASELINE_ENV, builtin_environment, tracker_transport
-    from .paths import anchor_ca_paths, launcher_private_paths, state_roots
+    from .external_launch import builtin_environment, tracker_transport
+    from .paths import anchor_ca_paths, state_roots
     from .workflow_state import WORKFLOW_STATE
     # The CLI can reapply endpoint settings before it starts this server.
     # Capture the tracker's own settings before crossing that boundary.
@@ -197,17 +210,9 @@ def server(route, role, private, root, read_paths, *, config=None):
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
     roots = {Path(p).resolve() for p in (root, *read_paths)}
-    private_paths = set(launcher_private_paths(original))
-    private_paths.update(private_profile_paths(original, config))
-    if baseline := os.environ.get(BASELINE_ENV):
-        private_paths.add(Path(baseline))
-    for path in sorted(private_paths):
-        # Python 3.11 Path.resolve raises RuntimeError for a link cycle
-        # even in non-strict mode. realpath keeps the unresolved suffix
-        # excluded, and the file tools never follow links on traversal.
-        for location in {Path(os.path.abspath(path)), Path(os.path.realpath(path))}:
-            if any(base in location.parents for base in roots) and str(location) not in protected:
-                protected.append(str(location))
+    for location in sorted(private_locations(original, config)):
+        if any(base in location.parents for base in roots) and str(location) not in protected:
+            protected.append(str(location))
     if not pages_only:
         project = Path(root).resolve()
         excluded = set(protected + workflow_paths)
@@ -325,7 +330,8 @@ def history(root, args, git=None, *, review_head=None, protected=()):
         # rename. Keep empty commits and the original graph for pagination.
         exclusions = [":(top,exclude,literal)" + str(Path(p).relative_to(root))
                       for p in protected if Path(p).is_relative_to(root)]
-        options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--format=%H %s",
+        options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--submodule=short",
+                   "--ignore-submodules=none", "--format=%H %s",
                    *(["--no-renames", "--full-history", "--sparse"] if exclusions else []), *options, "--", *exclusions]
     command = [*prefix, *options]
     with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

@@ -83,14 +83,14 @@ def review_input_names(path, written=()):
     return names
 
 
-def repository_instructions(root, settings=None):
+def repository_instructions(root, settings=None, *, config=None):
     """Claude's --safe-mode disables CLAUDE.md discovery, so the handoff carries it.
 
     Safe mode is still the right context for a delegated agent - it excludes the
     user's hooks, skills, MCP servers and agents - but the repository's own rules
     are part of the task, not a customization, so they travel in the prompt.
     """
-    parts = [f"----- {name} -----\n{text}" for name, text in repository_instruction_evidence(root, settings)]
+    parts = [f"----- {name} -----\n{text}" for name, text in repository_instruction_evidence(root, settings, config=config)]
     for name in INSTRUCTION_FILES:
         path = Path(root) / name
         if path.is_symlink():
@@ -132,7 +132,16 @@ def instruction_imports(text):
             re.findall(r'''(?<![\w\\'"`])@((?:\\ |[^\s`'"<>()[\]{}\\])+)''', prose)]
 
 
-def repository_instruction_evidence(root, settings=None, *, reading=False):
+def private_inputs(root, config):
+    from .external_launch import builtin_environment
+    from .role_tools import private_locations
+    locations = private_locations(builtin_environment(os.environ), config)
+    # The project itself may double as a CLI home. Its sensitive entries
+    # are listed individually alongside the home directory.
+    return locations.difference({root, *root.parents})
+
+
+def repository_instruction_evidence(root, settings=None, *, reading=False, config=None, private=None):
     """Snapshot mandatory imports once, bounded before they reach any role's context.
 
     Inline roles share workflow.text_max_bytes; a reviewer pages them as required
@@ -145,6 +154,8 @@ def repository_instruction_evidence(root, settings=None, *, reading=False):
     bound = REVIEW_READING_MAX_BYTES if reading else settings.text_max_bytes
     root = Path(root).absolute()
     pending = [(root / name, 0) for name in repository_instruction_paths(root)]
+    if pending and private is None:
+        private = private_inputs(root, config)
     result, seen, size = [], set(), 0
     for path, depth in pending:
         path = Path(os.path.abspath(path))
@@ -152,6 +163,8 @@ def repository_instruction_evidence(root, settings=None, *, reading=False):
             continue
         seen.add(path)
         name = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+        if path in private or not private.isdisjoint(path.parents):
+            raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
         try:
             if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
                 raise AgentBoxError(f"Repository instruction import {name} is missing, non-regular or symlinked")
@@ -1594,12 +1607,26 @@ def _write_review_artifact(path, data):
 
 
 def write_review_evidence(root, task_id, delegation, boundaries,
-                          descriptions, author_report, recorded_validation):
+                          descriptions, author_report, recorded_validation, *, config=None):
     """Materialize one round without retiring evidence another reviewer may be reading."""
     path = review_evidence_path(root, task_id, delegation)
     if path.resolve().is_relative_to(Path(root).resolve()):
         raise AgentBoxError("Review evidence must be outside the repository; relocate workflow state")
     check_input_directory(path)
+    project = Path(root).resolve()
+    private = private_inputs(project, config)
+    diff = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--submodule=short", "--ignore-submodules=none", "--find-renames")
+    span = boundaries["diff_range"]
+    if any(project in location.parents for location in private):
+        # Capture both sides of renames, including removed credentials.
+        # Filtering a patch would falsely present it as a complete review.
+        names = gw.git(root, *diff, "--no-renames", "--name-only", "-z", span, "--", raw=True)
+        for raw in names.split(b"\0"):
+            if raw:
+                item = project / os.fsdecode(raw)
+                if item in private or not private.isdisjoint(item.parents):
+                    raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
     try:
         path.mkdir(mode=0o700, parents=True)
     except OSError as exc:
@@ -1610,9 +1637,6 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     try:
         # Git's quoted names keep the inventory usable in text-only tools,
         # including rounds whose patch cannot be indexed.
-        diff = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-                "--find-renames")
-        span = boundaries["diff_range"]
         patch_path = path / "full.diff"
         written.add(patch_path.name)
         atomic_write_file(patch_path, lambda stream: gw.git(root, *diff, span, "--", raw=True, stdout=stream), 0o400)
@@ -1635,7 +1659,7 @@ def write_review_evidence(root, task_id, delegation, boundaries,
             contents["diff-text.txt"] = escaped
         elif fragments := fragment_lines(patch):
             contents["diff-lines.txt"] = fragments
-        instructions = repository_instruction_evidence(root, reading=True)
+        instructions = repository_instruction_evidence(root, reading=True, private=private)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
         manifest = {"boundaries": boundaries, "artifacts": {
@@ -1731,7 +1755,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
                   "head_commit": head, "diff_range": diff_range}
     evidence_path, manifest_sha256 = write_review_evidence(
         root, task.id, delegation, boundaries, review_descriptions(task, parent, tasks), brief,
-        saved.get("validation"))
+        saved.get("validation"), config=text_config)
     reading = json.loads((evidence_path / "manifest.json").read_bytes())["required_reading"]
     handoff = {
         "task_description": str(evidence_path / "task.md"),
@@ -1771,7 +1795,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "the rows read until the desired line number and offset zero. Read up to three rows at a time. Read short lines at their original numbers in the corresponding evidence file. "
         "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
         "patch section to see deleted code. When locations are absent, use git diff for selected paths "
-        "and the recorded range, or locate diff --git or Submodule headers in the patch view and read "
+        "and the recorded range, or locate diff --git headers in the patch view and read "
         "bounded ranges. For overlong headers, use the offset-zero fragment in diff-lines.txt. "
         "Keep all changed paths in scope, including renames. "
         "If the checked-out source differs, inspect source at the recorded head commit. "
@@ -2501,7 +2525,7 @@ def delegate(args, root, binding, adapter, config):
     elif not models:
         raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
                             f"session; configure candidates there to delegate it")
-    guidance = repository_instructions(root, config.workflow)
+    guidance = repository_instructions(root, config.workflow, config=config)
     grants = f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n" if writes else ""
     fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + grants
     from . import text_delivery
