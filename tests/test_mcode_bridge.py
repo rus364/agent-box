@@ -636,6 +636,38 @@ input()
                 self.assertEqual(bridge.check_profile(), (shell, []))
         self.assertFalse(shell.exists())
 
+    def test_detached_observer_recovery_is_visible_after_it_exits(self):
+        """The launch acknowledgement precedes cleanup, so a later check must find displaced edits."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        with bridge.profile_lock(self.root, create=True) as held:
+            account = bridge.profile_identity(*held)
+            bridge.apply_profile(self.root, held[0], scout=models)
+        profile = self.root / "agents/ab-scout/agent.md"
+        first = self.root / "first"
+        first.write_text("first edit")
+        rename = os.rename
+
+        def save(source, target):
+            if Path(source).name == profile.name:
+                first.replace(profile)
+                rename(source, target)
+                profile.write_text("later edit")
+            else:
+                rename(source, target)
+
+        request = dict(account=account, pid=os.getppid(), directory=str(self.root), browsers={}, notifications=False)
+        with (mock.patch("sys.stdin", io.StringIO(json.dumps(request))), mock.patch.object(bridge, "serve"),
+              mock.patch.object(os, "rename", save), contextlib.redirect_stdout(io.StringIO()) as ack):
+            bridge.watch()
+        self.assertEqual(json.loads(ack.getvalue()), [])
+        saved, = profile.parent.glob(".agent-box-retire-*/agent.md")
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
+              contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit)):
+            cli.config_command(["check", "mcode"])
+        self.assertIn(str(saved.parent), errors.getvalue())
+        self.assertIn(str(saved.parent), str(bridge.cleanup_profile(self.root)))
+        self.assertEqual((profile.read_text(), saved.read_text()), ("later edit", "first edit"))
+
     def test_observer_can_track_its_parent_without_pidfd_support(self):
         """Kernel restrictions on pidfd must not prevent launch or leave registrations live."""
         with bridge.profile_lock(self.root, create=True) as held:

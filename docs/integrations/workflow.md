@@ -125,13 +125,18 @@ reconciled with the original commit before validation.
 The delegated roles use matching native profile names: `ab-worker`, `ab-scout`,
 `ab-sync` and `ab-reviewer`.
 
-Agent-box checks native profile files and their ownership markers for open
-writers with a Linux read lease. Readers can stay open. If a file changed
+Before replacing or retiring native profile files and their ownership
+markers, agent-box checks for open writers with a Linux read lease.
+Readers can stay open. New permanent profiles use exclusive creation.
+Temporary MiniMax profiles also need lease support for automatic cleanup.
+If a file changed
 or a writer is still open, finish editing and retry `agent-box config apply`.
 If the filesystem refuses leases, keep the original files and use a profile
 directory on a filesystem that supports them. A second concurrent save
 can leave a recovery copy in the reported `.agent-box-retire-*` or
 `.agent-box-edit-*` directory. Inspect both copies before retrying.
+After a MiniMax observer exits, select the same account and run
+`agent-box config check mcode` to locate surviving recovery directories.
 
 A brief is a compact English file outside the working tree: the goal, scope
 and relevant paths, decisions and limitations. Every assignment gets a fresh

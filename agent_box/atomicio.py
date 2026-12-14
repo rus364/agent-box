@@ -357,12 +357,14 @@ def write_shared_json(path, data, original, original_stat, *, compact=False):
     _write_shared_file(path, original, original_stat, stage)
 
 
-def write_shared_text(path, text, original, original_stat, mode=0o600):
+def write_shared_text(path, text, original, original_stat, mode=0o600, *, temporary=False):
     if original == text.encode():
         _require_shared_snapshot(path, original_stat, f"{path} changed during apply; retry")
         return
+    # Exclusive creation displaces nothing. Temporary profiles must also
+    # support unattended retirement when the last observer exits.
     _write_shared_file(path, original, original_stat, lambda staged: atomic_write_text(staged, text, mode),
-                       protect_writers=True)
+                       protect_writers=temporary or original_stat is not None)
 
 
 def _write_shared_file(path, original, original_stat, stage, *, protect_writers=False):

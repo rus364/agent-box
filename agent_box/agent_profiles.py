@@ -163,12 +163,12 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
     return current == expected and hashlib.sha256(current).hexdigest() in digests
 
 
-def reconcile_file(path, content, messages, *, owned_only=False):
+def reconcile_file(path, content, messages, *, temporary=False):
     """All providers share two-phase ownership, including MiniMax's nested profile."""
     marker = path.with_name(path.name + ".agent-box")
     saved, stamp = read_shared_file(marker, preserve_special=True)
     digests = ownership_digests(saved)
-    if owned_only and not digests:
+    if temporary and content is None and not digests:
         return
     original, info = read_shared_file(path, preserve_special=True)
     current = hashlib.sha256(original).hexdigest() if original is not None else None
@@ -195,11 +195,11 @@ def reconcile_file(path, content, messages, *, owned_only=False):
     # Prepare ownership first: interruption at either later write
     # leaves both the old and the new complete file recognizable.
     prepared = (current + "\n" if current and current != digest else "") + digest + "\n"
-    write_shared_text(marker, prepared, saved, stamp, 0o644)
+    write_shared_text(marker, prepared, saved, stamp, 0o644, temporary=temporary)
     saved, stamp = read_shared_file(marker, preserve_special=True)
     if saved != prepared.encode():
         raise SharedFileConflict(f"{marker} changed during apply; retry")
-    write_shared_text(path, content, original, info, 0o644)
+    write_shared_text(path, content, original, info, 0o644, temporary=temporary)
     write_shared_text(marker, digest + "\n", saved, stamp, 0o644)
 
 
@@ -212,10 +212,10 @@ def mcode_scout(models):
     return None
 
 
-def sync_mcode(home, models):
-    """The caller holds the account lock. Pin both nested directories against retargeting."""
+def sync_mcode(home, models, *, check=False):
+    """Pin both nested directories. Writers hold the account lock."""
     from .workflow_state import open_directory
-    spec = mcode_scout(models)
+    spec = None if check else mcode_scout(models)
     content = content_for("mcode", "scout", None, spec, models) if spec else None
     messages = []
     with contextlib.ExitStack() as stack:
@@ -234,8 +234,17 @@ def sync_mcode(home, models):
                 raise
             directory = Path(f"/proc/self/fd/{fd}")
         location = str(home / "agents/ab-scout")
+        # The detached observer has no user-facing output at retirement.
+        # The displaced copies themselves survive a crash or a lost report.
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if (re.fullmatch(r"\.agent-box-(?:edit|retire)-[a-z0-9_]{8}", entry.name)
+                        and entry.is_dir(follow_symlinks=False)):
+                    messages.append(f"MiniMax: inspect preserved scout files in {location}/{entry.name}")
+        if check:
+            return messages
         try:
-            reconcile_file(directory / "agent.md", content, messages, owned_only=content is None)
+            reconcile_file(directory / "agent.md", content, messages, temporary=True)
         except AgentBoxError as exc:
             # Keep recovery paths usable after both pinned directory descriptors close.
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")

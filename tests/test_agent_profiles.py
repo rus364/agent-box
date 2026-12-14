@@ -65,6 +65,22 @@ class AgentProfileTests(unittest.TestCase):
                         agent_profiles.reconcile_file(profile, content, [])
                     self.assertEqual({path: path.read_bytes() for path in profile.parent.iterdir()}, before)
 
+    def test_first_install_and_unchanged_apply_do_not_require_leases(self):
+        """An exclusive new name displaces no inode even when the host disables leases."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = Config()
+            config.workflow.enabled = True
+            config.workflow.scout.models = [entry(p, "model", "high") for p in ("codex", "claude")]
+            with mock.patch.object(fcntl, "fcntl", side_effect=PermissionError("leases disabled")):
+                for _ in range(2):
+                    self.assertEqual(sync(config, root / "codex", root / "claude"), [])
+                temporary = [entry("mcode", "minimax/MiniMax-M4", "low")]
+                self.assertIn("open writers", " ".join(agent_profiles.sync_mcode(root, temporary)))
+                self.assertFalse(list((root / "agents/ab-scout").iterdir()))
+            self.assertTrue((root / "codex/agents/ab-scout.toml").is_file())
+            self.assertTrue((root / "claude/agents/ab-scout.md").is_file())
+
     def test_editor_save_at_publication_or_retirement_keeps_the_users_file(self):
         """The editor does not participate in the account lock, even during automatic cleanup."""
         for action in ("create", "upgrade", "retire"):
@@ -133,12 +149,12 @@ class AgentProfileTests(unittest.TestCase):
                     config.workflow.scout.models = [entry("codex", "new-model", "high")]
                     write = agent_profiles.write_shared_text
                     calls = 0
-                    def interrupted(*args):
+                    def interrupted(*args, **kwargs):
                         nonlocal calls
                         calls += 1
                         if calls == fail_at:
                             raise OSError("interrupted profile publication")
-                        return write(*args)
+                        return write(*args, **kwargs)
                     with mock.patch.object(agent_profiles, "write_shared_text", side_effect=interrupted):
                         with self.assertRaises(OSError):
                             sync(config, codex, claude)
@@ -160,10 +176,10 @@ class AgentProfileTests(unittest.TestCase):
             sync(config, codex, claude)
             config.workflow.scout.models = [entry("codex", "new-model", "high")]
             write = agent_profiles.write_shared_text
-            def interrupted(path, *args):
+            def interrupted(path, *args, **kwargs):
                 if path.suffix == ".toml":
                     raise OSError("interrupted")
-                return write(path, *args)
+                return write(path, *args, **kwargs)
             with mock.patch.object(agent_profiles, "write_shared_text", side_effect=interrupted):
                 with self.assertRaises(OSError):
                     sync(config, codex, claude)

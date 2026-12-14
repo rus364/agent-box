@@ -222,10 +222,10 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             report.append(f"MiniMax: cannot update shared skills in {directory}: {exc}")
     # Wait for the last observer. Even through a native alias, the scout's
     # digest marker supplies its own publication evidence.
-    if retiring and not check:
+    if retiring:
         from .agent_profiles import sync_mcode
         try:
-            report.extend(sync_mcode(directory, scout))
+            report.extend(sync_mcode(directory, scout, check=check))
         except (OSError, ValueError) as exc:
             report.append(f"MiniMax: cannot reconcile ab-scout in {directory}: {exc}")
     return report
