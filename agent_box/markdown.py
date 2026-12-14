@@ -196,7 +196,7 @@ class _ReportLiterals:
         self.tag = None
         self.ticks = 0
 
-    def feed(self, line, index, column):
+    def feed(self, line, index, column, *, raw=False):
         # A closing tag in a comment, attribute or code span is literal.
         # Scan each segment once, including attributes split over lines.
         text = line.lower()
@@ -233,6 +233,8 @@ class _ReportLiterals:
             elif token := _LITERAL.search(text, pos):
                 pos = token.end()
                 if token[0].startswith("`"):
+                    if raw:
+                        continue
                     width = len(token[0])
                     if not self.ticks:
                         # In prose one escape consumes only the first tick.
@@ -244,7 +246,7 @@ class _ReportLiterals:
                             self.ticks = width
                     elif self.ticks == width:
                         self.ticks = 0
-                elif self.ticks or escaped(text, token.start()):
+                elif not raw and (self.ticks or escaped(text, token.start())):
                     continue
                 elif closing := token[1]:
                     if self.quotes and closing == self.quotes[-1]:
@@ -293,26 +295,46 @@ def standalone_controls(text, *patterns, sync=False):
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # Renderers may leave an image with a filtered URI as ordinary
     # text. Never let that difference hide an opening or closing tag.
-    if "![" in text and _FILTERED_IMAGE.search(text):
-        if not _report_controls(_report_links(text, patterns, True), patterns, sync):
-            return False
-    return _report_controls(_report_links(text, patterns, False), patterns, sync)
-
-
-def _report_controls(text, patterns, sync):
-    if text is None:
+    inline = _report_links(text, patterns, False)
+    if inline is None or not _report_controls(text, inline, patterns, sync):
         return False
+    if "![" in text and _FILTERED_IMAGE.search(text):
+        filtered = _report_links(text, patterns, True)
+        if filtered is None or not _report_controls(text, filtered, patterns, sync):
+            return False
+    # A raw HTML block can also contain Markdown-looking examples. Check
+    # the HTML interpretation without losing the example check above.
+    return "<" not in text or _report_controls(text, inline, patterns, sync, raw=True)
+
+
+def _raw_fence_ends(lines, start):
+    """Only a paired example inside a raw block can quote an HTML delimiter."""
+    last = {}
+    for i in range(start + 1, len(lines)):
+        body = lines[i].strip(" \t")
+        if not body:
+            break
+        if body.startswith(("```", "~~~")) and not body.strip(body[0]):
+            last[body[0]] = i
+    return last
+
+
+def _report_controls(source, text, patterns, sync, *, raw=False):
     fence = quote_fence = None
     lines = text.splitlines()
+    original = source.splitlines() if text is not source else lines
     literals = _ReportLiterals(lines)
     columns = [0]
     paragraph = empty_item = False
     quoted = quote_line = False
     raw_html = None
+    raw_fences = None
     indented = padded = False
     for index, line in enumerate(lines):
         expanded = line.removeprefix("\ufeff").expandtabs(4)
         body = expanded.lstrip(" ")
+        original_body = (body if original is lines or original[index] == line else
+                         original[index].removeprefix("\ufeff").expandtabs(4).lstrip(" "))
         indent = len(expanded) - len(body)
         if empty_item and not body:
             columns.pop()
@@ -323,6 +345,10 @@ def _report_controls(text, patterns, sync):
             quoted = False
             if raw_html is _BLANK:
                 raw_html = None
+                raw_fences = None
+                # Literal backticks in raw HTML cannot start a Markdown
+                # fence that outlives the surrounding block.
+                fence = None
             quote_fence = None
             literals.ticks = 0
             continue
@@ -362,11 +388,11 @@ def _report_controls(text, patterns, sync):
             if indent < columns[-1] + 4 and body.startswith(fence) and not body.rstrip(" ").strip(fence[0]):
                 fence = None
             continue
-        if continuation and not literal_block:
+        if continuation and not literal_block and not (raw and raw_html):
             # Indented code cannot interrupt prose. Keep scanning inline
             # literals even when the text resembles a heading or fence.
             paragraph = True
-        elif not (literal_block or literals.end or literals.tag):
+        elif not (literal_block or raw and raw_html or literals.end or literals.tag):
             # A list, fence or quotation inside a raw block cannot
             # interrupt the search for its HTML terminator.
             if thematic_break(body) or continuing and re.fullmatch(r"(?:=+|-+) *", body):
@@ -392,15 +418,24 @@ def _report_controls(text, patterns, sync):
                 quoted, quote_fence = quoted_block(body[offset:])
                 continue
             fence = fence_marker(body[offset:])
+            if fence and raw_html is _BLANK:
+                if raw_fences is None:
+                    raw_fences = _raw_fence_ends(lines, index)
+                if raw_fences.get(fence[0], -1) <= index:
+                    fence = None
             if fence:
                 quoted = False
                 literals.ticks = 0
                 continue
-            raw_html = raw_html or html_end(body[offset:], continuing)
+            # Only the original block opener determines whether Markdown
+            # links are active. A literal image can contain real HTML.
+            raw_html = raw_html or html_end(original_body[offset:], continuing)
             # A list may start at any number after a completed HTML block.
             # Only ordinary prose restricts paragraph interruption to 1.
             paragraph = not (empty_item or raw_html or re.match(r"#{1,6}(?: |$)", body[offset:]))
-        literals.feed(body, index, columns[-1])
+        if raw_html:
+            body = original_body
+        literals.feed(body, index, columns[-1], raw=raw and bool(raw_html))
         if raw_html and raw_html.search(body):
             raw_html = None
     return True

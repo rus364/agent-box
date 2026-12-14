@@ -237,12 +237,13 @@ then enable the setting. Use **Bypass proxy for** to list hosts that should
 remain directly reachable. The default list covers localhost and loopback.
 
 The setting applies to new Claude, Codex and MiniMax Code processes in workspace
-boxes and with `--host`, and to managed Claude and Codex workflow launches. Both cases of `HTTP_PROXY`,
+boxes and with `--host`, including managed workflow launches. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
 external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.
-From `agent-box shell`, use `agent-box --host claude` or `agent-box --host codex`
-to launch in the current workspace. These commands and managed
+From `agent-box shell`, use `agent-box --host claude`, `agent-box --host codex`
+or `agent-box --host mcode` to launch in the current workspace. See the
+[MiniMax profile mount requirements](#minimax-code). These commands and managed
 `agent-box workflow` launches read a private file that the workspace clears
 on shutdown. Starting another box from that shell requires nested Podman.
 To proxy other shell commands, set the standard proxy variables in the caller

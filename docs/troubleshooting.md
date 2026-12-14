@@ -22,6 +22,12 @@ or the `usermod` line that adds a free subordinate UID/GID range. See
 agent-box mounts the host-backed agent state rather than keeping a second
 credential store.
 
+**MiniMax Code cannot find a login.** Use the same workspace and profile
+you used to sign in. A native host login and a workspace login are separate
+by default. For a built-in MiniMax workflow candidate in a box started by
+another CLI, check that the first launch included `--mcode-state`. See
+[sign-in and profile mounts](usage.md#minimax-code) before relaunching.
+
 **`gh` is unauthenticated inside the box.** That is the default; see
 [Git and GitHub](integrations/git.md).
 

@@ -113,7 +113,7 @@ alone. The interactive menu refuses in a box.
 
 ## Defaults
 
-**Clipboard images.** Interactive container Codex/Claude terminals support
+**Clipboard images.** Interactive Claude Code, Codex and MiniMax Code terminals in a box support
 Ctrl+V PNG paste automatically, including attach and `--no-tmux`. There is no
 configuration switch; only an explicit host key reads an image. See
 [host dependencies, bounds and cleanup](integrations/clipboard.md).
@@ -148,7 +148,7 @@ avoid explicit permission overrides in the CLI arguments. See
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | Default agent | `claude` | What a bare `agent-box` starts |
-| Container permission bypass | off for both agents | Keep provider-native permissions unless explicitly enabled |
+| Container permission bypass | off for Claude and Codex | Keep provider-native permissions unless explicitly enabled |
 | Claude status line | on | Workspace, Git state, context and provider usage in one line |
 | Git identity | on | `user.name` / `user.email` for commit attribution |
 | Provider transport settings | on | Base URL, proxies and CA bundle, so a box behind a proxy reaches the network |

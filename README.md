@@ -26,19 +26,19 @@ One project. One shared container. Your agents, shell, tools, state, and detacha
 
 AI coding agents are useful, but running them directly on your workstation
 gives them the same files, credentials, tools and processes that you have.
-agent-box runs Claude Code and Codex CLI inside a rootless Podman container
-while keeping the workflow close to local development:
+agent-box runs Claude Code, Codex CLI and MiniMax Code inside a rootless
+Podman container while keeping the workflow close to local development.
 
 - **Workspace isolation** — only the project root and the mounts you ask for are exposed.
-- **One box per project** — Claude, Codex and `agent-box shell` share the same container.
+- **One box per project** — all three agents and `agent-box shell` can share a compatible container.
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
 - **Persistent agent state** — logins, settings and history stay in the host's `~/.claude` and `~/.codex` or in workspace-specific MiniMax profiles.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
-- **Herdr Desktop** — Run your usual command in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when Claude Code or Codex needs input and reconnect to the session, on the host or in Podman. [Desktop guide](docs/integrations/herdr.md).
+- **Herdr Desktop** — Run your usual command in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when an agent needs input and reconnect to the session, on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md) and [MiniMax verification status](docs/integrations/minimax.md#what-has-been-checked).
 - **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
 
 > [!IMPORTANT]
-> A workspace box is one trust boundary. Claude, Codex, shells, hooks and
+> A workspace box is one trust boundary. Agents, shells, hooks and
 > daemons inside the same box share the same Unix user and PID namespace.
 
 ## Requirements
@@ -81,7 +81,7 @@ Shell completion, updating and uninstalling are covered in
 ## Quick start
 
 ```bash
-agent-box                 # the default agent (Claude unless you choose Codex)
+agent-box                 # your default agent, initially Claude Code
 agent-box shell           # a shell in this project's box
 agent-box attach          # reattach a detached session (detach with Ctrl-\ d)
 agent-box stop            # end the box and every session in it
@@ -102,13 +102,16 @@ flowchart LR
 
     Box --> Claude["Claude Code"]
     Box --> Codex["Codex CLI"]
+    Box --> MiniMax["MiniMax Code"]
     Box --> Shell["Shell"]
 
     Claude --> Tmux["tmux sessions"]
     Codex --> Tmux
+    MiniMax --> Tmux
     Shell --> Tmux
 
     State["~/.claude / ~/.codex"] -. host-backed state .-> Box
+    Profiles["MiniMax workspace profiles"] -. optional mount .-> Box
     Project["Project root\nsame absolute path"] -. explicit bind mount .-> Box
 ```
 
@@ -119,9 +122,11 @@ current directory and your agent state; any other host path, credential or
 device only when you enable it.
 
 **Host mode.** `--host` runs your installed `claude`, `codex` or `mcode` directly, with
-your own environment and credentials. Claude Code and Codex support workflow
-model routing and the optional isolated browser in both modes. MiniMax Code
-currently supports launch, account selection and session management.
+your own environment and credentials. All three CLIs support the optional
+[isolated browser](docs/integrations/browser.md) and [workflow model routing](docs/integrations/workflow.md#models-and-routing)
+in both modes. MiniMax Code runs [managed roles](docs/integrations/minimax.md#managed-workflow-roles)
+for workers, scouts, reviewers and Plan sync. A MiniMax coordinator needs
+configured managed candidates to delegate work.
 Extra workspace mounts remain container-only.
 
 **Configuration.** Built-in defaults, then your global

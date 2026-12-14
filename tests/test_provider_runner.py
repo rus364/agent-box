@@ -399,6 +399,25 @@ class ProviderRunnerTests(unittest.TestCase):
                 parse(evidence + "\n" + label)
         self.assertEqual(runner.review_report("> Paragraph\n## Verdict: PASS")["verdict"], "PASS")
 
+    def test_raw_html_owns_tags_in_markdown_looking_text_until_a_blank(self):
+        """An image in prose has alt text, while the same spelling in an HTML block contains live tags."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            for example in ("![Example <details>](image.png)", '[link](url "sample <details>")',
+                            '![alt](url "sample <details>")', "![marker \\<details>](img)",
+                            "![sample `<details>`](img)", "~~~\n![sample <details>](img)\n~~~"):
+                for opening in ("<div>\n", "<section>\n# Example\n", "<div>"):
+                    block = opening + example + "\n"
+                    with self.subTest(example=example, opening=opening, label=label):
+                        with self.assertRaises(AgentBoxError):
+                            parse(block + label + "\n</details>\n</div>")
+                        parse(block + "</details>\n\n" + label)
+                parse("<div>\n\n" + example + "\n\n" + label)
+            parse("<div>\n<details>\n![Example </details>](image.png)\n\n" + label)
+            with self.assertRaises(AgentBoxError):
+                parse("<div>\n<details>\n\n![Example </details>](image.png)\n\n" + label + "\n</details>")
+
     def test_image_descriptions_cannot_open_or_close_report_examples(self):
         """Image alt text and reference names are inert while normal link captions render markup."""
         from agent_box import plan_sync, provider_runner as runner

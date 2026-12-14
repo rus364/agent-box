@@ -1,8 +1,8 @@
 # Workspace and security model
 
-A workspace box is one trust boundary. Claude, Codex, shells, hooks and
-daemons inside the same box share one Unix user and PID namespace; agent-box
-isolates the box from the host, not the agents within it from each other.
+A workspace box is one trust boundary. Claude Code, Codex CLI, MiniMax Code,
+shells, hooks and daemons inside the same box share one Unix user and PID
+namespace. Processes in the box can access each other's mounted state.
 
 ## What a box can reach
 
@@ -57,8 +57,8 @@ container-engine socket; see [nested Podman](nested-podman.md).
 
 ## What agent-box is not
 
-agent-box is a local workspace runtime, not an agent platform. It provides
-isolated local Claude and Codex execution, workspace lifecycle, mounts and
+agent-box provides isolated local execution for Claude Code, Codex CLI and
+MiniMax Code, workspace lifecycle, mounts and
 identity handling, detachable sessions, controlled credential exposure and
 local integrations. It does not implement a cloud scheduler, a multi-user
 control plane, a Telegram bot platform or a remote-control protocol of its

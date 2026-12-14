@@ -1,11 +1,12 @@
 # Task workflow
 
-The workflow turns tracked tasks into reviewed, merged work. A coordinating
-agent — your Claude or Codex session — follows short `ab-*` skills that
-agent-box ships: it clarifies a task, plans it, implements it on a task branch,
-validates and reviews it, and lands it. Every step leaves its state where it
-belongs: lifecycle in the [tracker](tracker.md), code and branches in Git and
-GitHub.
+The workflow turns tracked tasks into reviewed, merged work. Your Claude Code,
+Codex CLI or MiniMax Code session coordinates the work using the `ab-*` skills
+shipped with agent-box. It clarifies the task, plans and implements the work
+on a task branch, runs validation, obtains an independent review and lands
+the changes. The [tracker](tracker.md) records the task lifecycle. Git and
+GitHub hold the code and branches. For MiniMax Code, configure
+[managed candidates](minimax.md#managed-workflow-roles) before delegating work.
 
 How the guarantees below are implemented is recorded in the
 [workflow design notes](../design/workflow.md).
