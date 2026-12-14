@@ -303,6 +303,10 @@ local Podman and runs in a separate container; disabled host browsing needs no
 Podman. The [k3s cluster](integrations/k3s.md) uses the same enabled setting and managed
 kubeconfig in both modes; host use requires local rootless Podman and kubectl.
 
+Direct sessions use Linux process handles through Python or libc. If the host
+cannot open or signal a handle, `--host stop` keeps the session registered.
+End that session and retry `agent-box --host stop` to finish cleanup.
+
 Inside a managed workspace, `--host` uses that box's cluster policy. In an
 ordinary Podman container, use `--no-k3s` to run the installed CLI without
 a managed cluster.

@@ -10,7 +10,7 @@ import sys
 import time
 from unittest import mock
 
-from agent_box import host_k3s, k3s, paths, runtime
+from agent_box import host_k3s, k3s, paths, pidfd, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -1079,7 +1079,7 @@ class SharedPolicyTests(K3sRuntimeTest):
         self.reserve()
         original = (self.root / host_k3s.FILE).read_bytes()
         with mock.patch.object(host_k3s, "local_podman", side_effect=AgentBoxError("unsupported endpoint")), \
-             mock.patch.object(signal, "pidfd_send_signal") as send, \
+             mock.patch.object(pidfd, "send_signal") as send, \
              self.assertRaisesRegex(AgentBoxError, "unsupported endpoint"):
             host_k3s.stop(self.root)
         send.assert_not_called()
@@ -1466,8 +1466,8 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
                  self.assertRaisesRegex(AgentBoxError, "local rootless"):
                 host_k3s.local_podman()
 
-    def test_explicit_stop_ends_a_direct_host_agent_without_tmux(self):
-        """Direct consumers must be stoppable and cannot pin a disabled environment."""
+    def test_explicit_stop_can_retry_a_direct_host_agent_after_signal_denial(self):
+        """A failed stop keeps the session registered until its verified owner exits."""
         root = self.state.parent
         with mock.patch.object(host_k3s, "box_policy", return_value=None):
             reservation = host_k3s.reserve(Config(), LaunchOptions(), self.workspace)
@@ -1481,6 +1481,15 @@ host_k3s.run([sys.executable, '-c', child_code], dict(os.environ))
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(.01)
             self.assertTrue(marker.exists())
+            for operation in ("open_process", "send_signal"):
+                with (self.subTest(operation=operation),
+                      mock.patch.object(pidfd, operation, side_effect=PermissionError("denied")),
+                      mock.patch.object(os, "kill") as kill,
+                      self.assertRaisesRegex(AgentBoxError, "retry agent-box --host stop")):
+                    host_k3s.stop(root)
+                kill.assert_not_called()
+                self.assertIsNone(runner.poll())
+                self.assertTrue(host_k3s.has_owners(root))
             host_k3s.stop(root)
             runner.wait(timeout=5)
             self.assertFalse(host_k3s.has_owners(root))

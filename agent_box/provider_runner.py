@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from . import pidfd
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import toml_string
@@ -948,7 +949,7 @@ def _kill_group(process, handle):
             # Linux 6.9 added PIDFD_SIGNAL_PROCESS_GROUP, including
             # delivery after the group leader has been reaped.
             try:
-                signal.pidfd_send_signal(handle, signal.SIGKILL, None, 1 << 2)
+                pidfd.send_signal(handle, signal.SIGKILL, flags=1 << 2)
                 return
             except ProcessLookupError:
                 return
@@ -971,10 +972,9 @@ def _managed_group(process):
             if process.stdin is not None:
                 cleanup.callback(process.stdin.close)
             cleanup.callback(process.wait, timeout=5)
-            if hasattr(signal, "pidfd_send_signal"):
-                with contextlib.suppress(AttributeError, OSError):
-                    handle = os.pidfd_open(process.pid)
-                    cleanup.callback(os.close, handle)
+            with contextlib.suppress(OSError):
+                handle = pidfd.open_process(process.pid)
+                cleanup.callback(os.close, handle)
             cleanup.callback(_kill_group, process, handle)
         yield
 

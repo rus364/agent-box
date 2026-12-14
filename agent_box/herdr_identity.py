@@ -9,25 +9,11 @@ import subprocess
 import sys
 import time
 
+from . import pidfd
 from .errors import AgentBoxError
 from .herdr import RUN_ENV, confirmed_identity, conversation, environment_frame, identity_path, process_stamp, read_environment, root_hook, route_identity
 from .paths import CONTAINER_HERDR_IPC, CONTAINER_LAUNCHER
 from .sessions import tmux_argv
-
-
-def pidfd_open(pid):
-    """Some standalone Python builds omit the wrapper even on a capable Linux host."""
-    if hasattr(os, "pidfd_open"):
-        return os.pidfd_open(pid)
-    import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(libc, "pidfd_open"):
-        raise AgentBoxError("Observing a session requires pidfd_open in Python or libc")
-    fd = libc.pidfd_open(pid, 0)
-    if fd < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
-    return fd
 
 
 def endpoint(key):
@@ -137,7 +123,7 @@ def collect(agent, key, initial, environment, route_names):
         else:
             return
         root = int(fields[1])
-        life = pidfd_open(root)
+        life = pidfd.open_process(root)
         cleanup.callback(os.close, life)
         pane = None
         stamped = False
@@ -159,7 +145,7 @@ def collect(agent, key, initial, environment, route_names):
                     value = stream.readline(64).rstrip(b"\n").decode("ascii")
                 if (value == "env" and pane is None and parent_pid(pid) == root
                         and owned_command(pid, ["_herdr-pane", agent, key])):
-                    pane_life = pidfd_open(pid)
+                    pane_life = pidfd.open_process(pid)
                     cleanup.callback(os.close, pane_life)
                     lifetimes.append(pane_life)
                     peer.sendall(environment_frame(environment))

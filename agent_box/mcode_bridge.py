@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 from .browser_client import address, peer_pid
-from . import atomicio, herdr, mcode, mcode_account, notify, paths, personal_browser
+from . import atomicio, herdr, mcode, mcode_account, notify, paths, personal_browser, pidfd
 from .errors import AgentBoxError, SharedFileConflict
 
 
@@ -663,7 +663,6 @@ def session_events(settings, pid):
 
 def watch():
     """A detached observer follows the provider through exec and tmux detach."""
-    from .herdr_identity import pidfd_open
     pid = os.getppid()
     with contextlib.ExitStack() as stack:
         request = json.load(sys.stdin)
@@ -674,8 +673,8 @@ def watch():
         directory = Path(request["directory"])
         try:
             try:
-                life = pidfd_open(pid)
-            except (OSError, AgentBoxError):
+                life = pidfd.open_process(pid)
+            except OSError:
                 life = None
             else:
                 stack.callback(os.close, life)

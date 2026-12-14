@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 
-from . import channel, k3s, migrations, runtime_bundle
+from . import channel, k3s, migrations, pidfd, runtime_bundle
 from .atomicio import atomic_write_json
 from .config import Config
 from .errors import AgentBoxError
@@ -498,16 +498,20 @@ def stop(root):
             for process in [*children(owner), owner["process"]]:
                 if not alive(process):
                     continue
-                # pidfd pins identity between checking /proc and delivering a signal.
                 try:
-                    fd = os.pidfd_open(process["pid"])
+                    fd = pidfd.open_process(process["pid"])
+                    try:
+                        # The recorded owner may have exited before we pinned its PID.
+                        if alive(process):
+                            pidfd.send_signal(fd, signal.SIGTERM)
+                    finally:
+                        os.close(fd)
                 except ProcessLookupError:
                     continue
-                try:
-                    if alive(process):
-                        signal.pidfd_send_signal(fd, signal.SIGTERM)
-                finally:
-                    os.close(fd)
+                except OSError as exc:
+                    raise AgentBoxError(
+                        f"Cannot stop a host session safely ({exc}). End it and retry agent-box --host stop."
+                    ) from exc
     deadline = time.monotonic() + 10
     while True:
         with runtime.workspace_transition_at(root):

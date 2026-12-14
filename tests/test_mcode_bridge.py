@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import select
 import shlex
 import subprocess
 import sys
@@ -14,7 +13,7 @@ import unittest
 
 from unittest import mock
 
-from agent_box import cli, herdr_identity, mcode_bridge as bridge, notify, personal_browser, runtime
+from agent_box import cli, herdr_identity, mcode_bridge as bridge, notify, personal_browser, pidfd, runtime
 
 ISOLATED = runtime.BROWSER_MCP_SERVER_NAME
 PERSONAL = personal_browser.SERVER
@@ -86,24 +85,6 @@ class MiniMaxBridgeTests(unittest.TestCase):
                     provider.stdin.write(name + "\n")
                     provider.stdin.flush()
                     self.assertEqual(provider.stdout.readline().strip(), str([name] if name == allowed else []))
-
-    def test_standalone_python_still_observes_the_exact_process_exit(self):
-        """A Python build without os.pidfd_open must not disable the lifetime guard."""
-        import ctypes
-        if not hasattr(ctypes.CDLL(None), "pidfd_open"):
-            self.skipTest("libc does not export pidfd_open")
-        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
-            try:
-                with mock.patch.object(herdr_identity, "os", spec=["strerror"]):
-                    fd = herdr_identity.pidfd_open(child.pid)
-                self.addCleanup(os.close, fd)
-                self.assertFalse(os.get_inheritable(fd))
-                self.assertFalse(select.select([fd], [], [], 0)[0])
-                child.communicate(b"exit\n", timeout=5)
-                self.assertEqual(select.select([fd], [], [], 1)[0], [fd])
-            finally:
-                if child.poll() is None:
-                    child.kill()
 
     def test_guard_follows_the_effective_database_on_nested_and_server_launches(self):
         """The inherited alias can name a different account than the CLI will open."""
@@ -577,7 +558,7 @@ input()
             account = bridge.profile_identity(*held)
         request = {"account": account, "pid": os.getppid(), "directory": str(self.root), "browsers": {ISOLATED: ["unused"]},
                    "notifications": False}
-        with (mock.patch.object(herdr_identity, "pidfd_open", side_effect=PermissionError),
+        with (mock.patch.object(pidfd, "open_process", side_effect=PermissionError),
               mock.patch("sys.stdin", io.StringIO(json.dumps(request))),
               mock.patch("os.getppid", side_effect=[request["pid"]] * 3 + [1]),
               mock.patch.object(bridge.select, "select", return_value=([], [], [])) as wait,
