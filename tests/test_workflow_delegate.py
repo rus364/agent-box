@@ -742,6 +742,42 @@ class DelegateCommandTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=ANSWER):
             self.assertEqual(self.delegate("scout")["response"], ANSWER)
 
+    def test_scout_keeps_its_slot_after_dispatch_even_before_the_first_read(self):
+        """An orphaned CLI can still be waiting for a model, including a page-only summary."""
+        from agent_box import config, text_summary
+
+        class LauncherLost(Exception):
+            pass
+
+        def launch(command, **kwargs):
+            children.enter_context(subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE,
+                pass_fds=kwargs.get("pass_fds", ())))
+            raise LauncherLost
+
+        self.config.workflow.scout.limit = 1
+        self.config.workflow.scout.models = [candidate("claude", "fixture", "high")]
+        workflow_state.prepare_checkout(workflow_state.WORKFLOW_STATE, self.root)
+        for summary in (False, True):
+            with (self.subTest(summary=summary),
+                  patch.object(config, "effective_config", return_value=self.config),
+                  patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(self.root)),
+                  patch.object(provider_runner, "subprocess", wraps=subprocess) as runner):
+                runner.Popen.side_effect = launch
+                with contextlib.ExitStack() as children:
+                    with self.assertRaises(LauncherLost):
+                        if summary:
+                            text_summary.compact("x" * 2048, self.config, self.root, label="fixture", budget=1024)
+                        else:
+                            self.delegate("scout", "--managed")
+                    with self.assertRaisesRegex(AgentBoxError, "scout slots are busy"):
+                        with workflow_state.scout_slot(self.root, 1):
+                            self.fail("Another scout started while the first CLI was alive")
+                    with workflow_state.scout_slot(self.root, 2), workflow_state.lock(self.root, "work"):
+                        pass
+                with workflow_state.scout_slot(self.root, 1):
+                    pass
+
     def test_task_card_edits_while_a_delegate_runs_change_nothing(self):
         """Requirements, checkboxes and hierarchy may move during the run; the answer still arrives and is usable."""
         def provider(route, role, root, prompt, **kwargs):

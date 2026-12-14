@@ -1127,7 +1127,7 @@ class PlanSyncTests(WorkflowCase):
             scope = json.loads(Path(server["args"][-1]).read_text())
 
             def exchange(*args, **options):
-                with role_tools.writer_locks(scope) as fds, patch.object(role_tools.subprocess, "run") as tracker:
+                with role_tools.work_locks(scope) as fds, patch.object(role_tools.subprocess, "run") as tracker:
                     tracker.return_value = Mock(returncode=0, stdout='{"id":"1"}')
                     role_tools.tracker(self.root, scope, dict(action="get", task="1"), fds)
                     self.assertFalse(tracker.call_args.kwargs.get("pass_fds"))

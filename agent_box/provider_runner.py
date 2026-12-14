@@ -1010,8 +1010,8 @@ def _monitor_provider(process, stdout, stderr, result, listener, work_fds):
             try:
                 _check_captures(stdout, stderr, result)
                 if listener is not None:
-                    # A scoped writer must hold the checkout itself before
-                    # serving requests, even if the CLI closes inherited fds.
+                    # Stdio servers can outlive the CLI or start with clean
+                    # descriptors. Retain the same reservation before serving.
                     with contextlib.suppress(BlockingIOError, BrokenPipeError, ConnectionResetError):
                         client, _ = listener.accept()
                         with client:
@@ -1287,9 +1287,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 # would also skip every failure record and cleanup.
                 with _managed_signals() as communicate:
                     try:
+                        # The CLI can be waiting for a model before it starts
+                        # any tool server, even after the launcher dies.
                         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout,
                                                    stderr=stderr, text=True, encoding="utf-8", start_new_session=True,
-                                                   pass_fds=() if scoped else work_fds)
+                                                   pass_fds=work_fds)
                     except ValueError:
                         raise ProviderFailure("Invalid managed CLI arguments or environment", "configuration",
                                               stage="launch") from None

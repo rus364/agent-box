@@ -56,8 +56,8 @@ def work_socket(private, *, listen=False):
 
 
 @contextlib.contextmanager
-def writer_locks(config):
-    """No new writer may start after the launcher and its private listener disappear."""
+def work_locks(config):
+    """A late server cannot reacquire a released writer or scout reservation."""
     count = config.get("work_locks", 0)
     if not count:
         yield ()
@@ -68,7 +68,7 @@ def writer_locks(config):
             for fd in descriptors:
                 held.callback(os.close, fd)
             if len(descriptors) != count or flags & socket.MSG_CTRUNC:
-                raise OSError("Missing checkout lock")
+                raise OSError("Missing workflow lock")
         yield tuple(descriptors)
 
 
@@ -1155,5 +1155,5 @@ if __name__ == "__main__":
     # Under -I the installed package root must be explicit, never the caller's cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     config = json.loads(Path(sys.argv[1]).read_text())
-    with writer_locks(config) as work_fds:
+    with work_locks(config) as work_fds:
         serve(config, work_fds)

@@ -192,7 +192,7 @@ def balance_vendor(role, tier, weights):
 
 @contextmanager
 def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
-    """Yield all locked descriptors so child writers can retain the same checkout.
+    """Yield all locked descriptors so a child can retain the same reservation.
 
     A None scope shares one lock across different host and box mount paths.
     """
@@ -220,15 +220,12 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
 @contextmanager
 def scout_slot(scope, limit):
     """Independent read-only scouting can overlap without sharing a worker slot."""
-    for index in range(limit):
-        candidate = lock(scope, f"scout-{index}", handoff=True)
-        try:
-            candidate.__enter__()
-        except AgentBoxError:
-            continue
-        try:
-            yield
-        finally:
-            candidate.__exit__(None, None, None)
-        return
+    with ExitStack() as slot:
+        for index in range(limit):
+            try:
+                descriptors = slot.enter_context(lock(scope, f"scout-{index}", handoff=True))
+            except AgentBoxError:
+                continue
+            yield descriptors
+            return
     raise AgentBoxError(f"All {limit} local scout slots are busy")

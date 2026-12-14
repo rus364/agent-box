@@ -87,8 +87,8 @@ with existing-only branch switching. It never recreates lost work from base.
   answer. Workflow records nothing about the run, so editing the task or
   committing while a delegate works affects no later command.
 - A managed worker needs the task branch checked out. The writer keeps the
-  checkout locks even if the launcher dies. Direct writers inherit them.
-  Scoped workers and Plan sync acquire the same open file descriptions over
+  checkout locks even if the launcher dies. Managed CLIs inherit their
+  reservations on launch. Scoped tool servers acquire the same open file descriptions over
   a private Unix socket before serving requests. This also covers clients
   that restart tool servers or close inherited descriptors. A new server
   cannot acquire the grant after the launcher exits. Tracker updates and
@@ -99,9 +99,10 @@ with existing-only branch switching. It never recreates lost work from base.
   switch a role to `self` without emptying its list, which was the only switch
   and discarded the saved candidates. Launch pins and `--model` still delegate;
   the oversized-text summary reads the scout models directly and is unaffected.
-- Managed scouts overlap up to `workflow.scout.limit`, counted by
-  per-repository slot locks that a finished or killed process releases; the
-  coordinator counts its native scouts itself.
+- Managed scouts and automatic summaries share `workflow.scout.limit`.
+  Each holds a per-repository slot through the CLI and any scoped reader,
+  including while waiting for the first model response. The coordinator
+  counts its native scouts itself.
 - When weights can change the list opener, inspection reports `balanced: true`
   and, for a detected CLI, `for_this_session: balanced`; explicit `--native` is
   then refused with the plain command.

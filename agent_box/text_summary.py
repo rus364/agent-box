@@ -65,8 +65,9 @@ def compact(text, config, root, *, label, budget=None, protected=()):
                   + text_delivery.message({"id": path.name, "bytes": len(raw), "pages": len(pages),
                                            "path": str(path / pages[0][0])}))
         try:
-            with scout_slot(root, config.workflow.scout.limit):
+            with scout_slot(root, config.workflow.scout.limit) as work_fds:
                 output = workflow.execute(config.workflow, selected, "scout", root, prompt, read_paths=(path,),
+                                          work_fds=work_fds,
                                           assignment={"pages_only": True,
                                                       "required_reads": text_delivery.required_reads(pages)})
         except AgentBoxError as exc:
