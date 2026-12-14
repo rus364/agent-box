@@ -360,8 +360,9 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment)
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
-            if updates := output["diagnostics"].get("outstanding_updates"):
-                result["outstanding_updates"] = updates
+            for key in ("outstanding_updates", "confirmed_updates"):
+                if updates := output["diagnostics"].get(key):
+                    result[key] = updates
             if output.get("failures"):
                 result["failures"] = output["failures"]
             complete(root, task, result, report)
@@ -372,8 +373,9 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             raise
         except (AgentBoxError, OSError) as exc:
             if isinstance(exc, workflow.ProviderFailures) and exc.failures:
-                if updates := exc.failures[-1].get("outstanding_updates"):
-                    result["outstanding_updates"] = updates
+                for key in ("outstanding_updates", "confirmed_updates", "unconfirmed_write"):
+                    if updates := exc.failures[-1].get(key):
+                        result[key] = updates
             result.update(status="ERROR", reason=str(exc))
             save(root, task, result)
             raise AgentBoxError(f"Plan sync failed; task writes may have completed. Inspect tasks before retrying: {exc}") from None

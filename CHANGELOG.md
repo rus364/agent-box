@@ -16,11 +16,12 @@
 
 - Use MiniMax Code 0.8.8 for [managed workflow roles](docs/integrations/minimax.md#managed-workflow-roles)
   with a built-in account or a [named API connection](docs/integrations/external-providers.md#launch).
-  When another CLI coordinates built-in MiniMax roles in a workspace, start it
-  with `--mcode-state`. Grant each writable path with `--write-path PATH`
-  when MiniMax is a possible worker, including as a fallback. These grants
-  apply to every candidate. Managed Plan sync now uses scoped tracker tools
-  across all three CLIs.
+  For built-in MiniMax roles in a workspace, pass `--mcode-state` at first
+  launch if another CLI or a named MiniMax connection coordinates the work.
+  Grant each writable path with `--write-path PATH` when MiniMax is a possible
+  worker, including as a fallback. End new directories with `/`. These grants
+  apply to every candidate. Managed Plan sync uses scoped tracker tools and
+  records confirmed task and comment IDs across all three CLIs.
 
 - Before upgrading, check [named connections](docs/integrations/external-providers.md#native-codex-options).
   Move `shell_environment_policy` from named Codex connections to native

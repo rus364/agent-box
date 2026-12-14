@@ -803,7 +803,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             base = Path(tmp)
             root = base / "repo"
             root.mkdir()
-            server, failed = role_tools.server({"assignment": {"writes": ["nested"]}}, "worker", base, root, [])
+            server, failed = role_tools.server({"assignment": {"writes": ["nested/"]}}, "worker", base, root, [])
             def request(name, entry, **args):
                 params = dict(name=name, arguments=dict(entry=entry, **args))
                 return json.dumps(dict(id=1, method="tools/call", params=params)) + "\n"
@@ -1077,7 +1077,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def invoke(tool, path, **extra):
-                return role_tools.file_tool(root, [], tool, dict(path=path, **extra), ["docs", "old"])
+                return role_tools.file_tool(root, [], tool, dict(path=path, **extra), ["docs/", "old"])
             (root / "old").write_text("keep")
             (root / "other").write_text("private")
             invoke("save_file", "docs/taken", text="taken")
@@ -1088,6 +1088,12 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 invoke("remove_file", "other")
             invoke("move_file", "old", destination="docs/new/file")
             self.assertFalse((root / "old").exists())
+            for action, path, fields in (("save_file", "old/child", {"text": "outside"}),
+                                         ("move_file", "docs/taken", {"destination": "old/child"})):
+                with self.assertRaises(ValueError):
+                    invoke(action, path, **fields)
+            self.assertFalse((root / "old").exists())
+            invoke("save_file", "old", text="recreated")
             self.assertEqual((root / "docs/new/file").read_text(), "keep")
             invoke("remove_file", "docs/new/file")
             self.assertFalse((root / "docs/new/file").exists())
@@ -1130,7 +1136,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 (parent / "file").write_text("replacement")
 
             with patch.object(os, "fchmod", side_effect=relocate), self.assertRaises(ValueError):
-                role_tools.file_tool(root, [], "save_file", dict(path="docs/current/file", text="edit"), ["docs/current"])
+                role_tools.file_tool(root, [], "save_file", dict(path="docs/current/file", text="edit"), ["docs/current/"])
             self.assertEqual((parent / "file").read_text(), "replacement")
             self.assertEqual((root / "archive/file").read_text(), "original")
             self.assertEqual([p.name for p in (root / "archive").iterdir()], ["file"])
@@ -1151,18 +1157,65 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
 
             with patch.object(os, "mkdir", side_effect=relocate), self.assertRaises(ValueError):
                 role_tools.file_tool(root, [], "move_file", dict(path="docs/current/file", destination="docs/new/file"),
-                                     ["docs/current", "docs/new"])
+                                     ["docs/current/", "docs/new/"])
             self.assertEqual((root / "archive/file").read_text(), "original")
             self.assertFalse((root / "docs/new").exists())
+
+    def test_rename_during_mutation_restores_the_file_in_the_relocated_directory(self):
+        """Both old and new names must remain intact if a parent moves at the last syscall."""
+        from agent_box import atomicio
+        for action, fields, moved in (("remove_file", {}, "docs"), ("save_file", {"text": "edit"}, "docs"),
+                                      ("move_file", {"destination": "dest/new"}, "docs"),
+                                      ("move_file", {"destination": "dest/new"}, "dest")):
+            with self.subTest(action=action, moved=moved), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for directory in ("docs", "dest"):
+                    (root / directory).mkdir()
+                (root / "docs/file").write_text("original")
+                rename = atomicio._rename_shared_file
+
+                def relocate(*args, **kwargs):
+                    if not (root / "outside").exists():
+                        (root / moved).rename(root / "outside")
+                        (root / moved).mkdir()
+                        (root / moved / "file").write_text("replacement")
+                    rename(*args, **kwargs)
+
+                with patch.object(atomicio, "_rename_shared_file", side_effect=relocate), self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], action, dict(path="docs/file", **fields), ["docs/", "dest/"])
+                source = "outside" if moved == "docs" else "docs"
+                self.assertEqual({str(p.relative_to(root)): p.read_text() for p in root.rglob("*") if p.is_file()},
+                                 {source + "/file": "original", moved + "/file": "replacement"})
+
+    def test_concurrent_editor_save_survives_scoped_replacement_or_removal(self):
+        """A different inode claimed at the final rename belongs back at the live name."""
+        from agent_box import atomicio
+        for action in ("remove_file", "save_file"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "file").write_text("original")
+                draft = root / "draft"
+                draft.write_text("concurrent")
+                rename = atomicio._rename_shared_file
+
+                def publish(*args, **kwargs):
+                    if draft.exists():
+                        draft.replace(root / "file")
+                    rename(*args, **kwargs)
+
+                with patch.object(atomicio, "_rename_shared_file", side_effect=publish), self.assertRaises(ValueError):
+                    role_tools.file_tool(root, [], action, dict(path="file", text="edit"), ["file"])
+                self.assertEqual(list(root.iterdir()), [root / "file"])
+                self.assertEqual((root / "file").read_text(), "concurrent")
 
     def test_scoped_save_failure_rolls_back_only_its_own_empty_directories(self):
         """Concurrent additions or replacements survive cleanup, even if the replacement is empty."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             def save():
-                role_tools.file_tool(root, [], "save_file", dict(path="docs/new/file", text="text"), ["docs"])
+                role_tools.file_tool(root, [], "save_file", dict(path="docs/new/file", text="text"), ["docs/"])
 
-            with patch.object(os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            with patch("agent_box.atomicio._rename_shared_file", side_effect=PermissionError), self.assertRaises(PermissionError):
                 save()
             self.assertFalse((root / "docs").exists())
 
@@ -1172,7 +1225,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 (root / "docs/new").mkdir()
                 raise PermissionError
 
-            with patch.object(os, "replace", side_effect=interrupt), self.assertRaises(PermissionError):
+            with patch("agent_box.atomicio._rename_shared_file", side_effect=interrupt), self.assertRaises(PermissionError):
                 save()
             self.assertEqual(list((root / "docs/new").iterdir()), [])
             self.assertEqual([p.name for p in (root / "docs/renamed").iterdir()], ["other"])
@@ -1711,8 +1764,9 @@ open('consumed', 'w').close()
                 with self.assertRaisesRegex(AgentBoxError, "write-path"):
                     self.run_workflow(*args[:-2])
             run.assert_not_called()
+            (self.root / "docs").mkdir(exist_ok=True)
             self.run_workflow(*args, "--write-path", "docs", "--write-path", "README.md")
-            self.assertEqual(run.call_args.args[0]["assignment"]["writes"], ["docs", "README.md"])
+            self.assertEqual(run.call_args.args[0]["assignment"]["writes"], ["docs/", "README.md"])
         (self.root / "old").write_text("original patch\n")
         workflow.gw.git(self.root, "add", "old")
         workflow.gw.git(self.root, "commit", "-m", "Earlier change")

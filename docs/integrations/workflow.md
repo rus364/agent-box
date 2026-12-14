@@ -127,7 +127,10 @@ the code and commits only what it accepts.
 When a [managed MiniMax worker](minimax.md) can run, including as a fallback,
 add `--write-path PATH` for each writable file or subtree to the delegate
 command. For example, `--write-path docs --write-path README.md` permits
-documentation edits. Use `--write-path .` only for project-wide work.
+documentation edits when `docs` is a directory. End a new directory
+with `/`, for example `--write-path docs/`. Other new paths and existing
+files grant only the exact file, even after a move or deletion.
+Use `--write-path .` only for project-wide work.
 Explicit write paths require managed execution. Omit `--native` when
 supplying them. Every candidate uses the same file tools, including
 fallbacks. Without a path grant, ordinary Codex and Claude Code worker
@@ -515,8 +518,9 @@ read-only evidence access. Resolve evidence with `get REF`. For verification
 use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.
 On an ambiguous read the MCP tool lists only IDs within the assigned read
 scope. Verify the intended task even if the list contains a single ID.
-Retry with an explicit reference and include comments when the failed
-read requested them.
+Retry with an explicit reference, setting `retry_for` to the original
+ambiguous reference and including comments when the failed read requested
+them. Confirm each ambiguous reference separately.
 Native Codex sync uses its session shell and temporary directory for heredocs.
 Native Claude sync still uses its own session permissions. If its shell
 cannot pass a long description, reconcile any partial changes before
@@ -526,6 +530,9 @@ A rejected native or managed report is retained with its format diagnostic.
 If all attempts ended before work, the sync stays `REQUIRED`. Restore an
 available provider or correct the reported configuration error and rerun the same event.
 If the CLI failed after possible tracker writes, the sync records `ERROR`.
+Managed sync keeps confirmed task and comment IDs in `confirmed_updates`,
+unfinished task verification or journaling in `outstanding_updates` and
+a write awaiting confirmation in `unconfirmed_write` when available.
 The run remains pending recovery: inspect the report, stop or await the sync agent
 and reread affected tasks before `workflow sync TASK --reconcile FILE`.
 Recovery requires checked-write evidence plus one standalone outcome line;

@@ -2009,7 +2009,7 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Restrict every worker candidate to these files or subtrees. Managed only, required for MiniMax. Repeat or use . for project-wide work")
+                             help="Grant a file or directory to managed workers. End new directories with /. Repeat or use . for project-wide work. Required for MiniMax")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when this session's installed profile runs exactly that model; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -2463,12 +2463,20 @@ def delegate(args, root, binding, adapter, config):
         raise AgentBoxError(f"workflow.{args.role}.delegate is off, so the coordinator does this {args.role} work "
                             f"itself in its own session; switch it on, or pass --model for one launch")
     brief = read_brief(args.brief)
-    writes = getattr(args, "write_path", None) or []
+    writes = list(getattr(args, "write_path", None) or [])
     if writes and (args.role != "worker" or any(not p or Path(p).is_absolute() or
                    set(Path(p).parts) & {"..", ".git", ".agent-box.json"} for p in writes)):
         raise AgentBoxError("--write-path requires a worker and relative project paths outside Git and the binding")
     if writes and args.native:
         raise AgentBoxError("--write-path requires managed tools to enforce the grant; omit --native")
+    # Freeze the grant type once across candidates. A moved file must
+    # never become a subtree permission just because its name is vacant.
+    for i, name in enumerate(writes):
+        path = root / name
+        if path.is_dir():
+            writes[i] = str(Path(name)) + "/"
+        elif name.endswith("/") and os.path.lexists(path):
+            raise AgentBoxError(f"--write-path {name} does not name a directory")
     if args.role == "worker":
         _, info, current, _ = resolve(root, adapter, task)
         branch = current.get("branch") or info["branch"]

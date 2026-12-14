@@ -359,7 +359,7 @@ class ResolutionTests(unittest.TestCase):
             self.assertEqual(json.loads(read("#21"))["id"], "319")
             self.assertTrue(list(root.glob("pending-read-*")))
             self.assertFalse((root / "tracker-read").exists())
-            self.assertEqual(json.loads(read(self.client.url + "/tasks/21", comments=True))["id"], "21")
+            self.assertEqual(json.loads(read(self.client.url + "/tasks/21", comments=True, retry_for="21"))["id"], "21")
             self.assertFalse(list(root.glob("pending-read-*")))
             self.assertTrue((root / "tracker-read").exists())
             self.client.tasks[322]["index"] = 21
@@ -374,10 +374,17 @@ class ResolutionTests(unittest.TestCase):
             self.assertNotIn("comments=true", retry)
             read("21", canonical_id=True)
             self.assertTrue(list(root.glob("pending-read-*")))
-            read("322", canonical_id=True)
+            self.assertIn("retry_for", read("21"))
+            read("319", canonical_id=True)
+            self.assertEqual(len(list(root.glob("pending-read-*"))), 2)
+            read("319", canonical_id=True, retry_for="21")
+            self.assertEqual(len(list(root.glob("pending-read-*"))), 1)
+            read("319", canonical_id=True, retry_for="21")
+            self.assertEqual(len(list(root.glob("pending-read-*"))), 1)
+            read("322", canonical_id=True, retry_for="#21")
             self.assertFalse(list(root.glob("pending-read-*")))
             self.assertIn("Ambiguous", read("21"))
-            self.assertEqual(json.loads(read("21", canonical_id=True))["id"], "21")
+            self.assertEqual(json.loads(read("21", canonical_id=True, retry_for="21"))["id"], "21")
             self.assertFalse(list(root.glob("pending-read-*")))
             settings["assignment"] = {"parent": "319", "source": "319"}
             restricted = read("#21", comments=True)
@@ -391,9 +398,9 @@ class ResolutionTests(unittest.TestCase):
             self.assertTrue(list(root.glob("pending-read-*")))
             with self.assertRaises(ValueError):
                 role_tools.tracker(root, settings, dict(action="update", task="319", revision="r", text="premature"))
-            read("319", canonical_id=True)
+            read("319", canonical_id=True, retry_for="#21")
             self.assertTrue(list(root.glob("pending-read-*")))
-            read("319", canonical_id=True, comments=True)
+            read("319", canonical_id=True, comments=True, retry_for="#21")
             self.assertFalse(list(root.glob("pending-read-*")))
 
     def test_uncertain_write_recovery_reads_the_journal_of_the_original_task(self):

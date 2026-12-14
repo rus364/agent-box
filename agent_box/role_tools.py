@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 import shutil
 import stat
@@ -214,8 +215,10 @@ def tools(role):
                            [], base="string", head="string", commit="string", skip="integer", start="integer", offset="integer"))
     if role == "sync":
         result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision). "
-                           "Use get with #number, title or URL. Use IDs for writes and comments. After update get the ID with canonical_id=true, verify text, then comment.",
-                           ["action", "task"], action="string", task="string", text="string", revision="string", include_done="boolean", comments="boolean", canonical_id="boolean"))
+                           "Use get with #number, title or URL. For ambiguity set retry_for to the original reference. "
+                           "Use IDs for writes and comments. After update get the ID with canonical_id=true, verify text, then comment.",
+                           ["action", "task"], action="string", task="string", text="string", revision="string",
+                           include_done="boolean", comments="boolean", canonical_id="boolean", retry_for="string"))
     return result
 
 
@@ -371,10 +374,10 @@ def tracker(root, config, args):
                     if not isinstance(choices, list) or not all(isinstance(i, str) and i.strip() for i in choices):
                         raise ValueError
                     comments = bool(args.get("comments"))
-                    pending.write_text(json.dumps([choices, comments]))
+                    atomic_write_json(pending, [choices, comments, task], 0o600)
                     required = " Include comments=true." if comments else ""
                     return (f"Ambiguous task. Retry get with a verified task URL or one of "
-                            f"{json.dumps(choices)} with canonical_id=true.{required}")
+                            f"{json.dumps(choices)} with canonical_id=true. Set retry_for to the original reference.{required}")
             raise ValueError
     except (OSError, ValueError, subprocess.SubprocessError):
         if pending is None:
@@ -395,11 +398,13 @@ def tracker(root, config, args):
             if source:
                 found = json.loads(result.stdout)
                 canonical = str(found["id"])
-                if args.get("canonical_id") or task.startswith(("https://", "http://")):
+                retry_for = args.get("retry_for")
+                if isinstance(retry_for, str) and (args.get("canonical_id") or task.startswith(("https://", "http://"))):
                     for retry in failed.parent.glob("pending-read-*"):
                         if record := retry.read_text():
-                            choices, comments = json.loads(record)
-                            if canonical in choices and (not comments or args.get("comments")):
+                            choices, comments, reference = json.loads(record)
+                            if (reference == retry_for.strip() and canonical in choices
+                                    and (not comments or args.get("comments"))):
                                 retry.unlink()
                 journal = obligation(canonical)
                 if journal.exists():
@@ -430,9 +435,13 @@ def tracker(root, config, args):
         elif action == "comment":
             from agent_box.tracker.core import TrackerError, confirmed_comment
             try:
-                confirmed_comment(json.loads(result.stdout))
+                comment = str(confirmed_comment(json.loads(result.stdout))["id"])
             except TrackerError:
                 raise ValueError from None
+            # The provider can time out after any confirmed write. Preserve
+            # each receipt even if this task is edited again in the same run.
+            key = hashlib.sha256(json.dumps([task, comment]).encode()).hexdigest()
+            atomic_write_json(failed.with_name("confirmed-" + key), {"task": task, "comment": comment}, 0o600)
             journal.unlink(missing_ok=True)
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
@@ -449,6 +458,20 @@ def outstanding_updates(private, clean):
                 stage = "conflict"
             updates.append({"task": clean(record["task"]), "stage": stage})
     return sorted(updates, key=lambda update: update["task"])
+
+
+def sync_evidence(private, clean):
+    evidence = {}
+    if updates := outstanding_updates(private, clean):
+        evidence["outstanding_updates"] = updates
+    confirmed = []
+    for path in sorted(private.glob("confirmed-*")):
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+            record = json.loads(path.read_text())
+            confirmed.append({key: clean(record[key]) for key in ("task", "comment")})
+    if confirmed:
+        evidence["confirmed_updates"] = confirmed
+    return evidence
 
 
 @contextlib.contextmanager
@@ -499,6 +522,37 @@ def at_location(fd, expected):
     check_location(fd, expected)
 
 
+def checked_rename(source, destination, original, parents, *, replaced=None, retire=False):
+    """Keep both files recoverable until the pinned parents and entries are verified."""
+    from agent_box.atomicio import _rename_shared_file
+
+    def check_parents():
+        for fd, expected in parents:
+            check_location(fd, expected)
+
+    def matches(path, info):
+        return os.path.samestat(os.lstat(path), info)
+
+    exchange = replaced is not None
+    if not matches(source, original) or exchange and not matches(destination, replaced):
+        raise ValueError
+    check_parents()
+    _rename_shared_file(source, destination, exchange=exchange)
+    try:
+        check_parents()
+        if not matches(destination, original) or exchange and not matches(source, replaced):
+            raise ValueError
+        if retire or exchange:
+            os.unlink(destination if retire else source)
+    except (OSError, ValueError):
+        # A concurrent save displaced to our private staging name belongs
+        # back at the live name, provided our staged file is still there.
+        # Moves and removals restore only into a vacant name.
+        if retire or matches(destination, original):
+            _rename_shared_file(destination, source, exchange=exchange)
+        raise
+
+
 def file_tool(root, paths, name, args, writes=(), protected=()):
     path = Path(args["path"])
     target = root / path
@@ -511,7 +565,8 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
         raise ValueError
     if any(target.is_relative_to(metadata) for metadata in protected):
         raise ValueError
-    if write and (".agent-box.json" in parts or not any(target.is_relative_to(root / p) for p in writes)):
+    if write and (".agent-box.json" in parts or not any(
+            root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):
         raise ValueError
     # The same entry can have another spelling on a case-insensitive mount.
     # Compare identities before descending into a directory or changing a leaf.
@@ -558,23 +613,22 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
             info = None
         if info and not stat.S_ISREG(info.st_mode) and (write or not stat.S_ISDIR(info.st_mode)):
             raise ValueError
-        stack.enter_context(at_location(fd, parent))
+        entry = Path(f"/proc/self/fd/{fd}") / leaf
+        parents = [(fd, parent)]
         if name == "remove_file":
-            os.unlink(leaf, dir_fd=fd)
+            retired = entry.with_name(".agent-box-retire-" + secrets.token_hex(16))
+            checked_rename(entry, retired, info, parents, retire=True)
             return "Removed"
         if name == "move_file":
-            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, target)), writes, protected)
+            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)), writes, protected)
             return "Moved"
         if name == "destination":
-            # Keep both parent descriptors pinned through one no-replace rename.
-            from agent_box.atomicio import _rename_shared_file
-            source, old = args["source"]
-            check_location(source, old.parent)
-            check_location(fd, parent)
-            _rename_shared_file(f"/proc/self/fd/{source}/{old.name}", f"/proc/self/fd/{fd}/{leaf}", exchange=False)
+            source, old, original, opened = args["source"]
+            checked_rename(original, entry, opened, [(source, old), *parents])
             return
         if write:
             tmp, temp = tempfile.mkstemp(dir=f"/proc/self/fd/{fd}")
+            staged = os.fstat(tmp)
             try:
                 with os.fdopen(tmp, "w", encoding="utf-8", newline="") as out:
                     out.write(args["text"])
@@ -584,12 +638,13 @@ def file_tool(root, paths, name, args, writes=(), protected=()):
                             raise ValueError
                         mode = mode | stat.S_IXUSR if args["executable"] else mode & ~0o111
                     os.fchmod(out.fileno(), mode)
-                check_location(fd, parent)
-                os.replace(temp, leaf, dst_dir_fd=fd)
+                checked_rename(temp, entry, staged, parents, replaced=info)
             finally:
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(temp)
+                    if os.path.samestat(staged, os.lstat(temp)):
+                        os.unlink(temp)
             return "Saved"
+        stack.enter_context(at_location(fd, parent))
         src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         stack.callback(os.close, src)
         stack.enter_context(at_location(src, target))

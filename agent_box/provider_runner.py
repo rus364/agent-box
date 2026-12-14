@@ -1129,8 +1129,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     report = {**review_report(report), "text": report}
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
-                    if scoped and role == "sync" and (updates := role_tools.outstanding_updates(private, clean_report)):
-                        diagnostics["outstanding_updates"] = updates
+                    if scoped and role == "sync":
+                        diagnostics.update(role_tools.sync_evidence(private, clean_report))
                 if on_completed is not None:
                     on_completed(report)
                 return report
@@ -1140,8 +1140,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if scoped and role == "sync" and ((private / "tracker-attempted").exists()
                         or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
                     exc.stage = "execution"
-                    if updates := role_tools.outstanding_updates(private, clean_report):
-                        metadata["outstanding_updates"] = updates
+                    metadata.update(role_tools.sync_evidence(private, clean_report))
                     # The CLI may have no terminal message after a tool error.
                     # Keep just the operation and task for reconciliation.
                     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ProviderFailure):

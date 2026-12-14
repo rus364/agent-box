@@ -128,7 +128,10 @@ to read project text and review evidence. Reviewers and sync can list commits
 and inspect patches. Only workers can save, move or remove regular files.
 For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
-relative to the checkout. Both sides of a move need permission.
+relative to the checkout. End a new directory with `/`. Other new paths
+grant one file. Both sides of a move need permission. The tools verify
+parent locations before and after reversible renames. If another writer
+prevents rollback, inspect the affected paths before retrying.
 Use `executable: true` on save to grant owner execution. Use `.` for
 project-wide assignments. Scoped file tools exclude Git metadata and
 alternate object stores from reads and writes, including relocated Git

@@ -958,6 +958,48 @@ class PlanSyncTests(WorkflowCase):
                              [{"task": "APP-3", "stage": "verified"}, {"task": "owner/repo#4", "stage": "updated"}])
             self.assertNotIn("private", result["reason"])
 
+    def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
+        """Recovery must cover journaled tasks even without a provider transcript or final answer."""
+        from agent_box import config, role_tools
+
+        def launch(argv, **kwargs):
+            server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_text())
+
+            def call(action, task, **fields):
+                role_tools.tracker(self.root, scope, dict(action=action, task=task, **fields))
+
+            replies = [dict(id="1")]
+            for comment in ("first", 72):
+                replies.extend([dict(id="1"), dict(id="1", description="private text"), dict(id=comment)])
+            replies.append(dict(id="2"))
+            with patch.object(role_tools.subprocess, "run",
+                              side_effect=[Mock(returncode=0, stdout=json.dumps(item)) for item in replies]):
+                call("get", "1")
+                for _ in range(2):
+                    call("update", "1", revision="rev", text="private text")
+                    call("get", "1", canonical_id=True)
+                    call("comment", "1", text="private comment")
+                call("update", "2", revision="rev", text="private text")
+            process = Mock(returncode=None)
+            process.communicate.side_effect = subprocess.TimeoutExpired("fixture", 1)
+            return process
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default"), candidate("codex", "other", "high")]
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
+            runner.Popen.side_effect = launch
+            runner.TimeoutExpired = subprocess.TimeoutExpired
+            with self.assertRaisesRegex(AgentBoxError, "timeout"):
+                self.run_workflow("sync", "1", "--managed")
+            runner.Popen.assert_called_once()
+        result = plan_sync.last_result(self.root, self.task)
+        self.assertEqual(result["status"], "ERROR")
+        self.assertCountEqual(result["confirmed_updates"], [{"task": "1", "comment": key} for key in ("first", "72")])
+        self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
+        self.assertNotIn("private text", str(result))
+        self.assertNotIn("private comment", str(result))
+
     def test_unconfirmed_write_preserves_target_even_when_the_cli_cannot_report(self):
         """A tracker mutation may land before the adapter's confirmation read fails."""
         from agent_box import config, role_tools
