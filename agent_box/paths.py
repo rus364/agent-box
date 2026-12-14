@@ -466,7 +466,9 @@ def launcher_private_paths(environ, *, overrides_only=False):
     # A config directory can itself be the checkout, so name the file too.
     if not overrides_only:
         yield from (CONFIG_ROOT, CONFIG_FILE, STATE_ROOT / "runtime", NOTIFY_CREDENTIALS.parent,
-                    CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS)
+                    CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS, XDG_DATA_HOME / "agent-box/runtime")
+    if data := environ.get("XDG_DATA_HOME"):
+        yield expand_user(data) / "agent-box/runtime"
     if not overrides_only or environ.get("AGENT_BOX_CONFIG_DIR") or environ.get("XDG_CONFIG_HOME"):
         yield from (config, config / "config.json")
     if not overrides_only or environ.get("AGENT_BOX_STATE_DIR") or environ.get("XDG_DATA_HOME"):
@@ -483,6 +485,8 @@ def integration_private_paths(environ, *, overrides_only=False):
     if value := environ.get("XDG_CONFIG_HOME"):
         configs.add(expand_user(value))
     for config in configs:
+        yield config / "agent-box"
+        yield config / "agent-box/config.json"
         for directory in ("gh", "glab-cli"):
             yield config / directory
             yield config / directory / "config.yml"
@@ -515,8 +519,10 @@ def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     for name in ("CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"):
         if value := environ.get(name):
             yield expand_user(value)
-    codex = set() if overrides_only else {CODEX_HOME}
-    claude = set() if overrides_only else {CLAUDE_HOME}
+    # The import-time homes already incorporate shell overrides. The
+    # default accounts can still be tracked by a dotfiles repository.
+    codex = set() if overrides_only else {DEFAULT_CODEX_HOME, CODEX_HOME}
+    claude = set() if overrides_only else {DEFAULT_CLAUDE_HOME, CLAUDE_HOME}
     if value := environ.get("CODEX_HOME"):
         codex.add(expand_user(value))
     if value := environ.get("CLAUDE_CONFIG_DIR"):

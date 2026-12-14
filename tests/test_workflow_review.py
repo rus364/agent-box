@@ -119,6 +119,40 @@ class ReviewWorkflowTests(WorkflowCase):
                     self.assertEqual(self.budget()["used"], 0)
                     self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
 
+    def test_alternate_homes_do_not_expose_default_credentials_or_their_deletions(self):
+        """Starting with redirected accounts cannot declassify the inactive defaults in a dotfiles repo."""
+        from agent_box import paths, role_tools
+        home = self.root
+        names = [".codex/auth.json", ".claude/.credentials.json", ".config/agent-box/config.json",
+                 "xdg/agent-box/config.json", "data/agent-box/runtime/notify.json",
+                 "other-codex/auth.json", "other-claude/.credentials.json"]
+        for name in names:
+            file = home / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("synthetic-only " + name)
+        gw.git(home, "add", "-f", *names)
+        gw.git(home, "commit", "-m", "Profiles")
+        gw.git(home, "branch", "-f", "main", "HEAD")
+        with (patch.object(paths, "HOST_HOME", home), patch.object(paths, "XDG_CONFIG_HOME", home / "xdg"),
+              patch.object(paths, "XDG_DATA_HOME", home / "data"),
+              patch.object(paths, "DEFAULT_CODEX_HOME", home / ".codex"),
+              patch.object(paths, "DEFAULT_CLAUDE_HOME", home / ".claude"),
+              patch.object(paths, "CODEX_HOME", home / "other-codex"),
+              patch.object(paths, "CLAUDE_HOME", home / "other-claude"),
+              patch.dict(os.environ, AGENT_BOX_CONFIG_DIR=str(home / "settings"))):
+            private = workflow.private_inputs(home, self.config)
+            for name in names:
+                with self.subTest(path=name), self.assertRaises(ValueError):
+                    role_tools.file_tool(home, [], "inspect_path", {"path": name}, protected=private)
+            gw.git(home, "rm", *names)
+            gw.git(home, "commit", "-m", "Remove profiles")
+            private = workflow.private_inputs(home, self.config)
+            for name in names:
+                self.assertTrue(workflow.private_input(home / name, private), name)
+            self.assertNotIn("synthetic-only", role_tools.history(home, {"commit": gw.head_sha(home)}, protected=private))
+            with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                self.native_round()
+
     def test_box_only_credentials_cannot_enter_a_review_or_its_instruction_imports(self):
         """A workflow launched from a plain shell must still respect the box's integration paths."""
         login = self.root / "integration"
