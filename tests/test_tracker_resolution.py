@@ -299,6 +299,33 @@ class ResolutionTests(unittest.TestCase):
                 self.assertNotIn("322", str(hidden))
         self.assertFalse(self.client.writes)
 
+    def test_sync_filters_cross_project_id_collisions_after_considering_direct_links(self):
+        """A readable linked ID must not silently turn into a local card with the same number."""
+        self.client.tasks[21].update(project_id=9, title="Other project evidence")
+        self.assertEqual(self.get("21", "--no-comments")["id"], "319")
+        self.assertEqual(self.get("21", "--context", "--no-comments")["id"], "319")
+        self.assertEqual(self.inspect("21"), "319")
+
+        def alternatives():
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["get", "21", "--no-comments"]), 2)
+            self.assertNotIn("Other project evidence", err.getvalue())
+            return set(json.loads(err.getvalue())["ambiguous_ids"])
+
+        with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="", AGENT_BOX_SYNC_SOURCE="319"), \
+                patch.object(cli, "context", return_value=(self.adapter, self.binding, None)):
+            self.assertEqual(alternatives(), {"319"})
+            self.client.tasks[319]["related_tasks"] = {"related": [{"id": 21}]}
+            self.assertEqual(alternatives(), {"319", "21"})
+            self.assertEqual(self.get("21", "--canonical-id", "--no-comments")["id"], "21")
+            self.assertEqual(self.get("#21", "--no-comments")["id"], "319")
+            self.client.tasks[322]["index"] = 21
+            self.assertEqual(alternatives(), {"319", "322", "21"})
+            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="319"):
+                self.assertEqual(alternatives(), {"319", "21"})
+        self.assertFalse(self.client.writes)
+
     def test_sync_retries_an_ambiguous_reference_only_with_matching_evidence(self):
         """A scoped URL or explicit ID must recover the read without dropping journal requirements."""
         def launch(cmd, **kwargs):

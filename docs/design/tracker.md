@@ -42,7 +42,9 @@ the contract is kept and why.
 - `get` applies the same rules and also accepts a canonical ID. When a bare
   number is both a canonical ID in the binding and another task's visible
   number, it refuses and asks for `"#21"` or the URL. A canonical ID outside the
-  binding still reads when no visible number matches. On GitHub the issue
+  binding still reads when no visible number matches. Plan sync also checks
+  collisions with IDs outside the binding because directly linked tasks can
+  supply evidence. It offers only authorized IDs for a retry. On GitHub the issue
   number is the canonical ID, so a bare number has one reading.
 - Search returns compact summaries of open tasks, including `Unknown`. Vikunja
   filters completion, scope and query on the server, all result pages are read,

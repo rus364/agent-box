@@ -306,7 +306,8 @@ class VikunjaAdapter:
             raise TrackerError("Use a task URL from the configured tracker")
         return match[1]
 
-    def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False):
+    def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
+                preserve_collisions=False):
         """User references resolve once; internal reads keep their canonical IDs.
 
         With ``canonical`` (``tracker get``) a bare number may also be a canonical
@@ -323,17 +324,23 @@ class VikunjaAdapter:
                 if not (exc.status == 404 and exc.code == 4002):
                     raise
                 by_id = None
+            # Plan sync authorizes each candidate separately, including
+            # direct links outside the binding. Do not pick a winner here.
+            def collides(visible_ids):
+                return (by_id is not None and by_id.id not in visible_ids
+                        and (preserve_collisions or by_id.project in self.subtree(project, recursive)))
+
             try:
                 by_number = self.resolve(text, project, recursive, evidence=evidence)
             except AmbiguousReference as exc:
-                if by_id and by_id.project in set(self.subtree(project, recursive)) and by_id.id not in exc.ids:
+                if collides(exc.ids):
                     raise AmbiguousReference(f"{exc}. Canonical ID {text} also exists", *exc.ids, by_id.id) from exc
                 raise
             except TrackerError as exc:
                 if exc.category != "not-found" or by_id is None:
                     raise
                 return by_id
-            if by_id is None or by_id.id == by_number.id or by_id.project not in set(self.subtree(project, recursive)):
+            if not collides((by_number.id,)):
                 return by_number
             raise AmbiguousReference(
                 f"Ambiguous task reference {text}: canonical ID {by_id.id} is #{by_id.number} {by_id.title} "

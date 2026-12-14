@@ -315,7 +315,8 @@ def sync_task(adapter, binding, args):
     if args.task.startswith(("https://", "http://")):
         return read(adapter.task_url_id(args.task), url=True)
     try:
-        resolved = adapter.resolve(args.task, binding.project, binding.recursive, canonical=True, evidence=True)
+        resolved = adapter.resolve(args.task, binding.project, binding.recursive, canonical=True, evidence=True,
+                                   preserve_collisions=True)
     except AmbiguousReference as exc:
         visible = []
         for candidate in dict.fromkeys(exc.ids):

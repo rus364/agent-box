@@ -448,7 +448,8 @@ class GitHubAdapter:
             raise TrackerError(f"Use an issue URL from {self.client.web_host}")
         return self.task_id((match[1], int(match[2])))
 
-    def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False):
+    def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
+                preserve_collisions=False):
         """Visible numbers are canonical IDs here, so a bare number has one reading.
 
         It names an issue of this repository; only the board check differs between

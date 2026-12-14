@@ -179,7 +179,8 @@ class JiraAdapter:
             raise TrackerError("Use an issue URL from the configured Jira site")
         return path[1]
 
-    def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False):
+    def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
+                preserve_collisions=False):
         text = str(reference).strip()
         read = self.context_neighbor if evidence else self.get
         if evidence and canonical and not title and KEY.fullmatch(text) and not recursive:
