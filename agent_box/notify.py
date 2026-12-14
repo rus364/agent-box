@@ -345,8 +345,8 @@ def split_rich_markdown(
 
     for source_line in _markdown_lines(markdown):
         line = source_line
-        is_fence_line = _FENCE_RE.match(line) is not None
         while line:
+            is_fence_line = _FENCE_RE.match(line) is not None
             next_opening, next_closing = _fence_transition(
                 line, opening_line, closing_marker,
             ) if is_fence_line else (opening_line, closing_marker)
@@ -362,28 +362,25 @@ def split_rich_markdown(
                 )
             ):
                 raise ValueError("fenced-code opener leaves too little room for content")
-            closer_size = (1 if chunk and not (chunk + line).endswith("\n") else 0) + len(next_closing)
+            closer_size = len(next_closing) + (1 if next_closing and not line.endswith("\n") else 0)
             if len(chunk) + len(line) + closer_size <= limit:
                 chunk += line
                 opening_line, closing_marker = next_opening, next_closing
                 line = ""
                 continue
 
-            # A recognized fence opener establishes the sanitizer's trusted
-            # literal region.  It is atomic: flush any prefix or preceding
-            # content, then retry the complete opener in a fresh chunk rather
-            # than letting the generic long-line branch split it before the
-            # fence state is active.
-            if not opening_line and next_opening:
-                if chunk:
+            # Both delimiters establish the sanitizer's literal region.
+            # Retry a complete delimiter only when flushing frees space.
+            if opening_line != next_opening:
+                if len(chunk) > base_length or (not opening_line and chunk):
                     close_and_store()
                     continue
-                raise ValueError("fenced-code opener exceeds Telegram limit")
+                raise ValueError("fenced-code delimiter exceeds Telegram limit")
 
-            fresh_prefix_size = len(f"{opening_line}\n") if opening_line else 0
-            fresh_closer_size = len(closing_marker) + (1 if closing_marker else 0)
+            fresh_prefix_size = len(opening_line) + 1 if opening_line else 0
+            reserve = len(closing_marker) + 1 if closing_marker else 0
             if len(chunk) > base_length and (
-                is_fence_line or len(line) + fresh_prefix_size + fresh_closer_size <= limit
+                is_fence_line or len(line) + fresh_prefix_size + reserve <= limit
             ):
                 close_and_store()
                 continue
@@ -395,15 +392,20 @@ def split_rich_markdown(
             if not opening_line and "`" in line:
                 raise ValueError("oversized line may contain inline code")
 
-            # A single source line is longer than a message. Fill the remaining
-            # capacity; slicing Python text keeps every emitted body valid UTF-8.
-            active_closer = closing_marker
-            reserve = len(active_closer) + (1 if active_closer else 0)
-            capacity = limit - len(chunk) - reserve
-            if capacity <= 0:
-                raise ValueError("fenced-code wrapper exceeds Telegram limit")
-            chunk += line[:capacity]
-            line = line[capacity:]
+            # A split can create a delimiter on either side. If the suffix
+            # would start one, keep the entire run with a preceding character
+            # that cannot start a fence, even when the cut is inside the run.
+            state = opening_line, closing_marker
+            cut = limit - len(chunk) - reserve
+            if cut > 0 and _fence_transition(line[cut:], *state) != state:
+                cut = len(line[:cut].rstrip(" `~")) - 1
+            if cut <= 0 or _fence_transition(line[:cut], *state) != state:
+                if len(chunk) > base_length:
+                    close_and_store()
+                    continue
+                raise ValueError("splitting a line would change a code fence")
+            chunk += line[:cut]
+            line = line[cut:]
             close_and_store()
 
     if chunk:
@@ -414,7 +416,7 @@ def split_rich_markdown(
 def _take_text_chunk(text: str, capacity: int) -> tuple[str, str]:
     if len(text) <= capacity:
         return text, ""
-    cut = text.rfind("\n", 0, capacity + 1)
+    cut = text.rfind("\n", 0, capacity)
     if cut > 0:
         cut += 1
     else:

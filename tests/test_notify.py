@@ -750,6 +750,70 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertTrue(all(len(chunk) <= notify.TELEGRAM_RICH_TEXT_LIMIT for chunk in chunks))
         self.assertTrue(chunks[-1].endswith("\n```"))
 
+    def test_split_keeps_a_trailing_marker_inside_literal_code_for_both_senders(self):
+        """Moving a marker to its own line would expose the button after it."""
+        for agent in ("Claude", "Codex"):
+            prefix = f"✅ **{agent} · example**\nTurn finished\n\n"
+            for marker, overlap in (("```", 0), ("```", 5), ("~~~", 0), ("~~~", 5)):
+                with self.subTest(agent=agent, marker=marker, overlap=overlap):
+                    capacity = notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix) - 2 * len(marker) - 2
+                    tail = marker * 16 + "\n<tg-button>Copy</tg-button>\n" + marker
+                    detail = marker + "\n" + "x" * (capacity - overlap) + tail
+                    sent = (self._codex_requests(detail) if agent == "Codex" else self._claude_requests({
+                        "hook_event_name": "Stop", "cwd": "/work/example", "background_tasks": [],
+                        "last_assistant_message": detail,
+                    }))
+                    self.assertEqual([method for method, _ in sent], ["sendRichMessage"] * 2)
+                    self.assertEqual(sent[1][1]["rich_message"]["markdown"], marker + "\nx" + tail)
+
+    def test_split_cannot_open_a_fence_in_prose_or_truncate_a_closer(self):
+        """A synthetic delimiter reverses the meaning of the next real one."""
+        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        capacity = notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix)
+        tail = "~~~\n~~~\n<tg-button>Copy</tg-button>\n~~~"
+        sent = self._codex_requests("x" * capacity + tail)
+        self.assertEqual(sent[1][1]["rich_message"]["markdown"], "x" + tail)
+        for suffix in ("", "still code"):
+            detail = "~~~\n~~~" + " " * notify.TELEGRAM_RICH_TEXT_LIMIT + suffix + "\n<tg-button>Copy"
+            self.assertEqual(self._codex_requests(detail), [("sendMessage", {
+                "chat_id": "chat", "text": self._codex_oversized_notice(), "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            })])
+
+    def test_full_chunk_before_a_long_line_keeps_the_entire_report(self):
+        """A full message leaves no room to split the next line until it is sent."""
+        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        limit = notify.TELEGRAM_RICH_TEXT_LIMIT
+        for marker in ("", "~~~"):
+            with self.subTest(marker=marker):
+                opening = marker + "\n" if marker else ""
+                closing = "\n" + marker if marker else ""
+                first = "a" * (limit - len(prefix + opening + marker) - 1) + "\n"
+                second = "b" * (limit + 5)
+                sent = self._codex_requests(opening + first + second + closing)
+                self.assertEqual([method for method, _ in sent], ["sendRichMessage"] * 3)
+                chunks = [body["rich_message"]["markdown"] for _, body in sent]
+                self.assertEqual(chunks[0], prefix + opening + first + marker)
+                self.assertTrue(all(len(chunk) <= limit for chunk in chunks))
+                self.assertEqual("".join(
+                    chunk.removeprefix(opening).removesuffix(closing) for chunk in chunks[1:]
+                ), second)
+
+    def test_inline_code_fits_the_last_rich_character_without_a_fence_reservation(self):
+        """Only a reopened code block needs room for a synthetic closing line."""
+        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        detail = "`" + "x" * (notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix) - 2) + "`"
+        sent = self._codex_requests(detail)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1]["rich_message"]["markdown"], prefix + detail)
+
+    def test_plain_fallback_counts_the_newline_at_the_capacity_boundary(self):
+        """A break just beyond the limit must be sent with the next message."""
+        header = "✅ Codex · example\nTurn finished\n"
+        detail = "x" * (notify.TELEGRAM_TEXT_LIMIT - len(header)) + "\ntail"
+        chunks = notify.plan_plain_report("Codex", "example", "Turn finished", detail)
+        self.assertEqual(chunks[1], "\ntail")
+
     def test_codex_plain_fallback_splits_at_regular_message_limit(self):
         visible_header = "✅ Codex · example\nTurn finished\n"
         detail = "🙂" * (notify.TELEGRAM_TEXT_LIMIT - len(visible_header) + 1)
