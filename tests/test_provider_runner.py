@@ -471,6 +471,39 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.assertRaises(AgentBoxError):
                 parse("<div>\n<details>\n\n![Example </details>](image.png)\n\n" + label + "\n</details>")
 
+    def test_only_definition_spans_can_hide_tags_in_a_report(self):
+        """The same text in a paragraph and a definition has different HTML semantics."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UNCHANGED", plan_sync.outcome)):
+            for tag in ("details", "code", "kbd"):
+                opening, closing = f"<{tag}>", f"</{tag}>"
+                definition = "[example]: " + opening
+                for sample in ("Overview\n" + definition, "- Intro\n  " + definition,
+                               definition + "suffix", "[ ]: " + opening,
+                               definition + ' "start\n# Heading\nend"',
+                               "- " + definition + ' "start\n2. New item\nend"'):
+                    with self.subTest(sample=sample, label=label):
+                        with self.assertRaises(AgentBoxError):
+                            parse(f"{sample}\n\n{label}\n\n{closing}\n\n{definition}")
+                        parse(f"{opening}\n\n{sample.replace(opening, closing)}\n\n{label}")
+                for start in ("", "Overview\n\n", "- ", "[prior]: target\n"):
+                    parse(start + definition + "\n\n" + label)
+                    with self.assertRaises(AgentBoxError):
+                        parse(f"{opening}\n\n{start}[example]: {closing}\n\n{label}\n\n{closing}")
+
+    def test_quoted_prose_does_not_turn_visible_tags_into_an_image_caption(self):
+        """A reference in another block changes how the image description renders."""
+        from agent_box import plan_sync, provider_runner as runner
+        from agent_box.errors import AgentBoxError
+        for label, parse in (("Verdict: PASS", runner.review_report), ("Sync: UPDATED", plan_sync.outcome)):
+            text = f"![sample <details>][img]\n\n{label}\n\n</details>\n\n"
+            for prefix in ("> prose\n> ", ">     ", "> prose\n> 2. ", "> > nested\n> > ", "> - item\n>   "):
+                with self.subTest(prefix=prefix), self.assertRaises(AgentBoxError):
+                    parse(text + prefix + "[img]: pic")
+            for prefix in ("> ", "> # Heading\n> ", "> 1. item\n> 2. ", "> prose\n> > "):
+                parse(text + prefix + "[img]: pic")
+
     def test_image_descriptions_cannot_open_or_close_report_examples(self):
         """Image alt text and reference names are inert while normal link captions render markup."""
         from agent_box import plan_sync, provider_runner as runner

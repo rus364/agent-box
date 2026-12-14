@@ -1,5 +1,4 @@
 """Markdown boundaries shared by reports, tracker claims and notifications."""
-import heapq
 import re
 
 
@@ -99,8 +98,8 @@ def table_line(active, header, text):
     return len(cells) == columns.count("|") + 1
 
 
-def quoted_block(text):
-    """Return lazy paragraph eligibility and any fence with its enclosing quote/list prefixes."""
+def quoted_block(text, previous=None):
+    """Return lazy paragraph prefixes, any fence, and whether new content starts here."""
     pos = 0
     run = None
     prefixes = []
@@ -111,26 +110,37 @@ def quoted_block(text):
         while text.startswith(" ", pos + spaces):
             spaces += 1
         if spaces > 4:
-            return False, None
+            return None, None, False
         base = pos + min(spaces, 1)
         pos += spaces
         width = 0
+        new_item = False
         while bullet := LIST_MARKER.match(text, pos):
             # Only the final run of like markers can form a thematic
             # break. Scanning each suffix makes nested lists quadratic.
             if run is None or text[run] != text[pos]:
                 run = pos
             if len(bullet["space"]) > 4:
-                return False, None
+                return None, None, False
+            if not width:
+                new_item = not bullet["number"] or int(bullet["number"]) == 1
             pos = bullet.end()
             width = pos - base
         prefixes.append(width)
     if run is not None and thematic_break(text[run:]):
-        return False, None
+        return None, None, False
     text = text[pos:]
     if marker := fence_marker(text):
-        return False, (marker, prefixes)
-    return bool(text and not interrupts(text, paragraph=False)), None
+        return None, (marker, prefixes), False
+    if not text or interrupts(text, paragraph=False):
+        return None, None, False
+    if previous and len(previous) == len(prefixes):
+        # A sibling list item can resume numbering at any value. Lazy
+        # text keeps the list column even without an explicit marker.
+        sibling = width and previous[-1] and spaces - 1 < previous[-1]
+        if not (new_item or sibling):
+            return previous, None, False
+    return prefixes, None, True
 
 
 _QUOTE = re.compile(r" {0,3}> ?")
@@ -159,7 +169,7 @@ def quoted_fence_line(text, fence):
 REFERENCE = re.compile(r"\[((?:\\.|[^\[\]\\]){1,999})\]")
 DEFINITION = re.compile(
     r"^(?:[ \t>]|(?:[-+*]|[0-9]{1,9}[.)])[ \t])*" + REFERENCE.pattern +
-    r":[ \t]*(?:\n[ \t>]*)?(?:<[^>\n]*>|\S+)"
+    r":[ \t]*(?:\n[ \t>]*)?(?:<(?:\\.|[^<>\\\n])*>|(?!<)\S+)"
     r"""(?:(?:[ \t]+|[ \t]*\n[ \t>]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[ \t]*$""", re.M)
 
 
@@ -452,7 +462,7 @@ def _report_controls(source, text, patterns, sync, *, raw=False):
                 continue
             if body.startswith(">", offset):
                 quote_line = True
-                quoted, quote_fence = quoted_block(body[offset:])
+                quoted, quote_fence, _ = quoted_block(body[offset:])
                 continue
             fence = fence_marker(body[offset:])
             if fence and raw_html is _BLANK:
@@ -494,17 +504,26 @@ def reference_key(label):
     return " ".join(label.casefold().split())
 
 
-def _image_references(text, filtered):
-    # A definition inside a fence must not turn visible HTML into an
-    # image. The tracker already walks list and quote containers.
+def _report_definitions(text):
+    """Only a real definition can hide an HTML tag or resolve an image."""
+    if "]:" not in text:
+        return
     from .tracker.core import reference_definitions
-    for key, values in reference_definitions(text).items():
-        if filtered:
-            definition = DEFINITION.match(values[0])
-            destination = values[0][definition.end(1) + len("]:"):]
-            if _FILTERED_IMAGE.match(destination.lstrip().removeprefix("<")):
-                continue
-        yield key
+    for match in reference_definitions(text):
+        if reference_key(match[1]):
+            yield match
+
+
+def _image_references(matches, filtered):
+    seen = set()
+    for match in matches:
+        key = reference_key(match[1])
+        if key in seen:
+            continue
+        seen.add(key)
+        destination = match.string[match.end(1) + len("]:"):match.end()]
+        if not filtered or not _FILTERED_IMAGE.match(destination.lstrip().removeprefix("<")):
+            yield key
 
 
 def _inline_targets(block, references=None, filtered=False):
@@ -576,20 +595,26 @@ def link_targets(text, *, definitions=False, filtered=False):
     """Destinations and titles can contain literal backticks and angle brackets."""
     if "[" not in text:
         return
-    references = None
-    if definitions:
-        references = set(_image_references(text, filtered)) if "]:" in text else set()
-    for offset, block in _link_blocks(text):
-        if "[" not in block:
-            continue
-        targets = _inline_targets(block, references, filtered)
-        if definitions:
+    matches = list(_report_definitions(text)) if definitions else []
+    references = set(_image_references(matches, filtered)) if definitions else None
+
+    def inline(base, content):
+        for offset, block in _link_blocks(content):
+            if "[" not in block:
+                continue
+            targets = _inline_targets(block, references, filtered)
             # An outer image closes after its nested links.
-            if "![" in block:
+            if definitions and "![" in block:
                 targets = sorted(targets)
-            targets = heapq.merge(targets, (match.span() for match in DEFINITION.finditer(block)))
-        for start, stop in targets:
-            yield offset + start, offset + stop
+            for start, stop in targets:
+                yield base + offset + start, base + offset + stop
+
+    cursor = 0
+    for match in matches:
+        yield from inline(cursor, text[cursor:match.start()])
+        yield match.span()
+        cursor = match.end()
+    yield from inline(cursor, text[cursor:])
 
 
 def code_spans(text):

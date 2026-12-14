@@ -351,7 +351,9 @@ def _checklist(body, definitions=None):
         # A quoted paragraph accepts lazy text, but cannot prevent a new
         # list or HTML block outside the quote from starting.
         continuing, paragraph = paragraph, False
-        quoted = quoted and continuing
+        if not continuing:
+            quoted = None
+        definition_start = False
         block_indent = containers[-1].indent <= indent < containers[-1].indent + 4
         table = block_indent and table_line(table, previous if continuing and not quoted else "", stripped)
         if continuing and not quoted and block_indent and stripped:
@@ -397,21 +399,16 @@ def _checklist(body, definitions=None):
                 # Indented code cannot interrupt a paragraph either.
                 paragraph = continuing
             elif not paragraph:
-                # Only a block start or a preceding definition can introduce
-                # a reference. A fenced example must not shadow a live link.
-                if (definitions is not None and (not continuing or offset == definition_end or stripped.startswith(">"))
-                        and (definition := _DEFINITION.match(body, offset))):
-                    definitions.setdefault(_reference_key(definition[1]), []).append(definition[0])
-                    definition_end = definition.end() + 1
                 fence = fence_marker(stripped)
                 html_end = _html_end(stripped, continuing and not quoted)
                 if html_end and html_end.search(stripped):
                     html_end = None
                 if stripped.startswith(">"):
-                    quoted, quote_fence = quoted_block(stripped)
-                    paragraph = quoted
+                    quoted, quote_fence, definition_start = quoted_block(stripped, quoted)
+                    paragraph = bool(quoted)
                 else:
                     paragraph = bool(stripped and not _interrupts(stripped) and not html_end)
+                    definition_start = paragraph and not continuing
                 if heading := re.match(r"(#{1,6})(?: |$)", stripped):
                     containers[-1].heading(len(heading[1]), stripped)
                 if list_item and stripped.startswith("[") and (item := _checkbox(line, offset, len(items) + 1)):
@@ -423,6 +420,17 @@ def _checklist(body, definitions=None):
                     # A checkbox changes who owns the evidence, but its label
                     # still scopes completed descendants like any list item.
                     containers[-1].claim = claim
+        # A multiline label, destination or title cannot cross a block
+        # boundary. The destination may still stand without a later title.
+        if definitions and offset < definition_end and (not continuing or not paragraph or definition_start):
+            pending = definitions.pop()
+            if shorter := _DEFINITION.match(body, pending.start(), offset - 1):
+                definitions.append(shorter)
+            definition_end = 0
+        if (definitions is not None and (definition_start or paragraph and offset == definition_end)
+                and (definition := _DEFINITION.match(body, offset))):
+            definitions.append(definition)
+            definition_end = definition.end() + 1
         if paragraph and not continuing:
             paragraph_start = offset
         if paragraph and (label := containers[-1].label) is not None:
@@ -439,8 +447,8 @@ def checkboxes(body: str):
 
 
 def reference_definitions(text):
-    """Use the same block boundaries for report links and completed tracker claims."""
-    definitions = {}
+    """Keep source offsets: identical lines can be definitions or ordinary prose."""
+    definitions = []
     _checklist(text, definitions)
     return definitions
 
@@ -471,8 +479,11 @@ def _claim_references(text):
 
 def sync_progress(body):
     """Pending requirements may be clarified. Completed work keeps its original claim."""
+    matches = []
+    items, claims = _checklist(body.replace("\r\n", "\n").replace("\r", "\n").removeprefix("\ufeff"), matches)
     definitions = {}
-    items, claims = _checklist(body.replace("\r\n", "\n").replace("\r", "\n").removeprefix("\ufeff"), definitions)
+    for match in matches:
+        definitions.setdefault(_reference_key(match[1]), []).append(match[0])
     completed = [(scope, "\n".join(lines).rstrip("\n")) for scope, lines in claims]
     labels = set()
     for scope, text in completed:

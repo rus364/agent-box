@@ -666,6 +666,15 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 with self.subTest(original=original):
                     self.assertNotEqual(sync_progress(original), sync_progress(original.replace("staging", "production")))
 
+    def test_completed_link_protection_distinguishes_quoted_paragraphs_and_sibling_definitions(self):
+        """A lookalike in prose stays editable, while a real quoted destination remains protected."""
+        from agent_box.tracker.core import sync_progress
+        for prefix in ("", "> ", "> > "):
+            text = ("- [x] Verified [site]\n\n" + prefix + "Notes\n" + prefix + "[site]: example\n\n"
+                    + prefix + "1. Links\n" + prefix + "2. [site]: actual")
+            self.assertEqual(sync_progress(text), sync_progress(text.replace("example", "other")))
+            self.assertNotEqual(sync_progress(text), sync_progress(text.replace("actual", "other")))
+
     def test_completed_scope_tracks_only_active_headings_and_list_labels(self):
         """Earlier sibling sections, examples and later headings may still be clarified."""
         from agent_box.tracker.core import sync_progress
