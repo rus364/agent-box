@@ -9,7 +9,7 @@ from pathlib import Path
 from .atomicio import read_shared_file, retire_shared_file, write_shared_text
 from .config import TIERED_ROLES, TIERS
 from .delegation import profile_instructions
-from .errors import AgentBoxError, SharedFileConflict
+from .errors import AgentBoxError, ProfileRefreshError, SharedFileConflict
 from .external_config import has_toml_spelling, toml_string
 from .speed import configuration_error, native_limitation
 
@@ -47,6 +47,8 @@ def describe(provider, role, tier, spec, position=None):
              + f" on {provider} {spec['model']}{where}. ")
     if provider == "mcode":
         return label + "Use only the exact foreground task_call returned by agent-box workflow delegate."
+    if role == "scout":
+        return label + "Spawn only with the generated message when agent-box workflow delegate returns this profile."
     return (label + "Spawn only when agent-box workflow inspect lists it "
             f"under native.{provider} for this role or a workflow launch returns it; otherwise run the route's managed command")
 
@@ -253,6 +255,7 @@ def sync_mcode(home, models, *, check=False):
 
 def sync(config, codex_home, claude_home):
     messages = []
+    conflicts = []
     for provider, home in (("codex", codex_home), ("claude", claude_home)):
         directory = Path(home) / "agents"
         if directory.is_symlink() or Path(home).is_symlink():
@@ -277,5 +280,10 @@ def sync(config, codex_home, claude_home):
                     messages.append(f"{path.name}: {limitation}; native profile disabled")
                     enabled = False
             content = content_for(provider, role, tier, spec, models) if enabled else None
-            reconcile_file(path, content, messages)
+            try:
+                reconcile_file(path, content, messages)
+            except SharedFileConflict as exc:
+                conflicts.append(str(exc))
+    if conflicts:
+        raise ProfileRefreshError("\n".join(messages + conflicts))
     return messages

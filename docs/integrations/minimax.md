@@ -131,7 +131,9 @@ profile could select the parent model. Agent-box checks the actual thinking
 variant and effort separately.
 
 Pass the returned `task_call` unchanged to `task`. Run `result_command`
-without stdin in the same session and working directory. Follow all
+without stdin in the same session and working directory. The assignment
+is bound to its checkout, coordinator process, account directory, parent
+session and scout selection, including in a shared text store. Follow all
 `response_text` pages. The command matches the foreground task to its active
 parent and checks the child's request, role and read-only tools. For every
 page it compares both the file bytes and the numbered text shown to the

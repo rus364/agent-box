@@ -194,6 +194,27 @@ class NativeScoutTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
             text_delivery.publish(answer, self.config)
 
+    def test_unscoped_store_still_binds_the_issuing_checkout_and_parent(self):
+        """Replaying the same assignment in another eligible conversation must not verify its reply."""
+        with patch.dict(os.environ, AGENT_BOX_HANDOFF_DIR=""):
+            launch = self.launch("--native")
+            rows = self.child(launch)
+            self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            args = ("delegate-result", "--mcode-scout", launch["input"]["id"])
+            with patch.object(workflow, "repository_root", return_value=self.home), self.assertRaises(AgentBoxError):
+                self.run_workflow(*args)
+            self.run_workflow(*args)
+            self.db.execute("UPDATE local_runtime_sessions SET session_id='other' WHERE session_id='root'")
+            self.db.execute("UPDATE local_runtime_sessions SET parent_session_id='other' WHERE session_id='child'")
+            self.db.execute("UPDATE local_runtime_session_locks SET session_id='other'")
+            self.db.execute("UPDATE local_runtime_background_tasks SET owner_session_id='other', "
+                            "record_json=replace(record_json, '\"root\"', '\"other\"')")
+            self.db.commit()
+            self.log.write_text(self.log.read_text().replace("parentSessionId: root", "parentSessionId: other"))
+            self.assertTrue(mcode_scout.eligible(self.config, self.spec))
+            with self.assertRaises(AgentBoxError):
+                self.run_workflow(*args)
+
     def test_page_storage_failure_identifies_the_verified_original(self):
         """An unavailable page store must not force a second paid turn."""
         launch = self.launch("--native")

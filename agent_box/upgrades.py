@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, migrations, runtime_bundle
-from .errors import AgentBoxError, HerdrApplyError
+from .errors import AgentBoxError, HerdrApplyError, ProfileRefreshError
 from .paths import APPLIED_PACKAGE, PACKAGE_APPLY_LOCK, PACKAGE_ROOT
 
 
@@ -94,6 +94,8 @@ def before_launch():
         return
     try:
         report = reconcile()
+    except ProfileRefreshError as exc:
+        report = [f"Native profile refresh pending. Use managed roles until the next successful apply. {exc}"]
     except HerdrApplyError as exc:
         # Keep the prior package marker for retry. Desktop configuration cannot
         # prevent launching an agent from an ordinary host or box terminal.

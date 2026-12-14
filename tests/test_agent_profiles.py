@@ -202,6 +202,9 @@ class AgentProfileTests(unittest.TestCase):
                     self.assertIn("Do not delegate", instructions)
                     self.assertIn("Report in English", instructions)
                     self.assertIn("Stop and report missing or truncated delivery", instructions)
+                    if role == "scout":
+                        self.assertIn("workflow delegate", content)
+                        self.assertNotIn("under native.", content)
 
     def test_empty_reviewer_models_never_install_worker_models_as_reviewers(self):
         with tempfile.TemporaryDirectory() as directory:

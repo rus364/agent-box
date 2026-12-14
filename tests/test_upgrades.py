@@ -1,5 +1,7 @@
 """Package updates reconcile once; old sessions and failed applications cannot mark success."""
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_box import cli, config, herdr, migrations, paths, runtime, upgrades
+from agent_box import agent_profiles, cli, config, herdr, migrations, paths, runtime, upgrades
 from agent_box.errors import AgentBoxError
 
 
@@ -76,6 +78,34 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.apply.side_effect = None
         self.assertTrue(upgrades.reconcile())
         self.assertNotEqual(self.marker.read_bytes(), original)
+
+    def test_open_profile_defers_refresh_without_blocking_launch_or_other_providers(self):
+        """Only the automatic path can continue while an editor holds a stale role."""
+        def configure(model):
+            settings = config.Config()
+            settings.workflow.enabled = True
+            settings.workflow.scout.models = [config.model_entry(dict(provider=p, model=model, effort="high"))
+                                               for p in ("codex", "claude")]
+            config.save_config(settings)
+
+        self.apply.side_effect = lambda settings: agent_profiles.sync(settings, runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        configure("first")
+        upgrades.reconcile()
+        first = self.marker.read_bytes()
+        profile = runtime.CODEX_HOME / "agents/ab-scout.toml"
+        configure("second")
+        (self.package / "__init__.py").write_text('"""release two"""\n')
+        with profile.open("r+b"), contextlib.redirect_stderr(io.StringIO()) as err:
+            upgrades.before_launch()
+            self.assertIn(str(profile), err.getvalue())
+            self.assertIn("first", profile.read_text())
+            self.assertIn("second", (runtime.CLAUDE_HOME / "agents/ab-scout.md").read_text())
+            self.assertEqual(self.marker.read_bytes(), first)
+            with self.assertRaises(AgentBoxError):
+                upgrades.reconcile(force=True)
+        upgrades.before_launch()
+        self.assertIn("second", profile.read_text())
+        self.assertNotEqual(self.marker.read_bytes(), first)
 
     def test_registered_profiles_refresh_together_without_saving_config(self):
         """The Desktop-only refresh discovers every profile without relying on an environment hint."""

@@ -16,3 +16,7 @@ class HerdrStateUnavailable(AgentBoxError):
 
 class SharedFileConflict(AgentBoxError):
     """A concurrent save interrupted reconciliation of user-owned settings."""
+
+
+class ProfileRefreshError(SharedFileConflict):
+    """Only optional native profiles need another apply. Managed roles remain available."""

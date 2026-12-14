@@ -113,6 +113,7 @@ def page_files(directory, raw, size):
 
 def descriptor(directory, metadata):
     return {"id": directory.name, "bytes": metadata["bytes"], "sha256": metadata["sha256"],
+            **({"issuer": metadata["issuer"]} if "issuer" in metadata else {}),
             "pages": metadata["pages"], "path": str(directory / page_name(1)),
             "expires_at": metadata["expires_at"]}
 
@@ -146,6 +147,8 @@ def checked_metadata(raw, ident):
     if type(metadata.get("format_version")) is not int or metadata["format_version"] != 1:
         raise AgentBoxError("Unsupported text record format; preserve it and use a compatible runtime")
     if (metadata.get("id") != ident
+            or "issuer" in metadata and (not isinstance(metadata["issuer"], str)
+                                         or not re.fullmatch(r"[0-9a-f]{64}", metadata["issuer"]))
             or any(type(metadata.get(key)) is not int or metadata[key] < 0 for key in ("bytes", "pages"))
             or not 1 <= metadata["pages"] <= max(1, metadata["bytes"])
             or type(metadata.get("page_bytes")) is not int or not 256 <= metadata["page_bytes"] <= PAGE_BYTES
@@ -220,10 +223,10 @@ def prepare(config):
             cleanup()
 
 
-def publish(text, config, *, page_bytes=None, protected=False):
+def publish(text, config, *, page_bytes=None, protected=False, issuer=None):
     raw = text.encode("utf-8")
     check_size(len(raw), config.workflow)
-    return _publish(raw, config, page_bytes, protected)
+    return _publish(raw, config, page_bytes, protected, issuer)
 
 
 def native_answer(raw, config):
@@ -235,7 +238,7 @@ def native_answer(raw, config):
     return _publish(raw, config, None, False)
 
 
-def _publish(raw, config, page_bytes, protected):
+def _publish(raw, config, page_bytes, protected, issuer=None):
     if page_bytes is None:
         page_bytes = reader_bytes()
     days = config.workflow.text_retention_days
@@ -264,6 +267,8 @@ def _publish(raw, config, page_bytes, protected):
                     "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
                     "created_at": now, "expires_at": now + days * 86400,
                     "page_bytes": page_bytes, "pages": len(pages)}
+        if issuer is not None:
+            metadata["issuer"] = issuer
         pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=store))
         try:
             atomic_write_bytes(pending / "source.txt", raw, 0o400)

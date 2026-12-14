@@ -2605,14 +2605,17 @@ def delegate(args, root, binding, adapter, config):
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
     if route:
-        artifact = text_delivery.publish(prompt, config)
+        issuer = None
+        if "mcode" in route["native"]:
+            from . import mcode_scout
+            issuer = mcode_scout.handoff_issuer(config, root)
+        artifact = text_delivery.publish(prompt, config, issuer=issuer)
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
                    "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result"}
         if brief_summary:
             handoff["summary"] = brief_summary
-        if "mcode" in route["native"]:
-            from . import mcode_scout
+        if issuer is not None:
             handoff["task_call"] = mcode_scout.task_call(artifact)
             handoff["result_command"] += f" --mcode-scout {artifact['id']}"
         return handoff
@@ -2929,7 +2932,7 @@ def dispatch(args):
     if args.command == "delegate-result":
         if args.mcode_scout is not None:
             from . import mcode_scout, text_delivery
-            report = mcode_scout.result(config, args.mcode_scout)
+            report = mcode_scout.result(config, args.mcode_scout, root)
             path = archive_delegate_reply(root, report)
             try:
                 pages = text_delivery.native_answer(report, config)

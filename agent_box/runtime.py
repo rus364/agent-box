@@ -4745,10 +4745,6 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
 
     wanted = managed_skills(config)
     sync_managed_skills(config)
-    from . import agent_profiles
-    # The agent homes are host-backed and shared by every box; launches match
-    # picks against the saved lists, so one repository's overlay never renders them.
-    report.extend(agent_profiles.sync(getattr(config, "_project_base", config), CODEX_HOME, CLAUDE_HOME))
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 
@@ -4760,6 +4756,10 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
 
         report.extend(apply_desktop_settings(config))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
+    # Finish unrelated integrations before a profile conflict defers the update.
+    # Shared agent homes always use the saved lists, never one project's overlay.
+    from . import agent_profiles
+    report.extend(agent_profiles.sync(getattr(config, "_project_base", config), CODEX_HOME, CLAUDE_HOME))
     return report
 
 

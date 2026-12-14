@@ -1,5 +1,7 @@
 """Read a foreground MiniMax scout's own turn. Outer task summaries can include progress."""
 import contextlib
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -72,6 +74,24 @@ def eligible(config, candidate):
         return True
     except (*INVALID, AgentBoxError):
         return False
+
+
+def issuer(root, home, owner, spec):
+    # The shared text store can span checkouts even when no handoff directory is set.
+    selection = [str(Path(root).resolve()), str(Path.cwd()), str(home.resolve()), owner,
+                 os.environ[mcode.SCOUT_PID], spec["model"], spec["effort"]]
+    return hashlib.sha256(json.dumps(selection).encode()).hexdigest()
+
+
+def handoff_issuer(config, root):
+    try:
+        models = getattr(config, "_project_base", config).workflow.scout.models
+        spec = agent_profiles.mcode_scout(models)
+        home = profile(config, spec)
+        with mcode_account.session_database(home) as db:
+            return issuer(root, home, parent(db, home, spec), spec)
+    except (*INVALID, AgentBoxError):
+        raise AgentBoxError("MiniMax scout session changed before dispatch. Use --managed.") from None
 
 
 def child_turn(db, owner, title, spec):
@@ -178,7 +198,7 @@ def answer(rows, owner, child, turn, model, artifact, pages):
     return reply.encode()
 
 
-def result(config, ident):
+def result(config, ident, root):
     """A random handoff title selects the task, never the parent's inline rendition."""
     if not os.environ.get(mcode.BROKER) or not os.environ.get(mcode.SCOUT_PID):
         raise AgentBoxError(UNVERIFIED)
@@ -190,6 +210,7 @@ def result(config, ident):
         home = profile(config, spec)
         with mcode_account.session_database(home) as db:
             owner = parent(db, home, spec)
+            require(artifact.get("issuer") == issuer(root, home, owner, spec))
             history, child, turn, model = child_turn(db, owner, task_call(artifact)["description"], spec)
         # 0.8.8 advertises discovery even with no MCP servers. Reject actual use in answer().
         tools = verified_call(home, history, spec)

@@ -129,8 +129,9 @@ Before replacing or retiring native profile files and their ownership
 markers, agent-box checks for open writers with a Linux read lease.
 Readers can stay open. New permanent profiles use exclusive creation.
 Temporary MiniMax profiles also need lease support for automatic cleanup.
-If a file changed
-or a writer is still open, finish editing and retry `agent-box config apply`.
+If a file changed or a writer is still open, finish editing and retry
+`agent-box config apply`. An automatic refresh warns about blocked roles
+and retries at the next launch. Managed roles remain available.
 If the filesystem refuses leases, keep the original files and use a profile
 directory on a filesystem that supports them. A second concurrent save
 can leave a recovery copy in the reported `.agent-box-retire-*` or
