@@ -281,6 +281,18 @@ class ProviderRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report("Verdict: PASS\n- HIGH Settings are overwritten\n  config.py:71", set(), {"HIGH"}, set())
 
+    def test_adjacent_punctuation_cannot_hide_an_uppercase_severity_bullet(self):
+        """A missing space must not turn a higher severity into ordinary explanation text."""
+        from agent_box import provider_runner as runner
+        for first in ("PASS\n", "PASS\nNotes ", "NEEDS_WORK\n- [LOW] a:1 — typo\n", "NEEDS_WORK\n- [LOW] a:1 — typo "):
+            for label in ("- HIGH— ", "1. CRITICAL–", "* MEDIUM:", "- **HIGH**&mdash;", "- Severity: high/"):
+                report = f"Verdict: {first}{label}src/auth.py:27 accepts unsigned requests"
+                with self.subTest(report=report), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                    runner.review_report(report)
+            for prose in ("- Higher confidence", "- HIGHER limits", "- High-level design"):
+                self.assertEqual(runner.review_report(f"Verdict: {first}{prose} in app.py:2"),
+                                 runner.review_report(f"Verdict: {first}"))
+
     def test_severity_fields_are_reserved_even_when_the_source_is_on_another_line(self):
         """Rendered breaks and headings must not hide a reported defect from PASS or incremental review."""
         from agent_box import provider_runner as runner

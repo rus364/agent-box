@@ -480,7 +480,9 @@ def _checklist(body, definitions=None):
                     if claim is not None:
                         scope = tuple((tuple(block.label or ()), block.headings) for block in containers[:-1])
                         claims.append((scope, claim))
-                    containers[-1] = _ListBlock(indent, claim)
+                    # A checkbox changes who owns the evidence, but its label
+                    # still scopes completed descendants like any list item.
+                    containers[-1].claim = claim
         if paragraph and not continuing:
             paragraph_start = offset
         if paragraph and (label := containers[-1].label) is not None:

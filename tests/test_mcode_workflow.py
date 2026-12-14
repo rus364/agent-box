@@ -660,12 +660,15 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         body = "## Prior\n\n## Current\n- [x] Deploy"
         self.assertEqual(sync_progress(body), sync_progress(body.replace("Prior", "Changed")))
 
-    def test_nested_pending_text_does_not_own_checked_ancestors_or_descendants(self):
-        """A nested clarification cannot silently modify evidence above or below it."""
+    def test_pending_ancestors_scope_completed_children_but_siblings_remain_editable(self):
+        """A smoke check for staging cannot count as evidence for production."""
         from agent_box.tracker.cli import sync_progress
-        body = "- [x] parent\n  - [ ] pending\n    details\n    - [x] child\n\n  parent evidence"
-        self.assertEqual(sync_progress(body), sync_progress(body.replace("pending", "clarified").replace("details", "more")))
-        for part in ("parent", "child", "parent evidence"):
+        body = "- [ ] Deploy to staging\n  - [x] Smoke test passed"
+        self.assertNotEqual(sync_progress(body), sync_progress(body.replace("staging", "production")))
+        body = ("- [x] parent\n  - [ ] pending\n    details\n    - [x] child\n"
+                "    - [ ] sibling\n      notes\n\n  parent evidence")
+        self.assertEqual(sync_progress(body), sync_progress(body.replace("sibling", "clarified").replace("notes", "more")))
+        for part in ("parent", "pending", "details", "child", "parent evidence"):
             self.assertNotEqual(sync_progress(body), sync_progress(body.replace(part, "changed")))
 
     def test_parent_blocks_after_pending_children_remain_completed_evidence(self):

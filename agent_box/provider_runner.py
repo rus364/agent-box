@@ -93,8 +93,10 @@ _LOCATION_BREAK = re.compile(r"\s[—–-]\s+|(?::|#L)[0-9]+(?=[:\s])")
 _SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:-L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|:\s|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
+# A reserved bullet or field ends at punctuation too. Other words need
+# a separated label so that prose like "high-level" stays ordinary text.
 _BARE_LABEL = re.compile(r"[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
-                         + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
+                         + "|".join(SEVERITIES) + r")(?:(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)|(?=[\W_]))", re.I)
 # Consume adjacent punctuation together, so repeated list markers cannot
 # force a fresh scan of the same prefix for every bullet.
 _JOINED_START = re.compile(_BULLET + r"(?:\[x\][ \t]+)?[\W\d_]*|(?<![^\W\d_])(?=severity[\W_])", re.I)
@@ -179,11 +181,13 @@ def bare_severity(line, *, location=False):
     # onto a later line. Title-case prose can still describe high effort.
     if level.isupper() and re.search(_BULLET, prefix):
         return level
-    if label["field"] or not rest or ":" in suffix or _PROBLEM.match(rest):
+    if label["field"] or not rest or _PROBLEM.match(rest):
         return level.upper()
+    if suffix is None:
+        return None
     # Ordinary prose can describe high effort and cite its implementation.
     # A decorated or uppercase label can also put its source after the problem.
-    if (location_follows(plain, label.end()) or _SOURCE_END.search(rest)
+    if (":" in suffix or location_follows(plain, label.end()) or _SOURCE_END.search(rest)
             or (suffix or level.isupper()) and _COORDINATE.search(rest)):
         return level.upper()
     return None
@@ -199,7 +203,7 @@ def joined_starts(text):
     return _JOINED_START.finditer(plain)
 
 
-def joined_level(text, *, source=None, problem=None):
+def joined_level(text, *, source=None, problem=None, prose=False):
     """A list marker or explicit field can introduce the same label as at line start."""
     for start in joined_starts(text):
         if label := _BARE_LABEL.match(start.string, start.start()):
@@ -208,8 +212,14 @@ def joined_level(text, *, source=None, problem=None):
                 continue  # bracketed_severities distinguishes links from labels
             # An explicit field or decorated list label starts another
             # issue even if the reviewer forgot the source entirely.
-            if label["field"] or label["suffix"] or label["level"].isupper():
+            if label["field"] or label["level"].isupper():
                 return label["level"].upper()
+            if prose:
+                continue  # Title-case emphasis is also used in ordinary evidence.
+            if label["suffix"]:
+                return label["level"].upper()
+            if label["suffix"] is None and not _PROBLEM.match(start.string, label.end()):
+                continue
             if source is not None and label.start("level") >= source:
                 continue
             if problem is not None and label.start("level") >= problem and not location_follows(text, label.end()):
@@ -285,11 +295,11 @@ def severity_labels(line):
         if level := bare_severity(line[end:], location=True):
             yield level
         return
-    line = report_prose(line)
-    if level := bare_severity(line):
+    plain = report_prose(line)
+    if level := bare_severity(plain) or joined_level(report_prose(line, explanation=True), prose=True):
         yield level
         return
-    yield from bracketed_severities(line)
+    yield from bracketed_severities(plain)
 
 
 def joined_labels(line):

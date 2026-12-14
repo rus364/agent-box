@@ -404,7 +404,7 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   are allowed. If a path contains a severity bullet or field, wrap the path
   in backticks, for example ``- [LOW] `notes 2. [HIGH] draft.md`:7 — typo``.
   An uppercase severity at the start of a bullet is reserved even when
-  its source is on the next line. A standalone severity
+  punctuation follows it directly or its source is on the next line. A standalone severity
   heading or a separate `Severity: HIGH` field makes the report invalid,
   even if the source location appears on the next line.
   The coordinator verifies each finding, fixes what is
@@ -513,8 +513,8 @@ The last task read before a journal entry must still match the authorized
 task. This cannot prevent concurrent edits after that read. Writes require
 an open task and description edits require a matching revision. Edits must preserve checklist
 length, checkbox states in order, completed item text, its enclosing
-Markdown headings and ordinary list labels, and the link definitions
-they reference. A same-line code example can quote a reference label.
+Markdown headings and list labels (including pending parent checkboxes),
+and the link definitions they reference. A same-line code example can quote a reference label.
 Ambiguous labels across lines remain protected. Pending requirements may
 be clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
