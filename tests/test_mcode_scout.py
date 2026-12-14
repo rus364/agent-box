@@ -59,6 +59,8 @@ class NativeScoutTests(WorkflowCase):
             for flags in ((), ("--native",), ("--model", "mcode:minimax/MiniMax-M4#thinking:low")):
                 result = self.launch(*flags)
                 self.assertEqual(result["launch"], "native")
+                self.assertEqual(result["result_command"], "agent-box workflow delegate-result --mcode-scout "
+                                 + result["input"]["id"])
                 self.assertEqual(result["task_call"], dict(agent_name="ab-scout", run_in_background=False,
                                                            prompt=result["message"], description="ab-scout " + result["input"]["id"]))
                 self.assertLessEqual(len(result["task_call"]["description"]), 50)
@@ -164,7 +166,5 @@ class NativeScoutTests(WorkflowCase):
         self.db.commit()
         with self.assertRaisesRegex(AgentBoxError, "Discard"):
             record(rows)
-        with self.assertRaisesRegex(AgentBoxError, "verify the child"):
-            self.run_workflow("delegate-result")
         with self.assertRaisesRegex(AgentBoxError, "No native review round"):
             self.run_workflow("review", "1", "--provider", "codex", "--model", "m", "--result", str(self.report))

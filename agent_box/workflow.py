@@ -2932,8 +2932,8 @@ def dispatch(args):
             report = mcode_scout.result(config, args.mcode_scout)
             path = archive_delegate_reply(root, report)
             return {"response_path": path, "response_text": text_delivery.publish(report.decode(), config)}
-        if session_provider() == "mcode":
-            raise AgentBoxError("Use the MiniMax scout result_command to verify the child answer")
+        # Plain archival follows the issuing handoff across coordinator changes.
+        # It never attests a MiniMax child or records a reviewer verdict.
         reply = sys.stdin.buffer.read()
         if not reply.strip():
             raise AgentBoxError("Pass the native worker or scout reply on stdin")

@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import delegation, project_config, provider_runner, runtime, text_delivery, workflow, workflow_state
+from agent_box import delegation, mcode, project_config, provider_runner, runtime, text_delivery, workflow, workflow_state
 from agent_box import git_workflow as gw
 from agent_box.agent_profiles import body
 from agent_box.config import BalanceConfig
@@ -343,14 +343,17 @@ class DelegateCommandTests(WorkflowCase):
             with self.subTest(role=role), routing_session(provider), patch.object(workflow, "run") as run:
                 opened = self.delegate(role)
                 data = f"  {role} report\r\nlast line  ".encode()
-                with patch.object(workflow.sys, "stdin", io.TextIOWrapper(io.BytesIO(data))), \
-                        patch.object(workflow, "make_adapter", side_effect=AssertionError("unneeded tracker access")):
-                    *_, command = shlex.split(opened["result_command"])
-                    saved = self.run_workflow(command)
-                path = Path(saved["response_path"])
-                self.assertEqual(path.read_bytes(), data)
-                self.assertEqual(path.parent, provider_runner.WORKFLOW_STATE / "workspaces"
-                                 / workflow.repository_key(self.root) / "delegate-responses")
+                for broker in ("", "minimax"):
+                    with (patch.dict(os.environ, {mcode.BROKER: broker}),
+                          patch.object(workflow.sys, "stdin", io.TextIOWrapper(io.BytesIO(data))),
+                          patch.object(workflow, "make_adapter", side_effect=AssertionError("unneeded tracker access"))):
+                        *_, command = shlex.split(opened["result_command"])
+                        saved = self.run_workflow(command)
+                    self.assertEqual(set(saved), {"response_path"})
+                    path = Path(saved["response_path"])
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertEqual(path.parent, provider_runner.WORKFLOW_STATE / "workspaces"
+                                     / workflow.repository_key(self.root) / "delegate-responses")
                 run.assert_not_called()
 
     def test_managed_flag_keeps_unbalanced_delegates_managed(self):
@@ -1170,6 +1173,17 @@ class DelegateContractTests(unittest.TestCase):
                 self.assertEqual((profile + prompt).count(delegation.delegate_rules(role)), 1)
                 self.assertIn("never write to any of them", prompt)
                 self.assertIn("or read tracker comments", prompt)
+
+    def test_planning_and_implementation_require_a_generated_scout_handoff(self):
+        """Spawning a planning scout by profile alone loses the assignment pages and result command."""
+        skills = Path(workflow.__file__).parent / "skills"
+        for name in ("ab-plan", "ab-work"):
+            text = (skills / name / "SKILL.md").read_text()
+            with self.subTest(skill=name):
+                for token in ("workflow delegate ID --role", "task_call", "result_command"):
+                    self.assertIn(token, text)
+                self.assertNotIn("spawn `native.<your provider>`", text)
+                self.assertNotIn("spawns `native.<your provider>`", text)
 
     def test_native_wait_policy_belongs_only_to_the_coordinator_skill(self):
         """Delegates do not need the coordinator's event-driven waiting policy."""
