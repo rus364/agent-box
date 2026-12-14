@@ -319,6 +319,16 @@ print([p.read_text() for p in Path(os.environ['MINIMAX_DATA_DIR']).glob('skills/
                                     capture_output=True, text=True, timeout=10)
             self.assertIn("another PID namespace", result.stderr)
 
+    def test_cleanup_distinguishes_a_missing_lock_from_an_unusable_one(self):
+        """An incomplete check must preserve state during uninstall without creating a lock."""
+        lock = self.root / bridge.LOCK
+        self.assertEqual(bridge.cleanup_profile(self.root), [])
+        self.assertFalse(lock.exists())
+        lock.symlink_to("missing")
+        self.assertTrue(bridge.cleanup_profile(self.root))
+        self.assertTrue(lock.is_symlink())
+        self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
+
     def test_cleanup_follows_the_locked_directory_after_profile_replacement(self):
         """An idle account's lock grants no right to retire a replacement session."""
         idle = self.root / "idle"

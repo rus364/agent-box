@@ -12,6 +12,7 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import unicodedata
 from pathlib import Path
 
@@ -364,23 +365,24 @@ def private_entry(path, folded, home):
             or path in folded or not folded.isdisjoint(path.parents))
 
 
+def _private_stat(path, *, dir_fd=None, follow_symlinks=False):
+    """An unreachable private name stays excluded even without a current identity."""
+    try:
+        lookup = os.stat if follow_symlinks else os.lstat
+        return lookup(path, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None
+        # A denial inside the requested directory belongs to that request.
+        if dir_fd is None and isinstance(exc, PermissionError):
+            return None
+        raise
+
+
 def private_identities(locations, *, dir_fd=None):
     """Supplement private names with the identities of reachable files and directories."""
-    excluded = set()
-    for path in locations:
-        try:
-            info = os.lstat(path, dir_fd=dir_fd)
-        except OSError as exc:
-            # Inactive profiles can be missing, cyclic or below an
-            # untraversable parent. Their names remain excluded. A denial
-            # inside the requested directory still belongs to that request.
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                continue
-            if dir_fd is None and isinstance(exc, PermissionError):
-                continue
-            raise
-        excluded.add((info.st_dev, info.st_ino))
-    return excluded
+    return {(info.st_dev, info.st_ino) for path in locations
+            if (info := _private_stat(path, dir_fd=dir_fd)) is not None}
 
 
 def mcode_profile_names():
@@ -397,8 +399,12 @@ def private_mcode_paths():
     yield HOST_PRIVATE_STATE_ROOT
     yield CONTAINER_MCODE_ROOT
     if MCODE_PROFILES_HOME.is_dir():
-        for home in mcode.native_profile_directories():
-            yield from mcode_private_files(home)
+        for home in mcode.native_profile_paths():
+            # An alias can become usable during the assignment. Keep both
+            # spellings in the scope even if its target is currently offline.
+            info = _private_stat(home, follow_symlinks=True)
+            if info is None or stat.S_ISDIR(info.st_mode):
+                yield from mcode_private_files(home)
 
 
 MCODE_LOCK = ".agent-box-mcode.lock"

@@ -180,6 +180,62 @@ class UninstallTests(UninstallTestCase):
         self.assertEqual(json.loads((original / "mcp.json").read_bytes())["mcpServers"], {})
         self.assertFalse(list(original.glob(".agent-box-*.pending")))
 
+    @staticmethod
+    def _idle_mcode_hooks(profile):
+        bridge = runtime.mcode_bridge
+        profile.mkdir(parents=True)
+        (profile / bridge.LOCK).touch()
+        hooks = profile / "hooks.json"
+        hooks.write_text(json.dumps({"hooks": {"Stop": [bridge.hook_entry()]}}))
+        return hooks
+
+    def test_unreachable_profile_does_not_interrupt_cleanup_of_the_next_account(self):
+        """Uninstall must report incomplete cleanup and still retire other idle registrations."""
+        bridge = runtime.mcode_bridge
+        offline = self.root / ".minimax-offline"
+        hooks = self._idle_mcode_hooks(self.root / "other")
+        offline.symlink_to(hooks.parent)
+        work = self._idle_mcode_hooks(self.root / ".minimax-work")
+        unchanged = hooks.read_bytes()
+        original = os.stat
+
+        def lookup(path, *args, **kwargs):
+            if path == offline and kwargs.get("follow_symlinks", True):
+                raise PermissionError("unavailable account")
+            return original(path, *args, **kwargs)
+
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "selected")),
+              mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root),
+              mock.patch.object(bridge.paths, "mcode_profile_names", return_value=["offline", "work"]),
+              mock.patch.object(os, "stat", lookup)):
+            report = bridge.cleanup_profiles(self.state)
+        self.assertTrue(any(str(offline) in note for note in report))
+        self.assertEqual(hooks.read_bytes(), unchanged)
+        self.assertNotIn("--mcode-event", work.read_text())
+
+    def test_unreadable_workspace_does_not_skip_other_idle_profiles(self):
+        """A missing workspace listing must limit cleanup only in that workspace."""
+        bridge = runtime.mcode_bridge
+        root = bridge.paths.mcode_state_root(self.state, "")
+        offline, work = (root / (digit * 16) for digit in "12")
+        blocked, accessible = (self._idle_mcode_hooks(path / "default") for path in (offline, work))
+        original = Path.iterdir
+
+        def entries(directory):
+            if directory == root:
+                return iter((offline, work))
+            if directory == offline:
+                raise PermissionError("offline workspace")
+            return original(directory)
+
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "selected")),
+              mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root),
+              mock.patch.object(Path, "iterdir", entries)):
+            report = bridge.cleanup_profiles(self.state)
+        self.assertIn("--mcode-event", blocked.read_text())
+        self.assertNotIn("--mcode-event", accessible.read_text())
+        self.assertTrue(any(str(offline) in note for note in report))
+
     def test_management_only_minimax_launch_does_not_claim_user_registries(self):
         """A login never published a command, so unrelated unreadable files cannot block purge."""
         self._installed_state()

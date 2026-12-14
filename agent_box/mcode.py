@@ -233,17 +233,15 @@ def check_profile(profile):
         raise ProfileError("Invalid MiniMax Code profile name")
 
 
-def native_profile_directories():
-    """Keep aliases intact so callers can apply their own link ownership checks."""
+def native_profile_paths():
+    """Inventory names before deciding whether a target is available for cleanup."""
     from . import paths
     for name in paths.mcode_profile_names():
         try:
             check_profile(name)
         except AgentBoxError:
             continue
-        directory = paths.mcode_profile_home(name)
-        if directory.is_dir():
-            yield directory
+        yield paths.mcode_profile_home(name)
 
 
 def managed_binary(provider):

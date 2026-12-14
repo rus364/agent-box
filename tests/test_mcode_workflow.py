@@ -2497,6 +2497,42 @@ open('consumed', 'w').close()
                             role_tools.file_tool(root, [], "inspect_path", dict(path=home / "auth/auth.json"), [], protected)
                     self.assertIn("project", role_tools.file_tool(root, [], "inspect_path", dict(path=ordinary), [], protected))
 
+    def test_unavailable_native_alias_stays_private_without_blocking_other_roles(self):
+        """An inactive target can become reachable between scope creation and the first read."""
+        from agent_box import paths
+        (self.root / "AGENTS.md").write_text("Project instructions")
+        target = self.root / "offline" / "account"
+        target.mkdir(parents=True)
+        settings = target / "config.yaml"
+        settings.write_text("fixture")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            alias = home / ".minimax-retired"
+            alias.symlink_to(target)
+            dangling = home / ".minimax-pending"
+            dangling.symlink_to(self.root / "future")
+            # A link to a regular file cannot be an account directory.
+            (home / ".minimax-notes").symlink_to(self.root / "AGENTS.md")
+            with patch.object(paths, "MCODE_PROFILES_HOME", home):
+                target.parent.chmod(0)
+                try:
+                    self.assertIn(alias, workflow.private_inputs(self.root, None))
+                    self.assertIn(("AGENTS.md", "Project instructions"),
+                                  workflow.repository_instruction_evidence(self.root))
+                    server, failed = role_tools.server({}, "reviewer", home, self.root, [])
+                    protected = json.loads((home / "scope.json").read_bytes())["protected"]
+                    self.assertIn("Project instructions", self.inspect_reply(server, "AGENTS.md")["content"][0]["text"])
+                    self.assertFalse(failed.exists())
+                finally:
+                    target.parent.chmod(0o700)
+                for path in (target, settings, self.root / "future"):
+                    self.assertIn(str(path), protected)
+                with self.assertRaises(ValueError):
+                    role_tools.file_tool(self.root, [], "inspect_path", dict(path=settings), protected=protected)
+                (self.root / "AGENTS.md").write_text("@offline/account/config.yaml")
+                with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+                    workflow.repository_instruction_evidence(self.root)
+
     def test_inactive_profile_link_cycle_does_not_strand_an_unrelated_sync(self):
         """Non-strict path handling must also work on Python 3.11 where Path.resolve rejects loops."""
         from agent_box import paths

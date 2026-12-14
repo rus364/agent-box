@@ -1,5 +1,6 @@
 """Tie MiniMax's profile-wide registrations to one live provider process."""
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -507,8 +508,8 @@ def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=
 def cleanup_profile(directory, *, only_pending=False):
     """A stopped box can leave a registration. Never create state during maintenance."""
     try:
-        if not (directory / LOCK).exists():
-            return []
+        # Opening without O_CREAT distinguishes an absent lock from an
+        # inaccessible one even where Path.exists() suppresses both errors.
         with profile_lock(directory, create=False) as (folder, lock):
             return apply_profile(directory, folder, only_pending=only_pending) if idle(lock) else []
     except (FileNotFoundError, BlockingIOError):
@@ -517,6 +518,25 @@ def cleanup_profile(directory, *, only_pending=False):
         raise
     except (OSError, ValueError) as exc:
         return [f"MiniMax: preserved {directory}: {exc}"]
+
+
+@contextlib.contextmanager
+def _preserve_unavailable(path, report):
+    """One unavailable account must not prevent cleanup of independent registrations."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            report.append(f"MiniMax: preserved {path}: {exc}")
+
+
+def _workspace_directories(parent, report):
+    # Unlike native aliases, private workspace links are never followed.
+    with _preserve_unavailable(parent, report):
+        for entry in parent.iterdir():
+            with _preserve_unavailable(entry, report):
+                if stat.S_ISDIR(entry.lstat().st_mode):
+                    yield entry
 
 
 def cleanup_profiles(state_root, config=None):
@@ -529,27 +549,27 @@ def cleanup_profiles(state_root, config=None):
     if selected is not None:
         report.extend(cleanup_profile(selected))
     try:
-        for profile in mcode.native_profile_directories():
+        for profile in mcode.native_profile_paths():
             # An unselected native alias may point outside the profile tree.
             # Require per-file publication evidence as well as exact ownership.
-            linked = profile.is_symlink()
-            if linked:
-                profile = profile.resolve(strict=True)
-            if profile != selected:
-                report.extend(cleanup_profile(profile, only_pending=linked))
+            with _preserve_unavailable(profile, report):
+                if not stat.S_ISDIR(profile.stat().st_mode):
+                    continue
+                linked = stat.S_ISLNK(profile.lstat().st_mode)
+                if linked:
+                    profile = Path(os.path.realpath(profile, strict=True))
+                if profile != selected:
+                    report.extend(cleanup_profile(profile, only_pending=linked))
     except SharedFileConflict:
         raise
     except OSError as exc:
         report.append(f"MiniMax: preserved native profiles: {exc}")
     try:
         root = paths.mcode_state_root(state_root, "")
-        if root.is_dir():
-            for workspace in root.iterdir():
-                if (re.fullmatch("[0-9a-f]{16}", workspace.name) and not workspace.is_symlink()
-                        and workspace.is_dir()):
-                    for profile in workspace.iterdir():
-                        if not profile.is_symlink() and profile.is_dir():
-                            report.extend(cleanup_profile(profile))
+        for workspace in _workspace_directories(root, report):
+            if re.fullmatch("[0-9a-f]{16}", workspace.name):
+                for profile in _workspace_directories(workspace, report):
+                    report.extend(cleanup_profile(profile))
     except SharedFileConflict:
         raise
     except (OSError, AgentBoxError) as exc:
