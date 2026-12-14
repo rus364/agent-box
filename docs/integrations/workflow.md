@@ -504,8 +504,10 @@ be clarified. Search stays in the assigned project
 or parent tree. Direct links from the source or assigned parent also grant
 read-only evidence access. Resolve evidence with `get REF`. For verification
 use `get ID --canonical-id` (MCP `canonical_id=true`) or the verified URL.
-If a visible number collides with another ID, retry with the intended
-explicit reference and include comments when the failed read requested them. This guards against accidental edits.
+On an ambiguous read the MCP tool lists only IDs within the assigned read
+scope. Verify the intended task even if the list contains a single ID.
+Retry with an explicit reference and include comments when the failed
+read requested them.
 Native Codex sync uses its session shell and temporary directory for heredocs.
 Native Claude sync still uses its own session permissions. If its shell
 cannot pass a long description, reconcile any partial changes before

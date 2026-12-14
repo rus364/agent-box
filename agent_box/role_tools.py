@@ -321,9 +321,16 @@ def tracker(root, config, args):
                 if (action in ("comment", "update") and isinstance(detail, dict)
                         and detail.get("write_dispatched") is False):
                     failed.with_name("tracker-pending").unlink()
-                if action == "get" and isinstance(detail, dict) and detail.get("ambiguous_ids"):
-                    pending.write_text(json.dumps([detail["ambiguous_ids"], bool(args.get("comments"))]))
-                    return "Ambiguous task. Retry with #number, verified URL or known ID with canonical_id=true."
+                if action == "get" and isinstance(detail, dict) and (choices := detail.get("ambiguous_ids")):
+                    # The tracker has already checked read scope for each ID.
+                    # Never pass through stderr or choose between candidates here.
+                    if not isinstance(choices, list) or not all(isinstance(i, str) and i.strip() for i in choices):
+                        raise ValueError
+                    comments = bool(args.get("comments"))
+                    pending.write_text(json.dumps([choices, comments]))
+                    required = " Include comments=true." if comments else ""
+                    return (f"Ambiguous task. Retry get with a verified task URL or one of "
+                            f"{json.dumps(choices)} with canonical_id=true.{required}")
             raise ValueError
     except (OSError, ValueError, subprocess.SubprocessError):
         if pending is None:

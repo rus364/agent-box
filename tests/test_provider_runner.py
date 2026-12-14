@@ -385,7 +385,9 @@ class ProviderRunnerTests(unittest.TestCase):
         for source in ("[change.py:31](https://example.com/change.py)", "[file name:31](<a b> 'link')",
                        "[source](file#L31-L32 \"title\")", "[file:31][source]", "`file:31`", "file:31:7",
                        '[file:31](<dir with space> "title")', '[source](file:31 "<br>")'):
-            for marker in ("- [HIGH]", "2. [Critical]", "1) **HIGH**"):
+            for marker in ("- [HIGH]", "2. [Critical]", "1) **HIGH**", "- **Severity: HIGH**",
+                           "- **Severity:** High", "2. _Severity_ = **critical**", "Severity: HIGH",
+                           "- <strong>Severity: HIGH</strong>"):
                 for detail in (source + " — wrong account", "— wrong account (" + source + ")"):
                     second = marker + " " + detail
                     with self.subTest(second=second):

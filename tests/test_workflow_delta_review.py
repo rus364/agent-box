@@ -98,6 +98,10 @@ class DeltaReviewTests(WorkflowCase):
         """The caption alone can carry the line number of the second defect."""
         self.check_hidden_finding("- [HIGH] [change.py:31](https://example.com/change.py) — wrong account", separator=". ")
 
+    def test_joined_bold_field_cannot_hide_an_outstanding_high_finding(self):
+        """Emphasis around the entire field must not make a small unrelated edit eligible."""
+        self.check_hidden_finding("- **Severity: HIGH** change.py:23 — missing check", separator=". ")
+
     def check_hidden_finding(self, finding, separator="\n"):
         self.native_round()
         with self.assertRaisesRegex(AgentBoxError, "malformed finding"):

@@ -90,12 +90,13 @@ _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:-L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
-_JOINED_LEVEL = re.compile(r"(?<!\S)" + _BULLET + r"(?:severity[\W_]+)?[*_~]*("
-                           + "|".join(SEVERITIES) + r")[*_~:]*\s+", re.I)
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
-_BARE_LABEL = re.compile(r"^[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
+_BARE_LABEL = re.compile(r"[\W\d_]*(?:x\][\W_]*)?(?P<field>severity[\W_]+)?(?P<level>"
                          + "|".join(SEVERITIES) + r")(?P<suffix>[*_~:)\x60.,|]*)(?:\s+|$)", re.I)
+# Consume adjacent punctuation together, so repeated list markers cannot
+# force a fresh scan of the same prefix for every bullet.
+_JOINED_START = re.compile(_BULLET + r"[\W\d_]*|(?<![^\W\d_])(?=severity[\W_])", re.I)
 _ENTITY = re.compile(r"&(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[a-zA-Z0-9]{1,32});")
 
 
@@ -152,6 +153,15 @@ def decode_entities(line):
     return _ENTITY.sub(lambda m: html.unescape(m[0]), line) if "&" in line else line
 
 
+def joined_level(text):
+    """A list marker or explicit field can introduce the same label as at line start."""
+    plain = re.sub(r"<[^<>]*>", "", text)
+    for start in _JOINED_START.finditer(plain):
+        if label := _BARE_LABEL.match(plain, start.start()):
+            return label["level"].upper()
+    return None
+
+
 def report_prose(line, *, explanation=False):
     if "`" in line:
         # Inline examples in prose are data. Preserve a quoted severity
@@ -162,7 +172,7 @@ def report_prose(line, *, explanation=False):
             if not explanation and (not word or word.start() >= start or "[" not in line[start:end]):
                 continue
             if (explanation and _COORDINATE.search(line, start, end)
-                    and (any(bracketed_severities(line[start:end])) or _JOINED_LEVEL.search(line[start:end]))):
+                    and (any(bracketed_severities(line[start:end])) or joined_level(line[start:end]))):
                 parts.extend((line[cursor:start], " "))
                 cursor = end
                 continue
@@ -189,8 +199,8 @@ def joined_severities(explanation):
     limit = min(source, problem)
     if limit:
         yield from bracketed_severities(text, before=limit)
-        if joined := _JOINED_LEVEL.search(text, 0, limit):
-            yield joined[1].upper()
+        if level := joined_level(text[:limit]):
+            yield level
 
 
 def severity_labels(line):
