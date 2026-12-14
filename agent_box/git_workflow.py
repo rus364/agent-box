@@ -253,12 +253,16 @@ def worktree_changes(root):
     """Keep Git's quoted paths and XY columns; diagnostics must not refresh the index."""
     try:
         result = _run(['git', '--no-optional-locks', '-c', 'core.quotePath=false',
-                       'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'], cwd=root)
+                       'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'],
+                      cwd=root, text=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot inspect working tree: {type(exc).__name__}") from None
     if result.returncode:
-        raise AgentBoxError(f"Cannot inspect working tree: {result.stderr.strip()[:1000]}")
-    return result.stdout.removesuffix("\n").split("\n") if result.stdout else []
+        detail = result.stderr.decode("utf-8", "backslashreplace").strip()[:1000]
+        raise AgentBoxError(f"Cannot inspect working tree: {detail}")
+    # Preserve readable UTF-8 and XY columns even beside opaque path bytes.
+    output = result.stdout.decode("utf-8", "backslashreplace")
+    return output.removesuffix("\n").split("\n") if output else []
 
 
 def dirty_tree_reason(changes):

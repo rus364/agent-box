@@ -449,17 +449,22 @@ class InspectTests(unittest.TestCase):
         with patch.object(self.adapter, "get", side_effect=TrackerError("unavailable")), \
              self.assertRaisesRegex(TrackerError, "unavailable"):
             self.inspect_readonly()
-        status = subprocess.CompletedProcess([], 128, "", "index unavailable")
         original = gw._run
 
         def fail_status(args, **kwargs):
-            return status if "status" in args else original(args, **kwargs)
+            if "status" in args:
+                self.assertFalse(kwargs.get("text", True))
+                return subprocess.CompletedProcess(args, 128, b"", b"index unavailable: file-\xff")
+            return original(args, **kwargs)
 
         with patch.object(gw, "_run", side_effect=fail_status), \
-             self.assertRaisesRegex(AgentBoxError, "Cannot inspect working tree: index unavailable"):
+             self.assertRaisesRegex(AgentBoxError, r"Cannot inspect working tree: index unavailable: file-\\xff"):
             self.inspect_readonly()
+
         def fail_branch(args, **kwargs):
-            return status if "symbolic-ref" in args and "HEAD" in args else original(args, **kwargs)
+            if "symbolic-ref" in args and "HEAD" in args:
+                return subprocess.CompletedProcess(args, 128, "", "index unavailable")
+            return original(args, **kwargs)
 
         with patch.object(gw, "_run", side_effect=fail_branch), \
              self.assertRaisesRegex(AgentBoxError, "Cannot read current Git branch"):

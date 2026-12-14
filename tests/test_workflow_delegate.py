@@ -740,6 +740,25 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(changed.read_text(), "unfinished = True\n")
         self.assertEqual(caught.exception.failures[0]["category"], "quota")
 
+    def test_worker_failure_with_an_opaque_path_preserves_the_reason_and_stops_fallback(self):
+        """An undecodable name is still a possible partial edit, including next to valid Unicode."""
+        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
+        changed = self.root / os.fsdecode(b"partial-\xff")
+
+        def provider(*args, **kwargs):
+            changed.write_text("unfinished")
+            raise provider_runner.ProviderFailure("Quota exhausted", "quota")
+
+        with patch.object(workflow, "run", side_effect=provider) as run, \
+                self.assertRaisesRegex(workflow.ProviderFailures, "Worker left changes") as caught:
+            self.delegate("worker", "--managed")
+        run.assert_called_once()
+        self.assertEqual(caught.exception.failures[0]["category"], "quota")
+        (self.root / "名前").touch()
+        changes = workflow.gw.worktree_changes(self.root)
+        self.assertIn(r"?? partial-\xff", changes)
+        self.assertIn("?? 名前", changes)
+
     def test_initial_rejection_does_not_attribute_existing_edits_to_the_worker(self):
         """The same working tree is valid for the backup if the opener never acted."""
         self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))

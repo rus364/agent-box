@@ -8,6 +8,7 @@ from pathlib import Path
 from . import migrations
 from .errors import AgentBoxError
 from .markdown import standalone_controls
+from .repo_binding import server_identity
 from .tracker.core import root_task
 from .workflow_state import lock
 
@@ -274,7 +275,8 @@ def integration(root, adapter, task):
 def tracker_scope(root, binding, adapter):
     """A GitHub project can contain the same issue number from several repositories."""
     repository = adapter.repository().casefold() if binding.provider == "github" else ""
-    identity = [str(Path(root).resolve()), binding.provider, binding.server, binding.project, binding.recursive, repository]
+    identity = [str(Path(root).resolve()), binding.provider, server_identity(binding.server),
+                binding.project, binding.recursive, repository]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 

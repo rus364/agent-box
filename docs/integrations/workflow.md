@@ -545,11 +545,14 @@ matching readback awaiting a journal comment (`verified`), or a mismatched
 description (`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
 such as submitting an unchanged description, permits a corrected write
-after rereading that task. An uncertain write requires reconciliation.
+after rereading that task. If the reread confirms the intended change is
+already present and no write was dispatched, report `Sync: UNCHANGED`.
+An uncertain write requires reconciliation.
 Reread affected tasks and comments before reconciliation.
 For every managed sync route the tracker CLI checks the assigned checkout,
 tracker binding and, for GitHub, the repository owning local issue numbers.
-Plan sync records use the same scope. An unresolved task-only record
+Plan sync records use the same scope and tracker URL normalization as
+the assigned connection. An unresolved task-only record
 blocks a new run even if a scoped result exists. Its tracker is unknown,
 so `--reconcile` cannot attribute it to the current project. Stop or await
 the original agent, verify the affected tasks and comments on the original

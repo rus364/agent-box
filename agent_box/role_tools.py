@@ -464,11 +464,13 @@ def tracker(root, config, args):
         if action == "update" and journal.exists():
             raise ValueError
         # A lost reply cannot prove a mutation did not reach the tracker.
-        failed.with_name("tracker-attempted").touch()
         # Preserve the original target across a lost reply or a second
         # tool call. Never retain description, comment or error text.
         with failed.with_name("tracker-pending").open("x") as marker:
             json.dump({"action": action, "task": task}, marker)
+        attempted = failed.with_name("tracker-attempted")
+        first_attempt = not attempted.exists()
+        attempted.touch()
     pending = None
     if action in ("get", "comments", "search"):
         key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
@@ -493,6 +495,10 @@ def tracker(root, config, args):
                         and detail.get("write_dispatched") is False):
                     if source:
                         failed.with_name("pending-read-refused-" + journal.name).touch()
+                    # A refused first request has no effects. A later
+                    # refusal cannot retract an earlier dispatched write.
+                    if first_attempt:
+                        attempted.unlink()
                     failed.with_name("tracker-pending").unlink()
                     if source:
                         return (f"Tracker refused {action} before dispatch. Reread task {task} with canonical_id=true "

@@ -66,6 +66,20 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(path.read_text(), raw)
             self.assertEqual(bound.read_bytes(), saved)
 
+    def test_server_aliases_must_reconcile_the_same_interrupted_sync(self):
+        """Spelling changes allowed by tracker selection cannot reset recovery or change the tool grant."""
+        from dataclasses import replace
+        prior = {"event": "manual", "status": "ERROR", "report": "Check the write"}
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
+        alias = replace(BINDING, server=BINDING.server.upper() + "//")
+        with patch.object(workflow, "execute") as execute, self.assertRaisesRegex(AgentBoxError, "--reconcile"):
+            plan_sync.run(self.root, alias, self.adapter, self.config, self.task, managed=True)
+        execute.assert_not_called()
+        self.report.write_text("Checked the original tracker.\nSync: UPDATED\n")
+        plan_sync.run(self.root, alias, self.adapter, self.config, self.task, reconcile_file=self.report)
+        result = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual((result["status"], result["report"]), ("UPDATED", prior["report"]))
+
     def test_another_tracker_binding_cannot_reconcile_or_reuse_a_sync_receipt(self):
         """A checkout and task number can remain the same after switching tracker projects or repositories."""
         from dataclasses import replace
@@ -1187,6 +1201,37 @@ class PlanSyncTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "reconcile"):
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
+
+    def test_unchanged_requires_rereading_a_refused_write_and_no_previous_dispatch(self):
+        """A concurrent fix can remove the need for an update without undoing earlier edits."""
+        from agent_box import config, role_tools
+        spec = dict(candidate("claude", "haiku", "default"), assignment={"parent": "1", "source": "1"})
+
+        def launch(argv, **kwargs):
+            cfg = json.loads(argv[argv.index("--mcp-config") + 1])
+            path = Path(cfg["mcpServers"]["scope"]["args"][-1])
+            scope = json.loads(path.read_text())
+            if earlier:
+                (path.parent / "tracker-attempted").touch()
+            read = Mock(returncode=0, stdout='{"id":"1","description":"intended"}')
+            refused = Mock(returncode=1, stderr='{"write_dispatched":false}')
+            with patch.object(role_tools.subprocess, "run", side_effect=[read, refused, read]):
+                role_tools.tracker(self.root, scope, dict(action="get", task="1"))
+                role_tools.tracker(self.root, scope, dict(action="update", task="1", revision="old", text="intended"))
+                if reread:
+                    role_tools.tracker(self.root, scope, dict(action="get", task="1", canonical_id=True))
+            kwargs["stdout"].write(json.dumps({"result": "Sync: UNCHANGED"}))
+            return Mock(returncode=0)
+
+        for earlier, reread in ((False, False), (True, True), (False, True)):
+            with self.subTest(earlier=earlier, reread=reread), \
+                    patch.object(config, "effective_config", return_value=self.config), \
+                    patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
+                if earlier or not reread:
+                    with self.assertRaises(ProviderFailure):
+                        provider_runner.run(spec, "sync", self.root, "brief")
+                else:
+                    self.assertEqual(provider_runner.run(spec, "sync", self.root, "brief"), "Sync: UNCHANGED")
 
     def test_claude_sync_checks_tool_activity_before_acceptance_or_retry(self):
         """A denied write, missing MCP server or late error must not conceal tracker effects."""
