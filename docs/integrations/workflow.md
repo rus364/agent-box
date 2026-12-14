@@ -400,7 +400,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   preserve severity. Use one finding per line with a plain bracketed
   severity. Its explanation may quote other labels. A second severity bullet
   on the same line invalidates the report even if it lacks a source. Put
-  complete examples of findings in inline code.
+  complete examples of findings in inline code. Ordinary brackets in paths
+  are allowed. If a path contains a severity bullet or field, wrap the path
+  in backticks, for example ``- [LOW] `notes 2. [HIGH] draft.md`:7 — typo``.
   A standalone severity
   heading or a separate `Severity: HIGH` field makes the report invalid,
   even if the source location appears on the next line.

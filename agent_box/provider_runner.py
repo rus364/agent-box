@@ -89,6 +89,7 @@ _LEADING_LABEL = re.compile(
 _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
+_LOCATION_BREAK = re.compile(r"\s[—–-]\s+|(?::|#L)[0-9]+(?=[:\s])")
 _SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:-L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|:\s|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
@@ -235,7 +236,7 @@ def joined_severities(explanation):
     text = report_prose(explanation, explanation=True)
     source = max((m.start() for m in _COORDINATE.finditer(text)), default=0)
     problem = max((m.start() for m in _PROBLEM.finditer(text)), default=0)
-    yield from bracketed_severities(text, before=source, problem=problem)
+    yield from bracketed_severities(text, source=source, problem=problem)
     if level := joined_level(text, source=source, problem=problem):
         yield level
 
@@ -244,13 +245,21 @@ def severity_labels(line):
     finding = FINDING.match(line)
     if finding:
         yield finding[1]
-        # A second leading label is ambiguous. Once the filename starts,
-        # even a space-delimited [HIGH] is part of the location.
+        # An incomplete first bullet can consume the next one as its
+        # location. Only a single code span can quote the entire path.
+        path = finding[2].rsplit(":", 1)[0]
+        if next(code_spans(path), None) == (0, len(path)):
+            return
         line = re.sub(r"<[^<>]*>", "", decode_entities(finding[2]))
         end = 0
         while label := _LEADING_LABEL.match(line, end):
             end = label.end()
-        yield from bracketed_severities(line[:end], location=True)
+        # Plain brackets are legal in a path. Reserve leading labels,
+        # list markers, severity fields and labels after a prior boundary.
+        boundary = _LOCATION_BREAK.search(line)
+        yield from bracketed_severities(line, filename=range(end, boundary.end() if boundary else len(line)))
+        if level := joined_level(line, source=0):
+            yield level
         if level := bare_severity(line[end:], location=True):
             yield level
         return
@@ -269,8 +278,8 @@ def joined_labels(line):
             yield index
 
 
-def bracketed_severities(line, *, location=False, before=None, problem=None):
-    prefixes = set(joined_labels(line)) if problem is not None else ()
+def bracketed_severities(line, *, filename=None, source=None, problem=None):
+    prefixes = set(joined_labels(line)) if filename is not None or source is not None else ()
     for match in _LABEL.finditer(line):
         label = re.sub(r"<[^<>]*>", "", match[1])
         words = re.findall(r"[^\W\d_]+", label.upper())
@@ -279,13 +288,15 @@ def bracketed_severities(line, *, location=False, before=None, problem=None):
         field = "SEVERITY" in words and words[0] not in SEVERITIES
         if field:
             words = words[words.index("SEVERITY") + 1:]
-        if before is not None and match.start() >= before and match.start() not in prefixes and not field:
+        explicit = field or match.start() in prefixes
+        if not explicit and (filename is not None and match.start() in filename
+                             or source is not None and match.start() >= source):
             continue
         if words and words[0] in SEVERITIES:
             # A link can name an effort setting. A linked severity followed
             # by a location or problem separator still introduces a finding.
-            target = not location and not escaped(line, match.start()) and INLINE_TARGET.match(line, match.end())
-            if target or (problem is not None and match.start() >= problem and match.start() not in prefixes and not field):
+            target = filename is None and not escaped(line, match.start()) and INLINE_TARGET.match(line, match.end())
+            if target or (not explicit and problem is not None and match.start() >= problem):
                 # An explanation can mention a label, e.g. "missing [HIGH]
                 # marker in f:1". A source immediately after it is ambiguous.
                 gap = _AFTER_LINK.match(line, target.end() if target else match.end() + 1)

@@ -351,6 +351,21 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.subTest(duplicate=duplicate), self.assertRaises(runner.ProviderFailure):
                 runner.review_report(f"Verdict: NEEDS_WORK\n- [LOW] {duplicate} a:1 — fix")
 
+    def test_an_incomplete_location_cannot_consume_another_finding(self):
+        """A second bullet or field before the first usable line number is still control syntax."""
+        from agent_box import provider_runner as runner
+        prefix = "Verdict: NEEDS_WORK\n- [LOW] "
+        for initial in ("ui.py — typo. ", "ui.py:0 - typo. ", "ui.py:12: typo. ", "ui.py "):
+            for marker in ("2. [HIGH]", "- [HIGH]", "1) **[Critical]**", "Severity: HIGH", "- **HIGH**"):
+                path = initial + marker + " auth.py"
+                with self.subTest(path=path), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                    runner.review_report(prefix + path + ":31 — wrong account")
+                quoted = f"`{path}`:31"
+                self.assertEqual(runner.review_report(prefix + quoted + " — typo")["findings"],
+                                 [{"severity": "LOW", "location": quoted}])
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(prefix + "ui.py — typo. 2. [HIGH] auth.py:31 — wrong account", set(), {"HIGH"}, set())
+
     def test_a_finding_can_quote_severity_labels_in_its_explanation(self):
         """Evidence in the problem text must not become another severity during parsing or redaction."""
         from agent_box import provider_runner as runner
