@@ -1371,7 +1371,7 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
     from .text_delivery import check_size
     check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
     for candidate in [selected, *selected["fallbacks"]]:
-        if uses_scope(candidate["provider"], role, assignment):
+        if uses_scope(candidate, role, assignment):
             scoped = role_prompt(role, read_paths[0] if (assignment or {}).get("pages_only") else root, prompt)
             check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
             return scoped
@@ -1379,7 +1379,6 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
 
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
             on_sync_writes=None):
-    from .role_tools import uses_scope
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
     for candidate in [selected, *selected["fallbacks"]]:
@@ -1388,10 +1387,10 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             def completed(report):
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
-            scoped = uses_scope(candidate["provider"], role, assignment)
-            if scoped:
-                candidate = dict(candidate, assignment=assignment or {})
-            delivery = scoped_prompt if scoped else prompt
+            # The same grant applies before and after every provider switch.
+            if scoped_prompt is not None:
+                candidate = dict(candidate, scope_required=True, assignment=assignment or {})
+            delivery = scoped_prompt if scoped_prompt is not None else prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
                          **({"on_sync_writes": on_sync_writes} if on_sync_writes else {}),
@@ -1415,7 +1414,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if not retryable:
                     raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
                 continue
-            if selected.get("prework_only") or scoped_prompt is not None or exc.category == "denied":
+            if scoped_prompt is not None or exc.category == "denied":
                 if exc.before_work and retryable:
                     continue
                 raise ProviderFailures(f"Managed {role} failed ({exc.category}) without a confirmed pre-work "
@@ -1453,8 +1452,8 @@ def managed_review_route(selected):
     if not candidates:
         raise AgentBoxError("No managed review route can start: " + json.dumps(failures))
     route = {**candidates[0], "fallbacks": candidates[1:]}
-    if selected.get("prework_only") or any(f["provider"] == "mcode" for f in failures):
-        route["prework_only"] = True
+    if selected.get("scope_required") or any(f["provider"] == "mcode" for f in failures):
+        route["scope_required"] = True
     return route, failures
 
 
@@ -2553,8 +2552,8 @@ def delegate(args, root, binding, adapter, config):
     elif args.model is None:
         selected = candidates(config, args.role, tier)
         route = None if args.managed or writes else launch_native_route(config, args.role, tier, task.id, selected)
-    if not route and args.role == "worker" and not writes and any(
-            item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]]):
+    if not route and args.role == "worker" and not writes and (selected.get("scope_required") or any(
+            item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]])):
         raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
     assignment = {"writes": writes}
     if not route:

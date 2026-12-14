@@ -171,6 +171,9 @@ A MiniMax coordinator needs configured managed candidates for delegated work.
   and to scouts summarizing supplied pages. Every candidate in these lists
   needs evidence of unavailability or an initial rejection before work.
   This still applies when CLI, reserve or version checks exclude MiniMax.
+  Managed candidates on a MiniMax list also share the same scope tools
+  in every order. Reviewers retain the evidence directory and recorded
+  head. Workers require explicit write paths even after filtering.
   MiniMax can establish this only before launch. A tool call or timeout stops
   the chain even if the next candidate uses a different CLI. Inspect the
   attempt before starting a new round.

@@ -748,14 +748,14 @@ def build_command(route, role, root, result_path, read_paths=()):
     if route["provider"] == "mcode":
         raise ProviderFailure("MiniMax requires a private role profile", "unsupported")
     from . import role_tools
-    scoped = role_tools.uses_scope(route["provider"], role, route.get("assignment"))
+    scoped = role_tools.uses_scope(route, role)
     readonly = role != "worker" or scoped
     speed = route.get("speed", "inherit")
     if route["provider"] == "codex":
         command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--json", "-C", str(root),
                    "--disable", "multi_agent", "--disable", "goals",
                    "--model", route["model"]]
-        if role == "reviewer":
+        if role == "reviewer" and not scoped:
             command += ["--disable", "memories"]
         command += ["--sandbox", "read-only" if readonly else "workspace-write"]
         if route["effort"] != "default":
@@ -1076,7 +1076,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         cwd = root
         from . import role_tools
         mini = route["provider"] == "mcode"
-        scoped = role_tools.uses_scope(route["provider"], role, route.get("assignment"))
+        scoped = role_tools.uses_scope(route, role)
         try:
             if mini:
                 check_settings(route)

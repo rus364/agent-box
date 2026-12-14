@@ -162,8 +162,10 @@ session stores and the launch lock stay private. Project files under
 In-project workflow storage is private. Reviewers can read
 their assigned evidence directory and summary scouts receive only the
 supplied pages. Workers also cannot edit `.agent-box.json`.
-With explicit paths, all worker candidates use these same managed file
-tools, including Codex and Claude Code after a preflight failure.
+Managed lists containing MiniMax use the same scoped tools on Codex and
+Claude Code, including after availability checks remove MiniMax. Reviewers
+retain the recorded head and evidence directory. Ordinary scouts can
+inspect project files. Summary scouts can only read their supplied pages.
 
 Only sync can use the tracker tool for reads, revision-checked description
 updates and journal comments. Writes require an open task in the bound

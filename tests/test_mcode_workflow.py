@@ -2325,8 +2325,7 @@ open('consumed', 'w').close()
                 with patch.object(workflow, "run", return_value="done") as run:
                     self.run_workflow(*args)
                     scoped = run.call_args.args[3]
-                    if role == "scout":
-                        scoped = role_tools.role_prompt(role, self.root, scoped)
+                    self.assertIn("mcp__scope__inspect_path", scoped)
                     self.assertEqual(len(scoped.encode()), 65536)
             self.config.workflow.review.models = [mini]
             self.config.workflow.review.policy = "always"
@@ -2334,6 +2333,61 @@ open('consumed', 'w').close()
                                                            "findings": []}) as run:
                 self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
                 self.assertEqual(len(run.call_args.args[3].encode()), 65536)
+
+    def test_mixed_readers_keep_the_same_tools_and_grants_in_both_orders(self):
+        """Falling back cannot grant a shell, reveal a login or drop the recorded review head."""
+        import tomllib
+        from workflow_fixtures import codex_reply
+        login = self.root / "private-login"
+        login.write_text("synthetic-only")
+        self.config.box.env.set["KUBECONFIG"] = str(login)
+        head = workflow.gw.head_sha(self.root)
+        package = self.review_brief.parent.resolve() / "evidence"
+        package.mkdir()
+        mini = candidate("mcode", "minimax/MiniMax-M3", "default")
+
+        def launch(command, **kwargs):
+            self.assertFalse(Path(kwargs["cwd"]).is_relative_to(self.root))
+            self.assertNotIn("--add-dir", command)
+            report = "Verdict: PASS" if role == "reviewer" else "Checked."
+            if provider == "codex":
+                self.assertIn("shell_tool", command)
+                self.assertIn("memories", command)
+                setting = next(item for item in command if item.startswith("mcp_servers.scope.args="))
+                args = tomllib.loads(setting)["mcp_servers"]["scope"]["args"]
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text(report)
+                codex_reply(kwargs["stdout"], report)
+            else:
+                self.assertEqual(command[command.index("--tools") + 1], "")
+                self.assertEqual(set(command[command.index("--allowedTools") + 1].split(",")), role_tools.names(role))
+                args = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]["args"]
+                kwargs["stdout"].write(json.dumps({"result": report}))
+            scope = json.loads(Path(args[-1]).read_bytes())
+            self.assertEqual(scope["assignment"], grant)
+            self.assertEqual(scope["paths"], list(map(str, evidence)))
+            self.assertIn(str(login), scope["protected"])
+            return Mock(returncode=0)
+
+        def attempt(route, *args, **kwargs):
+            if route["provider"] == "mcode":
+                raise provider_runner.ProviderFailure("missing", "unavailable", stage="preflight")
+            return provider_runner.run(route, *args, **kwargs)
+
+        with (patch.object(config, "effective_config", return_value=self.config),
+              patch.object(workflow, "run", side_effect=attempt),
+              patch.object(provider_runner.subprocess, "Popen", side_effect=launch)):
+            for provider in ("codex", "claude"):
+                other = candidate(provider, "fixture", "high")
+                for role in ("reviewer", "scout"):
+                    grant = {"review_head": head} if role == "reviewer" else {}
+                    evidence = [package] if role == "reviewer" else []
+                    for first, second in ((mini, other), (other, mini)):
+                        with self.subTest(provider=provider, role=role, first=first["provider"]):
+                            selected = dict(first, fallbacks=[second])
+                            result = workflow.execute(self.config.workflow, selected, role, self.root,
+                                                      "check", evidence, assignment=grant)
+                            self.assertEqual(result["route"]["provider"], provider)
 
     def test_wrong_minimax_version_cannot_reserve_a_managed_review(self):
         """A deterministic installation mismatch must not consume either failed-launch allowance."""

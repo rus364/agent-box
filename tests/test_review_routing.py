@@ -143,9 +143,13 @@ class ReviewRoutingTests(unittest.TestCase):
                     workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
                 run.assert_called_once()
             with patch.object(workflow, "run", side_effect=[
-                    ProviderFailure("Expired", "authentication", stage="initial-rejection"), "backup"]):
-                result = workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
+                    ProviderFailure("Expired", "authentication", stage="initial-rejection"), "backup"]) as run:
+                grant = {"review_head": "f" * 40}
+                result = workflow.execute(config, selected, "reviewer", Path("/unused"), "test", assignment=grant)
                 self.assertEqual(result["route"]["provider"], "claude")
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0]["assignment"], grant)
+                    self.assertIn("mcp__scope__history", call.args[3])
 
     def test_unsupported_backup_preserves_primary_and_preflight_diagnostics(self):
         """An unusable backup must not prevent an available primary from reviewing."""
