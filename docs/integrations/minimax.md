@@ -126,6 +126,8 @@ managed before dispatch. Run
 
 Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
 during the session. The last observer retires the owned file and marker.
+If `agents` or `agents/ab-scout` is a link or a regular file, agent-box
+leaves it untouched and uses managed scouting. Cleanup skips link targets.
 If an editor prevents retirement, `agent-box config check mcode` reports
 the idle account's pending cleanup. Close the editor and run
 `agent-box config apply` on the same account.

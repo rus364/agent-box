@@ -234,6 +234,45 @@ class UninstallTests(UninstallTestCase):
         self.assertEqual(json.loads((original / "mcp.json").read_bytes())["mcpServers"], {})
         self.assertFalse(list(original.glob(".agent-box-*.pending")))
 
+    def test_user_entries_in_the_scout_directory_path_are_skipped_without_following_them(self):
+        """An account can share agents via a link without ever hosting a native scout."""
+        from agent_box import agent_profiles
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        entries = {}
+        targets = []
+        for index, relative in enumerate(("agents", "agents/ab-scout")):
+            for kind in ("link", "dangling", "file"):
+                home = self.root / f".minimax-{kind}{index}"
+                entry = home / relative
+                entry.parent.mkdir(parents=True)
+                (home / bridge.LOCK).touch()
+                target = self.root / f"shared-{kind}{index}"
+                if kind == "file":
+                    entry.write_text("personal")
+                else:
+                    entry.symlink_to(target)
+                    if kind == "link":
+                        target_home = self.root / f"fixture-{index}"
+                        target_home.mkdir()
+                        agent_profiles.sync_mcode(target_home, models)
+                        (target_home / relative).rename(target)
+                        targets.append(next(target.rglob("agent.md")))
+                entries[entry] = entry.lstat().st_ino
+                with self.assertRaises(OSError):
+                    agent_profiles.sync_mcode(home, models)
+        with (mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root),
+              mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / ".minimax-link0"))):
+            for args in ((), ("--purge", "--yes")):
+                with self.subTest(args=args), mock.patch("sys.stdout", new_callable=io.StringIO) as report:
+                    self.assertEqual(self._uninstall(*args), 0)
+                    for entry, inode in entries.items():
+                        self.assertEqual(entry.lstat().st_ino, inode)
+                        self.assertIn(str(entry), report.getvalue())
+                    self.assertTrue(all(target.is_file() for target in targets))
+                    self.assertFalse(list(self.root.glob("shared-dangling*")))
+
     def test_uninstall_preserves_edited_scout_and_recovery_outside_purge_roots_without_failure(self):
         """A deliberately preserved user file in another home cannot require endless retries."""
         self._installed_state()

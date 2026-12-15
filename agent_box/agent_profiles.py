@@ -1,9 +1,11 @@
 """Owned native-agent definitions; provider CLIs remain the portable fallback."""
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 from .atomicio import read_shared_file, retire_shared_file, write_shared_text
@@ -235,7 +237,9 @@ def sync_mcode(home, models, *, check=False, preserved=None):
     messages = []
     with contextlib.ExitStack() as stack:
         directory = home
+        location = home
         for name in ("agents", profile_name("scout")):
+            location = location / name
             if content is not None:
                 try:
                     os.mkdir(directory / name, 0o700)
@@ -247,8 +251,18 @@ def sync_mcode(home, models, *, check=False, preserved=None):
                 if content is None:
                     return []
                 raise
+            except OSError as exc:
+                # A foreign path cannot contain a role we installed through
+                # pinned directories. Never walk it to look for ownership.
+                if (content is not None or exc.errno not in (errno.ENOTDIR, errno.ELOOP)
+                        or stat.S_ISDIR((directory / name).lstat().st_mode)):
+                    raise
+                notice = f"MiniMax: preserved user-owned entry at {location}. Native scout unavailable."
+                if preserved is None:
+                    return [notice]
+                preserved.append(notice)
+                return []
             directory = Path(f"/proc/self/fd/{fd}")
-        location = str(home / "agents/ab-scout")
         # The detached observer has no user-facing output at retirement.
         # The displaced copies themselves survive a crash or a lost report.
         with os.scandir(fd) as entries:
@@ -266,9 +280,9 @@ def sync_mcode(home, models, *, check=False, preserved=None):
         else:
             # Successful retirement can still report an intentional preservation.
             if preserved is not None and not check and not content:
-                preserved.extend(line.replace(str(directory), location) for line in messages)
+                preserved.extend(line.replace(str(directory), str(location)) for line in messages)
                 return []
-        return [line.replace(str(directory), location) for line in messages]
+        return [line.replace(str(directory), str(location)) for line in messages]
 
 
 def sync(config, codex_home, claude_home):
