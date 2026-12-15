@@ -54,9 +54,17 @@ need to resolve in each environment where you use the profile.
 Choose an account outside agent-box's rendered credential stores.
 Login and session launches reject those locations before creating account
 files. This includes writable Git, GitHub CLI and GitLab CLI snapshots
-on the host and their mount destinations in the workspace. Ordinary uninstall removes the stores even when forwarding is off.
-Uninstall and refresh check the directories they remove, including
-stale subdirectories and directories replaced by credential files.
+on the host and their mount destinations in the workspace. Ordinary
+`agent-box uninstall` removes workspace boxes and shared rendered credential
+roots for the tracker, policy, registries, kubeconfigs and cloud, even when
+forwarding is off. The Git and CLI snapshots live in workspace state. A new
+box reseeds them. Workspace removal, pruning and `agent-box uninstall --purge`
+delete them.
+Shared credential refresh and ordinary uninstall check for MiniMax accounts
+before removing directories, including stale subdirectories and directories
+replaced by credential files. Snapshot reseeding also checks for accounts.
+Workspace removal and purge can delete an account left in a snapshot. Move
+it out before deleting workspace state.
 Before first use, a standalone `config.yaml` identifies a MiniMax account
 by the top-level setting `minimaxModelSource`, `minimax_api`, or the pair
 `defaultModel` and `custom_provider` in block or flow YAML or JSON. A matching
@@ -108,6 +116,7 @@ evidence says otherwise. Open checks still need evidence before claiming parity.
 | Install and update the box | Rebuild and relaunch | Rebuild and relaunch | Image-owned pinned npm package | Verified amd64 build and digest. Arm64 CLI and SQLite ran under emulation. Native arm64 image remains open. |
 | Sign in and return later | Native Claude home | Native Codex home | Device login, `--region global`, `--profile NAME` | Local TLS device authorization and revocation. Checked profile separation and persistence. Verified a Global Token Plan on the host. Live device login, other regions and box billing remain open. |
 | Run a batch task | `-p` | `exec` | `exec --output-format json` | Checked piped output, exit codes, ACP and stdio app-server. Managed stream fixtures cover denied tools, model changes, incomplete turns, exit failures and authentication, quota and model errors. Live host arithmetic passed. Provider failures used synthetic responses. |
+| Bypass permissions in a box | `agents.claude.bypass_permissions` (`--dangerously-skip-permissions`) | `agents.codex.bypass_permissions` (`--dangerously-bypass-approvals-and-sandbox`) | Set `permissionMode: bypassPermissions` in the private workspace profile or use `/permission full` in the TUI. For `mcode exec`, pass `--permission full`. | Accepted for 0.8.8, which has no interactive CLI bypass flag. Tests cover profile isolation from host `~/.minimax` and headless flag passthrough. The live TUI toggle remains open. [MiniMax permission modes](https://code.minimax.io/docs/cli/workflows.md#permissions-and-execution). |
 | Share a workspace | Join compatible box | Join compatible box | Start with `mcode` or `--mcode-state` | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
 | Select credentials and proxy | Explicit grants | Explicit grants | Explicit grants by name | Synthetic keys and changed, cleared and inherited proxies checked in direct and tmux launches. Live cloud, k3s and registry operations remain open. |
 | Load [skills](skills.md) and instructions | Skill links, CLAUDE.md | Shared tree, AGENTS.md | Shared tree, temporary links for custom roots, AGENTS.md | Real requests contained the fixture skill and project guidance, including a relocated skills directory with Claude links disabled. |

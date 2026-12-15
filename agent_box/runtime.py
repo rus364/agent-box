@@ -3820,9 +3820,26 @@ printf "%-20s %s\n" "user:" "$(id)"
 printf "%-20s %s\n" "workdir:" "$PWD"
 printf "%-20s %s\n" "claude:" "$(claude --version)"
 printf "%-20s %s\n" "codex:" "$(codex --version)"
-mcode_version=$(''' + mcode.version_command() + r''' 2>/dev/null) || mcode_version=missing
-if [[ "$mcode_version" != ''' + mcode.VERSION + r''' ]]; then
-  mcode_version="$mcode_version (expected ''' + mcode.VERSION + r''', run agent-box build and restart the box)"
+if mcode_mount_error=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from agent_box import mcode
+from agent_box.errors import AgentBoxError
+
+try:
+    mcode.check_local_image_mounts()
+except AgentBoxError as exc:
+    print(exc)
+    sys.exit(1)
+PY
+); then
+  mcode_version=$(''' + mcode.version_command() + r''' 2>/dev/null) || mcode_version=missing
+  if [[ "$mcode_version" != ''' + mcode.VERSION + r''' ]]; then
+    mcode_version="$mcode_version (expected ''' + mcode.VERSION + r''', run agent-box build and restart the box)"
+  fi
+else
+  mcode_version="blocked (${mcode_mount_error:-could not verify workspace mounts})"
 fi
 printf "%-20s %s\n" "mcode:" "$mcode_version"
 printf "%-20s %s\n" "bun:" "$(bun --version)"

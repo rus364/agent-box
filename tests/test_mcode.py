@@ -1,6 +1,7 @@
 """MiniMax launches must preserve the selected account and the CLI's stream contract."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_box_batch_keeps_argv_status_and_private_profile(self):
         """A TTY must not redirect a machine-readable result through tmux or use ambient host data."""
-        args = ["--profile", "work", "exec", "--output-format", "json", "--", "--profile=prompt"]
+        args = ["--profile", "work", "exec", "--permission", "full", "--output-format", "json", "--", "--profile=prompt"]
         self.config.box.env.forward = ["MCODE_PROVIDER_API_KEY"]
         with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR="/private", MCODE_PROVIDER_API_KEY="private-key"),
               mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
@@ -1528,22 +1529,51 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                             runtime.host_main("mcode", ["--version"])
                         call.assert_not_called()
 
+    def doctor_mcode_report(self, directory, *mounts):
+        """Run the doctor's MiniMax section against disposable mount and CLI fixtures."""
+        lines = runtime.DOCTOR_SCRIPT.splitlines()
+        start = next(i for i, line in enumerate(lines) if '"codex:"' in line) + 1
+        end = next(i for i, line in enumerate(lines) if '"mcode:"' in line)
+        mountinfo = directory / "mountinfo"
+        mountinfo.write_bytes(_mountinfo(*mounts))
+        probe = ("\n".join(lines[start:end + 1])
+                 .replace(shlex.quote(str(runtime.CONTAINER_LAUNCHER_ROOT)),
+                          shlex.quote(str(runtime.PACKAGE_ROOT.parent)))
+                 .replace("mcode.check_local_image_mounts()",
+                          f"mcode.check_local_image_mounts(mcode.Path({str(mountinfo)!r}))")
+                 .replace(mcode.BINARY, "./mcode"))
+        return subprocess.check_output(["bash", "-c", probe], cwd=directory, text=True,
+                                       env={"NODE_OPTIONS": "--require=/missing.cjs"})
+
     def test_doctor_checks_the_image_independently_of_project_preloads(self):
         """A missing project preload must not trigger a rebuild of a healthy image."""
-        lines = runtime.DOCTOR_SCRIPT.splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith("mcode_version="))
-        end = next(i for i, line in enumerate(lines) if '"mcode:"' in line)
-        probe = "\n".join(lines[start:end + 1]).replace(mcode.BINARY, "./mcode")
         with tempfile.TemporaryDirectory() as directory:
             cli = Path(directory) / "mcode"
             for version in (None, "0.8.5", mcode.VERSION):
                 if version:
                     cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {version}\n')
                     cli.chmod(0o755)
-                report = subprocess.check_output(["bash", "-c", probe], cwd=directory, text=True,
-                                                 env={"NODE_OPTIONS": "--require=/missing.cjs"})
+                report = self.doctor_mcode_report(Path(directory), "/project")
                 self.assertEqual(report.split()[:2], ["mcode:", version or "missing"])
                 self.assertEqual("agent-box build" in report, version != mcode.VERSION)
+
+    def test_doctor_blocks_overlaid_mcode_before_the_version_probe(self):
+        """An overlaid runtime can print the expected version and still be unsafe to run."""
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            cli = directory / "mcode"
+            cli.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > called\necho {mcode.VERSION}\n')
+            cli.chmod(0o755)
+            called = directory / "called"
+
+            blocked = self.doctor_mcode_report(directory, "/project", "/opt")
+            self.assertFalse(called.exists())
+            self.assertIn("blocked (Mount at /opt overlaps the bundled MiniMax Code runtime.", blocked)
+            self.assertNotIn("agent-box build", blocked)
+
+            clean = self.doctor_mcode_report(directory, "/project")
+            self.assertEqual(called.read_text(), "--version\n")
+            self.assertEqual(clean.split(), ["mcode:", mcode.VERSION])
 
     def test_local_image_probe_is_clean_from_the_first_process(self):
         """A clean inner version command cannot undo a preload in the outer shell."""
