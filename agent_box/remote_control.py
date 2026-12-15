@@ -503,7 +503,10 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                     return
                 if stop_event.is_set():
                     return
-                paired = paired_client(rpc, status)
+                try:
+                    paired = paired_client(rpc, status)
+                except Unavailable:
+                    paired = None
                 if paired is False:
                     notice_after_exit = ("Codex Remote Control connected during this session, but no paired device "
                                          f"was registered. To pair this device, {PAIRING_HELP}.")
