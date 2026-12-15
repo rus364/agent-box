@@ -298,12 +298,13 @@ def sync_mcode(home, models, *, check=False, preserved=None):
         return [line.replace(str(directory), str(location)) for line in messages]
 
 
-def guard_removal(directory, names):
+def guard_removal(directory, names, *, provider_home):
     """Profiles can belong to a custom account no longer selected by any environment variable."""
     scout = profile_name("scout")
     for name, is_directory in names.items():
         base = name.removesuffix(".agent-box")
-        protected = RECOVERY_DIRECTORY.fullmatch(name) or (name == "agents" and not is_directory)
+        protected = (is_directory and RECOVERY_DIRECTORY.fullmatch(name)
+                     or provider_home and name == "agents" and not is_directory)
         if directory.name == "agents":
             protected = (protected or (name == scout and not is_directory)
                          or (base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))))

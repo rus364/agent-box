@@ -426,6 +426,51 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         self.assertEqual(session.returncode, 0)
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
+    def test_named_credential_files_are_not_profiles_or_recovery_directories(self):
+        """A rendered credential can have the same basename as a provider's private directory."""
+        self._installed_state()
+        kube, yc = self.root / "kube", self.root / "yc"
+        kube.mkdir()
+        (yc / "credentials").mkdir(parents=True)
+        self.enterContext(mock.patch.object(kubeconfigs, "KUBECONFIG_DIR", kube))
+        self.enterContext(mock.patch.object(cloud, "YC_CONFIG_DIR", yc))
+        names = ["agents", "ab-scout.toml", ".agent-box-edit-12345678", runtime.mcode_bridge.LOCK]
+        for name in names:
+            (kube / name).write_text("kind: Config\n")
+            (yc / "credentials" / name).write_text("fixture")
+        (yc / "config.yaml").write_text("profiles:\n" + "".join(f"  {name}:\n    federation-id: demo\n" for name in names))
+        self.assertIn("agents", kubeconfigs.discover().files)
+        for args in ((), ("--purge", "--yes")):
+            selected = names if args else ["agents"]
+            config = Config.from_dict({"credentials": {
+                "kubernetes": {"enabled": True, "files": selected},
+                "cloud": {"enabled": True, "yc": {"profiles": selected}},
+            }})
+            with self.subTest(args=args):
+                self.assertEqual(kubeconfigs.sync(config, "ws"), [])
+                self.assertEqual(cloud._sync_yc(config, "ws"), [])
+                for target in (kubeconfigs.runtime_dir("ws"), cloud.runtime_dir("ws") / "credentials"):
+                    self.assertEqual({f.name for f in target.iterdir()}, set(selected))
+                self.assertEqual(self._uninstall(*args), 0)
+                self.assertFalse(self.kubeconfig_copies.exists())
+                self.assertFalse(self.cloud_copies.exists())
+                self.assertEqual(self.state.exists(), not args)
+                self.assertTrue(all((kube / name).is_file() for name in names))
+                self.assertTrue(all((yc / "credentials" / name).is_file() for name in names))
+
+    def test_foreign_agents_file_in_a_real_account_still_defers_purge(self):
+        """The same spelling at the root of a custom MiniMax account is user-owned."""
+        self._installed_state()
+        account = self.state / "previous"
+        account.mkdir()
+        (account / runtime.mcode_bridge.LOCK).touch()
+        target = account / "agents"
+        target.write_text("personal")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertEqual(target.read_text(), "personal")
+        target.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
     def test_credential_cleanup_protects_nested_roles_and_never_walks_foreign_links(self):
         """A custom account collision must not block cleanup of independent credential trees."""
         self._installed_state()

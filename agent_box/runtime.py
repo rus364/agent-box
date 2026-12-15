@@ -4906,8 +4906,18 @@ def _uninstall_tree(root, *, remove):
     def visit(folder, directory):
         with os.scandir(folder) as entries:
             names = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
-        agent_profiles.guard_removal(directory, names)
-        guard = mcode_bridge.purge_guard(folder, directory) if mcode_bridge.LOCK in names else nullcontext()
+        # Both credential stores preserve arbitrary host filenames, even a
+        # pair named "agents" and ".agent-box-mcode.lock". Still descend
+        # into directories and check for actual roles and recovery copies.
+        has_lock = mcode_bridge.LOCK in names
+        provider_home = directory in (CLAUDE_HOME, CODEX_HOME)
+        if has_lock and not provider_home:
+            provider_home = directory not in (
+                kubeconfigs.runtime_dir(directory.name),
+                cloud.runtime_dir(directory.parent.parent.name) / "credentials",
+            )
+        agent_profiles.guard_removal(directory, names, provider_home=provider_home)
+        guard = mcode_bridge.purge_guard(folder, directory) if has_lock else nullcontext()
         with guard:
             for name, is_directory in names.items():
                 if is_directory:
@@ -4919,7 +4929,7 @@ def _uninstall_tree(root, *, remove):
                         os.rmdir(name, dir_fd=folder)
                 elif remove and name != mcode_bridge.LOCK:
                     os.unlink(name, dir_fd=folder)
-            if remove and mcode_bridge.LOCK in names:
+            if remove and has_lock:
                 os.unlink(mcode_bridge.LOCK, dir_fd=folder)
 
     try:
