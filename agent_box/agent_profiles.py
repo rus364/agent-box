@@ -95,8 +95,7 @@ def body(provider, role, tier, spec, position=None):
                 "tools: [read, glob, grep]\nmcpServers: []\nskills: []\n"
                 "features:\n  delegation: false\n  webSearch: false\n  mavis: false\n"
                 f"---\n{instructions}\n")
-    tools = ("Read, Grep, Glob, Bash, Edit, Write" if role == "worker" else
-             "Read, Grep, Glob, Bash" if role == "sync" else "Read, Grep, Glob")
+    tools = "Read, Grep, Glob, Bash, Edit, Write" if role == "worker" else "Read, Grep, Glob"
     effort = "" if spec["effort"] == "default" else f"effort: {json.dumps(spec['effort'])}\n"
     return (f"---\nname: {name}\ndescription: {json.dumps(description)}\n"
             f"model: {json.dumps(spec['model'])}\n{effort}tools: {tools}\n---\n{instructions}\n")
@@ -470,6 +469,9 @@ def sync(config, codex_home, claude_home):
         for name, (role, tier, models) in desired.items():
             spec = profile_candidate(models, provider, role) if models is not None else None
             enabled = config.workflow.enabled and (spec is None or bool(spec["model"]))
+            if enabled and provider == "claude" and role == "sync":
+                enabled = False
+                messages.append(f"{name}: Claude Plan sync requires managed execution; native profile disabled")
             if enabled and spec is not None:
                 limitation = configuration_error(provider, spec) or native_limitation(provider, spec.get("speed", "inherit"))
                 if limitation:

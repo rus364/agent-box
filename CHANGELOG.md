@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Run Claude Code Plan sync through the managed tracker tool so long descriptions
+  and journal entries bypass Bash permission limits. Preserve safe refusal
+  diagnostics and available report evidence during interrupted sync recovery.
+
 - Codex opens the terminal promptly while Remote Control connects. Host
   config apply with Codex Remote Control enabled disables phone access on
   the native Codex daemon to avoid a conflict. To restore native phone

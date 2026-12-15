@@ -2265,9 +2265,11 @@ def release_branch(root, config, task, branch, base, *, expected_head=None):
 def native_candidate_limitation(candidate, role=None):
     from .runtime import CLAUDE_SAFE_MODE_ENV
     from .speed import native_limitation
+    provider = candidate["provider"]
+    if provider == "claude" and role == "sync":
+        return "Claude Plan sync requires managed execution for scoped tracker writes without Bash length limits"
     if session_external_api():
         return "native subagents inherit this session's external API"
-    provider = candidate["provider"]
     from .agent_profiles import PROFILE_SUFFIXES
     if provider not in PROFILE_SUFFIXES and not (provider == "mcode" and role == "scout"):
         return f"{provider} requires managed execution"

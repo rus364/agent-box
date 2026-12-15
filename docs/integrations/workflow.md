@@ -123,7 +123,7 @@ reconciled with the original commit before validation.
 | Reviewer | Reads the task and diff in fresh context and returns a verdict with findings | Changes anything |
 
 The delegated roles use matching native profile names: `ab-worker`, `ab-scout`,
-`ab-sync` and `ab-reviewer`.
+`ab-reviewer` and `ab-sync` (Codex only).
 Each profile uses the first eligible saved candidate for that CLI and role.
 A managed-only entry can still run first. A later model selected at launch
 can run natively only when it matches the installed profile.
@@ -234,8 +234,9 @@ A MiniMax coordinator needs a configured managed reviewer.
   speed, built-in API) in an intact agent-box-owned profile, it returns a
   `launch: native` [handoff](#text-delivery) with `profile`, `message` and
   `result_command`, plus `task_call` for a MiniMax scout. This includes a reserve fallback after inspection
-  reported `managed`. An undetected session or one launched through `ext` uses
-  managed execution. If native spawning fails before work starts, rerun with
+  reported `managed`. Claude Code Plan sync always runs managed. An undetected
+  session or one launched through `ext` also uses managed execution. If native
+  spawning fails before work starts, rerun with
   `--managed` to select again and run the pick and fallbacks managed, following
   review failure-budget and plan sync reconciliation rules.
   Inspection and launch check the installed profile against its ownership
@@ -578,10 +579,10 @@ historical entries may come from another filesystem. In an editable
 installation, managed workers and automatic follow-up scouts use the
 pre-edit package for scoped tools, lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
-names may be outside the assignment. History takes full 40- or 64-digit lowercase hexadecimal commit IDs. Omit all
-arguments to list commits, pass both `base` and `head` for a range, or pass
-`commit` for one patch. Symbolic names such as `HEAD` and abbreviated hashes
-invalidate the run. History accepts only commits reachable
+names may be outside the assignment. History takes full 40- or 64-character
+lowercase hexadecimal commit IDs. Omit all arguments to list commits, pass both
+`base` and `head` for a range, or pass `commit` for one patch. The tool denies
+symbolic names such as `HEAD` and abbreviated hashes. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
 including both ends of a range. Replacement refs and other administrative
 refs do not grant access. Scoped patches and recorded files exclude Git
@@ -590,10 +591,12 @@ unchanged copies from other branches. A review refuses a diff containing these b
 cannot identify arbitrary edits to copied credentials.
 Keep secrets out of Git history and supplied evidence.
 
-All managed Plan sync candidates use a private stdio MCP server for
-project reads, Git history and bound tracker operations. The tracker tool
-delivers the entire description or journal entry through stdin. No shell
-command contains that text. Codex runs read-only with shell access disabled.
+Claude Code Plan sync always launches managed, including from a Claude Code
+session. Codex supports managed and native sync. Managed candidates use a
+private stdio MCP server for project reads, Git history and bound tracker
+operations. The tracker tool delivers the entire description or journal
+entry through stdin, so Bash heredoc length limits do not apply. Managed Codex
+runs read-only with shell access disabled.
 Its tracker calls use the same assignment checks as Claude Code and MiniMax,
 including when a fallback changes the CLI. Claude Code uses a private working directory,
 an empty built-in tool list, disabled setting sources and only this MCP
@@ -601,8 +604,12 @@ server. Named Claude endpoints also use `--bare`. The tracker runs with
 the coordinator's transport settings. Endpoint proxy overrides stay with
 the model process.
 
-An unsuccessful tracker read needs a successful retry before further writes. Use the canonical task
-ID for writes. For each updated description the scoped tool requires a
+An unsuccessful tracker read needs a successful retry before further writes.
+A denied tool call blocks further tracker writes in that run. Inspect
+`tool_diagnostics` for safe operation metadata and refusal codes, such as
+`invalid_history_args` and `prior_denial_blocked_write`. Descriptions, journal
+text, search terms and credentials are excluded. Use the canonical task ID
+for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
 completion. The comment command checks the description again on its own
 task read. A conflicting edit stops the write and requires reconciliation.
@@ -645,9 +652,8 @@ Retry with an explicit reference, setting `retry_for` to the original
 ambiguous reference and including comments when the failed read requested
 them. Confirm each ambiguous reference separately.
 Native Codex sync uses its session shell and temporary directory for heredocs.
-Native Claude sync still uses its own session permissions. If its shell
-cannot pass a long description, reconcile any partial changes before
-switching to a managed run.
+`agent-box config apply` removes intact agent-box-owned Claude sync profiles
+and preserves user-owned or edited profiles.
 
 A rejected native or managed report is retained with its diagnostic.
 For managed runs this includes a redacted final answer that contradicts
@@ -661,10 +667,15 @@ Managed sync keeps confirmed task and comment IDs in `confirmed_updates`,
 unfinished task verification or journaling in `outstanding_updates` and
 a write awaiting confirmation in `unconfirmed_write` when available. The
 coordinator saves these IDs when the CLI exits, before parsing its answer.
-An interruption can leave them in a `RUNNING` record. An earlier stop can
-leave no IDs even if a write reached the tracker.
-The run remains pending recovery: inspect the report, stop or await the sync agent
-and reread affected tasks before `workflow sync TASK --reconcile FILE`.
+If the launcher is killed while a provider or tracker child is active,
+`workflow inspect` can read surviving receipts and safe tool diagnostics.
+A missing receipt still leaves the write outcome uncertain. The run stays
+`RUNNING`, and recovery must wait for the writer's work lock. Stop or await the
+sync agent and reread affected tasks before `workflow sync TASK --reconcile FILE`.
+Reconciliation retains diagnostics and any saved final report, including an
+available final capture from a lost launcher. Routes with launcher-supplied
+credentials keep raw captures anonymous, so their report recovery requires a
+saved redacted report.
 Recovery requires checked-write evidence plus one standalone outcome line;
 `REQUIRED` additionally allows a new run after partial writes have been checked.
 Do not restart the sync agent merely to repair its report format.

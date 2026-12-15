@@ -25,14 +25,28 @@ Report in English: IDs, saved/partial corrections, evidence, unresolved issues. 
 """
 
 PENDING = ("RUNNING", "NATIVE", "ERROR", "BLOCKED")
+SYNC_EVIDENCE = ("outstanding_updates", "confirmed_updates", "unconfirmed_write", "tool_diagnostics")
 # Count malformed markers too: a valid line must not hide a second attempted outcome.
 SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 
 
 def tool_prompt(prompt):
     """The managed tracker tool supplies stdin and never exposes a shell."""
-    rules = RULES.replace("Use the tracker CLI", "Use the tracker tool for tracker CLI operations")
-    return prompt.replace(RULES, rules.replace(CLI_DELIVERY, TOOL_DELIVERY), 1)
+    rules = (RULES.replace("Use the tracker CLI", "Use the tracker tool")
+             .replace("agent-box tracker get REF --no-comments", "tracker get with task=REF")
+             .replace("tracker search by path/anchor/term substring", "tracker search with a path/anchor/term substring as task")
+             .replace("--include-done", "include_done=true")
+             .replace("get --no-comments", "get with comments=false")
+             .replace("tracker comments ID", "tracker comments with task=ID")
+             .replace(f"to agent-box tracker update ID --revision REV --description-file - {CLI_DELIVERY}", TOOL_DELIVERY)
+             .replace("tracker get ID --canonical-id", "tracker get with task=ID and canonical_id=true")
+             .replace("agent-box tracker comment ID --file -", "tracker comment with task=ID and full text")
+             .replace("tracker get REF --comments", "tracker get with task=REF and comments=true"))
+    prompt = prompt.replace(RULES, rules, 1)
+    prompt = re.sub(r"^Read: agent-box tracker get (\S+) --no-comments$",
+                    r"Read: tracker get with task=\1 and comments=false", prompt, count=1, flags=re.M)
+    return (prompt.rstrip("\n") + "\nWhen using the history tool, pass full 40- or 64-character lowercase "
+            "hex commit IDs only (never HEAD, ref names, or abbreviated hashes).\n")
 
 
 def outcome_lines(report):
@@ -72,7 +86,22 @@ def last_result(root, task, scope):
     if result.get("status") not in (*PENDING, "UPDATED", "UNCHANGED", "REQUIRED"):
         # Preserve the file until the coordinator has checked any previous tracker writes.
         return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}
+    if result["status"] == "RUNNING" and isinstance(result.get("recovery"), dict):
+        from .role_tools import read_diagnostics, sync_evidence
+        private = recovery_path(result["recovery"].get("private_dir"), "agent-box-api-")
+        if private:
+            if diagnostics := read_diagnostics(private):
+                result["tool_diagnostics"] = diagnostics
+            result.update(sync_evidence(private, str))
     return result
+
+
+def recovery_path(value, prefix):
+    if isinstance(value, str) and "\0" not in value:
+        path = Path(value)
+        if path.is_absolute() and ".." not in path.parts and path.name.startswith(prefix):
+            return path
+    return None
 
 
 def save(root, task, scope, result):
@@ -321,6 +350,11 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
                 raise AgentBoxError("No pending plan sync result to reconcile")
             report = Path(reconcile_file).read_text()
             status = outcome(report, reconciliation=True)
+            # The work lock also covers an outliving provider and its tracker writes.
+            if recovery := result.pop("recovery", None):
+                if "report" not in result and isinstance(recovery, dict):
+                    from .provider_runner import recovered_sync_report
+                    result.update(recovered_sync_report(recovery))
             # Retain the original head, report and diagnostics; recovery is not a new run.
             result["reconciliation"] = {"previous_status": result["status"], "report": report}
             if "record_error" in result:
@@ -408,21 +442,24 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
                                       on_sync_checkpoint=checkpoint, work_fds=work_fds)
             report = output["report"]
             result.update(route=output["route"], usage=output["diagnostics"]["usage"])
-            for key in ("outstanding_updates", "confirmed_updates"):
-                if updates := output["diagnostics"].get(key):
-                    result[key] = updates
+            for key in SYNC_EVIDENCE:
+                if evidence := output["diagnostics"].get(key):
+                    result[key] = evidence
+            result.pop("recovery", None)
             if output.get("failures"):
                 result["failures"] = output["failures"]
             complete(root, task, scope, config, result, report)
         except workflow.NoSyncProvider as exc:
+            result.pop("recovery", None)
             result.update(status="REQUIRED", reason=str(exc))
             save(root, task, scope, result)
             raise
         except (AgentBoxError, OSError) as exc:
             if isinstance(exc, workflow.ProviderFailures) and exc.failures:
-                for key in ("outstanding_updates", "confirmed_updates", "unconfirmed_write"):
-                    if updates := exc.failures[-1].get(key):
-                        result[key] = updates
+                for key in SYNC_EVIDENCE:
+                    if evidence := exc.failures[-1].get(key):
+                        result[key] = evidence
+            result.pop("recovery", None)
             result.update(status="ERROR", reason=str(exc))
             save(root, task, scope, result)
             raise AgentBoxError(f"Plan sync failed; task writes may have completed. Inspect tasks before retrying: {exc}") from None

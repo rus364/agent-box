@@ -1,6 +1,7 @@
 """Native profile pins and local edits survive the apply/remove lifecycle."""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import tempfile
@@ -467,7 +468,37 @@ class AgentProfileTests(unittest.TestCase):
                 config.workflow.role(role).models = models
                 sync(config, codex, claude)
                 self.assertEqual(tomllib.loads((codex / f"agents/ab-{role}.toml").read_text())["model"], "native")
-                self.assertIn('model: "native"', (claude / f"agents/ab-{role}.md").read_text())
+                claude_profile = claude / f"agents/ab-{role}.md"
+                if role == "sync":
+                    self.assertFalse(claude_profile.exists())
+                else:
+                    self.assertIn('model: "native"', claude_profile.read_text())
+
+    def test_apply_retires_only_intact_owned_claude_sync_profiles(self):
+        """Managed Claude sync retires stale native profiles while preserving Codex and user files."""
+        with tempfile.TemporaryDirectory() as directory:
+            codex, claude = Path(directory) / "codex", Path(directory) / "claude"
+            config = Config()
+            config.workflow.enabled = True
+            config.workflow.sync.models = [entry("codex", "gpt-sync", "high"), entry("claude", "haiku", "high")]
+            config.workflow.sync.tiers = {"1": [entry("claude", "sonnet", "high")],
+                                          "2": [entry("claude", "opus", "high")]}
+            profiles = claude / "agents"
+            profiles.mkdir(parents=True)
+            former = b"Former agent-box sync profile\n"
+            marker = hashlib.sha256(former).hexdigest()
+            for name in ("ab-sync.md", "ab-sync-1.md", "ab-sync-3.md"):
+                (profiles / name).write_bytes(former)
+                (profiles / (name + ".agent-box")).write_text(marker + "\n")
+            user = profiles / "ab-sync-2.md"
+            user.write_text("User profile\n")
+
+            messages = sync(config, codex, claude)
+
+            self.assertEqual(set(profiles.iterdir()), {user})
+            self.assertEqual(user.read_text(), "User profile\n")
+            self.assertIn("ab-sync.md: Claude Plan sync requires managed execution; native profile disabled", messages)
+            self.assertEqual(tomllib.loads((codex / "agents/ab-sync.toml").read_text())["model"], "gpt-sync")
 
     def test_each_provider_profile_takes_that_providers_first_native_candidate(self):
         """A mixed list installs a profile per CLI: the other CLI's and API candidates are not native to it."""

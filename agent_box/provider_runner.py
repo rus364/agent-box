@@ -29,7 +29,7 @@ from .external_config import toml_string
 from .markdown import (BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, escaped, link_targets,
                        report_fences, standalone_controls)
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
-from .plan_sync import SYNC_LINE, outcome
+from .plan_sync import SYNC_LINE, outcome, recovery_path
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
 
 
@@ -49,7 +49,7 @@ CLAUDE_NATIVE_OVERRIDE_ENV = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_EFFORT_
 def require_sync_coordinator():
     """Diagnose accidental recursion before configuration or read-only lock access."""
     if os.environ.get(SYNC_EXECUTOR_ENV) == "1":
-        raise AgentBoxError("Already a managed sync agent; use agent-box tracker directly. "
+        raise AgentBoxError("Already a managed sync agent; use the scoped tracker tool. "
                             "Workflow sync launch/results/recovery belong to the coordinator")
 
 
@@ -648,6 +648,33 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
     return output
 
 
+def recovered_sync_report(recovery):
+    """Read a lost launcher's final capture once its work lock is free."""
+    from .role_tools import open_private_file
+
+    provider = recovery.get("provider")
+    value = recovery.get("report_path")
+    if provider not in ("claude", "codex") or not isinstance(value, str):
+        return {}
+    path = Path(value)
+    expected = "stdout" if provider == "claude" else "result.json"
+    if path.name != expected or not recovery_path(str(path.parent), "agent-box-run-"):
+        return {}
+    report = {}
+
+    def retain(text):
+        if text.strip() and len(text.encode("utf-8")) <= RESPONSE_LIMIT:
+            report["report"] = text
+
+    with contextlib.suppress(OSError, ValueError, ProviderFailure), open_private_file(path) as stream:
+        output = stream.read(RESPONSE_LIMIT + 1)
+        if len(output) <= RESPONSE_LIMIT:
+            # A denied Claude turn can still have a final answer. Its outcome
+            # remains evidence only, even if it claims success.
+            retain(parse_result(provider, 0, output.decode("utf-8"), "", on_denied_report=retain))
+    return report
+
+
 def failure_metadata(route, role):
     def identifier(value):
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/#-]{1,128}", value) else None
@@ -1182,17 +1209,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         checkpoint_report = save_sync_report if role == "sync" and on_sync_checkpoint else None
 
-        def sync_writes():
-            writes = role_tools.sync_evidence(private, clean_report)
-            # The CLI may have no terminal message after a tool error.
-            # Keep just the operation and task for reconciliation.
-            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, ProviderFailure):
-                pending = json.loads((private / "tracker-pending").read_text())
-                target = pending["task"]
-                if (pending["action"] in ("update", "comment")
-                        and re.fullmatch(r"(?:[\w.-]+/[\w.-]+#|[A-Za-z][\w]*-)?[0-9]+", target)):
-                    writes["unconfirmed_write"] = {"action": pending["action"], "task": clean_report(target)}
-            return writes
+        def sync_checkpoint():
+            evidence = role_tools.sync_evidence(private, clean_report)
+            if entries := role_tools.read_diagnostics(private):
+                evidence["tool_diagnostics"] = entries
+            return evidence
 
         def record(exc, stdout=None, stderr=None):
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
@@ -1202,7 +1223,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 metadata[name + "_bytes"] = os.fstat(stream.fileno()).st_size if stream is not None else None
             metadata["result_bytes"] = result.stat().st_size if not json_reply and result.exists() else None
             try:
-                metadata["artifact"] = save_failure(metadata, None if anonymous else output_directory)
+                metadata["artifact"] = save_failure(metadata, None if anonymous or role == "sync" else output_directory)
             except (OSError, AgentBoxError):
                 metadata.update(artifact=None, diagnostic_error="cannot persist private diagnostic")
             exc.diagnostic = metadata
@@ -1311,6 +1332,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 # alone would leave it spending unobserved; the default SIGTERM
                 # would also skip every failure record and cleanup.
                 with _managed_signals() as communicate:
+                    if scoped and role == "sync" and on_sync_checkpoint:
+                        recovery = {"private_dir": str(private), "provider": route["provider"]}
+                        if not anonymous and output_directory == directory:
+                            recovery["report_path"] = str(result if route["provider"] == "codex" else directory / "stdout")
+                        on_sync_checkpoint({"recovery": recovery})
                     try:
                         # The CLI can be waiting for a model before it starts
                         # any tool server, even after the launcher dies.
@@ -1339,8 +1365,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     finally:
                         # The provider is gone. Checkpoint its writes before
                         # restoring signal handlers or parsing any response.
-                        if scoped and role == "sync" and on_sync_checkpoint and (writes := sync_writes()):
-                            on_sync_checkpoint(writes)
+                        if scoped and role == "sync":
+                            evidence = sync_checkpoint()
+                            metadata.update(evidence)
+                            if on_sync_checkpoint and evidence:
+                                on_sync_checkpoint(evidence)
                 if (route["provider"] == "codex" and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)
@@ -1425,7 +1454,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if diagnostics is not None:
                     diagnostics["usage"] = metadata["usage"]
                     if scoped and role == "sync":
-                        diagnostics.update(sync_writes())
+                        diagnostics.update(evidence)
                 if on_completed is not None:
                     on_completed(report)
                 return report
@@ -1435,7 +1464,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if scoped and role == "sync" and ((private / "tracker-attempted").exists()
                         or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
                     exc.stage = "execution"
-                    metadata.update(sync_writes())
                 stdout.flush()
                 stderr.flush()
                 record(exc, stdout, stderr)

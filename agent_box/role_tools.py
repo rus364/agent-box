@@ -1,5 +1,6 @@
 """Private stdio MCP server for a single managed workflow role. Runs under python -I -S."""
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -353,13 +354,105 @@ def tools(role):
     return result
 
 
+DIAGNOSTIC_MESSAGES = {
+    "invalid_history_args": "History requires full 40- or 64-character lowercase hex commit IDs (no HEAD, ref names, or short IDs)",
+    "prior_denial_blocked_write": "Tracker writes are blocked after a prior denied tool call in this run",
+    "pending_read_blocked_write": "Tracker writes are blocked until failed tracker reads are resolved",
+    "empty_text": "Tracker text must be non-empty",
+    "missing_tracker_read": "Read the source task before writing to the tracker",
+    "pending_journal": "Verify and journal the previous update before updating the same task again",
+    "unverified_update": "Verify the updated task with canonical_id=true before writing its journal comment",
+    "missing_revision": "Tracker update requires a revision",
+    "tracker_write_refused": "Tracker refused a write before dispatch",
+    "tracker_description_conflict": "Task description changed before journaling",
+    "tracker_read_failed": "Tracker read failed. Retry the same read before proceeding.",
+    "source_encoding": "Cannot read source as UTF-8",
+    "source_permission": "Cannot establish source access (permission denied)",
+    "tool_error": "Operation failed or outside scope",
+}
+DIAGNOSTIC_TOOLS = ("inspect_path", "history", "tracker", "save_file", "remove_file", "move_file")
+TRACKER_ACTIONS = ("update", "comment", "get", "comments", "search")
+DIAGNOSTIC_FILE = "tool-diagnostics.jsonl"
+DIAGNOSTIC_COUNT = 50
+DIAGNOSTIC_BYTES = DIAGNOSTIC_COUNT * 512
+TASK_ID = re.compile(r"(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+#|[a-zA-Z][a-zA-Z0-9_]*-)?[0-9]+")
+
+
+class ScopeRejection(Exception):
+    def __init__(self, code: str):
+        self.code, self.message = code, DIAGNOSTIC_MESSAGES[code]
+        super().__init__(self.message)
+
+
+def _safe_task(task):
+    return isinstance(task, str) and len(task) <= 128 and TASK_ID.fullmatch(task)
+
+
+@contextlib.contextmanager
+def open_private_file(path, *, append=False):
+    """Open an owned regular receipt or capture without following links."""
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT if append else os.O_RDONLY
+        fd = os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "a+b" if append else "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise PermissionError
+            yield stream
+    finally:
+        os.close(directory)
+
+
+def _diagnostic(tool, code, message, action, task):
+    if not isinstance(code, str) or DIAGNOSTIC_MESSAGES.get(code) != message or message is None:
+        return None
+    record = dict(tool=tool if tool in DIAGNOSTIC_TOOLS else "unknown", code=code, message=message)
+    if record["tool"] == "tracker" and action in TRACKER_ACTIONS:
+        record["action"] = action
+        if action != "search" and _safe_task(task):
+            record["task"] = task
+    return record
+
+
+def _record_diagnostic(failed: Path, *, tool: str, code: str, message: str,
+                       action: str | None = None, task: str | None = None):
+    if record := _diagnostic(tool, code, message, action, task):
+        with contextlib.suppress(OSError), open_private_file(failed.with_name(DIAGNOSTIC_FILE), append=True) as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            stream.seek(0)
+            contents = stream.read(DIAGNOSTIC_BYTES)
+            line = json.dumps(record, separators=(",", ":")).encode() + b"\n"
+            if len(contents) + len(line) <= DIAGNOSTIC_BYTES and contents.count(b"\n") < DIAGNOSTIC_COUNT:
+                stream.write(line)
+
+
+def read_diagnostics(private_dir: Path, *, limit: int = 20) -> list[dict]:
+    """Read bounded metadata from complete records, including while a writer is active."""
+    with contextlib.suppress(OSError), open_private_file(private_dir / DIAGNOSTIC_FILE) as stream:
+        records = []
+        for line in stream.read(DIAGNOSTIC_BYTES).splitlines():
+            try:
+                data = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(data, dict) and (record := _diagnostic(
+                    *(data.get(key) for key in ("tool", "code", "message", "action", "task")))):
+                records.append(record)
+        return records[-min(limit, DIAGNOSTIC_COUNT):] if limit > 0 else []
+    return []
+
+
 def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
     from agent_box import git_workflow as gw
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     def oid(value):
-        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
-            raise ValueError
+        if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
+            raise ScopeRejection("invalid_history_args")
         return value
 
     skip = args.get("skip", 0)
@@ -380,7 +473,7 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
     else:
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
-            requested = [oid(args["base"]), oid(args["head"])]
+            requested = [oid(args.get("base")), oid(args.get("head"))]
             options.append("..".join(requested))
     # Use the coordinator's Git. Ambient Git settings could redirect even a
     # read-only query to a different checkout or trigger an external helper.
@@ -454,8 +547,44 @@ def tracker(root, config, args, work_fds=()):
     if action == "get" and isinstance(task, str) and not args.get("canonical_id"):
         # A successful retry with the same reference must clear its failed read.
         task = task.strip()
-    if not isinstance(task, str) or action != "search" and not task:
+    if action not in TRACKER_ACTIONS or not isinstance(task, str) or action != "search" and not task:
         raise ValueError
+    if action in ("update", "comment", "comments") and task.startswith("-"):
+        raise ValueError
+
+    data = args.get("text") if action in ("comment", "update") else ""
+    env = dict(config["environment"])
+    env["PATH"] = os.defpath
+    env.update(config.get("git", {}))
+    env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
+    env.update(sync_environment(config["assignment"]))
+    if action in ("comment", "update"):
+        if failed.exists():
+            raise ScopeRejection("prior_denial_blocked_write")
+        if any(failed.parent.glob("pending-read-*")):
+            raise ScopeRejection("pending_read_blocked_write")
+        if not isinstance(data, str) or not data.strip():
+            raise ScopeRejection("empty_text")
+        if source and not failed.with_name("tracker-read").exists():
+            raise ScopeRejection("missing_tracker_read")
+        journal = obligation(task)
+        if action == "update":
+            if journal.exists():
+                raise ScopeRejection("pending_journal")
+            if not args.get("revision"):
+                raise ScopeRejection("missing_revision")
+        elif source:
+            if not journal.exists():
+                raise ScopeRejection("unverified_update")
+            receipt = json.loads(journal.read_text())
+            if not receipt["verified"]:
+                raise ScopeRejection("unverified_update")
+            env["AGENT_BOX_SYNC_DIGEST"] = receipt["digest"]
+
+    def diagnostic(code):
+        _record_diagnostic(failed, tool="tracker", action=action, task=task,
+                           code=code, message=DIAGNOSTIC_MESSAGES[code])
+
     cmd = [*config["launcher"], "tracker", action]
     if action == "get":
         if args.get("canonical_id"):
@@ -467,38 +596,12 @@ def tracker(root, config, args, work_fds=()):
             cmd.append("--include-done")
         cmd.extend(["--", task])
     else:
-        if task.startswith("-"):
-            raise ValueError
         cmd.append(task)
         if action == "comment":
             cmd.extend(["--file", "-"])
-        elif action == "update" and args.get("revision"):
+        elif action == "update":
             cmd.extend(["--revision", args["revision"], "--description-file", "-"])
-        elif action != "comments":
-            raise ValueError
-    data = args["text"] if action in ("comment", "update") else ""
-    env = dict(config["environment"])
-    env["PATH"] = os.defpath
-    env.update(config.get("git", {}))
-    env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
-    env.update(sync_environment(config["assignment"]))
     if action in ("comment", "update"):
-        if not isinstance(data, str) or not data.strip() or failed.exists() or any(failed.parent.glob("pending-read-*")):
-            raise ValueError
-        if source and not failed.with_name("tracker-read").exists():
-            raise ValueError
-        # Writes use canonical task IDs. Require both a matching reread and
-        # a separate journal entry before another update of the same task.
-        journal = obligation(task)
-        if source and action == "comment":
-            if not journal.exists():
-                raise ValueError
-            receipt = json.loads(journal.read_text())
-            if not receipt["verified"]:
-                raise ValueError
-            env["AGENT_BOX_SYNC_DIGEST"] = receipt["digest"]
-        if action == "update" and journal.exists():
-            raise ValueError
         # A lost reply cannot prove a mutation did not reach the tracker.
         # Preserve the original target across a lost reply or a second
         # tool call. Never retain description, comment or error text.
@@ -524,6 +627,7 @@ def tracker(root, config, args, work_fds=()):
                         and detail.get("description_conflict") is True):
                     failed.with_name("pending-read-conflict-" + journal.name).touch()
                     failed.with_name("tracker-pending").unlink()
+                    diagnostic("tracker_description_conflict")
                     return f"Verification conflict for task {task}. Stop and report Sync: ERROR."
                 # Only a proved local refusal can be retried in this turn.
                 # MCP errors terminate MiniMax, so return data and require
@@ -537,6 +641,7 @@ def tracker(root, config, args, work_fds=()):
                     if first_attempt:
                         attempted.unlink()
                     failed.with_name("tracker-pending").unlink()
+                    diagnostic("tracker_write_refused")
                     if source:
                         return (f"Tracker refused {action} before dispatch. Reread task {task} with canonical_id=true "
                                 "before correcting the write or report Sync: ERROR.")
@@ -557,7 +662,8 @@ def tracker(root, config, args, work_fds=()):
         # MiniMax permanently fails a turn on an MCP tool error. Return a
         # diagnostic as data, and require this read to succeed before acceptance.
         pending.touch()
-        return "Tracker read failed. Retry the same read before proceeding."
+        diagnostic("tracker_read_failed")
+        return DIAGNOSTIC_MESSAGES["tracker_read_failed"]
     if pending is not None:
         def clear_transient(path):
             # Nonempty records require an explicit choice even if a title
@@ -588,6 +694,7 @@ def tracker(root, config, args, work_fds=()):
                     if hashlib.sha256(found["description"].encode()).hexdigest() != update["digest"]:
                         conflict.touch()
                     if conflict.exists():
+                        diagnostic("tracker_description_conflict")
                         return f"Verification conflict for task {canonical}. Stop and report Sync: ERROR."
                     # A later read may observe an edit before journaling.
                     if not update["verified"]:
@@ -620,12 +727,19 @@ def tracker(root, config, args, work_fds=()):
     return result.stdout
 
 
+def _read_receipt(path):
+    with open_private_file(path) as stream:
+        return json.loads(stream.read(4096))
+
+
 def outstanding_updates(private, clean):
     """Expose only redacted task identities and progress, never the content hash."""
     updates = []
     for path in private.glob("journal-*"):
-        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-            record = json.loads(path.read_text())
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
+            record = _read_receipt(path)
+            if not _safe_task(record["task"]):
+                continue
             stage = "verified" if record["verified"] else "updated"
             if (private / ("pending-read-conflict-" + path.name)).exists():
                 stage = "conflict"
@@ -639,11 +753,16 @@ def sync_evidence(private, clean):
         evidence["outstanding_updates"] = updates
     confirmed = []
     for path in sorted(private.glob("confirmed-*")):
-        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-            record = json.loads(path.read_text())
-            confirmed.append({key: clean(record[key]) for key in ("task", "comment")})
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
+            record = _read_receipt(path)
+            if _safe_task(record["task"]) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", record["comment"]):
+                confirmed.append({key: clean(record[key]) for key in ("task", "comment")})
     if confirmed:
         evidence["confirmed_updates"] = confirmed
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
+        pending = _read_receipt(private / "tracker-pending")
+        if pending["action"] in ("update", "comment") and _safe_task(pending["task"]):
+            evidence["unconfirmed_write"] = {"action": pending["action"], "task": clean(pending["task"])}
     return evidence
 
 
@@ -1086,9 +1205,20 @@ def serve(config, work_fds=()):
         elif method == "ping":
             result = {}
         elif method == "tools/call":
+            failed = Path(config["failed"])
+            name, args = None, {}
+
+            def refuse(code):
+                failed.touch()
+                message = DIAGNOSTIC_MESSAGES[code]
+                fields = args if isinstance(args, dict) else {}
+                _record_diagnostic(failed, tool=name, code=code, message=message,
+                                   action=fields.get("action"), task=fields.get("task"))
+                return {"isError": True, "content": [{"type": "text", "text": message}]}
+
             try:
                 # A later API rejection cannot erase evidence of an earlier tool call.
-                Path(config["failed"]).with_name("tool-called").touch()
+                failed.with_name("tool-called").touch()
                 name, args = params["name"], params["arguments"]
                 if name not in [tool["name"] for tool in catalog]:
                     raise ValueError
@@ -1122,22 +1252,20 @@ def serve(config, work_fds=()):
                             raise
                         text = "Not found"
                 result = {"content": [{"type": "text", "text": text}]}
+            except ScopeRejection as exc:
+                result = refuse(exc.code)
             except (UnicodeDecodeError, SourcePermissionError) as exc:
-                failed = Path(config["failed"])
-                message = ("Cannot read source as UTF-8" if isinstance(exc, UnicodeDecodeError)
-                           else "Cannot establish source access (permission denied)")
+                code = "source_encoding" if isinstance(exc, UnicodeDecodeError) else "source_permission"
                 if role == "reviewer":
                     # A tool error ends the MiniMax turn. Keep the missing
                     # evidence explicit while allowing a reasoned refusal.
                     failed.with_name("unreadable-source").touch()
-                    message += ". Explain the limitation and report INCONCLUSIVE."
+                    message = DIAGNOSTIC_MESSAGES[code] + ". Explain the limitation and report INCONCLUSIVE."
                     result = {"content": [{"type": "text", "text": message}]}
                 else:
-                    failed.touch()
-                    result = {"isError": True, "content": [{"type": "text", "text": message}]}
+                    result = refuse(code)
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-                Path(config["failed"]).touch()
-                result = {"isError": True, "content": [{"type": "text", "text": "Operation failed or outside scope"}]}
+                result = refuse("tool_error")
         else:
             reply["error"] = {"code": -32601, "message": "Unknown method"}
             print(json.dumps(reply), flush=True)

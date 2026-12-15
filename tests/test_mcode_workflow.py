@@ -1,4 +1,5 @@
 """MiniMax role, account and stream boundaries."""
+import hashlib
 import io
 import json
 import os
@@ -221,6 +222,91 @@ class MiniMaxTests(unittest.TestCase):
         provider_runner.check_settings(candidate("mcode", "minimax/MiniMax-M4#thinking", "high"))
         self.assertEqual(config.model_entry({"provider": "mcode"})["effort"], "default")
 
+    @staticmethod
+    def scoped_sync_calls(root, calls, source="1"):
+        requests = [dict(id=i, method="tools/call", params=dict(name=tool, arguments=args))
+                    for i, (tool, args) in enumerate(calls)]
+        inp, out = io.StringIO("".join(json.dumps(request) + "\n" for request in requests)), io.StringIO()
+        scope = dict(role="sync", root=str(root), launcher=["agent-box"], protected=[], environment={},
+                     assignment={"parent": "", "source": source}, failed=str(root / "tool-failed"))
+        with patch.multiple(role_tools.sys, stdin=inp, stdout=out):
+            role_tools.serve(scope)
+        return [json.loads(line)["result"] for line in out.getvalue().splitlines()]
+
+    def test_denied_history_explains_later_tracker_refusal_without_logging_input(self):
+        """Bad history arguments block tracker dispatch and leave distinct refusal metadata."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            calls = [("history", {"commit": "HEAD"}), ("history", {"base": "ab12", "head": "a" * 40}),
+                     ("tracker", {"action": "update", "task": "APP-1", "revision": "credential-value",
+                                  "text": "secret description"}),
+                     ("save_file", {"entry": "/private-file", "text": "secret description"}),
+                     ("tracker", {"action": "state", "task": "APP-1"})]
+            replies = self.scoped_sync_calls(root, calls)
+            self.assertTrue(all(reply["isError"] for reply in replies))
+            self.assertIn("full 40- or 64-character", replies[0]["content"][0]["text"])
+            self.assertIn("prior denied tool call", replies[2]["content"][0]["text"])
+            run.assert_not_called()
+            self.assertTrue((root / "tool-failed").exists())
+            self.assertFalse((root / "tracker-pending").exists())
+            diagnostics = role_tools.read_diagnostics(root)
+            self.assertEqual([row["code"] for row in diagnostics],
+                             ["invalid_history_args", "invalid_history_args", "prior_denial_blocked_write",
+                              "tool_error", "tool_error"])
+            self.assertEqual(diagnostics[2]["task"], "APP-1")
+            private = (root / "tool-diagnostics.jsonl").read_text()
+            for secret in ("secret description", "credential-value", "/private-file", "ab12"):
+                self.assertNotIn(secret, private)
+
+    def test_tracker_rejections_name_the_blocking_requirement(self):
+        """Empty input and missing write obligations are distinguishable before any mutation."""
+        for code, markers, fields in (
+                ("empty_text", (), {"text": " \n"}),
+                ("missing_tracker_read", (), {}),
+                ("missing_revision", ("tracker-read",), {"revision": ""}),
+                ("unverified_update", ("tracker-read",), {"action": "comment"}),
+                ("pending_journal", ("tracker-read", "journal"), {}),
+                ("pending_read_blocked_write", ("pending-read-1",), {})):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(role_tools.subprocess, "run") as run:
+                root = Path(tmp)
+                for marker in markers:
+                    if marker == "journal":
+                        marker += "-" + hashlib.sha256(b"1").hexdigest()
+                    (root / marker).touch()
+                args = dict(action="update", task="1", text="private text", revision="rev") | fields
+                reply, = self.scoped_sync_calls(root, [("tracker", args)])
+                self.assertTrue(reply["isError"])
+                self.assertTrue((root / "tool-failed").exists())
+                self.assertFalse((root / "tracker-pending").exists())
+                row, = role_tools.read_diagnostics(root)
+                self.assertEqual(row["code"], code)
+                self.assertEqual(row["message"], reply["content"][0]["text"])
+                self.assertNotIn("private text", (root / "tool-diagnostics.jsonl").read_text())
+                run.assert_not_called()
+
+    def test_scope_diagnostic_reader_rejects_links_and_untrusted_fields(self):
+        """Even a malformed diagnostic file cannot expose arbitrary text or block on a FIFO."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "tool-diagnostics.jsonl"
+            log.symlink_to(root / "private")
+            self.assertEqual(role_tools.read_diagnostics(root), [])
+            log.unlink()
+            os.mkfifo(log)
+            self.assertEqual(role_tools.read_diagnostics(root), [])
+            log.unlink()
+            log.write_text("invalid line\n" + json.dumps({
+                "tool": "tracker", "task": "unique query", "action": "search", "text": "hidden",
+                "code": "tracker_read_failed", "message": "Tracker read failed. Retry the same read before proceeding.",
+            }) + "\n" + json.dumps({"tool": "tracker", "code": "tool_error", "message": "secret"}) + "\n")
+            row, = role_tools.read_diagnostics(root)
+            self.assertEqual(set(row), {"tool", "action", "code", "message"})
+            replies = self.scoped_sync_calls(root, [("history", {"commit": "HEAD"})] * 60)
+            self.assertTrue(all(reply["isError"] for reply in replies))
+            self.assertEqual(len(log.read_text().splitlines()), 50)
+            self.assertEqual(len(role_tools.read_diagnostics(root, limit=2)), 2)
+
     def test_sync_utf8_survives_a_non_utf8_parent_at_both_pipe_boundaries(self):
         """A successful reread is insufficient when the tool already corrupted the text."""
         import subprocess
@@ -314,7 +400,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             role_tools.tracker(".", settings, dict(args, task="2"))
             self.assertTrue(list(Path(tmp).glob("pending-read-*")))
             for action in ("comment", "update"):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(role_tools.ScopeRejection):
                     role_tools.tracker(".", settings, dict(args, action=action, text="premature", revision="r"))
             self.assertEqual(run.call_count, 2)
             self.assertEqual(role_tools.tracker(".", settings, args), "verified")
@@ -333,7 +419,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 return role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
 
             call("get", "1")
-            with self.assertRaises(ValueError):
+            with self.assertRaises(role_tools.ScopeRejection):
                 call("comment", "1")
             run.assert_called_once()
             self.assertFalse((root / "tracker-verified").exists())
@@ -345,13 +431,13 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             call("comment", "1")
             count = run.call_count
             for task in ("1", "3"):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(role_tools.ScopeRejection):
                     call("comment", task)
             self.assertEqual(run.call_count, count)
             self.assertIn("Sync: ERROR", call("get", "2", "different"))
             self.assertFalse((root / "failed").exists())
             self.assertTrue(list(root.glob("pending-read-*")))
-            with self.assertRaises(ValueError):
+            with self.assertRaises(role_tools.ScopeRejection):
                 call("comment", "2")
             self.assertEqual(len(list(root.glob("journal-*"))), 1)
             # A concurrent edit is not a transient failure. Later reads
@@ -359,7 +445,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             call("get", "2")
             self.assertTrue(list(root.glob("pending-read-*")))
             for action, task in (("comment", "2"), ("update", "3")):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(role_tools.ScopeRejection):
                     call(action, task)
 
     def test_verified_update_stays_subject_to_readback_until_the_journal_lands(self):
@@ -379,7 +465,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "verified"}])
             self.assertIn("Sync: ERROR", call("get", "https://tracker/1", "edited"))
             self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "conflict"}])
-            with self.assertRaises(ValueError):
+            with self.assertRaises(role_tools.ScopeRejection):
                 call("comment", "1")
             self.assertEqual(run.call_count, 5)
 
@@ -418,10 +504,12 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                             role_tools.tracker(root, settings, args)
                     else:
                         self.assertIn("before dispatch", role_tools.tracker(root, settings, args))
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(role_tools.ScopeRejection):
                             role_tools.tracker(root, settings, args)
                         role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
                         self.assertIn("before dispatch", role_tools.tracker(root, settings, args))
+                self.assertEqual([row["code"] for row in role_tools.read_diagnostics(root)],
+                                 [] if dispatched else ["tracker_write_refused", "tracker_write_refused"])
                 self.assertEqual(adapter.update.called, dispatched)
                 self.assertEqual((root / "tracker-pending").exists(), dispatched)
                 self.assertEqual(role_tools.outstanding_updates(root, str), [])
@@ -489,7 +577,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                         adapter.comment.assert_not_called()
                         self.assertIn("Sync: ERROR", result)
                         self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "conflict"}])
-                        with self.assertRaises(ValueError):
+                        with self.assertRaisesRegex(role_tools.ScopeRejection, "failed tracker reads"):
                             call("comment")
                     else:
                         adapter.comment.assert_called_once_with("1", "note", expected=task)
@@ -2789,7 +2877,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
         shadow.chmod(0o700)
         with patch.dict(os.environ, PATH=str(self.root), GIT_DIR="/missing", GIT_WORK_TREE="/missing"):
             self.assertIn("+original patch", role_tools.history(self.root, dict(commit=head)))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(role_tools.ScopeRejection, "full 40- or 64-character"):
             role_tools.history(self.root, dict(commit="--output=bad"))
 
     def test_managed_summary_budget_fits_the_actual_scoped_delivery(self):
