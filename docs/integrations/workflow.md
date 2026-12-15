@@ -272,11 +272,14 @@ A MiniMax coordinator needs a configured managed reviewer.
   TOML definition. Restart Codex after changing a profile. With reviewer
   candidates configured, use `agent-box workflow review TASK --managed` to run
   independently of native role definitions.
-  A coordinator resuming in another CLI may submit the original Claude or
-  Codex reviewer's unchanged final answer with the round's `result_command`.
-  The coordinator vouches for the source of that answer. If the selected
-  reviewer never ran, use the assigned profile in the original CLI or
-  the configured managed route. Never supply a local replacement verdict.
+  Submit the unchanged native answer with the round's `result_command`
+  from Claude Code or Codex. A MiniMax session cannot attest to a raw
+  verdict from another CLI. A refused submission leaves the round pending.
+  Once workflow has recorded the answer, any coordinator can recover an
+  interrupted application with
+  `agent-box workflow review-result TASK --round=ROUND --reconcile`.
+  If the reviewer never ran, use the assigned profile in the original CLI
+  or the configured managed route.
   An intentional file read still follows the session's filesystem
   permissions. Reviewers use the assigned repository files and supplied
   tracker evidence. Other native roles inherit the session setting. Other

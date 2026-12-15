@@ -923,17 +923,24 @@ class ReviewWorkflowTests(WorkflowCase):
                                                       "--author", "codex", "--brief", str(brief), "--managed"])
                 self.assertEqual(self.native_result()["verdict"], "PASS")
 
-    def test_minimax_can_relay_only_the_reviewer_selected_before_switching_coordinators(self):
-        """The recorded round selects the reviewer even if another CLI submits its answer."""
+    def test_minimax_can_reconcile_a_saved_native_receipt_but_cannot_supply_its_verdict(self):
+        """A switch can recover a completed review, but matching labels cannot establish its origin."""
         opened = self.native_round()
         self.run_as("mcode")
-        with self.assertRaisesRegex(AgentBoxError, "expects profile"):
-            self.run_workflow("review", "1", "--result", str(self.report), "--round", opened["round"],
-                              "--provider", "codex", "--model", "m")
+        with self.assertRaisesRegex(AgentBoxError, "MiniMax.*review-result"):
+            self.native_result(round_id=opened["round"])
         self.assertEqual(self.budget()["used"], 0)
-        result = self.native_result(round_id=opened["round"])
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["pending_round"]["round"], opened["round"])
+        self.run_as("claude")
+        with patch.object(workflow, "review_result", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.native_result(round_id=opened["round"])
+        self.run_as("mcode")
+        self.report.write_text("Verdict: NEEDS_WORK\n")
+        result = self.run_workflow("review-result", "1", "--round", opened["round"], "--reconcile")
         self.assertEqual(result["reconciliation"]["status"], "applied")
+        self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(result["route"]["provider"], "claude")
+        self.assertEqual(self.budget()["used"], 1)
 
     def test_empty_list_in_minimax_requires_managed_review_before_opening_a_round(self):
         """A named API session cannot substitute the coordinator for an independent reviewer."""

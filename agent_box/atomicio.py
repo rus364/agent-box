@@ -1,8 +1,9 @@
 """Small atomic file I/O helpers shared across the package."""
 from __future__ import annotations
 
-import json
+import errno
 import fcntl
+import json
 import os
 import re
 import signal
@@ -250,8 +251,7 @@ def _retire_shared_entry(path, matches):
 
 def retire_shared_file(path, original, original_stat):
     conflict = f"{path} changed or could still be open for writing; close editors and retry removal"
-    attributes = _shared_attributes(path)
-    _require_shared_snapshot(path, original_stat, conflict)
+    attributes = _snapshot_attributes(path, original_stat, conflict)
     if not _retire_shared_entry(path, lambda claimed: _can_discard_profile(
             claimed, original_stat, original, attributes)):
         raise SharedFileConflict(conflict)
@@ -345,6 +345,18 @@ def _require_shared_snapshot(path, original_stat, conflict):
         raise SharedFileConflict(conflict)
 
 
+def _snapshot_attributes(path, original_stat, conflict):
+    # Either the file or a listed attribute can disappear during an editor save.
+    try:
+        attributes = _shared_attributes(path)
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENODATA:
+            raise SharedFileConflict(conflict) from None
+        raise
+    _require_shared_snapshot(path, original_stat, conflict)
+    return attributes
+
+
 def write_shared_json(path, data, original, original_stat, *, compact=False):
     def stage(staged):
         try:
@@ -379,11 +391,7 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
     try:
         attributes = {}
         if original_stat is not None:
-            try:
-                attributes = _shared_attributes(path)
-            except FileNotFoundError:
-                raise SharedFileConflict(conflict) from None
-            _require_shared_snapshot(path, original_stat, conflict)
+            attributes = _snapshot_attributes(path, original_stat, conflict)
         stage(staged)
         if original_stat is not None:
             with staged.open("rb") as stream:

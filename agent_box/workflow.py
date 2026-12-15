@@ -2111,7 +2111,7 @@ def parser():
                               help="Open a round and print the input message for a fresh native reviewer")
             mode.add_argument("--managed", action="store_true",
                               help="Run configured local reviewer candidates as managed CLIs, bypassing native and cloud review")
-            mode.add_argument("--result", metavar="FILE", help="Record the pending native round's Markdown answer")
+            mode.add_argument("--result", metavar="FILE", help="Record the pending native answer from Claude Code or Codex")
             cmd.add_argument("--round", help="Native result round from result_command; required for staged review")
             cmd.add_argument("--project-native", action="append", nargs=2, metavar=("MODEL", "EFFORT"), default=[],
                              help="Allow a model and effort pair verified for the project Codex spawn tool; repeatable")
@@ -2858,6 +2858,11 @@ def native_result(args, root, binding, adapter, config, task):
             raise AgentBoxError(f"No native review round is pending; choose a new round via agent-box workflow inspect {task.id}")
         if args.round is not None and args.round != round_id:
             raise AgentBoxError(f"Native review round {args.round} is no longer pending; use the command from the matching launch")
+    if session_provider() == "mcode":
+        raise AgentBoxError(
+            "MiniMax cannot submit an unverified native verdict. Submit the original answer in Claude Code or "
+            "Codex with the round's result_command. For an already recorded answer use agent-box workflow "
+            f"review-result {task.id} --round={round_id} --reconcile. If no reviewer ran, use the managed route.")
     try:
         descriptor = json.loads((review_evidence_path(root, task.id, round_id) / "descriptor.json").read_text())
     except (OSError, ValueError) as exc:

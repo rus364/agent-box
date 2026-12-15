@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_box import agent_profiles, cli, config, herdr, migrations, paths, runtime, upgrades
+from agent_box import agent_profiles, atomicio, cli, config, herdr, migrations, paths, runtime, upgrades
 from agent_box.errors import AgentBoxError
 
 
@@ -106,6 +106,30 @@ class AutomaticUpgradeTests(unittest.TestCase):
         upgrades.before_launch()
         self.assertIn("second", profile.read_text())
         self.assertNotEqual(self.marker.read_bytes(), first)
+
+    def test_removal_during_profile_retirement_keeps_the_launch_and_retry_available(self):
+        """An editor can unlink either file between the ownership read and the attribute snapshot."""
+        self.apply.side_effect = lambda settings: agent_profiles.sync(settings, runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        attributes = atomicio._shared_attributes
+        for name in ("ab-scout.toml", "ab-scout.toml.agent-box"):
+            profile = runtime.CODEX_HOME / "agents" / name
+            settings = config.Config()
+            settings.workflow.enabled = True
+            settings.workflow.scout.models = [config.model_entry(dict(provider="codex", model="sample", effort="high"))]
+            agent_profiles.sync(settings, runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+            (self.package / "__init__.py").write_text(repr(name))
+
+            def remove(path):
+                if path == profile:
+                    profile.unlink()
+                return attributes(path)
+
+            with self.subTest(name=name), patch.object(atomicio, "_shared_attributes", remove):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    upgrades.before_launch()
+                self.assertIn(str(profile), err.getvalue())
+                self.assertTrue(upgrades.reconcile())
+                self.assertFalse(upgrades.reconcile())
 
     def test_registered_profiles_refresh_together_without_saving_config(self):
         """The Desktop-only refresh discovers every profile without relying on an environment hint."""
