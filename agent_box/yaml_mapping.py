@@ -4,7 +4,9 @@ import json
 import re
 
 
-_PAIR = re.compile(r'''^( *)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s][^\n]*?):(?: +(.*))?$''')
+_PAIR = re.compile(
+    r"""^ *(?:("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:[ \t]*(.*)|([^\s][^\n]*?):(?:[ \t]+(.*))?)$"""
+)
 
 
 @dataclass
@@ -46,7 +48,7 @@ def _scalar(text: str, line: int) -> str:
             raise UnsupportedMapping(line)
         return value
     if text.startswith("'"):
-        match = re.fullmatch(r"'((?:[^']|'')*)' *(?:#.*)?", text)
+        match = re.fullmatch(r"'((?:[^']|'')*)'[ \t]*(?:#.*)?", text)
         if not match:
             raise UnsupportedMapping(line)
         return match[1].replace("''", "'")
@@ -103,20 +105,22 @@ def fields(lines: list[str], start: int, end: int, indent: int) -> list[Field]:
         column = len(line) - len(line.lstrip())
         if "\t" in line[:column] or column < indent:
             raise UnsupportedMapping(index)
-        if column > indent:
+        # The dash can supply the indentation for a sequence value.
+        if column > indent or re.match(r"-(?:[ \t]|$)", line[column:]):
             if not fields:
                 raise UnsupportedMapping(index)
             continue
         pair = _PAIR.fullmatch(line)
         if not pair:
             raise UnsupportedMapping(index)
-        key = _scalar(pair[2], index)
+        quoted_key, quoted_value, plain_key, plain_value = pair.groups()
+        key = _scalar(quoted_key or plain_key, index)
         if not key or key == "<<" or key in keys or "\ufeff" in key:
             raise UnsupportedMapping(index)
         keys.add(key)
         if fields:
             fields[-1].end = index
-        fields.append(Field(key, pair[3] or "", index, end, indent))
+        fields.append(Field(key, quoted_value or plain_value or "", index, end, indent))
     return fields
 
 

@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shlex
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -239,23 +240,38 @@ def _cache(kind: str, path: Path, values: dict[str, str]) -> tuple[bytes | None,
 
 
 def sync(config, workspace_id: str) -> list[str]:
+    from . import mcode_bridge
+
     selected = config.credentials.cloud.aws if config.credentials.cloud.enabled else []
     directory = runtime_dir(workspace_id)
     if not selected and not directory.parent.exists():
         return []
     # Only the owned top-level runtime root is trusted; every container-writable component is opened no-follow.
     cloud.CLOUD_RUNTIME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root = cloud._directory(cloud.CLOUD_RUNTIME_DIR)
-    opened = [root]
-    try:
+    with ExitStack() as stack:
+        def open_rendered(name, parent=None):
+            folder = cloud._directory(name, parent)
+            stack.callback(os.close, folder)
+            return folder
+
+        root = open_rendered(cloud.CLOUD_RUNTIME_DIR)
         for name in ('workspaces', workspace_id):
-            root = cloud._directory(name, root)
-            opened.append(root)
+            root = open_rendered(name, root)
         if not selected:
             cloud._remove(root, 'aws')
             return []
-        root = cloud._directory('aws', root)
-        opened.append(root)
+
+        # Pruning individual files bypasses the account check used when removing a whole tree.
+        root = open_rendered('aws', root)
+        stack.enter_context(mcode_bridge.check_credential_dir(root, directory))
+        cache_dirs = {}
+        for kind in ('sso', 'login', 'cli'):
+            parent = open_rendered(kind, root)
+            stack.enter_context(mcode_bridge.check_credential_dir(parent, directory / kind))
+            cache = open_rendered('cache', parent)
+            stack.enter_context(mcode_bridge.check_credential_dir(cache, directory / kind / 'cache'))
+            cache_dirs[kind] = cache
+
         found = read()
         forwarded, warnings = closure(found, selected)
         warnings = found.problems + warnings
@@ -281,22 +297,11 @@ def sync(config, workspace_id: str) -> list[str]:
         cloud._write(root, 'config', _encode(sections))
         cloud._write(root, 'credentials', _encode(credentials))
         # Derived role credentials must not survive removed sources; the CLI can mint them again.
-        for kind in ('sso', 'login', 'cli'):
-            parent = cloud._directory(kind, root)
-            try:
-                cache = cloud._directory('cache', parent)
-                try:
-                    wanted = caches.get(kind, {})
-                    for filename in os.listdir(cache):
-                        if filename not in wanted:
-                            cloud._remove(cache, filename)
-                    for filename, data in wanted.items():
-                        cloud._write(cache, filename, data)
-                finally:
-                    os.close(cache)
-            finally:
-                os.close(parent)
+        for kind, cache in cache_dirs.items():
+            wanted = caches.get(kind, {})
+            for filename in os.listdir(cache):
+                if filename not in wanted:
+                    cloud._remove(cache, filename)
+            for filename, data in wanted.items():
+                cloud._write(cache, filename, data)
         return list(dict.fromkeys(warnings))
-    finally:
-        for fd in reversed(opened):
-            os.close(fd)

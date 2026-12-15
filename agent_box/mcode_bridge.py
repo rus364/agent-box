@@ -58,6 +58,17 @@ def refuse_account_store(folder, names, directory, *, store_root=True):
             "Move the account out of that store before continuing.")
 
 
+@contextlib.contextmanager
+def check_credential_dir(folder, location, *, store_root=True):
+    """Check the opened directory and hold any admission lock during refresh."""
+    with os.scandir(folder) as entries:
+        names = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
+    refuse_account_store(folder, names, location, store_root=store_root)
+    has_lock = LOCK in names and stat.S_ISREG(os.stat(LOCK, dir_fd=folder, follow_symlinks=False).st_mode)
+    with purge_guard(folder, location, named_credentials=True) if has_lock else contextlib.nullcontext():
+        yield
+
+
 def check_credential_store(directory, *, child=None):
     """Protect existing accounts on refresh, including the nested YC credentials directory."""
     from .workflow_state import open_directory
@@ -73,11 +84,7 @@ def check_credential_store(directory, *, child=None):
                     return
                 raise
             location = directory if parent is None else directory / name
-            with os.scandir(folder) as entries:
-                names = {e.name: e.is_dir(follow_symlinks=False) for e in entries}
-            refuse_account_store(folder, names, location)
-            if LOCK in names and stat.S_ISREG(os.stat(LOCK, dir_fd=folder, follow_symlinks=False).st_mode):
-                stack.enter_context(purge_guard(folder, location, named_credentials=True))
+            stack.enter_context(check_credential_dir(folder, location))
             parent = folder
 
 

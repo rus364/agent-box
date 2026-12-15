@@ -22,7 +22,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import claude_settings, cloud, host_k3s, kubeconfigs, registries, runtime, upgrades
+from agent_box import (
+    aws_cloud, claude_settings, cloud, host_k3s, kubeconfigs, mcode_account, registries, runtime, upgrades,
+)
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -620,6 +622,10 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             (kubeconfigs.runtime_dir("ws"),
              "--- {minimaxModelSource: minimax_api_key, minimax_api: {apiKey: fixture-only}}\n"),
             (kubeconfigs.runtime_dir("ws"), "--- minimaxModelSource: token_plan\n"),
+            (cloud.runtime_dir("ws"), "minimaxModelSource:\ttoken_plan\n"),
+            (kubeconfigs.runtime_dir("ws"), "minimaxModelSource:\ttoken_plan\n"),
+            (cloud.runtime_dir("ws"), '"minimaxModelSource":token_plan\n'),
+            (kubeconfigs.runtime_dir("ws"), "items:\n- a\n-\nminimaxModelSource: token_plan\n"),
         )
         for index, (directory, data) in enumerate(cases):
             with self.subTest(case=index):
@@ -637,6 +643,16 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 target.rename(self.root / f"rescued-{index}")
                 self.assertEqual(self._uninstall(), 0)
 
+    def test_block_whitespace_preserves_the_selected_minimax_billing_source(self):
+        """Both account detection and recovery read the same runtime settings."""
+        for data, expected in (
+                (b"minimaxModelSource:\ttoken_plan\n", None),
+                (b"minimaxModelSource: 'token_plan'\t# current choice\n", None),
+                (b"'minimaxModelSource':token_plan\n", None),
+                (b"minimaxModelSource:\tminimax_api_key\nminimax_api:\t\n  apiKey:\tfixture-only\n", "fixture-only")):
+            with self.subTest(data=data):
+                self.assertEqual(mcode_account.billing_key(data, {}), expected)
+
     def test_named_config_copies_and_links_do_not_claim_account_ownership(self):
         """A comment, nested setting or link target cannot turn rendered credentials into a profile."""
         self._installed_state()
@@ -645,10 +661,15 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         (cloud.runtime_dir("ws") / "config.yaml").symlink_to(target)
         (cloud.runtime_dir("ws") / "credentials/config.yaml").write_bytes(b"\xff")
         (kubeconfigs.runtime_dir("ws") / "config.yaml").write_text(
-            "%YAML 1.2\n---\n# minimaxModelSource: token_plan\nkind: Config\nmetadata:\n  minimax_api: fixture\n")
-        invalid = kubeconfigs.runtime_dir("invalid") / "config.yaml"
-        invalid.parent.mkdir()
-        invalid.write_text("%YAML 1.2\nminimaxModelSource: token_plan\n")
+            "%YAML 1.2\n---\n# minimaxModelSource: token_plan\nkind: Config\n"
+            "metadata:\n  minimax_api:\tfixture\nitems:\n- minimaxModelSource: token_plan\n")
+        for name, data in (
+                ("directive", "%YAML 1.2\nminimaxModelSource: token_plan\n"),
+                ("plain", "minimaxModelSource:token_plan\n"),
+                ("indentation", "metadata:\n\tname: demo\nminimaxModelSource: token_plan\n")):
+            invalid = kubeconfigs.runtime_dir(name) / "config.yaml"
+            invalid.parent.mkdir()
+            invalid.write_text(data)
         self.assertEqual(self._uninstall(), 0)
         self.assertEqual(target.read_text(), "minimaxModelSource: token_plan\n")
         self.assertFalse(self.cloud_copies.exists())
@@ -685,7 +706,6 @@ with registrations(Path(sys.argv[1]), (), launch={}):
 
     def test_credential_refresh_protects_nested_accounts_at_the_point_of_removal(self):
         """A stale directory or a replacement file can hide a whole account below the store root."""
-        from agent_box import aws_cloud
         self._installed_state()
         yc = self.root / "yc"
         (yc / "credentials").mkdir(parents=True)
@@ -716,6 +736,73 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 self.assertEqual(login.read_text(), "personal")
                 root.rename(self.root / f"saved-{index}")
                 self.assertEqual(refresh(selected, "ws"), [])
+
+    def _aws_forwarding(self):
+        host = self.root / "host-aws"
+        host.mkdir()
+        (host / "config").write_text("[profile work]\nregion = eu-west-1\n")
+        (host / "credentials").write_text("[work]\naws_access_key_id = fixture\naws_secret_access_key = fixture\n")
+        self.enterContext(mock.patch.object(aws_cloud, "AWS_CONFIG_DIR", host))
+        config = Config()
+        config.credentials.cloud.enabled = True
+        config.credentials.cloud.aws = ["work"]
+        return config
+
+    def test_aws_refresh_refuses_staged_accounts_before_replacing_credentials(self):
+        """Each retained AWS directory can contain the only file in a staged account."""
+        config = self._aws_forwarding()
+        kinds = ("sso", "login", "cli")
+        for index, location in enumerate((".", *kinds, *(f"{kind}/cache" for kind in kinds))):
+            with self.subTest(location=location):
+                workspace = f"ws-{index}"
+                root = aws_cloud.runtime_dir(workspace)
+                target = root / location / "config.yaml"
+                target.parent.mkdir(parents=True)
+                staged = "minimaxModelSource: minimax_api_key\nminimax_api: {apiKey: fixture-only}\n"
+                target.write_text(staged)
+                (root / "config").write_text("previous config")
+                (root / "credentials").write_text("previous credentials")
+                with self.assertRaisesRegex(AgentBoxError, "MiniMax") as result:
+                    aws_cloud.sync(config, workspace)
+                self.assertIn(str(target.parent), str(result.exception))
+                self.assertNotIn("fixture-only", str(result.exception))
+                self.assertEqual(target.read_text(), staged)
+                self.assertEqual((root / "config").read_text(), "previous config")
+                self.assertEqual((root / "credentials").read_text(), "previous credentials")
+
+    def test_aws_refresh_preserves_idle_accounts_without_agent_box_locks(self):
+        """An account started directly can leave MiniMax state in the AWS root or a cache."""
+        config = self._aws_forwarding()
+        for workspace, location in (("root", "."), ("cache", "sso/cache")):
+            with self.subTest(location=location):
+                account = aws_cloud.runtime_dir(workspace) / location
+                history = account / "v2/sessions/history"
+                history.parent.mkdir(parents=True)
+                history.write_text("personal")
+                with self.assertRaisesRegex(AgentBoxError, "MiniMax"):
+                    aws_cloud.sync(config, workspace)
+                self.assertEqual(history.read_text(), "personal")
+
+    def test_aws_refresh_refuses_active_cache_then_prunes_disposable_copies(self):
+        """A lock alone protects a live session but cannot claim an idle cache as an account."""
+        config = self._aws_forwarding()
+        root = aws_cloud.runtime_dir("ws")
+        for kind in ("sso", "login", "cli"):
+            cache = root / kind / "cache"
+            cache.mkdir(parents=True)
+            (cache / "stale.json").write_text("{}")
+            (cache / "config.yaml").write_text("metadata:\n  minimaxModelSource:\ttoken_plan\n")
+        cache = root / "cli/cache"
+        with self._plain_minimax_session(cache):
+            with self.assertRaisesRegex(AgentBoxError, "active session"):
+                aws_cloud.sync(config, "ws")
+            self.assertTrue((cache / runtime.mcode_bridge.LOCK).is_file())
+            self.assertTrue((cache / "stale.json").is_file())
+        self.assertEqual(aws_cloud.sync(config, "ws"), [])
+        self.assertIn("[profile work]", (root / "config").read_text())
+        self.assertIn("[work]", (root / "credentials").read_text())
+        for kind in ("sso", "login", "cli"):
+            self.assertEqual(list((root / kind / "cache").iterdir()), [])
 
     def test_named_credential_lock_lookalikes_do_not_redirect_cleanup(self):
         """The writable YC store can contain a replacement link or directory instead of a file."""
