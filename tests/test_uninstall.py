@@ -626,6 +626,10 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             (kubeconfigs.runtime_dir("ws"), "minimaxModelSource:\ttoken_plan\n"),
             (cloud.runtime_dir("ws"), '"minimaxModelSource":token_plan\n'),
             (kubeconfigs.runtime_dir("ws"), "items:\n- a\n-\nminimaxModelSource: token_plan\n"),
+            (cloud.runtime_dir("ws"), "--- &profile\nminimaxModelSource: minimax_api_key\n"),
+            (kubeconfigs.runtime_dir("ws"), "--- !!map {minimaxModelSource: minimax_api_key}\n"),
+            (cloud.runtime_dir("ws"), "&profile # account\n!!map\nminimaxModelSource: token_plan\n"),
+            (cloud.runtime_dir("ws"), "--- &profile !<tag:yaml.org,2002:map>\nminimaxModelSource: token_plan\n"),
         )
         for index, (directory, data) in enumerate(cases):
             with self.subTest(case=index):
@@ -653,6 +657,16 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             with self.subTest(data=data):
                 self.assertEqual(mcode_account.billing_key(data, {}), expected)
 
+    def test_staged_yaml_properties_do_not_widen_billing_parsing(self):
+        """Account cleanup can recognize a profile that recovery cannot safely interpret."""
+        for data in (
+                b"--- &profile\nminimaxModelSource: token_plan\n",
+                b"--- !!map {minimaxModelSource: token_plan}\n",
+                b"minimaxModelSource: &source token_plan\n",
+                b"minimaxModelSource: !!str token_plan\n"):
+            with self.subTest(data=data), self.assertRaises(mcode_account.UnsupportedBillingFormat):
+                mcode_account.billing_key(data, {})
+
     def test_named_config_copies_and_links_do_not_claim_account_ownership(self):
         """A comment, nested setting or link target cannot turn rendered credentials into a profile."""
         self._installed_state()
@@ -666,10 +680,17 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         for name, data in (
                 ("directive", "%YAML 1.2\nminimaxModelSource: token_plan\n"),
                 ("plain", "minimaxModelSource:token_plan\n"),
-                ("indentation", "metadata:\n\tname: demo\nminimaxModelSource: token_plan\n")):
+                ("indentation", "metadata:\n\tname: demo\nminimaxModelSource: token_plan\n"),
+                ("anchored", "--- &profile\nkind: Config\n"),
+                ("anchored-nested", "--- &profile\nmetadata:\n  minimaxModelSource: token_plan\n")):
             invalid = kubeconfigs.runtime_dir(name) / "config.yaml"
             invalid.parent.mkdir()
             invalid.write_text(data)
+            if name.startswith("anchored"):
+                self.assertEqual(kubeconfigs.sync(Config(), name), [])
+                self.assertFalse(invalid.exists())
+                invalid.parent.mkdir(exist_ok=True)
+                invalid.write_text(data)
         self.assertEqual(self._uninstall(), 0)
         self.assertEqual(target.read_text(), "minimaxModelSource: token_plan\n")
         self.assertFalse(self.cloud_copies.exists())
@@ -782,6 +803,41 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 with self.assertRaisesRegex(AgentBoxError, "MiniMax"):
                     aws_cloud.sync(config, workspace)
                 self.assertEqual(history.read_text(), "personal")
+
+    def test_disabling_aws_and_uninstall_preserve_lockless_minimax_accounts(self):
+        """The AWS directories checked during refresh need the same protection during removal."""
+        self._installed_state()
+        kinds = ("sso", "login", "cli")
+        for index, location in enumerate((".", *kinds, *(f"{kind}/cache" for kind in kinds))):
+            workspace = f"aws-{index}"
+            root = aws_cloud.runtime_dir(workspace)
+            account = root / location
+            history = account / ("v2" if index % 2 else "sessions") / "history"
+            for action in ("disable", "uninstall"):
+                with self.subTest(location=location, action=action):
+                    history.parent.mkdir(parents=True, exist_ok=True)
+                    history.write_text("personal")
+                    if action == "disable":
+                        with self.assertRaisesRegex(AgentBoxError, "MiniMax account"):
+                            aws_cloud.sync(Config(), workspace)
+                    else:
+                        self.assertEqual(self._uninstall(), 1)
+                    self.assertEqual(history.read_text(), "personal")
+            if history.is_file():
+                history.parent.rename(self.root / f"rescued-aws-{index}")
+        for action in ("disable", "uninstall"):
+            with self.subTest(action=action):
+                root = aws_cloud.runtime_dir(action)
+                cache = root / "sso/cache"
+                cache.mkdir(parents=True)
+                (root / "config").write_text("[profile work]\nregion = eu-west-1\n")
+                (root / "credentials").write_text("[work]\n")
+                (cache / "stale.json").write_text("{}")
+                if action == "disable":
+                    self.assertEqual(aws_cloud.sync(Config(), action), [])
+                else:
+                    self.assertEqual(self._uninstall(), 0)
+                self.assertFalse(root.exists())
 
     def test_aws_refresh_refuses_active_cache_then_prunes_disposable_copies(self):
         """A lock alone protects a live session but cannot claim an idle cache as an account."""

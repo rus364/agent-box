@@ -77,7 +77,7 @@ not cleanup of installed tools, workflow evidence or user project data.
 MiniMax Code is pinned to `@minimax-ai/code@0.8.8`. The build verifies the
 tarball SHA-512 and installs the CLI and native SQLite dependency in a
 root-owned prefix. The launcher uses the image's Node.js even in projects
-with their own Node version. Workspace mounts cannot cover the MiniMax
+with their own Node version. Launches that admit MiniMax cannot mount over the MiniMax
 wrappers in `/usr/local/bin`, `/usr/bin/node` or `/opt/agent-box-mcode`.
 Choose a narrower project or mount if a parent directory overlaps them.
 To adopt a new pin, run `agent-box build` and

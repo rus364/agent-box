@@ -24,6 +24,7 @@ from .paths import AWS_CONFIG_DIR
 _CREDENTIAL_KEYS = frozenset(('aws_access_key_id', 'aws_secret_access_key', 'aws_session_token',
                               'aws_security_token', 'aws_account_id'))
 _UNSUPPORTED = ('credential_process', 'credential_source', 'web_identity_token_file', 'mfa_serial')
+_CACHE_KINDS = ('sso', 'login', 'cli')
 
 
 def _ini() -> configparser.RawConfigParser:
@@ -173,6 +174,18 @@ def runtime_dir(workspace_id: str) -> Path:
     return cloud.runtime_dir(workspace_id).with_name('aws')
 
 
+def is_rendered_dir(directory: Path) -> bool:
+    """Match the directories checked before refreshing AWS credentials."""
+    if directory.name == 'cache' and directory.parent.name in _CACHE_KINDS:
+        directory = directory.parent
+    root = directory.parent if directory.name in _CACHE_KINDS else directory
+    if root.name != 'aws':
+        return False
+    expected = runtime_dir(root.parent.name)
+    # Descriptor paths can start at the physical location of a configured state directory.
+    return root == expected or root == cloud.CLOUD_RUNTIME_DIR.resolve() / expected.relative_to(cloud.CLOUD_RUNTIME_DIR)
+
+
 def _encode(sections: dict[str, dict[str, str]]) -> bytes:
     parser, output = _ini(), io.StringIO()
     parser.read_dict(sections)
@@ -265,7 +278,7 @@ def sync(config, workspace_id: str) -> list[str]:
         root = open_rendered('aws', root)
         stack.enter_context(mcode_bridge.check_credential_dir(root, directory))
         cache_dirs = {}
-        for kind in ('sso', 'login', 'cli'):
+        for kind in _CACHE_KINDS:
             parent = open_rendered(kind, root)
             stack.enter_context(mcode_bridge.check_credential_dir(parent, directory / kind))
             cache = open_rendered('cache', parent)

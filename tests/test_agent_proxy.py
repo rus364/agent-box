@@ -1,5 +1,6 @@
 """The shared proxy belongs to each agent launch, including detached sessions."""
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,13 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.config.agents.proxy = self.proxy
         self.root = Path(self._state_tmp.name)
         self.workspace = Workspace(self.root, self.root)
-        self.existing = mock.Mock(binds={}, creation_config=mock.Mock(_box_policy=None))
+        shared = Config()
+        shared._box_policy = None
+        self.existing = runtime.WorkspaceContainerSpec(
+            name=runtime.workspace_container_name(self.workspace), workspace_id=runtime.workspace_identity(self.workspace),
+            base_config_hash="", extra_mounts_hash="", mounts_explicit=False, create_argv=[],
+            creation_config=shared, runtime_state=runtime.workspace_runtime_state(self.workspace), image=runtime.IMAGE,
+        )
 
     def test_global_settings_round_trip_without_publishing_credentials(self):
         """Config display, project overrides and runtime snapshots must stay safe."""
@@ -137,7 +144,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         """A rejected helper package cannot reenter through status-only or direct Codex."""
         self.config.workflow.enabled = False
         self.config.box.env.set["PATH"] = "/fixture/bin:/usr/bin"
-        self.existing.admitted_id = "admitted"
+        self.existing = replace(self.existing, admitted_id="admitted")
         commands = []
 
         def launch(spec, workspace, command=None, *args, prepare_invocation=None, **kwargs):
@@ -208,7 +215,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         endpoint = self.workspace.host_root / "core.sock"
         (self.workspace.host_root / "herdr-core").mkdir()
         binds = {self.workspace.host_root: (self.workspace.host_root, True)}
-        self.existing.binds = binds
+        self.existing = replace(self.existing, binds=binds)
         with (mock.patch.object(runtime.herdr.paths, "HOST_RUNTIME_DIR", self.workspace.host_root),
               mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
               mock.patch.object(runtime, "launch_config", return_value=self.config),

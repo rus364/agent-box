@@ -40,7 +40,7 @@ from . import claude_settings
 from . import notify as notify_module
 from . import k3s, browser, host_k3s, mcode, mcode_bridge
 from . import host_podman, nested_podman, runtime_bundle
-from . import cloud, kubeconfigs, registries, links, glab_config
+from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
 from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import environment_overrides
@@ -1599,10 +1599,20 @@ def mount_flags(binds):
             for arg in ("--mount", f"type=bind,src={src},dst={dst}" + (",ro=true" if ro else ""))]
 
 
+def mcode_runtime_admitted(config: Config, agent: str | None = None) -> bool:
+    """Protect the bundled executable when this session can use MiniMax."""
+    agent = config.agents.default if agent is None else agent
+    workflow = config.workflow
+    return agent == "mcode" or getattr(config, "_mcode_state", False) or (
+        workflow.enabled and (workflow.review.final_reviewer.get("provider") == "mcode"
+                              or any(spec.get("provider") == "mcode" for _, spec in workflow.candidates()))
+    )
+
+
 def workspace_binds(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None, mount_notifications: bool = True,
-    runtime_state: WorkspaceRuntimeState | None = None,
+    runtime_state: WorkspaceRuntimeState | None = None, *, check_mcode: bool = False,
 ) -> dict[Path, tuple[Path, bool]]:
     """Choose the effective source and access mode at each bind destination.
 
@@ -1723,7 +1733,8 @@ def workspace_binds(
         # The directory keeps the endpoint reachable after an audio server restart.
         # A read-only bind prevents replacing the socket while allowing connections.
         binds[PULSE_DIR] = (PULSE_DIR, True)
-    mcode.check_image_mounts(binds)
+    if check_mcode:
+        mcode.check_image_mounts(binds)
     if mount_workspace_runtime_state:
         if any(dst.is_relative_to(CONTAINER_LAUNCH_ENV) or CONTAINER_LAUNCH_ENV.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the private launch environment directory")
@@ -2352,7 +2363,7 @@ def container_lifetime_args(
 
 def base_podman_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
-    config: Config | None = None, mount_notifications: bool = True,
+    config: Config | None = None, mount_notifications: bool = True, *, agent: str | None = None,
 ) -> list[str]:
     """Legacy disposable-run argv builder retained for compatibility tests.
 
@@ -2362,7 +2373,8 @@ def base_podman_args(
     """
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = legacy_runtime_state(workspace)
-    binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications)
+    binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications,
+                            check_mcode=mcode_runtime_admitted(config, agent))
     protect_mounts(binds)
     prepare_container_lifetime_state(
         config, mount_notifications=mount_notifications, runtime_state=runtime_state,
@@ -2382,9 +2394,10 @@ def container_argv(
 ) -> list[str]:
     """Full ``["podman", ...]`` argv for one disposable container run."""
     config = effective_config(runtime_config_base()) if config is None else config
-    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications)
+    agent = Path(command[0]).name if command else None
+    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications, agent=agent)
     args += github_env(config)
-    args += provider_env(config, Path(command[0]).name if command else "")
+    args += provider_env(config, agent or "")
     args += [f"--env={pair}" for pair in (extra_env or [])]
     if sys.stdin.isatty() and sys.stdout.isatty():
         args.append("--tty")
@@ -2425,6 +2438,7 @@ class WorkspaceContainerSpec:
     recovery_config_hash: str = ""
     cluster_start: k3s.PreparedCluster | None = field(default=None, repr=False, compare=False)
     joined_cluster: tuple[str, str, int] | None = None
+    check_mcode: bool = False
 
 
 def explicit_mounts_hash(mounts):
@@ -2436,13 +2450,16 @@ def explicit_mounts_hash(mounts):
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
     kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
-    cluster_start: k3s.PreparedCluster | None = None,
+    cluster_start: k3s.PreparedCluster | None = None, check_mcode: bool | None = None,
 ) -> WorkspaceContainerSpec:
-    """The immutable box definition; deliberately excludes per-exec secrets/policy."""
+    """Plan the immutable box and carry the current launch's mount admission policy."""
     image = image or IMAGE
     runtime_state = workspace_runtime_state(workspace)
+    if check_mcode is None:
+        check_mcode = mcode_runtime_admitted(config)
     if binds is None:
-        binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state)
+        binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state,
+                                check_mcode=check_mcode)
     lifetime = container_lifetime_args(
         workspace, extra_mounts, script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm, binds=binds,
     )
@@ -2497,6 +2514,7 @@ def workspace_container_spec(
         mounts_explicit=bool(extra_mounts),
         browser_mounts=plan_mounts(extra_mounts),
         binds=binds,
+        check_mcode=check_mcode,
         workflow_seed=box_workflow_seed(binds, workspace, config, scoped_handoffs=scoped_handoffs),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
@@ -2649,9 +2667,10 @@ def protect_mounts(binds):
         raise AgentBoxError(str(exc)) from exc
 
 
-def protect_container_mounts(container):
+def protect_container_mounts(container, *, check_mcode: bool = False):
     binds = inspected_bind_mounts(container)
-    mcode.check_image_mounts(binds)
+    if check_mcode:
+        mcode.check_image_mounts(binds)
     protect_mounts(binds)
 
 
@@ -3031,7 +3050,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         current = _wait_for_exiting_keeper(spec.name, current)
     require_workspace_launchable(current)
     if current and current.get("State", {}).get("Status") == "running":
-        protect_container_mounts(current)
+        protect_container_mounts(current, check_mcode=spec.check_mcode)
     if spec.admitted_id:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
@@ -3088,6 +3107,8 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         # This is the safety boundary: do not reseed live Git/GH bind roots.
         # The gone box's record is replaced below, so its disposal policy is
         # applied first; a disposable new box starts empty as well.
+        if spec.check_mcode:
+            mcode.check_image_mounts(spec.binds)
         protect_mounts(spec.binds)
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
@@ -3118,8 +3139,10 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                 detail = created.stderr.strip() or "podman could not create workspace container"
                 raise AgentBoxError(detail)
             _confirm_creation_policy(winner, spec)
-            if winner.get("State", {}).get("Status") == "running":
-                protect_container_mounts(winner)
+            running = winner.get("State", {}).get("Status") == "running"
+            if running or spec.check_mcode:
+                protect_container_mounts(winner, check_mcode=spec.check_mcode)
+            if running:
                 return
     started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
     if started.returncode:
@@ -4154,11 +4177,15 @@ def _runtime_main(
         literals.pop("MAVIS_DATA_DIR", None)
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
-    if existing is not None and requested_profiles:
-        profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
-        if existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
-            raise AgentBoxError(mcode.STATE_UNAVAILABLE)
     config._mcode_state = requested_profiles
+    admits_mcode = mcode_runtime_admitted(config, agent)
+    if existing is not None:
+        if admits_mcode:
+            mcode.check_image_mounts(existing.binds)
+        if requested_profiles:
+            profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+            if existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
+                raise AgentBoxError(mcode.STATE_UNAVAILABLE)
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, runtime_state.root)
@@ -4173,7 +4200,8 @@ def _runtime_main(
     # Reserve private host paths even before Desktop or a sibling container starts.
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
-        binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state)
+        binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state,
+                                check_mcode=admits_mcode)
         protect_mounts(binds)
     else:
         protect_mounts(existing.binds)
@@ -4301,9 +4329,9 @@ def _runtime_main(
             started_cluster = prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds,
-                                            cluster_start=started_cluster)
+                                            cluster_start=started_cluster, check_mcode=admits_mcode)
         else:
-            spec = existing
+            spec = replace(existing, check_mcode=admits_mcode)
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
@@ -4538,12 +4566,14 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             protect_container_mounts(current)
             available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
             session = choose_session(available, args[0] if args else None)
+            agent, separator, _ = session.partition("-")
+            if agent == "mcode":
+                mcode.check_image_mounts(inspected_bind_mounts(current))
             ordinary = ordinary_session(session, workspace_runtime_state(workspace).root / "sessions")
             if ordinary:
                 reservation = ordinary.reserve_attachment(attachment)
             # The old client can still hold the pane because conmon keeps its PTY open.
             command = tmux_argv("attach-session", "-d", "-t", session, desktop=desktop_session(session))
-            agent, separator, _ = session.partition("-")
             bridge = not inside_box() and bool(separator) and agent in LAUNCH_AGENTS
             try:
                 links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
@@ -4911,18 +4941,17 @@ def rendered_credential_roots():
 
 def remove_credential_tree(root, *, parent=None):
     """Refresh and uninstall must protect the same data at the actual removal boundary."""
+    directory = root
     if parent is not None:
         # Keep the caller's no-follow directory even if the box renames it.
         root = Path(f"/proc/self/fd/{parent}") / root
-    errors = _uninstall_tree(root, remove=True, credentials=True)
+        directory = Path(os.readlink(root.parent)) / root.name
+    errors = _uninstall_tree(root, remove=True, credentials=True, directory=directory)
     if errors:
-        message = "\n".join(errors)
-        if parent is not None:
-            message = message.replace(str(root.parent), os.readlink(root.parent))
-        raise AgentBoxError(message)
+        raise AgentBoxError("\n".join(errors))
 
 
-def _uninstall_tree(root, *, remove, credentials=False):
+def _uninstall_tree(root, *, remove, credentials=False, directory=None):
     """Inspect the names we actually remove. An editor can save after preflight."""
     from . import agent_profiles
 
@@ -4954,7 +4983,8 @@ def _uninstall_tree(root, *, remove, credentials=False):
                  if has_lock else nullcontext())
         with guard:
             if credentials:
-                store_root = named_credentials or directory == cloud.runtime_dir(directory.parent.name)
+                store_root = (named_credentials or directory == cloud.runtime_dir(directory.parent.name)
+                              or aws_cloud.is_rendered_dir(directory))
                 mcode_bridge.refuse_account_store(folder, names, directory, store_root=store_root)
             for name, is_directory in names.items():
                 try:
@@ -4987,11 +5017,11 @@ def _uninstall_tree(root, *, remove, credentials=False):
         with workflow_state.open_directory(root) as folder:
             if not os.path.samestat(original, os.fstat(folder)):
                 raise AgentBoxError(f"{root} changed during uninstall")
-            complete = visit(folder, root, credentials)
+            complete = visit(folder, directory or root, credentials)
         if remove and complete:
             root.rmdir()
     except failures as exc:
-        errors.append(f"could not {'remove' if remove else 'check'} {root} ({exc})")
+        errors.append(f"could not {'remove' if remove else 'check'} {directory or root} ({exc})")
     return errors
 
 

@@ -270,6 +270,18 @@ def _config_fields(raw, *, keys_only=False):
         raise ValueError
     if lines and lines[-1].split("#", 1)[0].strip() == "...":
         lines.pop()
+    if keys_only:
+        # Root properties do not affect ownership by key. Billing still needs a strict parse.
+        for index, line in enumerate(lines):
+            content = line.lstrip()
+            rest = content
+            while prop := re.match(r"(?:&[^\s,\[\]{}#]+|!(?:<[^>]+>|[^\s,\[\]{}#]*))", rest):
+                rest = rest[prop.end():].lstrip()
+            if rest and not rest.startswith("#"):
+                lines = [line[:len(line) - len(content)] + rest, *lines[index + 1:]]
+                break
+        else:
+            return None, {}
     if not lines:
         return None, {}
     if lines[0].lstrip().startswith("{"):

@@ -170,18 +170,19 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         for spec in (other, admitted):
             spec.creation_config._box_policy = runtime.workspace_box_policy(spec)
             with mock.patch.object(runtime, "existing_workspace_spec", return_value=spec):
+                checked = replace(spec, check_mcode=True)
                 if spec is other:
-                    self.assertIs(create("mcode", *server), spec)
+                    self.assertEqual(create("mcode", *server), checked)
                     with mock.patch("agent_box.external_launch.selected_model"):
-                        self.assertIs(create("mcode", api_provider="fixture"), spec)
+                        self.assertEqual(create("mcode", api_provider="fixture"), checked)
                         with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
                             create("--mcode-state", "mcode", api_provider="fixture")
                     for args in (("--version",), ("--help",), ("exec", "--help"), ("login", "--help")):
-                        self.assertIs(create("mcode", *args), spec)
+                        self.assertEqual(create("mcode", *args), checked)
                     with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
                         create("mcode")
                 else:
-                    self.assertIs(create("mcode"), spec)
+                    self.assertEqual(create("mcode"), checked)
 
     def test_workspace_binds_cannot_expose_a_future_profiles_accounts(self):
         """A second state root can appear below a directory a first box already mounts."""
@@ -290,8 +291,97 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.workspace_container_spec(self.workspace, [mount], runtime.PACKAGE_ROOT, self.config)
             with self.assertRaisesRegex(AgentBoxError, "bundled MiniMax"):
                 runtime.protect_container_mounts({"Mounts": [{"Type": "bind", "Destination": destination,
-                                                              "Source": str(state.root), "RW": False}]})
+                                                              "Source": str(state.root), "RW": False}]},
+                                                 check_mcode=True)
         mcode.check_image_mounts(["/opt/other", "/usr/local/share", "/usr/bin/node-tools"])
+
+    def test_claude_and_codex_accept_opt_without_minimax_admission(self):
+        """An explicit Claude or Codex launch can use /opt even when MiniMax is the default agent."""
+        for agent in ("claude", "codex"):
+            with self.subTest(agent=agent):
+                options, args = launch_options.parse(["--mount", "/opt:ro", "--no-tmux", agent, "--version"])
+                with self.assertRaises(SystemExit) as status:
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                self.assertEqual(status.exception.code, 3)
+                spec = self.launch.call_args.args[0]
+                self.assertEqual(spec.binds[Path("/opt")], (Path("/opt"), True))
+                self.assertFalse(spec.check_mcode)
+                spec.creation_config._box_policy = runtime.workspace_box_policy(spec)
+                with (mock.patch.object(runtime, "existing_workspace_spec", return_value=spec),
+                      self.assertRaises(SystemExit) as status):
+                    runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                self.assertEqual(status.exception.code, 3)
+
+    def test_minimax_admission_rejects_opt_for_new_and_existing_boxes(self):
+        """Built-in, named and workflow MiniMax launches cannot use a shadowed image runtime."""
+        existing = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
+        existing.creation_config._box_policy = runtime.workspace_box_policy(existing)
+        existing.binds[Path("/opt")] = (Path("/opt"), True)
+        cases = [
+            (["mcode"], "", {}),
+            (["mcode", "--version"], "named", {}),
+            (["--mcode-state", "claude", "--version"], "", {}),
+        ]
+        model = {"provider": "mcode", "model": "minimax/MiniMax-M4"}
+        for role in ("worker", "scout", "review", "sync"):
+            cases.append((["codex", "--version"], "", {role: {"models": [model]}}))
+        cases.extend((
+            (["claude", "--version"], "", {"worker": {"tiers": {"2": [model]}}}),
+            (["codex", "--version"], "", {"review": {"final_reviewer": model}}),
+        ))
+        for box in (None, existing):
+            for args, api_provider, workflow in cases:
+                with (self.subTest(join=box is not None, args=args, api_provider=api_provider, workflow=workflow),
+                      mock.patch.object(runtime, "existing_workspace_spec", return_value=box),
+                      mock.patch("agent_box.external_launch.selected_model"),
+                      self.assertRaisesRegex(AgentBoxError, "bundled MiniMax")):
+                    self.config.workflow = Config.from_dict({"workflow": {"enabled": bool(workflow),
+                                                                          **workflow}}).workflow
+                    mount = [] if box else ["--mount", "/opt:ro"]
+                    options, rest = launch_options.parse([*mount, *args])
+                    runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options, api_provider=api_provider)
+        self.launch.assert_not_called()
+
+    def test_exec_admission_rechecks_minimax_mounts_on_a_running_box(self):
+        """The final container inspection must enforce the launch's own MiniMax policy."""
+        spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
+        spec = replace(spec, admitted_id="box")
+        box = {"Id": spec.admitted_id, "State": {"Status": "running"},
+               "Config": {"Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
+                                     runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: spec.workspace_id,
+                                     runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA}},
+               "Mounts": [{"Type": "bind", "Destination": "/opt", "Source": "/opt", "RW": False}]}
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+              mock.patch.object(runtime, "container_has_keeper", return_value=True)):
+            with self.assertRaisesRegex(AgentBoxError, "bundled MiniMax"):
+                runtime.ensure_workspace_container(spec)
+            runtime.ensure_workspace_container(replace(spec, check_mcode=False))
+
+    def test_attach_checks_opt_only_for_the_selected_minimax_session(self):
+        """A legacy /opt mount must not prevent listing or reattaching Claude or Codex panes."""
+        box = {"Id": "box", "State": {"Status": "running"},
+               "Mounts": [{"Type": "bind", "Destination": "/opt", "Source": "/opt", "RW": False}]}
+        sessions = ["claude-1", "codex-2", "mcode-3"]
+        start = mock.Mock()
+        start.return_value.wait.return_value = 0
+        with (mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=box),
+              mock.patch.object(runtime, "tmux_sessions", return_value=sessions),
+              mock.patch.object(runtime.clipboard, "launcher", return_value=nullcontext(start)),
+              mock.patch.object(runtime.links, "reattach"),
+              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+              mock.patch.object(runtime, "release_k3s"),
+              mock.patch.object(runtime, "release_nested_podman")):
+            with self.assertRaisesRegex(AgentBoxError, "holds several sessions"):
+                runtime.attach_main([], observe_desktop=False)
+            for session in sessions[:2]:
+                with self.subTest(session=session):
+                    self.assertEqual(runtime.attach_main([session], observe_desktop=False), 0)
+                    self.assertIn(session, start.call_args.args[0])
+            start.reset_mock()
+            with self.assertRaisesRegex(AgentBoxError, "bundled MiniMax"):
+                runtime.attach_main(["mcode-3"], observe_desktop=False)
+            start.assert_not_called()
 
     def test_literal_help_is_an_interactive_prompt(self):
         """MiniMax 0.8.8 accepts a help flag, but has no help subcommand."""
@@ -1371,7 +1461,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         with self.assertRaises(SystemExit):
                             runtime.runtime_main(["mcode"], runtime.PACKAGE_ROOT)
                         joined, _, command, flags, environment = self.launch.call_args.args
-                        self.assertIs(joined, spec)
+                        self.assertEqual(joined, spec)
                         self.assertNotIn("fixture.invalid", str((command, flags)))
                         received = {name: environment[name] for name in flags if name in transport}
                         if pane:
