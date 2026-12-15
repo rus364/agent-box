@@ -3824,8 +3824,12 @@ if mcode_mount_error=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from agent_box import mcode
-from agent_box.errors import AgentBoxError
+try:
+    from agent_box import mcode
+    from agent_box.errors import AgentBoxError
+except ImportError:
+    # An older running box predates MiniMax; fall through to the version check.
+    sys.exit(0)
 
 try:
     mcode.check_local_image_mounts()
