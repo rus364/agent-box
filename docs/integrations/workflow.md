@@ -845,7 +845,7 @@ Codex, Claude and MiniMax use `inspect_path(entry=...)` with only the supplied
 absolute page path. Native Claude uses `Read` and native Codex uses its file
 reader. A complete page has at most **8,192 UTF-8 bytes**, **150 lines** and
 **1,000 bytes per line**, including headers, footers, links and escaping. The
-budgets reserve room for physical line number prefixes on recovery slices.
+budgets reserve room for physical line number prefixes on managed reads.
 
 Resolve sibling links inside `nav/`. In indexed rounds, each changed path
 links to its first file patch page (`fNNNN-pNNNNNN.txt`). Each file has up to
@@ -869,12 +869,15 @@ fragment. Offsets count displayed UTF-8 bytes. Fragments preserve character
 and escape boundaries, so consecutive pages reconstruct the patch exactly.
 
 The managed reader verifies the page digest on each read, including recovery
-slices. Check for gaps and for `--- END PAGE ---` followed by `Next:` or an
-`END OF` marker. If a tool clips a page, use a narrower slice in the same
-round, starting at the first missing physical line. Use `start` and `limit`
-in `inspect_path` or `offset` and `limit` in `Read`. If a required page is
-corrupted or remains unavailable, return `INCONCLUSIVE` and name the unresolved
-page and line range.
+slices. A gap in the physical line numbers shows where a tool clipped rows
+from the middle of a page. Check that you have every line through N in
+`--- END PAGE (lines 1..N) ---`, including the following `Next:` or `END OF`
+marker. If a tool clips a page, use a narrower slice in the same round starting
+at the first missing physical line. Use `start` and `limit` in `inspect_path` or
+`offset` and `limit` in `Read`. Invalid slice arguments on a valid navigation
+page return a bounded diagnostic. Correct the arguments and retry the same page.
+If a required page is corrupted or remains unavailable, return `INCONCLUSIVE`
+and name the unresolved page and line range.
 
 The page links cover ordinary navigation with fixed read bounds. The
 guarantee applies to each emitted navigation page. Independent shell commands,

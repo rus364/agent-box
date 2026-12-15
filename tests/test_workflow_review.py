@@ -44,7 +44,7 @@ def assert_bounded_page(test, data):
     test.assertLessEqual(len(data), 8192)
     test.assertLessEqual(len(lines), 150)
     test.assertLessEqual(max(map(len, lines)), 1000)
-    test.assertRegex(data, rb"(?m)^(?:[0-9]+\t)?--- END PAGE ---\n")
+    test.assertRegex(data, rb"(?m)^(?:[0-9]+\t)?--- END PAGE \(lines 1\.\.[0-9]+\) ---\n")
     data.decode("utf-8")
 
 
@@ -1189,6 +1189,45 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
         self.assertEqual(package_contents(), remaining)
 
+    def test_native_inconclusive_closes_round_with_unreadable_navigation_checksums(self):
+        """An unreadable ledger must allow a native reviewer to close the round as INCONCLUSIVE."""
+        opened = self.native_round()
+        checksums = self.delegation_input(opened).parent / "nav/checksums.sha256"
+        checksums.chmod(0o000)
+        try:
+            result = self.native_result(
+                "Verdict: INCONCLUSIVE\nUnable to read nav/checksums.sha256.\n", round_id=opened["round"],
+            )
+        finally:
+            checksums.chmod(0o400)
+
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+
+    def test_native_inconclusive_does_not_clean_up_files_added_to_navigation_checksums(self):
+        """A valid-looking ledger entry must not let cleanup delete a foreign file."""
+        opened = self.native_round()
+        nav = self.delegation_input(opened).parent / "nav"
+        foreign = nav / "index-000099.txt"
+        foreign_content = b"Foreign file to preserve.\n"
+        foreign.write_bytes(foreign_content)
+        foreign.chmod(0o400)
+
+        checksums = nav / "checksums.sha256"
+        rows = checksums.read_bytes().splitlines(keepends=True)
+        digest = hashlib.sha256(foreign_content).hexdigest()
+        rows.append(f"{digest}  {foreign.name}\n".encode("ascii"))
+        checksums.chmod(0o600)
+        checksums.write_bytes(b"".join(sorted(rows, key=lambda row: row.split(b"  ", 1)[1])))
+        checksums.chmod(0o400)
+
+        result = self.native_result(
+            "Verdict: INCONCLUSIVE\nChanged nav/checksums.sha256.\n", round_id=opened["round"],
+        )
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+        self.assertEqual(foreign.read_bytes(), foreign_content)
+
     def test_managed_inconclusive_cleans_up_package_with_missing_patch_page(self):
         """A missing page with an intact ownership ledger still allows the round to close and clean up."""
         (self.root / "change.py").write_text("value = 1\n")
@@ -1587,7 +1626,7 @@ class ReviewWorkflowTests(WorkflowCase):
             self.assertTrue(all(path.is_file() for path in paths))
             index = role_tools.file_tool(root, read_paths, "inspect_path", {"path": str(entry)})
             assert_bounded_page(self, index.encode())
-            link = re.search(r"\tmanaged\.py\n  patch=(\S+)", index)
+            link = re.search(r"\tmanaged\.py\n[0-9]+\t  patch=(\S+)", index)
             self.assertIsNotNone(link)
             self.assertEqual(link[1], "f0002-p000001.txt")
             page = entry.with_name(link[1])
@@ -2433,7 +2472,7 @@ class ReviewerInputTests(unittest.TestCase):
 
             cases = (("changed", "Review navigation page checksum mismatch"),
                      ("missing", "Cannot verify review navigation"),
-                     ("foreign", "Review navigation inventory mismatch"),
+                     ("foreign", "Unknown delegation input content"),
                      ("symlink", "Unknown delegation input content"))
             for fault, message in cases:
                 with self.subTest(fault=fault):
@@ -2521,7 +2560,7 @@ class ReviewerInputTests(unittest.TestCase):
 
             for filename, message in (
                 ("foreign.txt", "Unknown delegation input content"),
-                ("index-000099.txt", "Review navigation inventory mismatch"),
+                ("index-000099.txt", "Unknown delegation input content"),
             ):
                 foreign = first / filename
                 with self.subTest(filename=filename):

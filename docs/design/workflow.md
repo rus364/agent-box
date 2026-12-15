@@ -218,12 +218,18 @@ with existing-only branch switching. It never recreates lost work from base.
   page or recovery slice. Reviewers report `INCONCLUSIVE` with the unresolved
   location if a required navigation page is corrupted or remains unavailable.
 
-  `nav/checksums.sha256` holds the ordered page hashes and is itself hashed in
-  the manifest. `handoff.navigation` and `manifest.navigation` have O(1)
-  fields as pages grow. Page construction and checksum verification stream
-  with O(1) auxiliary memory in patch size and page count. Construction uses
-  the already materialized Git path inventory. The package ownership check
-  holds a set of page names.
+  `nav/checksums.sha256` lists page digests sorted by filename and is itself
+  hashed in the manifest. `handoff.navigation` and `manifest.navigation` have
+  O(1) fields as pages grow. Page construction and whole-ledger verification
+  stream with O(1) auxiliary memory in patch size and page count. Construction
+  uses the already materialized Git path inventory. The managed reader
+  authenticates the ledger once per revision and uses O(log N) on-disk binary
+  search to find each digest, where N is the page count. Cleanup authenticates
+  the ledger against the manifest and descriptor, then checks each page name
+  for membership by binary search before removing files. Managed lookup and
+  authenticated cleanup use O(1) auxiliary memory in the page count.
+  `manifest.json` and `descriptor.json` remain until after `nav/` is removed
+  so interrupted cleanup can retry.
 
   Eager pages let native and managed reviewers follow the same links to
   verified, read-only files at the cost of preparation time and disk usage.
@@ -239,7 +245,7 @@ with existing-only branch switching. It never recreates lost work from base.
   reading derived from hashed files. Each description starts with its task
   number, ID and URL. The reviewer has read-only access and uses recorded
   validation as the test evidence. Required reading has its own delivery
-  limit. Workflow removes artifacts once the result is recorded or the
+  limit. Workflow cleans up owned artifacts after a result is recorded or a
   managed run fails. Oversized handoff metadata fails closed.
 - **What the reviewer judges.** Only what the repository shows. Requirements
   about tracker state or operator actions are closed by the coordinator and
@@ -297,7 +303,7 @@ cleanup on the patch shapes exercised for #114. Disk usage includes
 `checksums.sha256` and excludes the retained Git originals. Memory is peak
 traced allocation for the reported phase.
 
-| Fixture and patch size | Pages / files | Disk, logical / allocated | Prep (peak memory) | Verify (peak memory) | Cleanup | Max page (bytes / lines / bytes per line) |
+| Fixture and patch size | Pages / files | Disk, logical / allocated | Prep (peak memory) | Verify (peak memory) | Baseline cleanup | Max page (bytes / lines / bytes per line) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 23 files, 110 hunks (111,433 B) | 24 / 25 | 133,536 B / 200,704 B | 34.2 ms (412 KiB) | 3.7 ms (283 KiB) | 1.3 ms | 5,821 / 96 / 174 |
 | 32 MiB single line, plain UTF-8 (33,554,477 B) | 4,876 / 4,877 | 35.5 MB / 40.3 MB | 1.13 s (732 KiB) | 496.5 ms (283 KiB) | 175.6 ms | 7,241 / 17 / 996 |
@@ -307,10 +313,11 @@ The synthetic 23-file fixture reached the final file's hunk in two reads
 (`index-000001.txt` then `f0023-p000001.txt`). Both 32 MiB fixtures
 reconstructed the patch byte for byte.
 
-On the 32 MiB single-line fixture, the managed scope reader followed all
-4,875 patch pages consecutively in 1.38 s total (0.283 ms per page). It
-loaded the dispatch-bound checksum ledger once and used O(1) lookups for
-each page without rereading the ledger.
+On the 32 MiB single-line fixture, the first managed read took 25.4 ms
+(337 KiB peak traced memory), including ledger authentication. Reading all
+4,875 patch pages consecutively took 1.98 s total (0.407 ms/page) using
+O(log N) on-disk binary search. Authenticated cleanup took 1.14 s
+(375 KiB peak traced memory).
 
 Before bounded navigation, both local entry points packaged a four-file
 fixture in 10–15 ms (13,873-byte handoff, 77-byte required page, 32,612-byte

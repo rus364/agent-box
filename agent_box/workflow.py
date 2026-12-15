@@ -45,7 +45,8 @@ from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFa
                               require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, repository_root, server_identity
 from .review_navigation import (
-    NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, _CHECKSUM_ROW_BYTES, build_review_navigation, verify_review_navigation,
+    NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page,
+    verify_nav_ledger_for_cleanup, verify_review_navigation,
 )
 from .routing import eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
@@ -1533,25 +1534,32 @@ def check_input_directory(path, identity=None, written=()):
             if candidate.name == NAV_DIR or (candidate.name in written and candidate.name.startswith(".pending-nav-")):
                 if candidate.is_symlink() or not candidate.is_dir():
                     raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
-                interrupted = candidate.name in written
-                owned_pages = {NAV_CHECKSUMS}
-                if not interrupted and next(candidate.iterdir(), None) is not None:
-                    checksums = candidate / NAV_CHECKSUMS
-                    if checksums.is_symlink() or not checksums.is_file():
-                        raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {checksums}")
-                    with checksums.open("rb") as stream:
-                        while record := stream.readline(_CHECKSUM_ROW_BYTES):
-                            match = re.fullmatch(rb"[0-9a-f]{64}  ([a-z0-9.-]+)\n", record)
-                            if not match or not NAV_PAGE_PATTERN.fullmatch(name := match[1].decode("ascii")):
+                with os.scandir(candidate) as entries:
+                    if candidate.name in written:
+                        for entry in entries:
+                            if (not entry.is_file(follow_symlinks=False)
+                                    or (entry.name != NAV_CHECKSUMS and not NAV_PAGE_PATTERN.fullmatch(entry.name))):
                                 raise AgentBoxError(
-                                    f"Invalid review navigation checksum entry; leaving package untouched: {checksums}")
-                            owned_pages.add(name)
-                for entry in candidate.iterdir():
-                    if (entry.is_symlink() or not entry.is_file()
-                            or (entry.name not in owned_pages and not NAV_PAGE_PATTERN.fullmatch(entry.name))):
-                        raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {entry}")
-                    if not interrupted and entry.name not in owned_pages:
-                        raise AgentBoxError(f"Review navigation inventory mismatch; leaving package untouched: {entry}")
+                                    f"Unknown delegation input content; leaving package untouched: {candidate / entry.name}")
+                        continue
+                    if next(entries, None) is None:
+                        continue
+                try:
+                    nav_fd, ledger_size = verify_nav_ledger_for_cleanup(path, candidate)
+                except AgentBoxError as exc:
+                    raise AgentBoxError(
+                        f"Invalid review navigation checksum entry or ledger binding; leaving package untouched: "
+                        f"{candidate / NAV_CHECKSUMS} ({exc})") from exc
+                try:
+                    with os.scandir(nav_fd) as entries:
+                        for entry in entries:
+                            if (not entry.is_file(follow_symlinks=False)
+                                    or (entry.name != NAV_CHECKSUMS
+                                        and not ledger_contains_page(nav_fd, ledger_size, entry.name))):
+                                raise AgentBoxError(
+                                    f"Unknown delegation input content; leaving package untouched: {candidate / entry.name}")
+                finally:
+                    os.close(nav_fd)
                 continue
             if candidate.name not in names or not (candidate.is_file() or candidate.is_symlink()):
                 raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
@@ -1560,18 +1568,26 @@ def check_input_directory(path, identity=None, written=()):
 def cleanup_input_directory(path, identity=None, written=()):
     path = Path(path)
     check_input_directory(path, identity, written)
-    for candidate in path.iterdir() if path.is_dir() else ():
+    if not path.is_dir():
+        return
+    metadata = (path / "manifest.json", path / "descriptor.json")
+    for candidate in path.iterdir():
+        if candidate in metadata:
+            continue
         if candidate.is_dir() and not candidate.is_symlink():
-            checksums = candidate / NAV_CHECKSUMS if candidate.name == NAV_DIR else None
-            for entry in candidate.iterdir():
-                if entry != checksums:
-                    entry.unlink(missing_ok=True)
+            checksums = NAV_CHECKSUMS if candidate.name == NAV_DIR else None
+            with os.scandir(candidate) as entries:
+                for entry in entries:
+                    if entry.name != checksums:
+                        (candidate / entry.name).unlink(missing_ok=True)
             if checksums is not None:
-                # A retry needs the checksum inventory while any pages remain.
-                checksums.unlink(missing_ok=True)
+                (candidate / checksums).unlink(missing_ok=True)
             candidate.rmdir()
         else:
             candidate.unlink(missing_ok=True)
+    # A retry needs the ledger and its binding while any navigation pages remain.
+    for candidate in metadata:
+        candidate.unlink(missing_ok=True)
     for candidate in (path, path.parent):
         try:
             candidate.rmdir()
@@ -1623,7 +1639,10 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
     if (recorded is None or recorded.parts[-len(suffix.parts):] != suffix.parts
             or recorded.parents[len(suffix.parts) - 1].resolve() != WORKFLOW_STATE.resolve()):
         raise AgentBoxError("Delegation input path differs from the prepared package")
-    check_input_directory(path, artifact["directory"])
+    try:
+        check_input_directory(path, artifact["directory"])
+    except OSError as exc:
+        raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
     try:
         saved = path / "descriptor.json"
         if saved.is_symlink() or not saved.is_file() or stat.S_IMODE(saved.stat().st_mode) != 0o400:
@@ -1864,7 +1883,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "inspect_path(entry=...) (managed, entry alone) or the native reader (Read on Claude). "
         f"Limits are {limits['max_page_bytes']:,} bytes, {limits['max_page_lines']:,} lines and "
         f"{limits['max_line_bytes']:,} bytes per line. "
-        "Check for gaps and confirm --- END PAGE --- followed by Next: or END OF. "
+        "Check for gaps and confirm --- END PAGE (lines 1..N) --- followed by Next: or END OF. "
         "Follow sibling file/hunk links in nav/ (fNNNN-pNNNNNN.txt, fNNNN-hNNNNNN.txt) "
         "or sections-000001.txt / patch-NNNNNN.txt when indexed is false. "
         "Hashed originals for verification are outside nav/ (full.diff, changed-paths.txt).\n"
@@ -2929,7 +2948,7 @@ def native_result(args, root, binding, adapter, config, task):
     input_error = None
     try:
         read_delegation_input(root, descriptor)
-    except AgentBoxError as exc:
+    except (AgentBoxError, OSError) as exc:
         input_error = exc
     try:
         report = {**review_report(text), "text": text}

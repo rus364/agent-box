@@ -9,8 +9,9 @@ import re
 import shutil
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from heapq import merge
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -44,11 +45,12 @@ _ROW = re.compile(rb"([1-9][0-9]*)(?::(0|[1-9][0-9]*)(\+)?)?\t")
 _SLICED_ROW = re.compile(rb"[1-9][0-9]*\t" + _ROW.pattern)
 _INVENTORY_ROW = re.compile(b"F" + _ROW.pattern)
 _CONTENT = b"--- CONTENT ---"
-_END = b"--- END PAGE ---"
+_END = b"--- END PAGE"
 _NO_LF = b"trailing_newline: no"
 _LIMITS = {"max_page_bytes": NAV_PAGE_MAX_BYTES, "max_page_lines": NAV_PAGE_MAX_LINES,
            "max_line_bytes": NAV_LINE_MAX_BYTES}
-_CHECKSUM_ROW_BYTES = 64 + 2 + 255 + 1
+_CHECKSUM_NAME_OFFSET = 64 + 2
+_CHECKSUM_ROW_BYTES = _CHECKSUM_NAME_OFFSET + 255 + 1
 _CHECKSUM_RECORD = re.compile(rb"([0-9a-f]{64})  ([a-z0-9.-]+)\n")
 
 
@@ -188,16 +190,23 @@ def _format_row(label, parts, encoding):
     yield prefix + carry + b"\n"
 
 
-def nav_page_fits(data: bytes) -> bool:
+def nav_page_fits(data: bytes, *, prefix_bytes: int = 0) -> bool:
     """Check the full display budget, including a final line without an LF."""
     if len(data) > NAV_PAGE_MAX_BYTES:
         return False
     lines = data.splitlines(keepends=True)
-    return len(lines) <= NAV_PAGE_MAX_LINES and all(len(line) <= NAV_LINE_MAX_BYTES for line in lines)
+    return (len(lines) <= NAV_PAGE_MAX_LINES
+            and len(data) + len(lines) * prefix_bytes <= NAV_PAGE_MAX_BYTES
+            and all(len(line) + prefix_bytes <= NAV_LINE_MAX_BYTES for line in lines))
+
+
+def _end_page(total_lines):
+    return _END + b" (lines 1..%d) ---" % total_lines
 
 
 def _assert_page(data):
-    if not data.startswith(NAV_HEADER_PREFIX) or not data.endswith(b"\n") or not nav_page_fits(data):
+    if (not data.startswith(NAV_HEADER_PREFIX) or not data.endswith(b"\n")
+            or not nav_page_fits(data, prefix_bytes=_READER_PREFIX)):
         raise AgentBoxError("Invalid review navigation page bounds")
     try:
         data.decode("utf-8")
@@ -233,13 +242,15 @@ class _Pages:
     def _set_budget(self):
         header = self._header(self.largest_line, self.largest_line)
         footers = (self._next(), self.ending)
-        metadata = len(header) + len(_END) + 1 + max(map(len, footers))
+        metadata = len(header) + len(_end_page(NAV_PAGE_MAX_LINES)) + 1 + max(map(len, footers))
         metadata_lines = header.count(b"\n") + 1 + max(footer.count(b"\n") for footer in footers)
         self.byte_budget = NAV_PAGE_MAX_BYTES - metadata - NAV_PAGE_MAX_LINES * _READER_PREFIX
         self.line_budget = NAV_PAGE_MAX_LINES - metadata_lines
 
     def _write(self, footer):
-        data = self._header(self.first, self.last) + self.body + _END + b"\n" + footer
+        header = self._header(self.first, self.last)
+        total_lines = header.count(b"\n") + self.line_count + 1 + footer.count(b"\n")
+        data = header + self.body + _end_page(total_lines) + b"\n" + footer
         self.emit(self._name(self.number), data)
 
     def add(self, row, line=0):
@@ -421,6 +432,15 @@ def _write_navigation(emit, source, scope, patch, paths_bytes, files):
     index.finish()
 
 
+def _checksum_bucket(name):
+    # Numeric emission stays lexicographic within a fixed width. Separate
+    # widths handle rollovers such as f9999 to f10000 without sorting pages in memory.
+    family, page = name[:-4].split("-", 1)
+    if family.startswith("f"):
+        return page[0], len(family), len(page)
+    return family, len(page)
+
+
 def build_review_navigation(package_dir: Path, patch_path: Path, paths_bytes: bytes,
                             boundaries: dict) -> tuple[str, dict]:
     """Publish bounded pages only after the second pass matches the original digest."""
@@ -439,7 +459,9 @@ def build_review_navigation(package_dir: Path, patch_path: Path, paths_bytes: by
         hashes = hashlib.sha256()
         try:
             pending.chmod(0o700)
-            with (pending / NAV_CHECKSUMS).open("wb") as checksums:
+            with ExitStack() as staging:
+                ledgers = {}
+
                 def emit(name, data):
                     nonlocal page_count
                     _assert_page(data)
@@ -447,16 +469,28 @@ def build_review_navigation(package_dir: Path, patch_path: Path, paths_bytes: by
                     with os.fdopen(fd, "wb") as output:
                         output.write(data)
                         os.fchmod(fd, 0o400)
-                    record = f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
-                    checksums.write(record)
-                    hashes.update(record)
+                    bucket = _checksum_bucket(name)
+                    if bucket not in ledgers:
+                        ledgers[bucket] = staging.enter_context(tempfile.TemporaryFile(dir=pending))
+                    ledgers[bucket].write(f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode())
                     page_count += 1
 
                 try:
                     _write_navigation(emit, source, scope, patch, paths_bytes, files)
                 except UnicodeDecodeError as exc:
                     raise AgentBoxError("Review patch changed during navigation build") from exc
-                os.fchmod(checksums.fileno(), 0o400)
+                for ledger in ledgers.values():
+                    ledger.seek(0)
+                with (pending / NAV_CHECKSUMS).open("wb") as checksums:
+                    previous = b""
+                    for record in merge(*ledgers.values(), key=lambda row: row[_CHECKSUM_NAME_OFFSET:]):
+                        name = record[_CHECKSUM_NAME_OFFSET:]
+                        if name <= previous:
+                            raise AgentBoxError("Duplicate or out-of-order review navigation page")
+                        previous = name
+                        checksums.write(record)
+                        hashes.update(record)
+                    os.fchmod(checksums.fileno(), 0o400)
             if os.path.lexists(root):
                 raise AgentBoxError("Review navigation already exists")
             os.rename(pending, root)
@@ -470,12 +504,21 @@ def build_review_navigation(package_dir: Path, patch_path: Path, paths_bytes: by
     }
 
 
-@contextmanager
-def _open_nav(root):
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def _open_nav_directory(path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
         if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             raise AgentBoxError("Invalid review navigation directory permissions")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _open_nav(root):
+    fd = _open_nav_directory(root)
+    try:
         yield fd
     finally:
         os.close(fd)
@@ -506,23 +549,51 @@ def _read_page(fd, name):
     return data
 
 
-def _check_order(name, positions):
-    # Emitters can interleave inventory, patch, hunk and section files. Each family is
-    # monotonic, so duplicates can be rejected without a filename set.
-    if name.startswith("f"):
-        file, kind, page = re.fullmatch(r"f([0-9]+)-([ph])([0-9]+)\.txt", name).groups()
-        file, page = int(file), int(page)
-        if file < 1 or name != f"f{file:04d}-{kind}{page:06d}.txt":
+def _checksum_fields(record):
+    if len(record) > _CHECKSUM_ROW_BYTES or not (match := _CHECKSUM_RECORD.fullmatch(record)):
+        return None
+    name = match[2].decode("ascii")
+    return (match[1], name) if NAV_PAGE_PATTERN.fullmatch(name) else None
+
+
+def _ordered_checksums(stream, size, digest):
+    previous = ""
+    partial = b""
+    remaining = size
+    while remaining:
+        chunk = stream.read(min(remaining, _CHUNK_BYTES))
+        if not chunk:
+            raise AgentBoxError("Review navigation checksum ledger changed during read")
+        remaining -= len(chunk)
+        digest.update(chunk)
+        data = partial + chunk
+        start = 0
+        while (end := data.find(b"\n", start)) != -1:
+            fields = _checksum_fields(data[start:end + 1])
+            if fields is None or fields[1] <= previous:
+                raise AgentBoxError("Invalid or unordered review navigation checksum entry")
+            expected, previous = fields
+            yield expected, previous
+            start = end + 1
+        partial = data[start:]
+        if len(partial) >= _CHECKSUM_ROW_BYTES:
+            raise AgentBoxError("Invalid review navigation checksum entry")
+    if partial or stream.read(1):
+        raise AgentBoxError("Invalid review navigation checksum ledger size")
+
+
+def _page_position(name):
+    family, number = name[:-4].split("-", 1)
+    if family.startswith("f"):
+        file = int(family[1:])
+        if file < 1 or family != f"f{file:04d}":
             raise AgentBoxError("Invalid review navigation page name")
-    else:
-        kind, page = name[:-4].split("-")
-        file, page = 0, int(page)
-        if name != f"{kind}-{page:06d}.txt":
-            raise AgentBoxError("Invalid review navigation page name")
-    old_file, old_page = positions.get(kind, (0, 0))
-    if not ((file == old_file and page == old_page + 1) or (file > old_file and page == 1)):
-        raise AgentBoxError("Duplicate or out-of-order review navigation page")
-    positions[kind] = file, page
+        family += "-" + number[0]
+        number = number[1:]
+    page = int(number)
+    if page < 1 or number != f"{page:06d}":
+        raise AgentBoxError("Invalid review navigation page name")
+    return family, page
 
 
 def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directory: Path) -> None:
@@ -541,91 +612,152 @@ def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directo
             raise AgentBoxError("Invalid review navigation manifest")
         with _open_nav(package_dir / NAV_DIR) as fd:
             digest = hashlib.sha256()
-            positions = {}
-            count = 0
-            with _open_regular(fd, NAV_CHECKSUMS) as (checksums, _):
-                while record := checksums.readline(_CHECKSUM_ROW_BYTES + 1):
+            family = ""
+            count = family_count = largest_page = 0
+            has_entry = False
+            with _open_regular(fd, NAV_CHECKSUMS) as (checksums, size):
+                identity = _ledger_identity(os.fstat(checksums.fileno()))
+                for expected, name in _ordered_checksums(checksums, size, digest):
                     count += 1
-                    match = _CHECKSUM_RECORD.fullmatch(record)
-                    if not match or count > nav["pages"]:
+                    if count > nav["pages"]:
                         raise AgentBoxError("Invalid review navigation checksum entry")
-                    name = match[2].decode("ascii")
-                    if len(record) > _CHECKSUM_ROW_BYTES or not NAV_PAGE_PATTERN.fullmatch(name):
-                        raise AgentBoxError("Unsafe review navigation page reference")
-                    _check_order(name, positions)
+                    next_family, position = _page_position(name)
+                    if next_family != family:
+                        if family_count != largest_page:
+                            raise AgentBoxError("Non-consecutive review navigation pages")
+                        family, family_count, largest_page = next_family, 0, 0
+                    # Each prefix is contiguous. Counting unique positive
+                    # positions up to the maximum detects gaps across widths.
+                    family_count += 1
+                    largest_page = max(largest_page, position)
+                    has_entry |= name == NAV_ENTRY
                     page = _read_page(fd, name)
-                    if hashlib.sha256(page).hexdigest().encode() != match[1]:
+                    if hashlib.sha256(page).hexdigest().encode() != expected:
                         raise AgentBoxError("Review navigation page checksum mismatch")
                     _, page_scope, _ = page.split(b"\n", 2)
                     if page_scope != expected_scope:
                         raise AgentBoxError("Review navigation page scope mismatch")
-                    digest.update(record)
+                if not _ledger_unchanged(fd, checksums, identity):
+                    raise AgentBoxError("Review navigation checksum ledger changed during verification")
             with os.scandir(fd) as entries:
                 disk_count = sum(1 for _ in entries)
-            if (count != nav["pages"] or "index" not in positions or disk_count != count + 1
-                    or digest.hexdigest() != nav["checksums_sha256"]):
+            if (family_count != largest_page or count != nav["pages"] or not has_entry
+                    or disk_count != count + 1 or digest.hexdigest() != nav["checksums_sha256"]):
                 raise AgentBoxError("Review navigation inventory mismatch")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise AgentBoxError("Cannot verify review navigation") from exc
 
 
-def load_nav_digests(base_fd: int, nav_fd: int, *, expected_checksums_sha256: str | None = None,
-                     expected_scope: str | None = None) -> tuple[bytes, dict[str, str]] | None:
-    """Load a ledger pinned to the managed launch, or to the manifest for direct reads."""
+def _lookup_checksum(stream, size, name: str) -> str | None:
+    lo, hi = 0, size
+    while lo < hi:
+        mid = (lo + hi) // 2
+        # Starting one byte earlier retains the row when mid is its first byte.
+        stream.seek(max(0, mid - 1))
+        if mid and not stream.readline(_CHECKSUM_ROW_BYTES + 1).endswith(b"\n"):
+            return None
+        if stream.tell() >= hi:
+            hi = mid
+            continue
+        fields = _checksum_fields(stream.readline(_CHECKSUM_ROW_BYTES + 1))
+        if fields is None:
+            return None
+        digest, row_name = fields
+        if row_name == name:
+            return digest.decode("ascii")
+        if row_name < name:
+            lo = stream.tell()
+        else:
+            hi = mid
+    return None
+
+
+def _ledger_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _named_ledger_identity(nav_fd):
+    return _ledger_identity(os.stat(NAV_CHECKSUMS, dir_fd=nav_fd, follow_symlinks=False))
+
+
+def _ledger_unchanged(nav_fd, stream, identity):
+    return (_ledger_identity(os.fstat(stream.fileno())) == identity
+            and _named_ledger_identity(nav_fd) == identity)
+
+
+def _manifest_nav_binding(base_fd, manifest_sha256=None):
+    with _open_regular(base_fd, "manifest.json", mode=None) as (stream, _):
+        raw = stream.read()
+    if manifest_sha256 is not None and hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise AgentBoxError("Review evidence manifest changed")
+    manifest = json.loads(raw)
+    boundaries = manifest["boundaries"]
+    return manifest["navigation"]["checksums_sha256"], f"{boundaries['base_commit']}...{boundaries['head_commit']}"
+
+
+def _nav_cache_key(nav_fd, binding):
+    info = os.fstat(nav_fd)
+    return info.st_dev, info.st_ino, binding
+
+
+def authenticate_nav_ledger(base_fd: int, nav_fd: int, *, binding: tuple[str, str] | None = None,
+                            cache: dict | None = None) -> tuple[bytes, int] | None:
+    """Authenticate the checksum stream once per ledger revision and round binding."""
     try:
-        if expected_checksums_sha256 is None:
-            with _open_regular(base_fd, "manifest.json", mode=None) as (stream, _):
-                manifest = json.load(stream)
-            expected_checksums_sha256 = manifest["navigation"]["checksums_sha256"]
-            boundaries = manifest["boundaries"]
-            expected_scope = f"{boundaries['base_commit']}...{boundaries['head_commit']}"
-        if expected_scope is None:
+        identity = _named_ledger_identity(nav_fd)
+        if cache is not None:
+            key = _nav_cache_key(nav_fd, binding)
+            cached = cache.get(key)
+            if cached is not None and cached[0] == identity:
+                return cached[1], cached[2]
+        expected_digest, scope = binding if binding is not None else _manifest_nav_binding(base_fd)
+        if (not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}\.\.\.[a-zA-Z0-9_-]{1,128}", scope)):
             return None
+        expected_scope_line = f"scope: {scope}".encode()
         digest = hashlib.sha256()
-        digests = {}
-        with _open_regular(nav_fd, NAV_CHECKSUMS, mode=None) as (checksums, _):
-            while record := checksums.readline(_CHECKSUM_ROW_BYTES + 1):
-                if len(record) > _CHECKSUM_ROW_BYTES or not (match := _CHECKSUM_RECORD.fullmatch(record)):
-                    return None
-                name = match[2].decode("ascii")
-                if not NAV_PAGE_PATTERN.fullmatch(name) or name in digests:
-                    return None
-                digests[name] = match[1].decode("ascii")
-                digest.update(record)
-        if digest.hexdigest() != expected_checksums_sha256:
-            return None
-        return f"scope: {expected_scope}".encode(), digests
+        with _open_regular(nav_fd, NAV_CHECKSUMS) as (stream, size):
+            if _ledger_identity(os.fstat(stream.fileno())) != identity:
+                return None
+            for _ in _ordered_checksums(stream, size, digest):
+                pass
+            if digest.hexdigest() != expected_digest or not _ledger_unchanged(nav_fd, stream, identity):
+                return None
+        if cache is not None:
+            cache[key] = identity, expected_scope_line, size
+        return expected_scope_line, size
     except (AgentBoxError, OSError, KeyError, TypeError, ValueError, RecursionError):
         return None
 
 
-def _cached_nav_digests(base_fd, nav_fd, binding, cache):
-    if cache is not None:
-        try:
-            directory = os.fstat(nav_fd)
-            checksums = os.stat(NAV_CHECKSUMS, dir_fd=nav_fd, follow_symlinks=False)
-        except OSError:
+def _authenticated_checksum(base_fd, nav_fd, name, binding, cache):
+    cache = {} if cache is None else cache
+    authenticated = authenticate_nav_ledger(base_fd, nav_fd, binding=binding, cache=cache)
+    if authenticated is None:
+        return None
+    expected_scope_line, size = authenticated
+    try:
+        identity, cached_scope, cached_size = cache[_nav_cache_key(nav_fd, binding)]
+        if (cached_scope, cached_size) != authenticated:
             return None
-        key = (directory.st_dev, directory.st_ino, binding)
-        revision = (checksums.st_dev, checksums.st_ino, checksums.st_ctime_ns)
-        cached = cache.get(key)
-        if cached is not None and cached[0] == revision:
-            return cached[1]
-    checksums_sha256, scope = binding if binding is not None else (None, None)
-    ledger = load_nav_digests(base_fd, nav_fd, expected_checksums_sha256=checksums_sha256, expected_scope=scope)
-    if ledger is not None and cache is not None:
-        cache[key] = revision, ledger
-    return ledger
+        with _open_regular(nav_fd, NAV_CHECKSUMS) as (stream, _):
+            if _ledger_identity(os.fstat(stream.fileno())) != identity:
+                return None
+            digest = _lookup_checksum(stream, size, name)
+            if _ledger_unchanged(nav_fd, stream, identity):
+                return expected_scope_line, digest
+    except (AgentBoxError, KeyError, OSError):
+        pass
+    return None
 
 
 def nav_page_listed(base_fd: int, nav_fd: int, name: str, *,
                     binding: tuple[str, str] | None = None, cache: dict | None = None) -> bool | None:
     """Distinguish an unlisted selector from missing bound evidence."""
-    ledger = _cached_nav_digests(base_fd, nav_fd, binding, cache)
-    if ledger is None:
-        return None
-    _, digests = ledger
-    return name in digests
+    if not NAV_PAGE_PATTERN.fullmatch(name):
+        return False
+    checksum = _authenticated_checksum(base_fd, nav_fd, name, binding, cache)
+    return None if checksum is None else checksum[1] is not None
 
 
 def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes, *,
@@ -633,14 +765,55 @@ def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes, *,
     """Verify the bytes of every page against the round's authenticated ledger."""
     if not NAV_PAGE_PATTERN.fullmatch(name):
         return False
-    ledger = _cached_nav_digests(base_fd, nav_fd, binding, cache)
-    if ledger is None:
+    checksum = _authenticated_checksum(base_fd, nav_fd, name, binding, cache)
+    if checksum is None:
         return False
-    expected_scope_line, digests = ledger
-    expected = digests.get(name)
+    expected_scope_line, expected = checksum
     lines = raw.split(b"\n", 2)
     return (expected is not None and hashlib.sha256(raw).hexdigest() == expected
             and len(lines) == 3 and lines[1] == expected_scope_line)
+
+
+def verify_nav_ledger_for_cleanup(package_dir: Path, nav_dir: Path) -> tuple[int, int]:
+    """Return the authenticated directory descriptor and ledger size. The caller closes the descriptor."""
+    if nav_dir != package_dir / NAV_DIR:
+        raise AgentBoxError("Review navigation is outside its package")
+    try:
+        with _open_nav(package_dir) as base_fd:
+            nav_fd = _open_nav_directory(NAV_DIR, dir_fd=base_fd)
+            try:
+                try:
+                    with _open_regular(base_fd, "descriptor.json") as (stream, _):
+                        descriptor = json.load(stream)
+                except FileNotFoundError:
+                    manifest_sha256 = None
+                else:
+                    manifest_sha256 = descriptor["input"]["manifest_sha256"]
+                    if not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+                        raise AgentBoxError("Invalid review evidence manifest digest")
+                binding = _manifest_nav_binding(base_fd, manifest_sha256)
+                ledger = authenticate_nav_ledger(base_fd, nav_fd, binding=binding)
+                if ledger is None:
+                    raise AgentBoxError("Invalid review navigation checksum ledger")
+                return nav_fd, ledger[1]
+            except BaseException:
+                os.close(nav_fd)
+                raise
+    except (OSError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise AgentBoxError("Cannot verify review navigation ledger for cleanup") from exc
+
+
+def ledger_contains_page(nav_fd: int, ledger_size: int, name: str) -> bool:
+    """Check membership in an authenticated ledger while scanning cleanup entries."""
+    if not NAV_PAGE_PATTERN.fullmatch(name):
+        return False
+    try:
+        with _open_regular(nav_fd, NAV_CHECKSUMS) as (stream, size):
+            identity = _ledger_identity(os.fstat(stream.fileno()))
+            return (size == ledger_size == identity[2] and _lookup_checksum(stream, size, name) is not None
+                    and _ledger_unchanged(nav_fd, stream, identity))
+    except (AgentBoxError, OSError):
+        return False
 
 
 def nav_inventory_delivered(text: str) -> bool:
@@ -657,7 +830,7 @@ def nav_inventory_delivered(text: str) -> bool:
             in_content = False
         elif line == _CONTENT:
             in_content = True
-        elif line == _END:
+        elif line.startswith(_END):
             break
         elif (in_content or (in_content is None and numbered)) and (
                 _INVENTORY_ROW.match(line) or line.startswith(b"No changes in ")):
@@ -682,7 +855,7 @@ def nav_patch_line_numbers(text: str) -> set[int]:
         elif line == _CONTENT or (physical.isdigit() and content == _CONTENT):
             in_content = True
             numbered = line != _CONTENT
-        elif line == _END or (physical.isdigit() and content == _END):
+        elif line.startswith(_END) or (physical.isdigit() and content.startswith(_END)):
             break
         elif in_content and not numbered and (match := _ROW.match(line)):
             numbers.add(int(match[1]))
@@ -695,8 +868,9 @@ def _page_parts(data, kind):
     lines = data[:-1].split(b"\n")
     if lines[0] != NAV_HEADER_PREFIX + kind:
         raise AgentBoxError("Unexpected review navigation page kind")
-    start, end = lines.index(_CONTENT), lines.index(_END)
-    if start >= end or not lines[1].startswith(b"scope: "):
+    start = lines.index(_CONTENT)
+    end = next((index for index, line in enumerate(lines) if line.startswith(_END)), -1)
+    if start >= end or lines[end] != _end_page(len(lines)) or not lines[1].startswith(b"scope: "):
         raise AgentBoxError("Invalid review navigation page structure")
     return lines[1:start], lines[start + 1:end], lines[end + 1:]
 

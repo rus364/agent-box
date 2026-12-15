@@ -40,6 +40,10 @@ def stream(rows):
     return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
 
 
+def numbered(data: bytes) -> bytes:
+    return b"".join(f"{i}\t".encode() + line for i, line in enumerate(data.splitlines(keepends=True), 1))
+
+
 class MiniMaxTests(unittest.TestCase):
     def test_denied_turn_retains_only_confirmed_terminal_usage(self):
         """Failed and forbidden tools can incur cost even if the CLI emits a success message."""
@@ -1953,8 +1957,8 @@ open('consumed', 'w').close()
             f"@@ -{line} +{line} @@\n-old\n+new\n".encode() for line in range(1, 82, 10)
         )
         unindexed = b"Submodule x 0123456..89abcde:\n  > Updated dependency\n"
-        for diff, name, row in ((indexed, "f0001-h000001.txt", "\nH1\t"),
-                                (unindexed, "sections-000001.txt", "\n  patch=patch-000001.txt line=1\n")):
+        for diff, name, row in ((indexed, "f0001-h000001.txt", "\tH1\t"),
+                                (unindexed, "sections-000001.txt", "\t  patch=patch-000001.txt line=1\n")):
             with self.subTest(page=name), tempfile.TemporaryDirectory() as tmp:
                 private = Path(tmp)
                 package = private / "evidence"
@@ -1980,6 +1984,41 @@ open('consumed', 'w').close()
                 self.assertTrue(inventory["content"][0]["text"].startswith(f"{start}\t{row}\n"))
                 self.assertTrue(receipt.exists())
                 self.assertFalse(failed.exists())
+
+    def test_navigation_recovers_a_middle_clipped_index_link(self):
+        """A missing line number locates a clipped hunk link within the same round."""
+        diff = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n" + b"".join(
+            f"@@ -{line} +{line} @@\n-old\n+new\n".encode() for line in range(1, 82, 10)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, diff)
+            self.assertEqual(index.name, "index-000001.txt")
+            route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+
+            reply = self.inspect_reply(server, index)
+            self.assertNotIn("isError", reply)
+            text = reply["content"][0]["text"]
+            self.assertTrue(nav.nav_page_fits(text.encode()))
+            rows = [line.split("\t", 1) for line in text.splitlines()]
+            expected = list(range(1, len(rows) + 1))
+            self.assertEqual([int(number) for number, _ in rows], expected)
+            self.assertIn(f"--- END PAGE (lines 1..{len(rows)}) ---", [row for _, row in rows])
+
+            clipped = {int(number) for number, row in rows if not row.startswith("  hunks=")}
+            missing = sorted(set(expected) - clipped)
+            self.assertEqual(len(missing), 1)
+            start = missing[0]
+            self.assertTrue(1 < start < expected[-1])
+
+            reply = self.inspect_reply(server, index, start=start, limit=1)
+            self.assertNotIn("isError", reply)
+            text = reply["content"][0]["text"]
+            self.assertTrue(nav.nav_page_fits(text.encode()))
+            self.assertEqual(text, f"{start}\t  hunks=f0001-h000001.txt (9 hunks)\n[more at line {start + 1}]")
+            self.assertFalse(failed.exists())
 
     def test_patch_receipt_skips_repeat_scans_without_changing_line_numbers(self):
         """Recovery preserves Git's LF positions, and one receipt avoids rescanning the patch."""
@@ -2016,24 +2055,47 @@ open('consumed', 'w').close()
                 self.assertFalse(receipt.exists())
                 self.assertEqual(nav.nav_patch_line_numbers(recover("3\t-old\\x0d+fake")), {3})
                 self.assertTrue(receipt.exists())
-                self.assertEqual(inspect(page).encode(), original)
+                self.assertEqual(inspect(page).encode(), numbered(original))
                 self.assertEqual(nav.nav_patch_line_numbers(recover("4\t+new")), {4})
                 self.assertEqual([call.args[1] for call in scan.call_args_list], [{1}, {3}])
                 self.assertFalse(failed.exists())
 
             self.assertEqual(inspect(self.root / "missing.txt"), "Not found")
-            invalid = (
-                (page, {"start": 0}),
-                (page, {"limit": 9999}),
-                (page, {"offset": -1}),
-                (page.parent / ".." / "full.diff", {}),
-                (page.with_name(nav.NAV_CHECKSUMS), {}),
-                (page.parent, {}),
-            )
             diagnostic = role_tools.DIAGNOSTIC_MESSAGES["tool_error"]
-            for entry, options in invalid:
-                with self.subTest(entry=entry, options=options):
-                    self.assertEqual(inspect(entry, error=True, **options), diagnostic)
+            for entry in (page.parent / ".." / "full.diff", page.with_name(nav.NAV_CHECKSUMS), page.parent):
+                with self.subTest(entry=entry):
+                    self.assertEqual(inspect(entry, error=True), diagnostic)
+
+    def test_invalid_navigation_recovery_slice_allows_corrected_read(self):
+        """A malformed cursor must leave the reviewer able to read and earn patch credit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+            unreadable = private / "unreadable-source"
+            receipt = private / "read-patch"
+
+            for options in (dict(start=0), dict(limit=9999), dict(start=0, limit=9999), dict(offset=-1)):
+                with self.subTest(options=options):
+                    reply = self.inspect_reply(server, page, **options)
+                    self.assertNotIn("isError", reply)
+                    text = reply["content"][0]["text"]
+                    self.assertTrue(nav.nav_page_fits(text.encode()))
+                    self.assertEqual(text, "Invalid navigation slice arguments: start >= 1, "
+                                           "1 <= limit <= 2000, offset >= 0")
+                    self.assertFalse(failed.exists())
+                    self.assertFalse(unreadable.exists())
+                    self.assertFalse(receipt.exists())
+
+            reply = self.inspect_reply(server, page)
+            self.assertNotIn("isError", reply)
+            self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
+            self.assertTrue(receipt.exists())
+            self.assertFalse(failed.exists())
+            self.assertFalse(unreadable.exists())
 
     def test_missing_or_changed_navigation_evidence_allows_inconclusive(self):
         """Even a previously delivered page must match the round on each read."""
@@ -2053,7 +2115,7 @@ open('consumed', 'w').close()
 
                 reply = self.inspect_reply(server, page)
                 self.assertNotIn("isError", reply)
-                self.assertEqual(reply["content"][0]["text"].encode(), original)
+                self.assertEqual(reply["content"][0]["text"].encode(), numbered(original))
                 self.assertTrue((private / "read-patch").exists())
                 self.assertFalse(unreadable.exists())
 
@@ -2099,7 +2161,7 @@ open('consumed', 'w').close()
 
             reply = self.inspect_reply(server, page)
             self.assertNotIn("isError", reply)
-            self.assertEqual(reply["content"][0]["text"].encode(), page.read_bytes())
+            self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
             self.assertTrue(receipt.exists())
             self.assertFalse(unreadable.exists())
             self.assertFalse(failed.exists())
@@ -2147,23 +2209,25 @@ open('consumed', 'w').close()
             self.assertFalse(failed.exists())
 
     def test_navigation_reuses_the_dispatched_ledger_across_pages(self):
-        """A verified ledger makes further page reads independent of the ledger size."""
+        """Page reads share one ledger scan and cache only the authenticated revision."""
         with tempfile.TemporaryDirectory() as tmp:
             package = Path(tmp) / "evidence"
             index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
             page = index.with_name("f0001-p000001.txt")
-            checksums = index.with_name(nav.NAV_CHECKSUMS).read_bytes()
-            binding = (hashlib.sha256(checksums).hexdigest(), "base...head")
+            checksums = index.with_name(nav.NAV_CHECKSUMS)
+            binding = (hashlib.sha256(checksums.read_bytes()).hexdigest(), "base...head")
+            info = checksums.stat()
+            revision = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             cache = {}
 
-            with patch.object(nav, "_open_regular", wraps=nav._open_regular) as opened:
+            with patch.object(nav, "_ordered_checksums", wraps=nav._ordered_checksums) as ordered:
                 for entry in (index, page, index):
                     with self.subTest(page=entry.name):
                         result = role_tools.file_tool(self.root, [package], "inspect_path", dict(path=entry),
                                                       nav_binding=binding, nav_cache=cache)
-                        self.assertEqual(result.encode(), entry.read_bytes())
-                        self.assertEqual(len(cache), 1)
-                        self.assertEqual(sum(call.args[1] == nav.NAV_CHECKSUMS for call in opened.call_args_list), 1)
+                        self.assertEqual(result.encode(), numbered(entry.read_bytes()))
+                        self.assertEqual(list(cache.values()), [(revision, b"scope: base...head", info.st_size)])
+            self.assertEqual(ordered.call_count, 1)
 
     def test_navigation_recovery_skips_an_exhausted_max_width_row(self):
         """A recovery cursor at a row's end must still deliver and credit the next change."""
@@ -2224,8 +2288,8 @@ open('consumed', 'w').close()
 
             first_text = inspect(first)
             self.assertFalse(receipt.exists())
-            start, row = next((i, row) for i, row in enumerate(first_text.splitlines(), 1)
-                              if row.startswith("7:0+\t"))
+            first_rows = (row.split("\t", 1) for row in first_text.splitlines())
+            start, row = next((int(number), row) for number, row in first_rows if row.startswith("7:0+\t"))
             offset = row.index("8\t+fake")
             recovered = inspect(first, start=start, limit=1, offset=offset)
             self.assertTrue(recovered.startswith(f"{start}\t8\t+fake\\x0d\\xff\\\\"))
@@ -2236,7 +2300,8 @@ open('consumed', 'w').close()
             changed_text = inspect(changed)
             self.assertTrue(receipt.exists())
             receipt.unlink()
-            start = changed_text.splitlines().index("9\t+") + 1
+            changed_rows = (row.split("\t", 1) for row in changed_text.splitlines())
+            start = next(int(number) for number, row in changed_rows if row == "9\t+")
             self.assertTrue(inspect(changed, start=start, limit=1).startswith(f"{start}\t9\t+\n"))
             self.assertTrue(receipt.exists())
 
@@ -3289,10 +3354,11 @@ for i in range(1, pages["pages"] + 1):
     inspect(root / f"page-{i:06d}.txt")
 entry = Path(handoff["navigation"]["entry"])
 assert entry.relative_to(root).as_posix() == "nav/index-000001.txt"
-index = inspect(entry)
-patch = next(line.split()[1] for line in index.splitlines() if line.startswith("patch: "))
+index_rows = [row.split("\t", 1)[1] for row in inspect(entry).splitlines()]
+patch = next(row.split()[1] for row in index_rows if row.startswith("patch: "))
 assert patch in ("f0001-p000001.txt", "patch-000001.txt")
-assert "\n--- END PAGE ---\n" in inspect(entry.with_name(patch))
+patch_rows = [row.split("\t", 1)[1] for row in inspect(entry.with_name(patch)).splitlines()]
+assert f"--- END PAGE (lines 1..{len(patch_rows)}) ---" in patch_rows
 for entry in extra:
     inspect(entry)
 """

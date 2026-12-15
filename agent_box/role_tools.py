@@ -918,6 +918,10 @@ class NavigationEvidenceError(Exception):
     pass
 
 
+class InvalidSliceError(Exception):
+    pass
+
+
 @contextlib.contextmanager
 def navigation_access():
     try:
@@ -950,12 +954,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise ValueError
     leaf = parts[-1] if parts else "."
     in_nav = not write and base in paths and parts[:1] == (NAV_DIR,)
-    recovery = None
-    if in_nav:
-        if len(parts) != 2 or not NAV_PAGE_PATTERN.fullmatch(leaf):
-            raise ValueError
-        if args.keys() & {"start", "limit", "offset"}:
-            recovery = _page_selection(args)
+    if in_nav and (len(parts) != 2 or not NAV_PAGE_PATTERN.fullmatch(leaf)):
+        raise ValueError
     if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
         raise ValueError
     if write and (".agent-box.json" in parts or not any(
@@ -1087,17 +1087,25 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     or not verify_nav_page_digest(base_fd, fd, leaf, raw, binding=nav_binding, cache=nav_cache)
                     or os.fstat(src).st_ctime_ns != info.st_ctime_ns):
                 raise NavigationEvidenceError
-            page_text = raw.decode("utf-8")
-            if recovery is not None:
-                text, _, source = _read_slice(io.StringIO(page_text), *recovery)
-                if not nav_page_fits(text.encode("utf-8")):
-                    raise NavigationEvidenceError
+            # Use the same LF-delimited physical lines for numbering and recovery.
+            lines = io.StringIO(raw.decode("utf-8"))
+            recovery = bool(args.keys() & {"start", "limit", "offset"})
+            if recovery:
+                try:
+                    text, _, source = _read_page(lines, args)
+                except ValueError as exc:
+                    raise InvalidSliceError(
+                        "Invalid navigation slice arguments: start >= 1, 1 <= limit <= 2000, offset >= 0"
+                    ) from exc
             else:
-                text, source = page_text, True
+                text = "".join(f"{i}\t{line}" for i, line in enumerate(lines, 1))
+                source = True
+            if not nav_page_fits(text.encode("utf-8")):
+                raise NavigationEvidenceError
             if not with_source:
                 return text
             rows = text
-            if recovery is not None and recovery[2] and text.startswith(f"{recovery[0]}\t"):
+            if recovery and args.get("offset") and text.startswith(f"{args.get('start', 1)}\t"):
                 # A partial physical line can expose text that looks like a row label.
                 rows = text.partition("\n")[2]
             if NAV_PATCH_PAGE_PATTERN.fullmatch(leaf):
@@ -1360,6 +1368,8 @@ def serve(config, work_fds=()):
                     result = {"content": [{"type": "text", "text": message}]}
                 else:
                     result = refuse(code)
+            except InvalidSliceError as exc:
+                result = {"content": [{"type": "text", "text": str(exc)}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 result = refuse("tool_error")
         else:

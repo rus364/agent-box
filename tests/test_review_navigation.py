@@ -141,7 +141,8 @@ class ReviewNavigationTests(unittest.TestCase):
                         match[3].decode("utf-8")
                         unescaped.extend(nav.unescape_bytes(match[3]) if index else match[3])
                 self.assertEqual(unescaped, raw[:-1])
-                self.assertRegex(fragments[-1].read_bytes(), rb"\n1:[0-9]+\t[^\n]+\n--- END PAGE ---")
+                self.assertRegex(fragments[-1].read_bytes(),
+                                 rb"\n1:[0-9]+\t[^\n]+\n--- END PAGE \(lines 1\.\.[0-9]+\) ---")
 
     def test_long_unterminated_patch_keeps_trailing_newline_metadata_at_end(self):
         """The synthetic display newline never becomes an extra byte in the original."""
@@ -391,6 +392,34 @@ class ReviewNavigationTests(unittest.TestCase):
                         page.symlink_to(foreign)
                 with self.assertRaises(AgentBoxError):
                     nav.verify_review_navigation(package, {"navigation": metadata, "boundaries": self.boundaries}, package)
+
+    def test_cleanup_uses_only_the_sorted_manifest_bound_ledger(self):
+        """A foreign page cannot become eligible for cleanup by changing the ledger."""
+        package, metadata = self.build(b"+original\n" * 300)
+        package.chmod(0o700)
+        directory = package / nav.NAV_DIR
+        manifest = {"navigation": metadata, "boundaries": self.boundaries}
+        (package / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        checksums = directory / nav.NAV_CHECKSUMS
+        records = checksums.read_text(encoding="ascii").splitlines(keepends=True)
+        names = [record.split()[1] for record in records]
+        self.assertEqual(names, sorted(set(names)))
+
+        nav_fd, ledger_size = nav.verify_nav_ledger_for_cleanup(package, directory)
+        self.addCleanup(os.close, nav_fd)
+        for name in names:
+            with self.subTest(page=name):
+                self.assertTrue(nav.ledger_contains_page(nav_fd, ledger_size, name))
+        foreign = "index-000099.txt"
+        self.assertFalse(nav.ledger_contains_page(nav_fd, ledger_size, foreign))
+
+        records.append(f"{hashlib.sha256(b'foreign page').hexdigest()}  {foreign}\n")
+        records.sort(key=lambda record: record.split()[1])
+        checksums.chmod(0o600)
+        checksums.write_text("".join(records), encoding="ascii")
+        checksums.chmod(0o400)
+        with self.assertRaisesRegex(AgentBoxError, "Invalid review navigation checksum ledger"):
+            nav.verify_nav_ledger_for_cleanup(package, directory)
 
     def test_page_digest_verifies_delivered_bytes_against_the_round(self):
         """A matching page entry alone cannot authorize a changed ledger or scope."""
