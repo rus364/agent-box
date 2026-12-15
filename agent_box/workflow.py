@@ -1525,7 +1525,7 @@ def check_input_directory(path, identity=None, written=()):
                     raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
                 interrupted = candidate.name in written
                 owned_pages = {NAV_CHECKSUMS}
-                if not interrupted:
+                if not interrupted and next(candidate.iterdir(), None) is not None:
                     checksums = candidate / NAV_CHECKSUMS
                     if checksums.is_symlink() or not checksums.is_file():
                         raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {checksums}")
@@ -1552,8 +1552,13 @@ def cleanup_input_directory(path, identity=None, written=()):
     check_input_directory(path, identity, written)
     for candidate in path.iterdir() if path.is_dir() else ():
         if candidate.is_dir() and not candidate.is_symlink():
+            checksums = candidate / NAV_CHECKSUMS if candidate.name == NAV_DIR else None
             for entry in candidate.iterdir():
-                entry.unlink(missing_ok=True)
+                if entry != checksums:
+                    entry.unlink(missing_ok=True)
+            if checksums is not None:
+                # A retry needs the checksum inventory while any pages remain.
+                checksums.unlink(missing_ok=True)
             candidate.rmdir()
         else:
             candidate.unlink(missing_ok=True)
@@ -1849,8 +1854,8 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         f"{limits['max_line_bytes']:,} bytes per line. "
         "Check for gaps and confirm --- END PAGE --- followed by Next: or END OF. "
         "Follow sibling file/hunk links in nav/ (fNNNN-pNNNNNN.txt, fNNNN-hNNNNNN.txt) "
-        "or patch-NNNNNN.txt without an index. Hashed originals for verification are outside nav/ "
-        "(full.diff, changed-paths.txt).\n"
+        "or sections-000001.txt / patch-NNNNNN.txt when indexed is false. "
+        "Hashed originals for verification are outside nav/ (full.diff, changed-paths.txt).\n"
         "For nonempty changes, read the inventory or index and relevant patch pages before PASS or NEEDS_WORK. "
         "Read changed lines and applicable binary, mode and path changes. "
         "Split rows use line:offset+\\t to continue and line:offset\\t to end. Offsets count display bytes. "

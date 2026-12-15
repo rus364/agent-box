@@ -369,6 +369,7 @@ DIAGNOSTIC_MESSAGES = {
     "tracker_read_failed": "Tracker read failed. Retry the same read before proceeding.",
     "source_encoding": "Cannot read source as UTF-8",
     "source_permission": "Cannot establish source access (permission denied)",
+    "unreadable_navigation": "Review navigation evidence is missing, changed, or invalid",
     "tool_error": "Operation failed or outside scope",
 }
 DIAGNOSTIC_TOOLS = ("inspect_path", "history", "tracker", "save_file", "remove_file", "move_file")
@@ -809,19 +810,19 @@ def git_metadata(fd):
     return present("HEAD") and (present("commondir") or present("objects") and present("refs"))
 
 
-def check_location(fd, expected):
+def check_location(fd, expected, *, changed=ValueError):
     # A pinned directory survives a rename out of the assigned tree.
     # Reopening by name could instead follow a substituted ancestor.
     if os.readlink(f"/proc/self/fd/{fd}") != os.path.abspath(expected):
-        raise ValueError
+        raise changed
 
 
 @contextlib.contextmanager
-def at_location(fd, expected):
+def at_location(fd, expected, *, changed=ValueError):
     """A rename racing the operation prevents success without masking an earlier failure."""
-    check_location(fd, expected)
+    check_location(fd, expected, changed=changed)
     yield
-    check_location(fd, expected)
+    check_location(fd, expected, changed=changed)
 
 
 def file_revision(path, expected, *, renamed=False):
@@ -913,6 +914,18 @@ def source_access():
         raise SourcePermissionError from exc
 
 
+class NavigationEvidenceError(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def navigation_access():
+    try:
+        yield
+    except (OSError, UnicodeDecodeError) as exc:
+        raise NavigationEvidenceError from exc
+
+
 PATCH_VIEWS = ("full.diff",)
 
 
@@ -921,8 +934,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
-        NAV_DIR, NAV_HEADER_PREFIX, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN, NAV_PATCH_PAGE_PATTERN,
-        nav_page_fits, nav_patch_line_numbers,
+        NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
+        NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_patch_line_numbers,
+        verify_nav_page_digest,
     )
     path = Path(args["path"])
     target = root / path
@@ -934,6 +948,14 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     parts = target.relative_to(base).parts
     if ".." in parts or ".git" in parts or write and not parts:
         raise ValueError
+    leaf = parts[-1] if parts else "."
+    in_nav = not write and base in paths and parts[:1] == (NAV_DIR,)
+    recovery = None
+    if in_nav:
+        if len(parts) != 2 or not NAV_PAGE_PATTERN.fullmatch(leaf):
+            raise ValueError
+        if args.keys() & {"start", "limit", "offset"}:
+            recovery = _page_selection(args)
     if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
         raise ValueError
     if write and (".agent-box.json" in parts or not any(
@@ -963,7 +985,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         if not write:
             # Traversal and any second read of the original patch need the
             # same missing-evidence response as the final source file.
-            stack.enter_context(source_access())
+            stack.enter_context(navigation_access() if in_nav else source_access())
         fd = base_fd = None
         parent = base
         for part in [str(base), *parts[:-1]]:
@@ -980,7 +1002,6 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             if git_metadata(fd):
                 raise ValueError
             excluded.update(private_identities((".git", ".agent-box.json") if write else (".git",), dir_fd=fd))
-        leaf = parts[-1] if parts else "."
         try:
             info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
             check_entry(info)
@@ -988,6 +1009,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             if not create:
                 raise
             info = None
+        if in_nav and (not stat.S_ISREG(info.st_mode) or info.st_size > NAV_PAGE_MAX_BYTES):
+            raise NavigationEvidenceError
         if info and not stat.S_ISREG(info.st_mode) and (write or not stat.S_ISDIR(info.st_mode)):
             raise ValueError
         entry = Path(f"/proc/self/fd/{fd}") / leaf
@@ -1035,35 +1058,34 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                             and (candidate is None or same_revision(temp, staged, candidate))):
                         os.unlink(temp)
             return "Saved"
-        stack.enter_context(at_location(fd, parent))
+        changed = NavigationEvidenceError if in_nav else ValueError
+        stack.enter_context(at_location(fd, parent, changed=changed))
         # Reject aliases before interpreting an access denial as missing evidence.
         regular = stat.S_ISREG(info.st_mode)
         if regular and info.st_nlink != 1:
-            raise ValueError
+            raise changed
         src = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         stack.callback(os.close, src)
-        stack.enter_context(at_location(src, target))
+        stack.enter_context(at_location(src, target, changed=changed))
         opened = os.fstat(src)
         if not os.path.samestat(info, opened):
-            raise ValueError
+            raise changed
         # The other names of a hard-linked file can belong to an excluded
         # profile or another checkout. The directory grant cannot prove otherwise.
         if regular and opened.st_nlink != 1:
-            raise ValueError
-        in_nav = (base in paths and len(parts) == 2 and parts[0] == NAV_DIR
-                  and bool(NAV_PAGE_PATTERN.fullmatch(leaf)))
+            raise changed
         if in_nav:
-            if not regular or info.st_size > NAV_PAGE_MAX_BYTES:
-                raise ValueError
             raw = os.read(src, NAV_PAGE_MAX_BYTES + 1)
             if (len(raw) != info.st_size or not raw.startswith(NAV_HEADER_PREFIX)
-                    or not raw.endswith(b"\n") or not nav_page_fits(raw)):
-                raise ValueError
+                    or not raw.endswith(b"\n") or not nav_page_fits(raw)
+                    or not verify_nav_page_digest(base_fd, fd, leaf, raw)
+                    or os.fstat(src).st_ctime_ns != info.st_ctime_ns):
+                raise NavigationEvidenceError
             page_text = raw.decode("utf-8")
-            if args.keys() & {"start", "limit", "offset"}:
-                text, _, source = _read_page(io.StringIO(page_text), args)
+            if recovery is not None:
+                text, _, source = _read_slice(io.StringIO(page_text), *recovery)
                 if not nav_page_fits(text.encode("utf-8")):
-                    raise ValueError
+                    raise NavigationEvidenceError
             else:
                 text, source = page_text, True
             if not with_source:
@@ -1075,7 +1097,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 rows = text.partition("\n")[2] if args.get("offset") else text
                 selected = nav_patch_line_numbers(rows)
                 return text, bool(selected) and patch_delivery(base_fd, selected)
-            return text, source and regular
+            if NAV_INDEX_PAGE_PATTERN.fullmatch(leaf):
+                return text, source and nav_inventory_delivered(text)
+            return text, False
 
         patch = with_source and leaf in PATCH_VIEWS
         if stat.S_ISDIR(info.st_mode):
@@ -1139,12 +1163,20 @@ def _patch_delivered(stream, selected):
     return detail and not text
 
 
-def _read_page(lines, args, *, selected=None):
+def _page_selection(args):
     start, count = args.get("start", 1), args.get("limit", 200)
     offset = args.get("offset", 0)
     if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
             or type(count) is not int or not 1 <= count <= 2000):
         raise ValueError
+    return start, count, offset
+
+
+def _read_page(lines, args, *, selected=None):
+    return _read_slice(lines, *_page_selection(args), selected=selected)
+
+
+def _read_slice(lines, start, count, offset, *, selected=None):
     result = []
     size = 0
     source = False
@@ -1297,8 +1329,11 @@ def serve(config, work_fds=()):
                 result = {"content": [{"type": "text", "text": text}]}
             except ScopeRejection as exc:
                 result = refuse(exc.code)
-            except (UnicodeDecodeError, SourcePermissionError) as exc:
-                code = "source_encoding" if isinstance(exc, UnicodeDecodeError) else "source_permission"
+            except (NavigationEvidenceError, UnicodeDecodeError, SourcePermissionError) as exc:
+                if isinstance(exc, NavigationEvidenceError):
+                    code = "unreadable_navigation"
+                else:
+                    code = "source_encoding" if isinstance(exc, UnicodeDecodeError) else "source_permission"
                 if role == "reviewer":
                     # A tool error ends the MiniMax turn. Keep the missing
                     # evidence explicit while allowing a reasoned refusal.

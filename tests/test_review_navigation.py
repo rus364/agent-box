@@ -1,5 +1,6 @@
 """Bounded review pages preserve exact evidence and fail closed on tampering."""
 import hashlib
+import json
 import os
 import re
 import stat
@@ -111,6 +112,7 @@ class ReviewNavigationTests(unittest.TestCase):
         package, metadata = self.build(raw)
         self.assert_bounded(package, metadata)
         directory = package / nav.NAV_DIR
+        self.assertFalse((directory / "sections-000001.txt").exists())
         selector = "patch-000001.txt"
         observed = []
         while selector is not None:
@@ -205,6 +207,70 @@ class ReviewNavigationTests(unittest.TestCase):
                 self.assertIn(b"patch: patch-000001.txt (pages=", entry)
                 self.assertIn(b"F1\tM\tsub\nF2\tM\tfoo\n", entry)
 
+    def test_unindexed_submodule_sections_link_directly_to_late_file_and_hunk(self):
+        """A submodule log may span many pages before the next file's first change."""
+        log = b"  > replicated commit subject\n" * 2400
+        raw = (b"Submodule sub abc..def:\n" + log
+               + b"diff --git a/late b/late\n@@ -8 +12 @@\n-old\n+marked change\n")
+        package, metadata = self.build(raw, b"M\tsub\nM\tlate\n")
+        self.assertFalse(metadata["indexed"])
+        self.assert_bounded(package, metadata)
+        directory = package / nav.NAV_DIR
+        entry = (directory / nav.NAV_ENTRY).read_bytes()
+        link = re.search(rb"^sections: (\S+)$", entry, re.MULTILINE)
+        self.assertIsNotNone(link)
+        sections = (directory / link[1].decode()).read_bytes()
+        self.assertIn(b"L1 -> patch-000001.txt\tSubmodule sub abc..def:\n", sections)
+
+        file = re.search(rb"^L([0-9]+) -> (patch-[0-9]+\.txt)\tdiff --git a/late b/late$", sections, re.MULTILINE)
+        hunk = re.search(rb"^H\tL([0-9]+) \+12 -> (patch-[0-9]+\.txt)$", sections, re.MULTILINE)
+        self.assertIsNotNone(file)
+        self.assertIsNotNone(hunk)
+        self.assertEqual(int(file[1]), 2402)
+        self.assertEqual(int(hunk[1]), 2403)
+        for match in (file, hunk):
+            self.assertNotEqual(match[2], b"patch-000001.txt")
+        file_page = (directory / file[2].decode()).read_bytes()
+        self.assertIn(file[1] + b"\tdiff --git a/late b/late\n", file_page)
+        hunk_page = (directory / hunk[2].decode()).read_bytes()
+        self.assertIn(hunk[1] + b"\t@@ -8 +12 @@\n", hunk_page)
+        self.assertIn(b"2405\t+marked change\n", hunk_page)
+
+    def test_unindexed_section_pages_bound_escaped_previews_and_continue_without_inventory(self):
+        """Every hunk remains reachable when no name-status rows are available."""
+        long_header = b"diff --git " + ("東京🦊".encode() + b"\\\x01\xff") * 6000
+        hunks = [f"@@ -{line} +{line} @@\n-old\n+new\n".encode() for line in range(1, 301)]
+        raw = long_header + b"\n" + b"".join(hunks)
+        package, metadata = self.build(raw)
+        self.assertFalse(metadata["indexed"])
+        self.assert_bounded(package, metadata)
+        directory = package / nav.NAV_DIR
+        entry = (directory / nav.NAV_ENTRY).read_bytes()
+        self.assertIn(b"sections: sections-000001.txt\n", entry)
+        self.assertFalse(nav.nav_inventory_delivered(entry.decode()))
+        first = (directory / "sections-000001.txt").read_bytes()
+        preview = re.search(rb"^L1 -> patch-000001\.txt\t(.+)\.\.\.$", first, re.MULTILINE)
+        self.assertIsNotNone(preview)
+        self.assertIn(rb"\\\x01\xff", preview[1])
+        self.assertTrue(long_header.startswith(nav.unescape_bytes(preview[1])))
+
+        selector = "sections-000001.txt"
+        observed = []
+        count = 0
+        while selector:
+            count += 1
+            page = (directory / selector).read_bytes()
+            positions = re.findall(rb"^H\tL([0-9]+) \+([0-9]+) -> ", page, re.MULTILINE)
+            observed.extend((int(line), int(head)) for line, head in positions)
+            following = re.search(rb"^Next: (\S+)$", page, re.MULTILINE)
+            if not following:
+                self.assertTrue(page.endswith(b"END OF SECTION INDEX\n"))
+                break
+            selector = following[1].decode()
+            self.assertEqual(selector, f"sections-{count + 1:06d}.txt")
+        self.assertGreater(count, 1)
+        self.assertEqual(observed, [(2 + 3 * (head - 1), head) for head in range(1, 301)])
+
     def test_inventory_escapes_and_fragments_do_not_lose_odd_bytes(self):
         """Fallback inventory paging uses reversible offsets even for an overlong path row."""
         row = b"M\t" + ("東京🦊".encode() + b"\\\x01\xff") * 3400
@@ -277,6 +343,65 @@ class ReviewNavigationTests(unittest.TestCase):
                         page.symlink_to(foreign)
                 with self.assertRaises(AgentBoxError):
                     nav.verify_review_navigation(package, {"navigation": metadata, "boundaries": self.boundaries}, package)
+
+    def test_page_digest_verifies_delivered_bytes_against_the_round(self):
+        """A matching page entry alone cannot authorize a changed ledger or scope."""
+        package, metadata = self.build(b"+original\n")
+        directory = package / nav.NAV_DIR
+        manifest = {"navigation": metadata, "boundaries": self.boundaries}
+        manifest_path = package / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest))
+        base_fd = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, base_fd)
+        nav_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, nav_fd)
+        name = "patch-000001.txt"
+        raw = (directory / name).read_bytes()
+        self.assertTrue(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw.replace(b"original", b"modified")))
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, nav.NAV_ENTRY, raw))
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, "../" + name, raw))
+
+        checksums = directory / nav.NAV_CHECKSUMS
+        contents = checksums.read_bytes()
+        checksum = f"{hashlib.sha256(raw).hexdigest()}  {name}\n".encode()
+        checksums.chmod(0o600)
+        checksums.write_bytes(checksum)
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+        checksums.write_bytes(contents)
+
+        manifest["boundaries"] = self.boundaries | {"head_commit": "c" * 40}
+        manifest_path.write_text(json.dumps(manifest))
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+        manifest_path.write_text('{"boundaries":')
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+        manifest_path.unlink()
+        self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+
+    def test_page_digest_rejects_linked_manifest_or_checksums(self):
+        """A pinned directory grants no access through a symlink or hard-link alias."""
+        package, metadata = self.build(b"+original\n")
+        directory = package / nav.NAV_DIR
+        manifest_path = package / "manifest.json"
+        manifest_path.write_text(json.dumps({"navigation": metadata, "boundaries": self.boundaries}))
+        base_fd = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, base_fd)
+        nav_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, nav_fd)
+        name = "patch-000001.txt"
+        raw = (directory / name).read_bytes()
+        for source in (manifest_path, directory / nav.NAV_CHECKSUMS):
+            with self.subTest(filename=source.name):
+                saved = self.root / source.name
+                source.rename(saved)
+                source.symlink_to(saved)
+                self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+                source.unlink()
+                os.link(saved, source)
+                self.assertFalse(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
+                source.unlink()
+                saved.rename(source)
+        self.assertTrue(nav.verify_nav_page_digest(base_fd, nav_fd, name, raw))
 
     def test_duplicate_checksum_entry_is_rejected_even_with_matching_digest(self):
         """The checksum inventory must describe unique files rather than duplicate receipts."""
@@ -369,3 +494,45 @@ class ReviewNavigationTests(unittest.TestCase):
         self.assertEqual(nav.nav_patch_line_numbers("".join(numbered[5:7])), {1, 2})
         self.assertEqual(nav.nav_patch_line_numbers("7\t2:993+\tfragment\n"), {2})
         self.assertEqual(nav.nav_patch_line_numbers("".join(numbered[-2:])), set())
+
+    def test_inventory_delivery_requires_inventory_content_in_the_visible_slice(self):
+        """Reading headers or auxiliary index pages must leave the inventory receipt pending."""
+        raw = b"diff --git a/x b/x\n" + b"@@ -1 +1 @@\n-old\n+new\n" * 10
+        package, _ = self.build(raw, b"M\tx\n")
+        directory = package / nav.NAV_DIR
+        page = (directory / nav.NAV_ENTRY).read_text()
+        numbered = [f"{i}\t{line}" for i, line in enumerate(page.splitlines(keepends=True), 1)]
+        actual = next(i for i, line in enumerate(numbered) if "\tF1\t" in line)
+        self.assertTrue(nav.nav_inventory_delivered(page))
+        self.assertTrue(nav.nav_inventory_delivered("".join(numbered)))
+        self.assertTrue(nav.nav_inventory_delivered(numbered[actual]))
+        self.assertFalse(nav.nav_inventory_delivered("".join(numbered[:actual])))
+        self.assertFalse(nav.nav_inventory_delivered("".join(numbered[actual + 1:])))
+        self.assertFalse(nav.nav_inventory_delivered(page.partition("--- CONTENT ---")[0]))
+        self.assertFalse(nav.nav_inventory_delivered("F1\tM\tx\n"))
+        for kind in ("f0001-h000001.txt", "f0001-p000001.txt"):
+            with self.subTest(kind=kind):
+                self.assertFalse(nav.NAV_INDEX_PAGE_PATTERN.fullmatch(kind))
+                self.assertFalse(nav.nav_inventory_delivered((directory / kind).read_text()))
+
+        package, _ = self.build(raw, package=self.root / "unindexed")
+        section_name = "sections-000001.txt"
+        section = (package / nav.NAV_DIR / section_name).read_text()
+        self.assertFalse(nav.NAV_INDEX_PAGE_PATTERN.fullmatch(section_name))
+        self.assertFalse(nav.nav_inventory_delivered(section))
+        self.assertFalse(nav.nav_inventory_delivered("5\tH\tL2 +1 -> patch-000001.txt\n"))
+
+    def test_inventory_delivery_recognizes_fragments_and_empty_scopes(self):
+        """A recovery slice may start at a display fragment or the empty inventory row."""
+        package, _ = self.build(b"unindexed change\n", b"M\t" + b"x" * 1200)
+        page = (package / nav.NAV_DIR / nav.NAV_ENTRY).read_text()
+        fragments = [(i, line) for i, line in enumerate(page.splitlines(keepends=True), 1) if line.startswith("F1:")]
+        self.assertEqual(len(fragments), 2)
+        for i, row in fragments:
+            self.assertTrue(nav.nav_inventory_delivered(f"{i}\t{row}"))
+        package, _ = self.build(b"", package=self.root / "empty")
+        page = (package / nav.NAV_DIR / nav.NAV_ENTRY).read_text()
+        self.assertTrue(nav.nav_inventory_delivered(page))
+        i, row = next((i, line) for i, line in enumerate(page.splitlines(keepends=True), 1)
+                      if line.startswith("No changes in "))
+        self.assertTrue(nav.nav_inventory_delivered(f"{i}\t{row}"))

@@ -210,9 +210,13 @@ with existing-only branch switching. It never recreates lost work from base.
   and a hash-bound manifest of temporary read-only evidence. `full.diff` and
   `changed-paths.txt` preserve Git's output bytes with color disabled and
   path quoting enabled. Reviewers enter at `nav/index-000001.txt` and follow
-  bounded inventory, file, hunk and patch pages. Workflow checks the originals
-  and the page set against the recorded scope before delivery and before
-  accepting a result.
+  bounded inventory, file, hunk and patch pages. For unindexed patches with
+  recognizable headers, `sections-000001.txt` links directly to section and
+  hunk positions in `patch-NNNNNN.txt`. Workflow checks the originals and the
+  page set against the recorded scope before delivery and before accepting a
+  result. The managed reader verifies each page digest before returning a full
+  page or recovery slice. Reviewers report `INCONCLUSIVE` with the unresolved
+  location if a required navigation page is corrupted or remains unavailable.
 
   `nav/checksums.sha256` holds the ordered page hashes and is itself hashed in
   the manifest. `handoff.navigation` and `manifest.navigation` have O(1)

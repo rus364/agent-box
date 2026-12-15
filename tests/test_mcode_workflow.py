@@ -1880,9 +1880,10 @@ open('consumed', 'w').close()
         package.mkdir()
         raw = package / "full.diff"
         raw.write_bytes(diff)
-        _, navigation = nav.build_review_navigation(package, raw, b"x\n",
-                                                     dict(base_commit="base", head_commit="head"))
-        return Path(navigation["entry"])
+        boundaries = dict(base_commit="base", head_commit="head")
+        _, nav_meta = nav.build_review_navigation(package, raw, b"x\n", boundaries)
+        (package / "manifest.json").write_text(json.dumps({"boundaries": boundaries, "navigation": nav_meta}))
+        return Path(nav_meta["entry"])
 
     def test_only_complete_ordered_reads_from_the_round_can_authorize_review(self):
         """Only ordered required pages and change evidence from the assigned round count."""
@@ -1946,6 +1947,40 @@ open('consumed', 'w').close()
             role_tools.serve(scope)
         return json.loads(output.getvalue())["result"]
 
+    def test_inventory_receipt_requires_an_index_row(self):
+        """Index headers and change links do not show which files belong to the round."""
+        indexed = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n" + b"".join(
+            f"@@ -{line} +{line} @@\n-old\n+new\n".encode() for line in range(1, 82, 10)
+        )
+        unindexed = b"Submodule x 0123456..89abcde:\n  > Updated dependency\n"
+        for diff, name, row in ((indexed, "f0001-h000001.txt", "\nH1\t"),
+                                (unindexed, "sections-000001.txt", "\nL1 -> ")):
+            with self.subTest(page=name), tempfile.TemporaryDirectory() as tmp:
+                private = Path(tmp)
+                package = private / "evidence"
+                index = self.build_single_file_review(package, diff)
+                receipt = private / "read-inventory"
+                route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+                server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+
+                header = self.inspect_reply(server, index, start=1, limit=3)
+                self.assertNotIn("isError", header)
+                self.assertIn("[more at line 4]", header["content"][0]["text"])
+                self.assertFalse(receipt.exists())
+
+                links = self.inspect_reply(server, index.with_name(name))
+                self.assertNotIn("isError", links)
+                self.assertIn(row, links["content"][0]["text"])
+                self.assertFalse(receipt.exists())
+
+                start, row = next((line, text) for line, text in enumerate(index.read_text().splitlines(), 1)
+                                  if text.startswith("F1\t"))
+                inventory = self.inspect_reply(server, index, start=start, limit=1)
+                self.assertNotIn("isError", inventory)
+                self.assertTrue(inventory["content"][0]["text"].startswith(f"{start}\t{row}\n"))
+                self.assertTrue(receipt.exists())
+                self.assertFalse(failed.exists())
+
     def test_patch_receipt_skips_repeat_scans_without_changing_line_numbers(self):
         """Recovery preserves Git's LF positions, and one receipt avoids rescanning the patch."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1960,7 +1995,7 @@ open('consumed', 'w').close()
 
             def inspect(entry, *, error=False, **options):
                 reply = self.inspect_reply(server, entry, **options)
-                self.assertEqual(bool(reply.get("isError")), error, reply)
+                self.assertIs(reply.get("isError", False), error, reply)
                 text = reply["content"][0]["text"]
                 data = text.encode()
                 lines = data.splitlines(keepends=True)
@@ -1986,23 +2021,59 @@ open('consumed', 'w').close()
                 self.assertEqual([call.args[1] for call in scan.call_args_list], [{1}, {3}])
                 self.assertFalse(failed.exists())
 
-            self.assertEqual(inspect(page.with_name("missing.txt")), "Not found")
-            oversized = page.with_name("f0001-p000002.txt")
-            oversized.write_bytes(original + b"x\n" * nav.NAV_PAGE_MAX_BYTES)
+            self.assertEqual(inspect(self.root / "missing.txt"), "Not found")
             invalid = (
                 (page, {"start": 0}),
                 (page, {"limit": 9999}),
                 (page, {"offset": -1}),
                 (page.parent / ".." / "full.diff", {}),
-                (oversized, {}),
+                (page.with_name(nav.NAV_CHECKSUMS), {}),
+                (page.parent, {}),
             )
             diagnostic = role_tools.DIAGNOSTIC_MESSAGES["tool_error"]
             for entry, options in invalid:
                 with self.subTest(entry=entry, options=options):
                     self.assertEqual(inspect(entry, error=True, **options), diagnostic)
-            page.chmod(0o600)
-            page.write_bytes(original.replace(nav.NAV_HEADER_PREFIX, b"invalid ", 1))
-            self.assertEqual(inspect(page, error=True), diagnostic)
+
+    def test_missing_or_changed_navigation_evidence_allows_inconclusive(self):
+        """Even a previously delivered page must match the round on each read."""
+        diff = b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n"
+        diagnostic = ("Review navigation evidence is missing, changed, or invalid. "
+                      "Explain the limitation and report INCONCLUSIVE.")
+        for damage in ("replaced", "missing", "malformed", "oversized"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as tmp:
+                private = Path(tmp)
+                package = private / "evidence"
+                index = self.build_single_file_review(package, diff)
+                page = index.with_name("f0001-p000001.txt")
+                original = page.read_bytes()
+                route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+                server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+                unreadable = private / "unreadable-source"
+
+                reply = self.inspect_reply(server, page)
+                self.assertNotIn("isError", reply)
+                self.assertEqual(reply["content"][0]["text"].encode(), original)
+                self.assertTrue((private / "read-patch").exists())
+                self.assertFalse(unreadable.exists())
+
+                if damage == "missing":
+                    page.unlink()
+                else:
+                    changed = {
+                        "replaced": original.replace(b"+new", b"+bad"),
+                        "malformed": original.replace(nav.NAV_HEADER_PREFIX, b"invalid ", 1),
+                        "oversized": original + b"x\n" * nav.NAV_PAGE_MAX_BYTES,
+                    }[damage]
+                    replacement = private / "replacement"
+                    replacement.write_bytes(changed)
+                    replacement.replace(page)
+
+                reply = self.inspect_reply(server, page)
+                self.assertNotIn("isError", reply)
+                self.assertEqual(reply["content"][0]["text"], diagnostic)
+                self.assertTrue(unreadable.exists())
+                self.assertFalse(failed.exists())
 
     def test_patch_credit_follows_changed_lines_across_all_display_views(self):
         """Patch receipts require real changed lines even when an offset exposes a forged row label."""

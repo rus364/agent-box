@@ -852,12 +852,13 @@ links to its first file patch page (`fNNNN-pNNNNNN.txt`). Each file has up to
 eight inline hunk locations or a link to a paged hunk index
 (`fNNNN-hNNNNNN.txt`). Unindexed rounds, such as inline or log submodule
 patches and patches with unmatched headers, list every path across
-`index-NNNNNN.txt` and link to consecutive `patch-NNNNNN.txt` pages. The
-inventory keeps both sides of renames. The exact `full.diff` and
-`changed-paths.txt` originals stay outside `nav/` as hashed verification
-artifacts. For nonempty changes, read the inventory and the relevant patch
-content before `PASS` or `NEEDS_WORK`, including changed lines and metadata
-where applicable.
+`index-NNNNNN.txt` and link to consecutive `patch-NNNNNN.txt` pages. When
+section or hunk headers are recognized, `sections-000001.txt` links directly
+to those positions. The inventory keeps both sides of renames. The exact
+`full.diff` and `changed-paths.txt` originals stay outside `nav/` as hashed
+verification artifacts. For nonempty changes, read the inventory and relevant
+patch content before `PASS` or `NEEDS_WORK`, including changed lines and
+metadata where applicable.
 
 Page headers identify the recorded base and head. Patch pages give original
 line ranges and retain deletions, binary and mode metadata, and submodule
@@ -867,12 +868,13 @@ use `line:offset+\t` for continuing fragments and `line:offset\t` for the last
 fragment. Offsets count displayed UTF-8 bytes. Fragments preserve character
 and escape boundaries, so consecutive pages reconstruct the patch exactly.
 
-Check for gaps and for `--- END PAGE ---` followed by `Next:` or an `END OF`
-marker. If a tool clips a page, use a narrower slice of that page in the same
+The managed reader verifies the page digest on each read, including recovery
+slices. Check for gaps and for `--- END PAGE ---` followed by `Next:` or an
+`END OF` marker. If a tool clips a page, use a narrower slice in the same
 round, starting at the first missing physical line. Use `start` and `limit`
-in `inspect_path` or `offset` and `limit` in `Read`. If required evidence
-remains unavailable, return `INCONCLUSIVE` and name the unresolved page and
-line range.
+in `inspect_path` or `offset` and `limit` in `Read`. If a required page is
+corrupted or remains unavailable, return `INCONCLUSIVE` and name the unresolved
+page and line range.
 
 The page links cover ordinary navigation with fixed read bounds. The
 guarantee applies to each emitted navigation page. Independent shell commands,

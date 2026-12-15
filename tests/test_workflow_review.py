@@ -2458,6 +2458,55 @@ class ReviewerInputTests(unittest.TestCase):
             workflow.cleanup_review_evidence(second.parent)
             self.assertFalse(second.exists())
 
+    def test_review_evidence_cleanup_retries_interrupted_navigation_deletion(self):
+        """Retire the entire round on retry after either partial or complete nav file deletion."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            gw.git(root, "switch", "-c", "ab/1-review")
+            (root / "review.py").write_text("change\n")
+            gw.git(root, "add", "review.py")
+            gw.git(root, "commit", "-m", "change reviewed file")
+            scope = committed_scope(root)
+            task = Task("1", "1", "Review")
+            unlink, rmdir = Path.unlink, Path.rmdir
+
+            for stop in ("after-page", "before-nav-rmdir"):
+                with self.subTest(stop=stop):
+                    prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", stop,
+                                                       text_settings=WorkflowConfig())
+                    manifest, _ = package(payload_of(prompt))
+                    nav = Path(manifest["navigation"]["root"])
+                    pages = set(nav.glob("*.txt"))
+                    self.assertGreater(len(pages), 1)
+
+                    def interrupt_unlink(path, *, missing_ok=False):
+                        unlink(path, missing_ok=missing_ok)
+                        if path in pages:
+                            raise OSError("interrupted navigation cleanup")
+
+                    def interrupt_rmdir(path):
+                        if path == nav:
+                            raise OSError("interrupted navigation cleanup")
+                        rmdir(path)
+
+                    if stop == "after-page":
+                        interruption = patch.object(Path, "unlink", interrupt_unlink)
+                    else:
+                        interruption = patch.object(Path, "rmdir", interrupt_rmdir)
+                    with interruption, self.assertRaisesRegex(OSError, "interrupted navigation cleanup"):
+                        workflow.cleanup_review_evidence(nav.parent)
+
+                    self.assertTrue(nav.is_dir())
+                    remaining = set(nav.iterdir())
+                    if stop == "after-page":
+                        self.assertIn(nav / "checksums.sha256", remaining)
+                        self.assertEqual(len(remaining & pages), len(pages) - 1)
+                    else:
+                        self.assertFalse(remaining)
+
+                    workflow.cleanup_review_evidence(nav.parent)
+                    self.assertFalse(nav.parent.exists())
+
     def test_reviewer_handoff_fails_closed_when_a_regular_instruction_cannot_be_read(self):
         """A verdict must not proceed with missing mandatory repository rules."""
         with tempfile.TemporaryDirectory() as directory:
@@ -2636,6 +2685,9 @@ class ReviewerInputTests(unittest.TestCase):
                     index = entry.read_bytes()
                     self.assertIn(b"\tM\tnested\n", index)
                     self.assertIn(b"\npatch: patch-000001.txt (pages=", index)
+                    if mode == "log":
+                        self.assertIn(b"\nsections: sections-000001.txt\n", index)
+                        self.assertTrue((entry.parent / "sections-000001.txt").is_file())
                     self.assertEqual(reconstruct_patch(entry.parent), actual)
 
     def test_explicit_larger_limit_keeps_all_required_content_and_compact_metadata_still_has_its_own_bound(self):

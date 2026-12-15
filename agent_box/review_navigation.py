@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -23,9 +24,9 @@ NAV_DIR = "nav"
 NAV_ENTRY = "index-000001.txt"
 NAV_CHECKSUMS = "checksums.sha256"
 NAV_HEADER_PREFIX = b"agent-box review-nav "
-NAV_PAGE_PATTERN = re.compile(r"^(?:index-[0-9]{6,}|patch-[0-9]{6,}|f[0-9]{4,}-[ph][0-9]{6,})\.txt$")
+NAV_PAGE_PATTERN = re.compile(r"^(?:index-[0-9]{6,}|sections-[0-9]{6,}|patch-[0-9]{6,}|f[0-9]{4,}-[ph][0-9]{6,})\.txt$")
 NAV_PATCH_PAGE_PATTERN = re.compile(r"^(?:patch-[0-9]{6,}|f[0-9]{4,}-p[0-9]{6,})\.txt$")
-NAV_INDEX_PAGE_PATTERN = re.compile(r"^(?:index-[0-9]{6,}|f[0-9]{4,}-h[0-9]{6,})\.txt$")
+NAV_INDEX_PAGE_PATTERN = re.compile(r"^index-[0-9]{6,}\.txt$")
 
 _INLINE_HUNKS_PER_FILE = 8
 _CHUNK_BYTES = 65536
@@ -41,6 +42,7 @@ _SECTION_OVERLAP = len(b"diff --git ") - 1
 _HUNK = re.compile(rb"^@@ -[0-9]{1,20}(?:,[0-9]{1,20})? \+([0-9]{1,20}(?:,[0-9]{1,20})?) @@")
 _ROW = re.compile(rb"([1-9][0-9]*)(?::(0|[1-9][0-9]*)(\+)?)?\t")
 _SLICED_ROW = re.compile(rb"[1-9][0-9]*\t" + _ROW.pattern)
+_INVENTORY_ROW = re.compile(b"F" + _ROW.pattern)
 _CONTENT = b"--- CONTENT ---"
 _END = b"--- END PAGE ---"
 _NO_LF = b"trailing_newline: no"
@@ -295,7 +297,19 @@ def _inline_hunks(hunks):
         yield row + b"\n"
 
 
-def _patch_files(emit, source, scope, patch, files):
+def _section_row(first, number, page, encoding):
+    link = b"L%d -> %s\t" % (number, _patch_name(0, page).encode())
+    # Keep long path previews readable in one row. The linked patch retains
+    # every fragment of the original header.
+    preview = next(_display((first.removesuffix(b"\n"),), encoding))
+    limit = _ROW_BYTES - len(link) - 1
+    if len(preview) > limit:
+        end = _safe_cut(preview, 0, limit - len(b"..."), encoding == "escaped-utf-8")
+        preview = preview[:end] + b"..."
+    return link + preview + b"\n"
+
+
+def _patch_files(emit, source, scope, patch, files, sections):
     digest = hashlib.sha256()
     for file, lines in groupby(_patch_lines(source, digest, patch.indexed), itemgetter(0)):
         if patch.indexed and not 1 <= file <= files:
@@ -325,7 +339,14 @@ def _patch_files(emit, source, scope, patch, files):
             page = pages.number
             for row in rendered:
                 pages.add(row, number)
-            if not file or not (match := _HUNK.match(first)):
+            match = _HUNK.match(first)
+            if sections is not None:
+                if match:
+                    sections.add(b"H\tL%d +%s -> %s\n" % (number, match[1], _patch_name(0, page).encode()))
+                elif _SECTION.match(first):
+                    sections.add(_section_row(first, number, page, patch.encoding))
+                continue
+            if not match:
                 continue
             hunk_count += 1
             previews.append((number, match[1], _patch_name(file, page)))
@@ -364,13 +385,20 @@ def _write_navigation(emit, source, scope, patch, paths_bytes, files):
         inventory.feed(chunk)
     encoding = inventory.label()
     header += b"inventory_encoding: " + encoding.encode() + b"\n"
-    patches = _patch_files(emit, source, scope, patch, files)
+    sections = None
+    if not patch.indexed:
+        section_header = _header("sections", scope) + b"encoding: " + patch.encoding.encode() + b"\n"
+        sections = _Pages(emit, "sections-{:06d}.txt", section_header, b"END OF SECTION INDEX\n")
+    patches = _patch_files(emit, source, scope, patch, files, sections)
     if patch.indexed:
         header += b"patch: f0001-p000001.txt\n"
     else:
         _, last, pages, _ = next(patches)
         header += b"patch: patch-000001.txt (pages=%d, lines=1..%d)\n" % (pages, last)
         next(patches, None)  # Finish the second-pass digest check.
+        if sections.line_count:
+            sections.finish()
+            header += b"sections: sections-000001.txt\n"
 
     index = _Pages(emit, "index-{:06d}.txt", header, b"END OF INDEX\n")
     rows = _inventory_rows(paths_bytes)
@@ -451,13 +479,17 @@ def _open_nav(root):
 
 
 @contextmanager
-def _open_regular(fd, name):
+def _open_regular(fd, name, *, mode=0o400):
     file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    with os.fdopen(file, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o400:
+    try:
+        info = os.fstat(file)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (mode is not None and stat.S_IMODE(info.st_mode) != mode)):
             raise AgentBoxError("Invalid review navigation file permissions or type")
-        yield stream, info.st_size
+        with os.fdopen(file, "rb", closefd=False) as stream:
+            yield stream, info.st_size
+    finally:
+        os.close(file)
 
 
 def _read_page(fd, name):
@@ -472,7 +504,7 @@ def _read_page(fd, name):
 
 
 def _check_order(name, positions):
-    # Emitters can interleave index, patch and hunk files. Each family is
+    # Emitters can interleave inventory, patch, hunk and section files. Each family is
     # monotonic, so duplicates can be rejected without a filename set.
     if name.startswith("f"):
         file, kind, page = re.fullmatch(r"f([0-9]+)-([ph])([0-9]+)\.txt", name).groups()
@@ -532,6 +564,56 @@ def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directo
                 raise AgentBoxError("Review navigation inventory mismatch")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise AgentBoxError("Cannot verify review navigation") from exc
+
+
+def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes) -> bool:
+    """Bind already-read page bytes to the manifest through the pinned round directories."""
+    if not NAV_PAGE_PATTERN.fullmatch(name):
+        return False
+    try:
+        with _open_regular(base_fd, "manifest.json", mode=None) as (stream, _):
+            manifest = json.load(stream)
+        expected = manifest["navigation"]["checksums_sha256"]
+        boundaries = manifest["boundaries"]
+        scope = f"scope: {boundaries['base_commit']}...{boundaries['head_commit']}".encode()
+        _, page_scope, _ = raw.split(b"\n", 2)
+        if page_scope != scope:
+            return False
+
+        entry = f"{hashlib.sha256(raw).hexdigest()}  {name}\n".encode()
+        digest = hashlib.sha256()
+        found = False
+        with _open_regular(nav_fd, NAV_CHECKSUMS, mode=None) as (checksums, _):
+            while record := checksums.readline(_CHECKSUM_ROW_BYTES + 1):
+                if len(record) > _CHECKSUM_ROW_BYTES:
+                    return False
+                digest.update(record)
+                found |= record == entry
+        return found and digest.hexdigest() == expected
+    except (AgentBoxError, OSError, KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def nav_inventory_delivered(text: str) -> bool:
+    """Recognize inventory rows in a full index page or a numbered whole-line recovery slice."""
+    in_content = None
+    for line in text.encode("utf-8").split(b"\n"):
+        physical, separator, content = line.partition(b"\t")
+        numbered = bool(separator and physical.isdigit())
+        if numbered:
+            line = content
+        if line.startswith(NAV_HEADER_PREFIX):
+            if line != NAV_HEADER_PREFIX + b"index":
+                return False
+            in_content = False
+        elif line == _CONTENT:
+            in_content = True
+        elif line == _END:
+            break
+        elif (in_content or (in_content is None and numbered)) and (
+                _INVENTORY_ROW.match(line) or line.startswith(b"No changes in ")):
+            return True
+    return False
 
 
 def nav_patch_line_numbers(text: str) -> set[int]:
