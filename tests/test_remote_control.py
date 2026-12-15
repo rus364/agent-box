@@ -703,7 +703,8 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def test_transient_connection_failure_recovers_before_pairing(self):
         """A retrying transport must not lose phone access to premature pairing."""
-        process = self.launch(RC_TEST_STATUSES='connecting,errored,connected')
+        process = self.launch(session_options=['--wait-for-connection'],
+                              RC_TEST_STATUSES='connecting,errored,connected')
         self.assertEqual(process.wait(timeout=10), 23)
         self.assertTrue(self.wait_event('client')['remote'])
         self.assertIn(b'Pairing code:', process.stderr.read())
@@ -922,7 +923,8 @@ class CodexLifecycleTests(unittest.TestCase):
                 quit_file.touch()
                 self.assertEqual(process.wait(timeout=8), 23)
                 output = process.stderr.read()
-                self.assertIn(b'phone access was unavailable', output)
+                self.assertIn(b'connection could not be confirmed within the retry window. '
+                              b'Phone access may be unavailable', output)
                 self.assertIn(b'check network/VPN', output)
                 self.assertIn(b'--add-dir grants', output)
                 self.assertIn(b'--no-remote-control', output)

@@ -484,8 +484,8 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                                deadline: float, *, checkout_grants: bool) -> int:
     """Keep the private server under the live TUI while phone access catches up."""
     stop_event = Event()
-    timeout_notice = ("Codex Remote Control did not connect within the retry window, so "
-                      f"phone access was unavailable during that time. To retry, {CONNECT_HELP}.")
+    timeout_notice = ("Codex Remote Control connection could not be confirmed within the retry window. "
+                      f"Phone access may be unavailable. To retry, {CONNECT_HELP}.")
     if checkout_grants:
         timeout_notice += f" {HANDOFF_HELP}"
     notice_after_exit = None

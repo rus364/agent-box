@@ -54,11 +54,11 @@ waits up to 30 seconds for the transport before opening the TUI. Ctrl-C
 cancels startup. If the wait times out, agent-box opens the local CLI with any
 checkout-specific workflow handoff grants.
 
-When Remote Control connects and the paired-device check finishes before the
-TUI opens, agent-box shows a short-lived pairing code if no paired device is
-confirmed. Keep the session running while pairing. If the transport or
-paired-device lookup finishes after the TUI opens and no code appears, exit
-and start a session with explicit `--remote-control`.
+If no paired device is confirmed, agent-box shows a short-lived pairing code
+when Remote Control connects, the paired-device check finishes, and the pairing
+request succeeds before the TUI opens. Keep the session running while pairing.
+If no code appears and you still need to pair, relaunch with explicit
+`--remote-control`.
 The launcher reports pairing issues and connection timeouts after you exit
 the TUI. In tmux-wrapped sessions, the pane closes on exit, so use
 `--remote-control` to wait for pairing or `--no-tmux` to read exit notices directly.
