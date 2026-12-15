@@ -1065,6 +1065,58 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertFalse(Path(self.wait_event('server')['path']).parent.exists())
         self.assertIn('Codex Remote Control server exited before the terminal started', stderr.getvalue())
 
+    def test_server_exit_during_startup_notice_falls_back_with_desktop_and_checkout_grants(self):
+        """A server exit during either startup notice must leave the first input to the local CLI."""
+        roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
+        popen = rc.host_k3s.popen
+        for transport, wait_for_connection, startup_notice in (
+            ('connecting', False, 'agent-box: Codex Remote Control setup is still in progress'),
+            ('connected', True, 'agent-box: send the first message in the TUI'),
+        ):
+            with self.subTest(transport=transport):
+                after = len(self.events())
+                environment = dict(self.environment, RC_TEST_STATUSES=transport, RC_TEST_PAIRED='1')
+                servers = []
+                stderr = io.StringIO()
+                write = stderr.write
+
+                def capture_server(command, **kwargs):
+                    process = popen(command, **kwargs)
+                    if '--remote-control' in command:
+                        servers.append(process)
+                    return process
+
+                def write_notice(message):
+                    written = write(message)
+                    if message.startswith(startup_notice):
+                        server, = servers
+                        server.terminate()
+                        server.wait(timeout=8)
+                    return written
+
+                with (mock.patch.dict(os.environ, environment, clear=True),
+                      mock.patch.multiple(rc, CODEX_REMOTE_LOCK=self.home / 'remote-control.lock',
+                                          SESSION_TEMP_ROOT=self.home),
+                      mock.patch.object(rc.host_k3s, 'popen', side_effect=capture_server) as launch,
+                      mock.patch.object(stderr, 'write', side_effect=write_notice),
+                      contextlib.redirect_stderr(stderr)):
+                    status = rc.run_codex([str(self.fake), 'fixture input'], roots, herdr_fallback=True,
+                                          wait_for_connection=wait_for_connection)
+
+                self.assertEqual(status, 23)
+                self.assertFalse(any('--remote' in call.args[0] for call in launch.call_args_list))
+                client, = [event for event in self.events()[after:] if event['kind'] == 'client']
+                self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',
+                                                  'fixture input'])
+                self.assertEqual(client['handoff_dir'], roots[0])
+                self.assertEqual(client['workflow_state'], str(self.home))
+                server = self.wait_event('server', after=after)
+                self.assert_gone(server['pid'])
+                self.assertFalse(Path(server['path']).parent.exists())
+                output = stderr.getvalue()
+                self.assertIn(startup_notice, output)
+                self.assertIn('Codex Remote Control server exited before the terminal started', output)
+
     def test_ineligible_transport_falls_back_with_desktop_and_checkout_grants(self):
         """An ineligible status must respect the selected local launch path on its first poll."""
         roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]

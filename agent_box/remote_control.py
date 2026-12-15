@@ -383,12 +383,17 @@ def preflight(server: list[str], cwd: Path) -> None:
         process.stdout.close()
 
 
-def wait_for_client(command: list[str], server: subprocess.Popen | None = None, *, env=None) -> int:
+def wait_for_client(command: list[str], server: subprocess.Popen | None = None, *, env=None,
+                    on_client_start: Callable[[], None] | None = None) -> int:
     # Only the foreground client owns Ctrl-C; startup remains cancellable.
     previous = signal.signal(signal.SIGINT, lambda *_: None)
     process = None
     try:
+        if server is not None and server.poll() is not None:
+            raise Unavailable("Codex Remote Control server exited before the terminal started")
         process = host_k3s.popen(command, env=env)
+        if on_client_start is not None:
+            on_client_start()
         if server is None:
             return process.wait()
         while process.poll() is None:
@@ -538,15 +543,12 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                 monitor.start()
             except RuntimeError:
                 raise Unavailable("could not start Codex Remote Control monitor") from None
-            if server.poll() is not None:
-                raise Unavailable("Codex Remote Control server exited before the terminal started")
             print("agent-box: Codex Remote Control setup is still in progress. Starting Codex now "
                   f"(an already paired device will attach if it connects; to pair a new device, {PAIRING_HELP})",
                   file=sys.stderr)
             if checkout_grants:
                 print(f"agent-box: {HANDOFF_HELP}", file=sys.stderr)
-            on_client_start()
-            result = wait_for_client(client, server)
+            result = wait_for_client(client, server, on_client_start=on_client_start)
         finally:
             stop_event.set()
             with contextlib.suppress(OSError):
@@ -601,11 +603,8 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wa
                     return wait_for_connecting_client(client, process, endpoint, deadline,
                                                       checkout_grants=bool(fallback_roots),
                                                       on_client_start=mark_client_started)
-                if process.poll() is not None:
-                    raise Unavailable("Codex Remote Control server exited before the terminal started")
                 print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
-                mark_client_started()
-                return wait_for_client(client, process)
+                return wait_for_client(client, process, on_client_start=mark_client_started)
             finally:
                 stop(process, group=True)
     except (Unavailable, OSError, ValueError, KeyError) as exc:
