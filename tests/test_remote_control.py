@@ -140,6 +140,24 @@ class RemoteControlTests(unittest.TestCase):
                 run.assert_called_once_with(command)
                 self.assertIn('ordinary launch', output.getvalue())
 
+    def test_only_explicit_codex_remote_control_requests_a_startup_wait(self):
+        """The host and box wrappers share the same opt-in and pairing policy."""
+        config = Config()
+        config.agents.codex.remote_control = config.agents.claude.remote_control = True
+        for container in (False, True):
+            for provider in ("codex", "claude"):
+                with self.subTest(container=container, provider=provider):
+                    command = [provider, "prompt"]
+                    automatic = runtime.remote_control_command(command, provider, config, container=container)
+                    explicit = runtime.remote_control_command(command, provider, config, container=container,
+                                                              wait_for_connection=True)
+                    self.assertNotIn("--wait-for-connection", automatic)
+                    if provider == "codex":
+                        self.assertEqual(explicit[explicit.index("_session") + 1:],
+                                         ["codex", "--wait-for-connection", *command])
+                    else:
+                        self.assertEqual(explicit, automatic)
+
     def test_only_desktop_probes_the_local_remote_control_fallback(self):
         """Remote Control sees original options; a Desktop fallback can isolate its local daemon."""
         config = Config()
@@ -215,12 +233,16 @@ class RemoteControlTests(unittest.TestCase):
 
     def test_pairing_uses_registered_clients_not_connected_transport(self):
         """Transport connection alone does not prove a phone has paired."""
+        status = {'status': 'connected', 'environmentId': 'env'}
         for data, paired in (([{'clientId': 'phone'}], True), ([], False),
-                             ([{}], False), (None, False)):
+                             ([{}, {'clientId': ''}, {'clientId': 12}], False), (None, None)):
             rpc = mock.Mock()
-            rpc.call.side_effect = [{'data': data}, {'manualPairingCode': 'TEST-CODE'}]
+            rpc.call.return_value = {'data': data}
             with self.subTest(data=data), contextlib.redirect_stderr(io.StringIO()) as output:
-                rc.pairing_notice(rpc, {'status': 'connected', 'environmentId': 'env'})
+                self.assertIs(rc.paired_client(rpc, status), paired)
+                rpc.call.reset_mock()
+                rpc.call.side_effect = [{'data': data}, {'manualPairingCode': 'TEST-CODE'}]
+                rc.pairing_notice(rpc, status)
                 self.assertEqual('Pairing code:' in output.getvalue(), not paired)
                 rpc.call.assert_any_call('remoteControl/client/list', {'environmentId': 'env', 'limit': 1})
                 self.assertEqual(rpc.call.call_count, 1 if paired else 2)
@@ -233,6 +255,8 @@ class RemoteControlTests(unittest.TestCase):
              mock.patch.object(rc.time, 'sleep'), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaisesRegex(rc.Unavailable, 'phone access is unavailable.*network/VPN'):
                 rc.connected_status(rpc)
+
+        rpc.call.assert_called_once_with('remoteControl/status/read', {}, timeout=rc.CONNECT_TIMEOUT)
 
     def test_disabled_transport_does_not_wait_for_network_recovery(self):
         """Disabled or unsupported RC states are not transient connection failures."""
@@ -343,7 +367,7 @@ state = 'connected'
 def event(kind, **values):
     with (home / 'events').open('a') as stream:
         stream.write(json.dumps(dict(kind=kind, pid=os.getpid(), args=args, **values)) + '\n')
-def response(message):
+def response(message, connection_id=None):
     global state
     method = message.get('method')
     if method == 'initialized': return None
@@ -353,13 +377,17 @@ def response(message):
     elif method == 'remoteControl/status/read':
         release = os.environ.get('RC_TEST_RELEASE_FILE')
         state = 'connected' if release and Path(release).exists() else next(states, state)
-        event('status', state=state)
+        event('status', state=state, connection_id=connection_id)
+        probe_release = os.environ.get('RC_TEST_PROBE_RELEASE_FILE')
+        while connection_id == 1 and probe_release and not Path(probe_release).exists():
+            time.sleep(.02)
         if os.environ.get('RC_TEST_BLOCK_STATUS'):
             while True: time.sleep(.1)
         result = {'status':state, 'environmentId':'test-env'}
     elif method == 'remoteControl/client/list':
-        event('client-list', state=state)
-        if state != 'connected': return {'id':message['id'], 'error':{'message':'not connected'}}
+        event('client-list', state=state, connection_id=connection_id)
+        if state != 'connected' or os.environ.get('RC_TEST_LIST_FAIL'):
+            return {'id':message['id'], 'error':{'message':'could not list clients'}}
         result = {'data': [{'clientId':'test-phone'}] if os.environ.get('RC_TEST_PAIRED') else []}
     elif method == 'remoteControl/pairing/start':
         event('pairing', state=state)
@@ -385,11 +413,19 @@ if 'app-server' in args:
         event('server', path=path)
         with socket.socket(socket.AF_UNIX) as server:
             server.bind(path); server.listen()
+            connection_id = 0
             while True:
                 connection, _ = server.accept()
+                connection_id += 1
                 with connection, connection.makefile('rb') as stream:
                     request = b''
-                    while not request.endswith(b'\r\n\r\n'): request += stream.read(1)
+                    while not request.endswith(b'\r\n\r\n'):
+                        byte = stream.read(1)
+                        if not byte:
+                            break
+                        request += byte
+                    if not request.endswith(b'\r\n\r\n'):
+                        continue
                     key = next(line.split(b':',1)[1].strip() for line in request.split(b'\r\n') if line.startswith(b'Sec-WebSocket-Key:'))
                     accept = base64.b64encode(hashlib.sha1(key+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
                     connection.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+b'\r\n\r\n')
@@ -400,18 +436,22 @@ if 'app-server' in args:
                         if size in (126,127): size = int.from_bytes(stream.read(2 if size == 126 else 8),'big')
                         mask = stream.read(4)
                         data = bytes(value ^ mask[index%4] for index,value in enumerate(stream.read(size)))
-                        result = response(json.loads(data))
+                        result = response(json.loads(data), connection_id)
                         if result is not None:
                             payload = json.dumps(result).encode()
                             length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
-                            connection.sendall(b'\x81'+length+payload)
+                            try:
+                                connection.sendall(b'\x81'+length+payload)
+                            except (BrokenPipeError, ConnectionResetError):
+                                break
 
 elif args == ['--help']:
     print('    --no-daemon')
 else:
     if os.environ.get('RC_TEST_HANDLE_INT'):
         signal.signal(signal.SIGINT, lambda *_: event('client_interrupt'))
-    event('client', remote='--remote' in args)
+    event('client', remote='--remote' in args, handoff_dir=os.environ.get('AGENT_BOX_HANDOFF_DIR'),
+          workflow_state=os.environ.get('AGENT_BOX_WORKFLOW_STATE'))
     if os.environ.get('RC_TEST_WAIT') == '1':
         while True: time.sleep(.1)
     wait_file = os.environ.get('RC_TEST_WAIT_FILE')
@@ -436,7 +476,8 @@ class ObservedMonitor(rc.Thread):
         # Signal that the wrapper has recorded the result, before letting the TUI exit.
         Path(finished).touch()
 
-rc.Thread = ObservedMonitor
+if finished:
+    rc.Thread = ObservedMonitor
 raise SystemExit(rc.main(sys.argv[3:]))
 """
 
@@ -486,11 +527,11 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def launch(self, *args, session_options=(), monitor_done=None, connect_timeout=None, **env):
         session = ['codex', *session_options, str(self.fake), *args]
-        if monitor_done is None:
+        if monitor_done is None and connect_timeout is None:
             entry = [str(HOST_LAUNCHER), '_session']
         else:
             timeout = '' if connect_timeout is None else str(connect_timeout)
-            entry = ['-c', MONITORED_SESSION, str(monitor_done), timeout]
+            entry = ['-c', MONITORED_SESSION, str(monitor_done or ''), timeout]
         process = subprocess.Popen([sys.executable, *entry, *session],
                                    env=dict(self.environment, **env), stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
@@ -512,14 +553,17 @@ class CodexLifecycleTests(unittest.TestCase):
             time.sleep(.02)
         self.assertTrue(marker.exists(), 'Remote Control monitor did not finish')
 
-    def assert_quiet_tui(self, process):
+    def assert_quiet_tui(self, process, *, checkout_grants=False):
         self.assertIsNone(process.poll())
         os.set_blocking(process.stderr.fileno(), False)
         os.set_blocking(process.stdout.fileno(), False)
         try:
-            self.assertEqual(os.read(process.stderr.fileno(), 4096), (
-                b'agent-box: Codex Remote Control is still connecting; starting Codex now '
-                b'(phone access will attach if it connects)\n'))
+            expected = (b'agent-box: Codex Remote Control is still connecting; starting Codex now '
+                        b'(phone access will attach if it connects)\n')
+            if checkout_grants:
+                expected += (b'agent-box: For workflow handoff writes with checkout --add-dir grants, '
+                             b'launch with --no-remote-control.\n')
+            self.assertEqual(os.read(process.stderr.fileno(), 4096), expected)
             with self.assertRaises(BlockingIOError):
                 os.read(process.stdout.fileno(), 4096)
         finally:
@@ -612,13 +656,80 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(pairing['state'], 'connected')
         self.assertLess(events.index(pairing), events.index(self.wait_event('client')))
 
-    def check_delayed_connection(self, *, paired):
+    def test_stalled_probe_starts_client_before_reply_and_monitors_on_a_fresh_socket(self):
+        """A stuck status RPC cannot keep the TUI closed or leave its reply on the monitor socket."""
+        release = self.home / 'connect'
+        quit_file = self.home / 'quit'
+        monitor_done = self.home / 'monitor-done'
+        process = self.launch(monitor_done=monitor_done, RC_TEST_STATUSES='connecting',
+                              RC_TEST_PROBE_RELEASE_FILE=str(release), RC_TEST_RELEASE_FILE=str(release),
+                              RC_TEST_WAIT_FILE=str(quit_file), RC_TEST_PAIRED='1')
+        probe = self.wait_event('status')
+        client = self.wait_event('client')
+        self.assertTrue(client['remote'])
+        self.assertFalse(release.exists())
+        release.touch()
+        self.wait_monitor(monitor_done)
+        events = self.events()
+        connected = next(event for event in events if event['kind'] == 'status' and event['state'] == 'connected')
+        self.assertNotEqual(connected['connection_id'], probe['connection_id'])
+        self.assertEqual(self.wait_event('client-list')['connection_id'], connected['connection_id'])
+        self.assertLess(events.index(client), events.index(connected))
+        self.assert_quiet_tui(process)
+        quit_file.touch()
+        self.assertEqual(process.wait(timeout=8), 23)
+        self.assertEqual(process.stderr.read(), b'')
+
+    def test_explicit_remote_control_waits_for_a_pairing_code_before_the_client_starts(self):
+        """On a slow link an explicit request can show pairing before the UI takes the terminal."""
+        release = self.home / 'connect'
+        quit_file = self.home / 'quit'
+        process = self.launch(session_options=['--wait-for-connection'], RC_TEST_STATUSES='connecting',
+                              RC_TEST_RELEASE_FILE=str(release), RC_TEST_WAIT_FILE=str(quit_file))
+        self.wait_event('status')
+        self.wait_event('status', after=len(self.events()))
+        self.assertFalse(any(event['kind'] == 'client' for event in self.events()))
+        release.touch()
+        client = self.wait_event('client')
+        pairing = self.wait_event('pairing')
+        events = self.events()
+        self.assertTrue(client['remote'])
+        self.assertEqual(pairing['state'], 'connected')
+        self.assertLess(events.index(pairing), events.index(client))
+        os.set_blocking(process.stderr.fileno(), False)
+        try:
+            output = os.read(process.stderr.fileno(), 4096)
+        finally:
+            os.set_blocking(process.stderr.fileno(), True)
+        self.assertIn(b'Pairing code: TEST-CODE', output)
+        quit_file.touch()
+        self.assertEqual(process.wait(timeout=8), 23)
+
+    def test_explicit_remote_control_timeout_falls_back_with_checkout_grants(self):
+        """A timed-out pairing request still gives the local CLI the verified workflow directories."""
+        roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
+        process = self.launch('fixture input', session_options=['--herdr-fallback', '--wait-for-connection',
+                                                                '--local-handoffs', *roots],
+                              connect_timeout=0.5, RC_TEST_STATUSES='connecting', RC_TEST_BLOCK_STATUS='1')
+        self.assertEqual(process.wait(timeout=8), 23)
+        client = self.wait_event('client')
+        self.assertFalse(client['remote'])
+        self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',
+                                          'fixture input'])
+        self.assertEqual(client['handoff_dir'], roots[0])
+        self.assertEqual(client['workflow_state'], str(self.home))
+        self.assert_gone(self.wait_event('server')['pid'])
+        output = process.stderr.read()
+        self.assertIn(b'phone access is unavailable', output)
+        self.assertIn(b'ordinary launch', output)
+
+    def check_delayed_connection(self, *, paired, list_fails=False):
         release = self.home / 'connect'
         quit_file = self.home / 'quit'
         monitor_done = self.home / 'monitor-done'
         process = self.launch('fixture input', monitor_done=monitor_done, RC_TEST_STATUSES='connecting,errored',
                               RC_TEST_RELEASE_FILE=str(release), RC_TEST_WAIT_FILE=str(quit_file),
-                              RC_TEST_PAIRED='1' if paired else '')
+                              RC_TEST_PAIRED='1' if paired else '', RC_TEST_LIST_FAIL='1' if list_fails else '')
         client = self.wait_event('client')
         server = self.wait_event('server')
         self.assertIn('fixture input', client['args'])
@@ -650,7 +761,19 @@ class CodexLifecycleTests(unittest.TestCase):
     def test_delayed_unpaired_connection_explains_pairing_after_the_client_exits(self):
         """A late connection must never put a pairing secret over the active terminal."""
         output = self.check_delayed_connection(paired=False)
-        self.assertIn(b'no paired device was registered; start a new session to show a pairing code', output)
+        self.assertIn(b'no paired device was registered', output)
+        self.assertIn(b'agent-box --remote-control codex', output)
+        self.assertIn(b'agent-box --host --remote-control codex', output)
+        self.assertNotIn(b'Pairing code:', output)
+
+    def test_delayed_connection_with_unknown_pairing_explains_how_to_check(self):
+        """A failed lookup cannot establish whether a registered device exists."""
+        output = self.check_delayed_connection(paired=True, list_fails=True)
+        self.assertIn(b'paired device status could not be confirmed', output)
+        self.assertIn(b'If this device still needs pairing', output)
+        self.assertIn(b'agent-box --remote-control codex', output)
+        self.assertIn(b'agent-box --host --remote-control codex', output)
+        self.assertNotIn(b'no paired device was registered', output)
         self.assertNotIn(b'Pairing code:', output)
 
     def test_unreachable_transport_leaves_the_remote_client_usable_and_reports_timeout_at_exit(self):
@@ -661,17 +784,22 @@ class CodexLifecycleTests(unittest.TestCase):
                 quit_file = self.home / (status + '-quit')
                 monitor_done = self.home / (status + '-done')
                 # Exercise the terminal outcome without a real 30-second delay.
+                roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
                 process = self.launch(monitor_done=monitor_done, connect_timeout=0,
+                                      session_options=['--local-handoffs', *roots],
                                       RC_TEST_STATUSES=status, RC_TEST_WAIT_FILE=str(quit_file))
                 client = self.wait_event('client', after=after)
                 self.assertTrue(client['remote'])
+                self.assertNotIn('--add-dir', client['args'])
                 self.wait_monitor(monitor_done)
-                self.assert_quiet_tui(process)
+                self.assert_quiet_tui(process, checkout_grants=True)
                 quit_file.touch()
                 self.assertEqual(process.wait(timeout=8), 23)
                 output = process.stderr.read()
                 self.assertIn(b'phone access was unavailable', output)
                 self.assertIn(b'check network/VPN', output)
+                self.assertIn(b'--add-dir grants', output)
+                self.assertIn(b'--no-remote-control', output)
                 self.assertIn(b'codex app-server daemon disable-remote-control', output)
                 self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()[after:]))
 
@@ -691,7 +819,8 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def test_ctrl_c_during_connection_wait_cleans_server_without_starting_client(self):
         """Cancelling startup must not wait for the VPN or launch a fallback session."""
-        process = self.launch(RC_TEST_STATUSES='connecting', RC_TEST_BLOCK_STATUS='1')
+        process = self.launch(session_options=['--wait-for-connection'],
+                              RC_TEST_STATUSES='connecting', RC_TEST_BLOCK_STATUS='1')
         self.wait_event('status')
         server = self.wait_event('server')
         os.killpg(process.pid, signal.SIGINT)

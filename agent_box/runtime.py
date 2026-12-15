@@ -4371,7 +4371,8 @@ def _runtime_main(
                 command = external_command(command, agent, api_provider, container=True, herdr_desktop=herdr_terminal)
             elif remote:
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
-                                                herdr_desktop=herdr_terminal)
+                                                herdr_desktop=herdr_terminal,
+                                                wait_for_connection=options.overrides.get("remote-control") is True)
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
@@ -5446,7 +5447,8 @@ def _host_main(
             command = external_command(command, agent, api_provider, container=False, herdr_desktop=herdr_terminal)
         elif remote:
             command = remote_control_command(command, agent, config, container=False, fallback_roots=roots,
-                                             herdr_desktop=herdr_terminal)
+                                             herdr_desktop=herdr_terminal,
+                                             wait_for_connection=options.overrides.get("remote-control") is True)
         if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
             tmux = shutil.which("tmux")
             if tmux is not None:
@@ -5503,14 +5505,15 @@ def external_command(command: list[str], agent: str, name: str, *, container: bo
 
 
 def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool, fallback_roots=(),
-                           herdr_desktop=False) -> list[str]:
+                           herdr_desktop=False, wait_for_connection: bool = False) -> list[str]:
     if not getattr(config.agents, agent).remote_control:
         return command
     launcher = helper(container)
     # Only the ordinary local fallback receives the host-verified directories.
     local = ["--local-handoffs", *map(str, fallback_roots)] if fallback_roots else []
     desktop = ["--herdr-fallback"] if herdr_desktop and agent == "codex" else []
-    return [*launcher, "_session", agent, *desktop, *local, *command]
+    wait = ["--wait-for-connection"] if wait_for_connection and agent == "codex" else []
+    return [*launcher, "_session", agent, *desktop, *wait, *local, *command]
 
 
 def remote_control_invocation(agent: str, rest: list[str], options: LaunchOptions | None = None) -> bool:

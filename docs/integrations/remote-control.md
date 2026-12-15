@@ -39,25 +39,34 @@ Telegram channels and browser arguments are not rewritten.
 
 ## Codex
 
-agent-box checks the effective Codex configuration and ChatGPT login, then
-starts a private app-server for this session. Once its Unix socket is ready,
-the launcher briefly checks Remote Control. If the transport is still
-connecting or retrying, the terminal opens on that same server and you can
-start a conversation while the transport retries for up to 30 seconds.
-An already paired device can open that conversation when the transport connects.
-The socket is private and the server opens no public port.
+With the saved opt-in, agent-box checks your Codex configuration and ChatGPT
+login, then starts a private app-server for the session. Once the private Unix
+socket is ready, agent-box checks Remote Control for about half a second. If
+the transport is still connecting or retrying, the TUI opens promptly on the
+same server. You can send your first message while agent-box checks the
+transport for up to 30 seconds. An already paired device can open that
+conversation once the transport connects.
 
-When Remote Control connects during startup, a session without a registered
-device shows a short-lived pairing code before the terminal UI opens. Keep
-the session running while pairing. When the transport connects after the
-terminal opens, agent-box keeps pairing codes out of the live UI. If you
-still need to pair, exit and start a new session when the transport is
-reachable to display a code. Ctrl-C cancels startup before the terminal opens.
+For first-time pairing on a slow connection, run
+`agent-box --remote-control codex` in a workspace or
+`agent-box --host --remote-control codex` on the host. An explicit request
+waits up to 30 seconds for the transport before opening the TUI. Ctrl-C
+cancels startup. If the wait times out, agent-box opens the local CLI with any
+checkout-specific workflow handoff grants.
 
-If transport retries expire, you can keep using the conversation locally.
-The launcher reports the timeout after you exit. Check network/VPN access to
-ChatGPT before retrying in a new session. Host and workspace routes can both
-be affected by selective VPN rules or TLS handling.
+When Remote Control connects before the TUI opens, agent-box shows a
+short-lived pairing code if it cannot confirm a paired device. Keep the
+session running while pairing. If it connects after the TUI opens and you
+still need a code, exit and start a session with explicit `--remote-control`.
+The launcher reports pairing issues and connection timeouts after you exit
+the TUI.
+
+With the saved opt-in, you can keep using the conversation locally if the
+transport fails to connect. Remote client mode cannot carry local `--add-dir`
+workflow handoff grants. Use `--no-remote-control` when a bound checkout needs
+those writes while Remote Control is unreachable. Check network/VPN access
+to ChatGPT before retrying. Selective VPN rules and TLS handling can affect
+both launch modes.
 
 The native Codex managed daemon and the private app-server share the same
 Remote Control identity for one `CODEX_HOME`. If the daemon is already online,

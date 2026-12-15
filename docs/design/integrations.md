@@ -118,14 +118,22 @@ host stays the source of truth; changes made in the box disappear with it.
 
 ## Remote Control
 
-- Codex Remote Control runs a private app-server per session. After a short
-  probe, the terminal connects over its private Unix socket while a slow remote
-  transport retries in the background. The same app-server owns the terminal's
-  conversation throughout. Pairing requires a confirmed connection and runs
-  only before the TUI starts. The monitor keeps the terminal quiet until exit.
-  The server opens no public port and receives the launch's `-c` overrides,
-  model and permission settings in the same provider home, project directory
-  and namespaces. `config.toml` and profiles are not rewritten by the launcher.
+- Codex Remote Control runs a private app-server per session. With the saved
+  opt-in, the launcher limits the initial transport probe to about half a
+  second. If the transport is still connecting, the terminal opens promptly
+  over the private Unix socket and the monitor retries with a fresh socket.
+  The same server keeps the conversation and the terminal's first input. The
+  monitor reports connection or pairing issues after the TUI exits.
+- Explicit `--remote-control` waits up to 30 seconds for the transport before
+  opening the TUI, so first-time pairing can work on a slow connection. Pairing
+  requires a confirmed connection and runs only before the TUI starts. An
+  explicit wait that times out falls back to the local CLI with any verified
+  checkout grants. The remote client cannot carry the local `--add-dir`
+  workflow handoff grants. Use `--no-remote-control` when a bound checkout
+  needs those writes while Remote Control is unreachable.
+- The private app-server listens only on its Unix socket and receives the launch's `-c`
+  overrides, model and permission settings in the same provider home, project
+  directory and namespaces. Codex evaluates its existing configuration there.
 - When the saved opt-in is enabled, host `apply_config` runs
   `codex app-server daemon disable-remote-control` against the effective
   `CODEX_HOME` and reports a warning if the installed command fails. The two

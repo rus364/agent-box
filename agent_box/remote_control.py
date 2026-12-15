@@ -30,6 +30,10 @@ INITIAL_CONNECT_WAIT = 0.5
 INITIAL_POLL_INTERVAL = 0.1
 CONNECT_HELP = ("check network/VPN access to ChatGPT or disable Remote Control on the native Codex daemon "
                 "(codex app-server daemon disable-remote-control)")
+RPC_TIMEOUT_MESSAGE = "Codex app-server did not answer in time"
+PAIRING_HELP = ("run agent-box --remote-control codex (or agent-box --host --remote-control codex) "
+                "to wait for a pairing code")
+HANDOFF_HELP = "For workflow handoff writes with checkout --add-dir grants, launch with --no-remote-control."
 MAX_REPLY = 8 * 1024 * 1024
 
 
@@ -203,6 +207,13 @@ def stop(process: subprocess.Popen, *, group: bool = False) -> None:
             process.wait()
 
 
+def reply_time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Unavailable(RPC_TIMEOUT_MESSAGE)
+    return remaining
+
+
 class Rpc:
     """Bounded JSON-line requests over the provider's local transport."""
     def __init__(self, reader, write):
@@ -210,27 +221,29 @@ class Rpc:
         self.buffer = b""
         self.sequence = 0
 
-    def call(self, method: str, params: dict) -> dict:
+    def call(self, method: str, params: dict, *, timeout: float | None = None) -> dict:
+        deadline = time.monotonic() + (START_TIMEOUT if timeout is None else timeout)
         self.sequence += 1
-        self.write((json.dumps({"id": self.sequence, "method": method, "params": params}) + "\n").encode())
-        deadline = time.monotonic() + START_TIMEOUT
-        while True:
-            reply = self.read_message(deadline)
-            if not isinstance(reply, dict):
-                raise Unavailable("Codex app-server returned an invalid message")
-            if reply.get("id") != self.sequence:
-                if time.monotonic() >= deadline:
-                    raise Unavailable("Codex app-server did not answer in time")
-                continue
-            if "error" in reply or not isinstance(reply.get("result"), dict):
-                raise Unavailable("installed Codex does not support the required app-server request")
-            return reply["result"]
+        request = json.dumps({"id": self.sequence, "method": method, "params": params}) + "\n"
+        try:
+            self.write(request.encode(), deadline)
+            while True:
+                reply = self.read_message(deadline)
+                if not isinstance(reply, dict):
+                    raise Unavailable("Codex app-server returned an invalid message")
+                if reply.get("id") != self.sequence:
+                    reply_time_left(deadline)
+                    continue
+                if "error" in reply or not isinstance(reply.get("result"), dict):
+                    raise Unavailable("installed Codex does not support the required app-server request")
+                return reply["result"]
+        except TimeoutError:
+            raise Unavailable(RPC_TIMEOUT_MESSAGE) from None
 
     def read_message(self, deadline: float) -> dict:
         while b"\n" not in self.buffer:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.reader], [], [], remaining)[0]:
-                raise Unavailable("Codex app-server did not answer in time")
+            if not select.select([self.reader], [], [], reply_time_left(deadline))[0]:
+                raise Unavailable(RPC_TIMEOUT_MESSAGE)
             chunk = os.read(self.reader.fileno(), 65536)
             if not chunk:
                 raise Unavailable("Codex app-server closed its connection")
@@ -240,21 +253,22 @@ class Rpc:
         line, self.buffer = self.buffer.split(b"\n", 1)
         return json.loads(line)
 
-    def initialize(self) -> None:
+    def initialize(self, *, timeout: float = START_TIMEOUT) -> None:
+        deadline = time.monotonic() + timeout
         self.call("initialize", {"clientInfo": {"name": "agent_box", "version": "1"},
-                                 "capabilities": {"experimentalApi": True}})
-        self.write(b'{"method":"initialized","params":{}}\n')
+                                 "capabilities": {"experimentalApi": True}}, timeout=timeout)
+        self.write(b'{"method":"initialized","params":{}}\n', deadline)
 
 
 class UnixRpc(Rpc):
     """Codex Unix sockets carry WebSocket frames, unlike its stdio transport."""
-    def __init__(self, connection: socket.socket):
+    def __init__(self, connection: socket.socket, *, deadline: float):
         super().__init__(connection, self.send_text)
         key = base64.b64encode(os.urandom(16)).decode()
+        connection.settimeout(reply_time_left(deadline))
         connection.sendall((f"GET /rpc HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
                             f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                             f"Sec-WebSocket-Key: {key}\r\n\r\n").encode())
-        deadline = time.monotonic() + START_TIMEOUT
         header = b""
         while b"\r\n\r\n" not in header:
             header += self.read_exact(1, deadline)
@@ -273,10 +287,7 @@ class UnixRpc(Rpc):
     def read_exact(self, size: int, deadline: float) -> bytes:
         data = b""
         while len(data) < size:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise Unavailable("Codex app-server did not answer in time")
-            self.reader.settimeout(remaining)
+            self.reader.settimeout(reply_time_left(deadline))
             chunk = self.reader.recv(size - len(data))
             if not chunk:
                 raise Unavailable("Codex app-server closed its connection")
@@ -292,8 +303,8 @@ class UnixRpc(Rpc):
         self.reader.sendall(bytes([128 | opcode]) + length + mask
                             + bytes(byte ^ mask[index % 4] for index, byte in enumerate(data)))
 
-    def send_text(self, data: bytes) -> None:
-        self.reader.settimeout(START_TIMEOUT)
+    def send_text(self, data: bytes, deadline: float) -> None:
+        self.reader.settimeout(reply_time_left(deadline))
         self.send_frame(data, 1)
 
     def read_message(self, deadline: float) -> dict:
@@ -313,6 +324,7 @@ class UnixRpc(Rpc):
                 if size > 125 or not first & 128:
                     raise Unavailable("invalid Codex WebSocket control frame")
                 if opcode == 9:
+                    self.reader.settimeout(reply_time_left(deadline))
                     self.send_frame(payload, 10)
                 continue
             if opcode not in (0, 1) or (opcode == 0) != started:
@@ -323,6 +335,14 @@ class UnixRpc(Rpc):
                 return json.loads(message)
 
 
+def connect_unix_rpc(connection: socket.socket, endpoint: Path, deadline: float) -> UnixRpc:
+    connection.settimeout(reply_time_left(deadline))
+    connection.connect(str(endpoint))
+    rpc = UnixRpc(connection, deadline=deadline)
+    rpc.initialize(timeout=reply_time_left(deadline))
+    return rpc
+
+
 def preflight(server: list[str], cwd: Path) -> None:
     """Ask Codex for effective layered config/auth without enrolling in RC."""
     env = dict(os.environ, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED="1")
@@ -330,7 +350,7 @@ def preflight(server: list[str], cwd: Path) -> None:
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                start_new_session=True)
     try:
-        def write(data):
+        def write(data, _deadline):
             process.stdin.write(data)
             process.stdin.flush()
         rpc = Rpc(process.stdout, write)
@@ -382,47 +402,57 @@ def wait_for_client(command: list[str], server: subprocess.Popen | None = None, 
             signal.signal(signal.SIGINT, previous)
 
 
-def connection_status(rpc: Rpc) -> dict:
-    status = rpc.call("remoteControl/status/read", {})
-    if status.get("status") not in ("connecting", "errored", "connected"):
-        raise Unavailable("Codex Remote Control is unavailable for this account/configuration")
-    return status
-
-
-def connected_status(rpc: Rpc, *, timeout=CONNECT_TIMEOUT, interval=0.5, raise_on_timeout=True) -> dict | None:
+def connected_status(rpc: Rpc, *, timeout=CONNECT_TIMEOUT, interval=0.5, raise_on_timeout=True,
+                     stop_event: Event | None = None) -> dict | None:
     """Enrollment retries can recover from errored; pairing needs a live transport."""
     deadline = time.monotonic() + timeout
     announced = False
-    while True:
-        status = connection_status(rpc)
-        if status["status"] == "connected":
+    while (remaining := deadline - time.monotonic()) > 0:
+        if stop_event is not None and stop_event.is_set():
+            return None
+        try:
+            status = rpc.call("remoteControl/status/read", {}, timeout=max(0.05, remaining))
+        except Unavailable as exc:
+            if str(exc) != RPC_TIMEOUT_MESSAGE:
+                raise
+            break
+        if status.get("status") == "connected":
             return status
+        if status.get("status") not in ("connecting", "errored"):
+            raise Unavailable("Codex Remote Control is unavailable for this account/configuration")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            if raise_on_timeout:
-                raise Unavailable(f"Codex Remote Control did not connect; phone access is unavailable; {CONNECT_HELP}, "
-                                  "then retry a new session")
-            return None
+            break
         if raise_on_timeout and not announced:
             print("agent-box: waiting for Codex Remote Control to connect", file=sys.stderr)
             announced = True
-        time.sleep(min(interval, remaining))
+        delay = min(interval, remaining)
+        if stop_event is None:
+            time.sleep(delay)
+        elif stop_event.wait(delay):
+            return None
+    if raise_on_timeout:
+        raise Unavailable(f"Codex Remote Control did not connect; phone access is unavailable; {CONNECT_HELP}. "
+                          "Retry in a new session.")
+    return None
 
 
-def paired_client(rpc: Rpc, status: dict) -> bool:
+def paired_client(rpc: Rpc, status: dict) -> bool | None:
     environment = status.get("environmentId")
     if not isinstance(environment, str) or not environment:
-        return False
+        return None
     try:
         clients = rpc.call("remoteControl/client/list", {"environmentId": environment, "limit": 1}).get("data")
     except Unavailable:
-        return False
-    return (isinstance(clients, list) and any(isinstance(client, dict)
-            and isinstance(client.get("clientId"), str) and client["clientId"] for client in clients))
+        return None
+    if not isinstance(clients, list):
+        return None
+    return any(isinstance(client, dict) and isinstance(client.get("clientId"), str)
+               and bool(client["clientId"]) for client in clients)
 
 
 def pairing_notice(rpc: Rpc, status: dict) -> None:
-    if paired_client(rpc, status):
+    if paired_client(rpc, status) is True:
         print("agent-box: Codex Remote Control has a paired device; open this conversation in the app", file=sys.stderr)
         return
     pairing = rpc.call("remoteControl/pairing/start", {"manualCode": True})
@@ -436,56 +466,70 @@ def pairing_notice(rpc: Rpc, status: dict) -> None:
           "----------------------------\n", file=sys.stderr)
 
 
-def wait_for_connecting_client(client: list[str], server: subprocess.Popen, rpc: UnixRpc,
-                               connection: socket.socket, deadline: float) -> int:
+def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endpoint: Path,
+                               deadline: float, *, checkout_grants: bool) -> int:
     """Keep the private server under the live TUI while phone access catches up."""
     stop_event = Event()
-    outcome: tuple[str, bool | str] | None = None
+    timeout_notice = ("Codex Remote Control did not connect within the retry window, so "
+                      f"phone access was unavailable during that time. To retry, {CONNECT_HELP}.")
+    if checkout_grants:
+        timeout_notice += f" {HANDOFF_HELP}"
+    notice_after_exit = None
 
-    def monitor_connection() -> None:
-        nonlocal outcome
+    with socket.socket(socket.AF_UNIX) as connection:
+        def monitor_connection() -> None:
+            nonlocal notice_after_exit
+            try:
+                if time.monotonic() >= deadline:
+                    notice_after_exit = timeout_notice
+                    return
+                rpc = connect_unix_rpc(connection, endpoint, deadline)
+                status = connected_status(rpc, timeout=deadline - time.monotonic(),
+                                          raise_on_timeout=False, stop_event=stop_event)
+                if status is None:
+                    if not stop_event.is_set():
+                        notice_after_exit = timeout_notice
+                    return
+                if stop_event.is_set():
+                    return
+                paired = paired_client(rpc, status)
+                if paired is False:
+                    notice_after_exit = ("Codex Remote Control connected during this session, but no paired device "
+                                         f"was registered. To pair this device, {PAIRING_HELP}.")
+                elif paired is None:
+                    notice_after_exit = ("Codex Remote Control connected during this session, but paired device status "
+                                         f"could not be confirmed. If this device still needs pairing, {PAIRING_HELP}.")
+            except Unavailable as exc:
+                if not stop_event.is_set():
+                    notice_after_exit = timeout_notice if str(exc) == RPC_TIMEOUT_MESSAGE else str(exc)
+            except TimeoutError:
+                if not stop_event.is_set():
+                    notice_after_exit = timeout_notice
+            except (OSError, ValueError, KeyError):
+                if not stop_event.is_set():
+                    notice_after_exit = "Could not check Codex Remote Control. Phone access is unconfirmed."
+
+        print("agent-box: Codex Remote Control is still connecting; starting Codex now "
+              "(phone access will attach if it connects)", file=sys.stderr)
+        if checkout_grants:
+            print(f"agent-box: {HANDOFF_HELP}", file=sys.stderr)
+        monitor = Thread(target=monitor_connection, daemon=True)
         try:
-            while not stop_event.is_set():
-                status = connection_status(rpc)
-                if status["status"] == "connected":
-                    outcome = ("connected", paired_client(rpc, status))
-                    return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    outcome = ("timeout", "Codex Remote Control did not connect during this session; "
-                               f"phone access was unavailable; {CONNECT_HELP}")
-                    return
-                stop_event.wait(min(0.5, remaining))
-        except Unavailable as exc:
-            if not stop_event.is_set():
-                outcome = ("unavailable", str(exc))
-        except (OSError, ValueError, KeyError):
-            if not stop_event.is_set():
-                outcome = ("unavailable", "could not check Codex Remote Control; phone access is unconfirmed")
-
-    print("agent-box: Codex Remote Control is still connecting; starting Codex now "
-          "(phone access will attach if it connects)", file=sys.stderr)
-    monitor = Thread(target=monitor_connection, daemon=True)
-    try:
-        monitor.start()
-        result = wait_for_client(client, server)
-    finally:
-        stop_event.set()
-        with contextlib.suppress(OSError):
-            connection.shutdown(socket.SHUT_RDWR)
-        connection.close()
-        if monitor.ident is not None:
-            monitor.join(timeout=2)
-    if result >= 0 and server.poll() is None and outcome:
-        if outcome[0] in {"timeout", "unavailable"}:
-            print(f"agent-box: {outcome[1]}", file=sys.stderr)
-        elif outcome == ("connected", False):
-            print("agent-box: Codex Remote Control connected during this session, but no paired device "
-                  "was registered; start a new session to show a pairing code", file=sys.stderr)
+            monitor.start()
+            result = wait_for_client(client, server)
+        finally:
+            stop_event.set()
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+            connection.close()
+            if monitor.ident is not None:
+                monitor.join(timeout=2)
+    if result >= 0 and server.poll() is None and notice_after_exit:
+        print(f"agent-box: {notice_after_exit}", file=sys.stderr)
     return result
 
 
-def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False) -> int:
+def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wait_for_connection: bool = False) -> int:
     client_started = False
     try:
         server, client, cwd = codex_commands(command)
@@ -507,17 +551,20 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False) ->
                 args, tail = options(client)
                 client = [client[0], *args, "--remote", f"unix://{endpoint}", *tail]
                 with socket.socket(socket.AF_UNIX) as connection:
-                    connection.settimeout(START_TIMEOUT)
-                    connection.connect(str(endpoint))
-                    rpc = UnixRpc(connection)
-                    rpc.initialize()
+                    rpc = connect_unix_rpc(connection, endpoint, time.monotonic() + START_TIMEOUT)
                     deadline = time.monotonic() + CONNECT_TIMEOUT
-                    status = connected_status(rpc, timeout=INITIAL_CONNECT_WAIT,
-                                              interval=INITIAL_POLL_INTERVAL, raise_on_timeout=False)
-                    if status is None:
-                        client_started = True
-                        return wait_for_connecting_client(client, process, rpc, connection, deadline)
-                    pairing_notice(rpc, status)
+                    if wait_for_connection:
+                        status = connected_status(rpc, timeout=CONNECT_TIMEOUT)
+                    else:
+                        status = connected_status(rpc, timeout=INITIAL_CONNECT_WAIT,
+                                                  interval=INITIAL_POLL_INTERVAL, raise_on_timeout=False)
+                    if status is not None:
+                        pairing_notice(rpc, status)
+                if status is None:
+                    # A timed-out status request may have left a partial frame on the probe socket.
+                    client_started = True
+                    return wait_for_connecting_client(client, process, endpoint, deadline,
+                                                      checkout_grants=bool(fallback_roots))
                 print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
                 client_started = True
                 return wait_for_client(client, process)
@@ -552,9 +599,13 @@ def main(arguments: list[str]) -> int:
             desktop = command[:1] == ["--herdr-fallback"]
             if desktop:
                 command = command[1:]
+            wait = command[:1] == ["--wait-for-connection"]
+            if wait:
+                command = command[1:]
+            roots = ()
             if command[:1] == ["--local-handoffs"] and len(command) >= 4:
-                return run_codex(command[3:], command[1:3], herdr_fallback=desktop)
-            return run_codex(command, herdr_fallback=desktop)
+                roots, command = command[1:3], command[3:]
+            return run_codex(command, roots, herdr_fallback=desktop, wait_for_connection=wait)
         try:
             candidate = claude_command(command)
             if candidate != command:
