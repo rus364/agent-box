@@ -248,6 +248,20 @@ class RemoteControlTests(unittest.TestCase):
                                          timeout=None)
                 self.assertEqual(rpc.call.call_count, 1 if paired else 2)
 
+    def test_explicit_pairing_abandons_rpc_after_client_list_timeout(self):
+        """A timed-out client lookup can leave the WebSocket out of sync before pairing."""
+        status = {'status': 'connected', 'environmentId': 'env'}
+        for check in (rc.paired_client, rc.pairing_notice):
+            with self.subTest(check=check.__name__):
+                rpc = mock.Mock()
+                timeout = rc.Unavailable(rc.RPC_TIMEOUT_MESSAGE)
+                rpc.call.side_effect = timeout
+                with self.assertRaises(rc.Unavailable) as raised:
+                    check(rpc, status, deadline=None)
+                self.assertIs(raised.exception, timeout)
+                rpc.call.assert_called_once_with('remoteControl/client/list', {'environmentId': 'env', 'limit': 1},
+                                                 timeout=None)
+
     def test_automatic_pairing_uses_the_remaining_probe_time_for_each_request(self):
         """A slow client lookup leaves less time to request a pairing code."""
         status = {'status': 'connected', 'environmentId': 'env'}

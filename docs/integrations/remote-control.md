@@ -59,7 +59,8 @@ short-lived pairing code if it cannot confirm a paired device. Keep the
 session running while pairing. If it connects after the TUI opens and you
 still need a code, exit and start a session with explicit `--remote-control`.
 The launcher reports pairing issues and connection timeouts after you exit
-the TUI.
+the TUI. In tmux-wrapped sessions, the pane closes on exit, so use
+`--remote-control` to wait for pairing or `--no-tmux` to read exit notices directly.
 
 With the saved opt-in, you can keep using the conversation locally if the
 transport fails to connect. Remote client mode cannot carry local `--add-dir`

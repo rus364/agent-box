@@ -447,7 +447,7 @@ def paired_client(rpc: Rpc, status: dict, *, deadline: float | None = None) -> b
         clients = rpc.call("remoteControl/client/list", {"environmentId": environment, "limit": 1},
                            timeout=timeout).get("data")
     except Unavailable as exc:
-        if deadline is not None and str(exc) == RPC_TIMEOUT_MESSAGE:
+        if str(exc) == RPC_TIMEOUT_MESSAGE:
             raise
         return None
     if not isinstance(clients, list):
