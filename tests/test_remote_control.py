@@ -615,7 +615,9 @@ class CodexLifecycleTests(unittest.TestCase):
         os.set_blocking(process.stdout.fileno(), False)
         try:
             expected = (b'agent-box: Codex Remote Control setup is still in progress. Starting Codex now '
-                        b'(phone access will attach if it connects)\n')
+                        b'(an already paired device will attach if it connects; to pair a new device, '
+                        b'run agent-box --remote-control codex (or agent-box --host --remote-control codex) '
+                        b'to wait for a pairing code)\n')
             if checkout_grants:
                 expected += (b'agent-box: For workflow handoff writes with checkout --add-dir grants, '
                              b'launch with --no-remote-control.\n')
@@ -910,15 +912,21 @@ class CodexLifecycleTests(unittest.TestCase):
                 after = len(self.events())
                 quit_file = self.home / (status + '-quit')
                 monitor_done = self.home / (status + '-done')
-                # Exercise the terminal outcome without a real 30-second delay.
+                # Leave time for background polls after the short startup probe.
                 roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
-                process = self.launch(monitor_done=monitor_done, connect_timeout=0,
+                process = self.launch(monitor_done=monitor_done, connect_timeout=3,
                                       session_options=['--local-handoffs', *roots],
                                       RC_TEST_STATUSES=status, RC_TEST_WAIT_FILE=str(quit_file))
                 client = self.wait_event('client', after=after)
                 self.assertTrue(client['remote'])
                 self.assertNotIn('--add-dir', client['args'])
                 self.wait_monitor(monitor_done)
+                events = self.events()[after:]
+                live_events = events[events.index(client) + 1:]
+                self.assertTrue(any(event['kind'] == 'status' and event['connection_id'] != 1
+                                    for event in live_events),
+                                'No background status poll during the live client session')
+                os.kill(client['pid'], 0)
                 self.assert_quiet_tui(process, checkout_grants=True)
                 quit_file.touch()
                 self.assertEqual(process.wait(timeout=8), 23)

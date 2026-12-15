@@ -526,7 +526,8 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                     notice_after_exit = "Could not check Codex Remote Control. Phone access is unconfirmed."
 
         print("agent-box: Codex Remote Control setup is still in progress. Starting Codex now "
-              "(phone access will attach if it connects)", file=sys.stderr)
+              f"(an already paired device will attach if it connects; to pair a new device, {PAIRING_HELP})",
+              file=sys.stderr)
         if checkout_grants:
             print(f"agent-box: {HANDOFF_HELP}", file=sys.stderr)
         monitor = Thread(target=monitor_connection, daemon=True)
