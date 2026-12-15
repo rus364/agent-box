@@ -242,10 +242,24 @@ class RemoteControlTests(unittest.TestCase):
                 self.assertIs(rc.paired_client(rpc, status), paired)
                 rpc.call.reset_mock()
                 rpc.call.side_effect = [{'data': data}, {'manualPairingCode': 'TEST-CODE'}]
-                rc.pairing_notice(rpc, status)
+                self.assertTrue(rc.pairing_notice(rpc, status))
                 self.assertEqual('Pairing code:' in output.getvalue(), not paired)
-                rpc.call.assert_any_call('remoteControl/client/list', {'environmentId': 'env', 'limit': 1})
+                rpc.call.assert_any_call('remoteControl/client/list', {'environmentId': 'env', 'limit': 1},
+                                         timeout=None)
                 self.assertEqual(rpc.call.call_count, 1 if paired else 2)
+
+    def test_automatic_pairing_uses_the_remaining_probe_time_for_each_request(self):
+        """A slow client lookup leaves less time to request a pairing code."""
+        status = {'status': 'connected', 'environmentId': 'env'}
+        rpc = mock.Mock()
+        rpc.call.side_effect = [{'data': []}, {'manualPairingCode': 'TEST-CODE'}]
+        with mock.patch.object(rc.time, 'monotonic', side_effect=[1.5, 1.75]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(rc.pairing_notice(rpc, status, deadline=2))
+        self.assertEqual(rpc.call.call_args_list, [
+            mock.call('remoteControl/client/list', {'environmentId': 'env', 'limit': 1}, timeout=0.5),
+            mock.call('remoteControl/pairing/start', {'manualCode': True}, timeout=0.25),
+        ])
 
     def test_offline_transport_has_a_bounded_wait_and_actionable_diagnostic(self):
         """A broken VPN must still allow local work without blaming account eligibility."""
@@ -360,13 +374,17 @@ class NativeCodexDaemonTests(unittest.TestCase):
 FAKE_CODEX = r'''
 import base64, hashlib, json, os, signal, socket, subprocess, sys, time
 from pathlib import Path
+from threading import Lock, Thread
 home = Path(os.environ['CODEX_HOME'])
 args = sys.argv[1:]
 states = iter(os.environ.get('RC_TEST_STATUSES', 'connected').split(','))
 state = 'connected'
+state_lock = Lock()
+
 def event(kind, **values):
     with (home / 'events').open('a') as stream:
         stream.write(json.dumps(dict(kind=kind, pid=os.getpid(), args=args, **values)) + '\n')
+
 def response(message, connection_id=None):
     global state
     method = message.get('method')
@@ -376,26 +394,64 @@ def response(message, connection_id=None):
     elif method == 'account/read': result = {'account': {'type':os.environ.get('RC_TEST_ACCOUNT', 'chatgpt')}}
     elif method == 'remoteControl/status/read':
         release = os.environ.get('RC_TEST_RELEASE_FILE')
-        state = 'connected' if release and Path(release).exists() else next(states, state)
-        event('status', state=state, connection_id=connection_id)
-        probe_release = os.environ.get('RC_TEST_PROBE_RELEASE_FILE')
-        while connection_id == 1 and probe_release and not Path(probe_release).exists():
-            time.sleep(.02)
+        with state_lock:
+            state = 'connected' if release and Path(release).exists() else next(states, state)
+            result = {'status':state, 'environmentId':'test-env'}
+            event('status', state=state, connection_id=connection_id)
         if os.environ.get('RC_TEST_BLOCK_STATUS'):
             while True: time.sleep(.1)
-        result = {'status':state, 'environmentId':'test-env'}
     elif method == 'remoteControl/client/list':
-        event('client-list', state=state, connection_id=connection_id)
-        if state != 'connected' or os.environ.get('RC_TEST_LIST_FAIL'):
+        current_state = state
+        event('client-list', state=current_state, connection_id=connection_id)
+        if current_state != 'connected' or os.environ.get('RC_TEST_LIST_FAIL'):
             return {'id':message['id'], 'error':{'message':'could not list clients'}}
         result = {'data': [{'clientId':'test-phone'}] if os.environ.get('RC_TEST_PAIRED') else []}
     elif method == 'remoteControl/pairing/start':
-        event('pairing', state=state)
-        if state != 'connected': return {'id':message['id'], 'error':{'message':'not connected'}}
+        current_state = state
+        event('pairing', state=current_state, connection_id=connection_id)
+        if current_state != 'connected': return {'id':message['id'], 'error':{'message':'not connected'}}
         if os.environ.get('RC_TEST_PAIR_FAIL'): return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
         result = {'manualPairingCode':'TEST-CODE'}
+    elif method == 'turn/start':
+        event('turn_accepted', text=message['params']['text'], connection_id=connection_id)
+        result = {'ok': True}
     else: return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
     return {'id':message['id'], 'result':result}
+
+def serve_connection(connection, connection_id):
+    probe_release = os.environ.get('RC_TEST_PROBE_RELEASE_FILE')
+    probe_method = os.environ.get('RC_TEST_PROBE_METHOD', 'remoteControl/status/read')
+    try:
+        with connection, connection.makefile('rb') as stream:
+            request = b''
+            while not request.endswith(b'\r\n\r\n'):
+                byte = stream.read(1)
+                if not byte:
+                    return
+                request += byte
+            key = next(line.split(b':',1)[1].strip() for line in request.split(b'\r\n')
+                       if line.startswith(b'Sec-WebSocket-Key:'))
+            accept = base64.b64encode(hashlib.sha1(key+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
+            connection.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n'
+                               b'Connection: Upgrade\r\nSec-WebSocket-Accept: '+accept+b'\r\n\r\n')
+            while len(header := stream.read(2)) == 2:
+                size = header[1] & 127
+                if size in (126,127): size = int.from_bytes(stream.read(2 if size == 126 else 8),'big')
+                mask = stream.read(4)
+                data = bytes(value ^ mask[index%4] for index,value in enumerate(stream.read(size)))
+                message = json.loads(data)
+                result = response(message, connection_id)
+                if result is None:
+                    continue
+                if connection_id == 1 and probe_release and message['method'] == probe_method:
+                    while not Path(probe_release).exists():
+                        time.sleep(.02)
+                payload = json.dumps(result).encode()
+                length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
+                connection.sendall(b'\x81'+length+payload)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+
 if 'app-server' in args:
     if os.environ.get('RC_TEST_LOG_PROXY'):
         print(os.environ['HTTPS_PROXY'], file=sys.stderr, flush=True)
@@ -417,33 +473,7 @@ if 'app-server' in args:
             while True:
                 connection, _ = server.accept()
                 connection_id += 1
-                with connection, connection.makefile('rb') as stream:
-                    request = b''
-                    while not request.endswith(b'\r\n\r\n'):
-                        byte = stream.read(1)
-                        if not byte:
-                            break
-                        request += byte
-                    if not request.endswith(b'\r\n\r\n'):
-                        continue
-                    key = next(line.split(b':',1)[1].strip() for line in request.split(b'\r\n') if line.startswith(b'Sec-WebSocket-Key:'))
-                    accept = base64.b64encode(hashlib.sha1(key+b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())
-                    connection.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+b'\r\n\r\n')
-                    while True:
-                        header = stream.read(2)
-                        if not header: break
-                        size = header[1] & 127
-                        if size in (126,127): size = int.from_bytes(stream.read(2 if size == 126 else 8),'big')
-                        mask = stream.read(4)
-                        data = bytes(value ^ mask[index%4] for index,value in enumerate(stream.read(size)))
-                        result = response(json.loads(data), connection_id)
-                        if result is not None:
-                            payload = json.dumps(result).encode()
-                            length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
-                            try:
-                                connection.sendall(b'\x81'+length+payload)
-                            except (BrokenPipeError, ConnectionResetError):
-                                break
+                Thread(target=serve_connection, args=(connection, connection_id), daemon=True).start()
 
 elif args == ['--help']:
     print('    --no-daemon')
@@ -452,6 +482,17 @@ else:
         signal.signal(signal.SIGINT, lambda *_: event('client_interrupt'))
     event('client', remote='--remote' in args, handoff_dir=os.environ.get('AGENT_BOX_HANDOFF_DIR'),
           workflow_state=os.environ.get('AGENT_BOX_WORKFLOW_STATE'))
+    turn_input = os.environ.get('RC_TEST_TURN_INPUT')
+    if '--remote' in args and turn_input is not None:
+        from agent_box.remote_control import connect_unix_rpc
+
+        endpoint = Path(args[args.index('--remote') + 1].removeprefix('unix://'))
+        with socket.socket(socket.AF_UNIX) as connection:
+            rpc = connect_unix_rpc(connection, endpoint, time.monotonic() + 8)
+            event('prompt_ready')
+            if rpc.call('turn/start', {'text': turn_input}, timeout=8) != {'ok': True}:
+                raise RuntimeError('Fake app-server did not accept the turn')
+            event('turn_done')
     if os.environ.get('RC_TEST_WAIT') == '1':
         while True: time.sleep(.1)
     wait_file = os.environ.get('RC_TEST_WAIT_FILE')
@@ -492,7 +533,8 @@ class CodexLifecycleTests(unittest.TestCase):
         self.fake.write_text('#!' + sys.executable + '\n' + FAKE_CODEX)
         self.fake.chmod(0o700)
         self.environment = dict(os.environ, CODEX_HOME=str(self.home),
-                                AGENT_BOX_STATE_DIR=str(self.home / 'state'))
+                                AGENT_BOX_STATE_DIR=str(self.home / 'state'),
+                                PYTHONPATH=str(Path(rc.__file__).resolve().parent.parent))
         for key in list(self.environment):
             if key.startswith('RC_TEST_') or key == 'OPENAI_BASE_URL':
                 del self.environment[key]
@@ -558,7 +600,7 @@ class CodexLifecycleTests(unittest.TestCase):
         os.set_blocking(process.stderr.fileno(), False)
         os.set_blocking(process.stdout.fileno(), False)
         try:
-            expected = (b'agent-box: Codex Remote Control is still connecting; starting Codex now '
+            expected = (b'agent-box: Codex Remote Control setup is still in progress. Starting Codex now '
                         b'(phone access will attach if it connects)\n')
             if checkout_grants:
                 expected += (b'agent-box: For workflow handoff writes with checkout --add-dir grants, '
@@ -656,29 +698,78 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(pairing['state'], 'connected')
         self.assertLess(events.index(pairing), events.index(self.wait_event('client')))
 
-    def test_stalled_probe_starts_client_before_reply_and_monitors_on_a_fresh_socket(self):
-        """A stuck status RPC cannot keep the TUI closed or leave its reply on the monitor socket."""
+    def test_stalled_status_probe_starts_client_and_monitors_on_fresh_socket(self):
+        """A stalled status reply must leave the local prompt and first turn usable."""
         release = self.home / 'connect'
         quit_file = self.home / 'quit'
         monitor_done = self.home / 'monitor-done'
         process = self.launch(monitor_done=monitor_done, RC_TEST_STATUSES='connecting',
                               RC_TEST_PROBE_RELEASE_FILE=str(release), RC_TEST_RELEASE_FILE=str(release),
-                              RC_TEST_WAIT_FILE=str(quit_file), RC_TEST_PAIRED='1')
-        probe = self.wait_event('status')
-        client = self.wait_event('client')
+                              RC_TEST_WAIT_FILE=str(quit_file), RC_TEST_PAIRED='1', RC_TEST_TURN_INPUT='hello')
+        self.wait_event('turn_done')
+        events = self.events()
+        probe, = [event for event in events if event['kind'] == 'status' and event['connection_id'] == 1]
+        server, = [event for event in events if event['kind'] == 'server']
+        client, = [event for event in events if event['kind'] == 'client']
         self.assertTrue(client['remote'])
+        self.assertEqual([event['kind'] for event in events if event['kind'] in
+                          {'prompt_ready', 'turn_accepted', 'turn_done'}],
+                         ['prompt_ready', 'turn_accepted', 'turn_done'])
+        turn = self.wait_event('turn_accepted')
+        self.assertEqual(turn['text'], 'hello')
+        self.assertEqual(turn['pid'], server['pid'])
+        self.assertNotEqual(turn['connection_id'], probe['connection_id'])
         self.assertFalse(release.exists())
+        self.assertFalse(any(event['kind'] == 'status' and event['state'] == 'connected' for event in events))
+
         release.touch()
         self.wait_monitor(monitor_done)
-        events = self.events()
-        connected = next(event for event in events if event['kind'] == 'status' and event['state'] == 'connected')
+        connected = next(event for event in self.events() if event['kind'] == 'status' and event['state'] == 'connected')
+        self.assertEqual(connected['pid'], server['pid'])
         self.assertNotEqual(connected['connection_id'], probe['connection_id'])
         self.assertEqual(self.wait_event('client-list')['connection_id'], connected['connection_id'])
-        self.assertLess(events.index(client), events.index(connected))
         self.assert_quiet_tui(process)
         quit_file.touch()
         self.assertEqual(process.wait(timeout=8), 23)
         self.assertEqual(process.stderr.read(), b'')
+
+    def test_stalled_pairing_probe_keeps_the_remote_client_on_the_private_server(self):
+        """Either pairing RPC can stall without delaying the terminal or forcing a local launch."""
+        for method, kind, paired in (('client/list', 'client-list', True), ('pairing/start', 'pairing', False)):
+            with self.subTest(method=method):
+                after = len(self.events())
+                release = self.home / (kind + '-release')
+                quit_file = self.home / (kind + '-quit')
+                monitor_done = self.home / (kind + '-done')
+                process = self.launch(monitor_done=monitor_done, RC_TEST_PAIRED='1' if paired else '',
+                                      RC_TEST_PROBE_METHOD='remoteControl/' + method,
+                                      RC_TEST_PROBE_RELEASE_FILE=str(release), RC_TEST_WAIT_FILE=str(quit_file))
+                client = self.wait_event('client', after=after)
+                self.assertTrue(client['remote'])
+                self.wait_monitor(monitor_done)
+                events = self.events()[after:]
+                server, = [event for event in events if event['kind'] == 'server']
+                probe, = [event for event in events if event['kind'] == kind and event['connection_id'] == 1]
+                self.assertLess(events.index(probe), events.index(client))
+                self.assertIn('unix://' + server['path'], client['args'])
+                lookup = self.wait_event('client-list', after=after)
+                self.assertEqual(lookup['pid'], server['pid'])
+                self.assertNotEqual(lookup['connection_id'], probe['connection_id'])
+                self.assertFalse(release.exists())
+                self.assert_quiet_tui(process)
+
+                release.touch()
+                quit_file.touch()
+                self.assertEqual(process.wait(timeout=8), 23)
+                self.assert_gone(server['pid'])
+                self.assertFalse(Path(server['path']).parent.exists())
+                output = process.stderr.read()
+                self.assertNotIn(b'Pairing code:', output)
+                if paired:
+                    self.assertEqual(output, b'')
+                    self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()[after:]))
+                else:
+                    self.assertIn(b'no paired device was registered', output)
 
     def test_explicit_remote_control_waits_for_a_pairing_code_before_the_client_starts(self):
         """On a slow link an explicit request can show pairing before the UI takes the terminal."""

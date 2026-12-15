@@ -402,16 +402,17 @@ def wait_for_client(command: list[str], server: subprocess.Popen | None = None, 
             signal.signal(signal.SIGINT, previous)
 
 
-def connected_status(rpc: Rpc, *, timeout=CONNECT_TIMEOUT, interval=0.5, raise_on_timeout=True,
-                     stop_event: Event | None = None) -> dict | None:
+def connected_status(rpc: Rpc, *, timeout=CONNECT_TIMEOUT, deadline: float | None = None,
+                     interval=0.5, raise_on_timeout=True, stop_event: Event | None = None) -> dict | None:
     """Enrollment retries can recover from errored; pairing needs a live transport."""
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     announced = False
     while (remaining := deadline - time.monotonic()) > 0:
         if stop_event is not None and stop_event.is_set():
             return None
         try:
-            status = rpc.call("remoteControl/status/read", {}, timeout=max(0.05, remaining))
+            status = rpc.call("remoteControl/status/read", {}, timeout=remaining)
         except Unavailable as exc:
             if str(exc) != RPC_TIMEOUT_MESSAGE:
                 raise
@@ -437,13 +438,17 @@ def connected_status(rpc: Rpc, *, timeout=CONNECT_TIMEOUT, interval=0.5, raise_o
     return None
 
 
-def paired_client(rpc: Rpc, status: dict) -> bool | None:
+def paired_client(rpc: Rpc, status: dict, *, deadline: float | None = None) -> bool | None:
     environment = status.get("environmentId")
     if not isinstance(environment, str) or not environment:
         return None
     try:
-        clients = rpc.call("remoteControl/client/list", {"environmentId": environment, "limit": 1}).get("data")
-    except Unavailable:
+        timeout = reply_time_left(deadline) if deadline is not None else None
+        clients = rpc.call("remoteControl/client/list", {"environmentId": environment, "limit": 1},
+                           timeout=timeout).get("data")
+    except Unavailable as exc:
+        if deadline is not None and str(exc) == RPC_TIMEOUT_MESSAGE:
+            raise
         return None
     if not isinstance(clients, list):
         return None
@@ -451,11 +456,17 @@ def paired_client(rpc: Rpc, status: dict) -> bool | None:
                and bool(client["clientId"]) for client in clients)
 
 
-def pairing_notice(rpc: Rpc, status: dict) -> None:
-    if paired_client(rpc, status) is True:
-        print("agent-box: Codex Remote Control has a paired device; open this conversation in the app", file=sys.stderr)
-        return
-    pairing = rpc.call("remoteControl/pairing/start", {"manualCode": True})
+def pairing_notice(rpc: Rpc, status: dict, *, deadline: float | None = None) -> bool:
+    try:
+        if paired_client(rpc, status, deadline=deadline) is True:
+            print("agent-box: Codex Remote Control has a paired device; open this conversation in the app", file=sys.stderr)
+            return True
+        timeout = reply_time_left(deadline) if deadline is not None else None
+        pairing = rpc.call("remoteControl/pairing/start", {"manualCode": True}, timeout=timeout)
+    except Unavailable as exc:
+        if deadline is not None and str(exc) == RPC_TIMEOUT_MESSAGE:
+            return False
+        raise
     code = pairing.get("manualPairingCode")
     if not isinstance(code, str) or not code or len(code) > 256 or not code.isprintable():
         raise Unavailable("Codex did not provide a manual pairing code")
@@ -464,6 +475,7 @@ def pairing_notice(rpc: Rpc, status: dict) -> None:
           "Use this code in the app if this device needs pairing.\n"
           "Keep this session running while pairing.\n"
           "----------------------------\n", file=sys.stderr)
+    return True
 
 
 def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endpoint: Path,
@@ -484,8 +496,7 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                     notice_after_exit = timeout_notice
                     return
                 rpc = connect_unix_rpc(connection, endpoint, deadline)
-                status = connected_status(rpc, timeout=deadline - time.monotonic(),
-                                          raise_on_timeout=False, stop_event=stop_event)
+                status = connected_status(rpc, deadline=deadline, raise_on_timeout=False, stop_event=stop_event)
                 if status is None:
                     if not stop_event.is_set():
                         notice_after_exit = timeout_notice
@@ -509,7 +520,7 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                 if not stop_event.is_set():
                     notice_after_exit = "Could not check Codex Remote Control. Phone access is unconfirmed."
 
-        print("agent-box: Codex Remote Control is still connecting; starting Codex now "
+        print("agent-box: Codex Remote Control setup is still in progress. Starting Codex now "
               "(phone access will attach if it connects)", file=sys.stderr)
         if checkout_grants:
             print(f"agent-box: {HANDOFF_HELP}", file=sys.stderr)
@@ -554,14 +565,15 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wa
                     rpc = connect_unix_rpc(connection, endpoint, time.monotonic() + START_TIMEOUT)
                     deadline = time.monotonic() + CONNECT_TIMEOUT
                     if wait_for_connection:
+                        probe_deadline = None
                         status = connected_status(rpc, timeout=CONNECT_TIMEOUT)
                     else:
-                        status = connected_status(rpc, timeout=INITIAL_CONNECT_WAIT,
+                        probe_deadline = time.monotonic() + INITIAL_CONNECT_WAIT
+                        status = connected_status(rpc, deadline=probe_deadline,
                                                   interval=INITIAL_POLL_INTERVAL, raise_on_timeout=False)
-                    if status is not None:
-                        pairing_notice(rpc, status)
-                if status is None:
-                    # A timed-out status request may have left a partial frame on the probe socket.
+                    pairing_checked = status is not None and pairing_notice(rpc, status, deadline=probe_deadline)
+                if not pairing_checked:
+                    # A timed-out RPC may have left a partial frame on the probe socket.
                     client_started = True
                     return wait_for_connecting_client(client, process, endpoint, deadline,
                                                       checkout_grants=bool(fallback_roots))
