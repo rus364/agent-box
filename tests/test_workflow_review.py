@@ -1,16 +1,18 @@
 """Review rounds: one neutral input, attempts spent only by verdicts, and results bound to their round."""
-import codecs
 import copy
 import errno
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
@@ -20,6 +22,7 @@ from agent_box import workflow_state
 from agent_box.config import BalanceConfig, WorkflowConfig
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
+from agent_box.review_navigation import reconstruct_patch, unescape_bytes
 from agent_box.tracker.core import Task
 from test_workflow_text_delivery import required_reading
 from workflow_fixtures import (BINDING, WorkflowCase, answer, candidate, install_profiles, managed_runner, repository,
@@ -34,6 +37,43 @@ def package(payload):
     manifest = json.loads(manifest_path.read_text())
     return manifest, [manifest_path, *(Path(item["path"]) for item in manifest["artifacts"].values()),
                       *(Path(item["artifact_path"]) for item in manifest["repository_instructions"])]
+
+
+def assert_bounded_page(test, data):
+    lines = data.splitlines(keepends=True)
+    test.assertLessEqual(len(data), 8192)
+    test.assertLessEqual(len(lines), 150)
+    test.assertLessEqual(max(map(len, lines)), 1000)
+    test.assertRegex(data, rb"(?m)^(?:[0-9]+\t)?--- END PAGE ---\n")
+    data.decode("utf-8")
+
+
+def bounded_entry(test, navigation):
+    entry = Path(navigation["entry"])
+    pages = sorted(entry.parent.glob("*.txt"))
+    test.assertIn(entry, pages)
+    test.assertEqual(len(pages), navigation["pages"])
+    for page in pages:
+        with test.subTest(page=page.name):
+            assert_bounded_page(test, page.read_bytes())
+            test.assertEqual(stat.S_IMODE(page.stat().st_mode), 0o400)
+    return entry
+
+
+def join_fragments(test, pages, label):
+    prefix = label + b":"
+    fragments = [row.removeprefix(prefix).split(b"\t", 1)
+                 for page in pages for row in page.read_bytes().splitlines() if row.startswith(prefix)]
+    test.assertGreater(len(fragments), 1)
+    display = bytearray()
+    for index, (offset, data) in enumerate(fragments):
+        expected = str(len(display)).encode()
+        if index < len(fragments) - 1:
+            expected += b"+"
+        test.assertEqual(offset, expected)
+        data.decode("utf-8")
+        display.extend(data)
+    return bytes(display)
 
 
 def payload_of(prompt):
@@ -1232,10 +1272,14 @@ class ReviewWorkflowTests(WorkflowCase):
         prompt = self.delegation_input(second).read_text()
         payload = payload_of(prompt)
         manifest, _ = package(payload)
-        native_index = Path(manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
-        self.assertIn("context.py\tpatch=", native_index)
-        self.assertNotIn(":99+", native_index)
-        self.assertIn("z.py \tpatch=", native_index)
+        native_entry = bounded_entry(self, manifest["navigation"])
+        self.assertEqual(native_entry.relative_to(Path(payload["manifest"]["path"]).parent).as_posix(),
+                         "nav/index-000001.txt")
+        self.assertEqual(payload["navigation"]["entry"], str(native_entry))
+        native_index = native_entry.read_text()
+        self.assertRegex(native_index, r"\tcontext\.py\n  patch=f[0-9]{4}-p000001\.txt")
+        self.assertNotIn("(+99)", native_index)
+        self.assertRegex(native_index, r"\tz\.py \n  patch=f[0-9]{4}-p000001\.txt")
         self.assertIn(r'opaque-\377.py"', native_index)
         self.assertIn(r"sensitive path opaque-\udcff.py matches opaque-*",
                       self.run_workflow("inspect", "1")["review"]["reasons"])
@@ -1270,9 +1314,13 @@ class ReviewWorkflowTests(WorkflowCase):
         seen = []
 
         def provider(route, role, root, managed_prompt, **kwargs):
-            managed_manifest, _ = package(payload_of(managed_prompt))
-            managed_index = Path(managed_manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
-            self.assertEqual(managed_index, native_index)
+            managed_payload = payload_of(managed_prompt)
+            managed_manifest, _ = package(managed_payload)
+            managed_entry = bounded_entry(self, managed_manifest["navigation"])
+            self.assertEqual(managed_entry.relative_to(Path(managed_payload["manifest"]["path"]).parent).as_posix(),
+                             "nav/index-000001.txt")
+            self.assertEqual(managed_payload["navigation"], {**payload["navigation"], "entry": str(managed_entry)})
+            self.assertEqual(managed_entry.read_bytes(), native_index.encode("utf-8"))
             self.assertEqual(Path(managed_manifest["artifacts"]["full.diff"]["path"]).read_bytes(), diff)
             seen.append(managed_prompt)
             return answer()
@@ -1287,23 +1335,23 @@ class ReviewWorkflowTests(WorkflowCase):
         (self.root / "legacy.py").write_bytes(b"first = 'caf\xe9'\r\nsecond = 'caf\xe8'\n# literal \\xe9\n")
         gw.git(self.root, "add", "legacy.py")
         gw.git(self.root, "commit", "-m", "add legacy source bytes")
-        view_paths = []
+        nav_dirs = []
 
         def check_view(prompt):
             manifest, _ = package(payload_of(prompt))
-            artifacts = manifest["artifacts"]
-            raw = Path(artifacts["full.diff"]["path"]).read_bytes()
-            view = Path(artifacts["diff-text.txt"]["path"])
-            view_paths.append(view)
-            escaped = view.read_bytes()
-            shown = escaped.decode("utf-8")
+            navigation = manifest["navigation"]
+            self.assertEqual(navigation["encoding"], "escaped-utf-8")
+            self.assertIn('"encoding": "escaped-utf-8"', prompt)
+            entry = bounded_entry(self, navigation)
+            nav_dirs.append(entry.parent)
+            self.assertIn(b"\tlegacy.py\n  patch=f0001-p000001.txt", entry.read_bytes())
+            shown = entry.with_name("f0001-p000001.txt").read_text()
+            self.assertIn("encoding: escaped-utf-8\n", shown)
             self.assertIn(r"first = 'caf\xe9'\x0d", shown)
             self.assertIn(r"second = 'caf\xe8'", shown)
             self.assertIn(r"# literal \\xe9", shown)
-            self.assertIn("diff-text.txt for patch reads at the same line numbers", prompt)
-            self.assertEqual(raw.count(b"\n"), escaped.count(b"\n"))
-            self.assertEqual(codecs.escape_decode(escaped)[0], raw)
-            self.assertEqual(artifacts["diff-text.txt"]["sha256"], hashlib.sha256(escaped).hexdigest())
+            raw = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
+            self.assertEqual(reconstruct_patch(entry.parent), raw)
 
         opened = self.native_round()
         check_view(self.delegation_input(opened).read_text())
@@ -1315,7 +1363,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
         with patch.object(workflow, "run", side_effect=managed_runner(provider)):
             self.run_workflow("review", "1", "--managed")
-        self.assertTrue(all(not path.exists() for path in view_paths))
+        self.assertTrue(all(not path.exists() for path in nav_dirs))
 
     def test_review_handoff_under_a_linked_storage_parent_matches_the_reader_grant(self):
         """An aliased data directory must not make the first mandatory review page unreadable."""
@@ -1333,7 +1381,7 @@ class ReviewWorkflowTests(WorkflowCase):
                 self.root, [grant], "inspect_path", {"path": str(page)}))
 
     def test_minified_patch_line_can_be_read_in_bounded_fragments_at_its_original_number(self):
-        """A 180 kB source line still needs byte-bounded navigation in a text-only reviewer."""
+        """A long source line keeps its patch position across UTF-8 and escaped fragments."""
         content = b"value = '" + ("é字\\n" * 26_000).encode() + b"\xff';\n"
         (self.root / "minified.js").write_bytes(content)
         gw.git(self.root, "add", "minified.js")
@@ -1341,35 +1389,21 @@ class ReviewWorkflowTests(WorkflowCase):
 
         prompt = self.delegation_input(self.native_round()).read_text()
         manifest, _ = package(payload_of(prompt))
-        artifacts = manifest["artifacts"]
-        self.assertIn("Locate the line's offset-zero row with Grep", prompt)
-        self.assertIn("inspect_path with entry set to the fragment file, limit=3", prompt)
-        raw = Path(artifacts["full.diff"]["path"]).read_bytes()
-        index = Path(artifacts["diff-index.txt"]["path"]).read_text()
-        row = next(row for row in index.splitlines() if "\tminified.js\t" in row)
-        hunk_line = int(row.partition("\thunks=")[2].split(":")[0])
-        source_line = hunk_line + 1
-        rows = Path(artifacts["diff-lines.txt"]["path"]).read_bytes().splitlines()
-        fragments = []
-        length = 0
-        for row in rows:
-            prefix, fragment = row.split(b"\t", 1)
-            line, offset = map(int, prefix.split(b":"))
-            self.assertLessEqual(len(fragment), 1024)
-            self.assertTrue(fragment.decode("utf-8"))
-            self.assertEqual(line, source_line)
-            self.assertEqual(offset, length)
-            fragments.append(fragment)
-            length += len(fragment)
-        self.assertGreater(len(fragments), 100)
-        original_line = raw.split(b"\n")[source_line - 1]
-        self.assertEqual(original_line, b"+" + content.removesuffix(b"\n"))
-        rendered = Path(artifacts["diff-text.txt"]["path"]).read_bytes().split(b"\n")[source_line - 1]
-        self.assertEqual(b"".join(fragments), rendered)
-        self.assertEqual(codecs.escape_decode(rendered)[0], original_line)
+        entry = bounded_entry(self, manifest["navigation"])
+        index = entry.read_bytes()
+        self.assertIn(b"\tminified.js\n  patch=f0001-p000001.txt", index)
+        match = re.search(rb"hunks=f0001-p000001\.txt@L([0-9]+)\(\+1\)", index)
+        self.assertIsNotNone(match)
+        source_line = int(match[1]) + 1
+        pages = sorted(entry.parent.glob("f0001-p*.txt"))
+        self.assertGreater(len(pages), 1)
+        rendered = join_fragments(self, pages, str(source_line).encode())
+        self.assertEqual(unescape_bytes(rendered), b"+" + content.removesuffix(b"\n"))
+        raw = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
+        self.assertEqual(reconstruct_patch(entry.parent), raw)
         self.native_result()
 
-    def test_forced_text_diff_with_null_bytes_keeps_searchable_headers_without_an_index(self):
+    def test_forced_text_diff_with_null_bytes_keeps_searchable_headers(self):
         """Git attributes may put NULs in a text patch even when all bytes decode as UTF-8."""
         (self.root / ".gitattributes").write_text("*.dat diff\n")
         (self.root / "forced.dat").write_bytes(b"first\x00second\tthird\n")
@@ -1378,20 +1412,23 @@ class ReviewWorkflowTests(WorkflowCase):
 
         prompt = self.delegation_input(self.native_round()).read_text()
         manifest, _ = package(payload_of(prompt))
-        artifacts = manifest["artifacts"]
-        self.assertNotIn("diff-index.txt", artifacts)
-        raw = Path(artifacts["full.diff"]["path"]).read_bytes()
+        navigation = manifest["navigation"]
+        self.assertEqual(navigation["encoding"], "escaped-utf-8")
+        entry = bounded_entry(self, navigation)
+        self.assertIn(b"\tforced.dat\n", entry.read_bytes())
+        raw = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
         self.assertIn(b"+first\x00second\tthird\n", raw)
-        self.assertTrue(raw.decode("utf-8"))
-        view = Path(artifacts["diff-text.txt"]["path"]).read_bytes()
-        self.assertIn(b"+first\\x00second\tthird\n", view)
-        self.assertNotIn(b"\0", view)
-        self.assertEqual(raw.split(b"\n").index(b"diff --git a/forced.dat b/forced.dat"),
-                         view.split(b"\n").index(b"diff --git a/forced.dat b/forced.dat"))
-        self.assertEqual(codecs.escape_decode(view)[0], raw)
+        raw.decode("utf-8")
+        shown = b"".join(page.read_bytes() for page in sorted(entry.parent.glob("f*-p*.txt")))
+        self.assertIn(b"+first\\x00second\tthird\n", shown)
+        self.assertNotIn(b"\0", shown)
+        for line, header in enumerate(raw.splitlines(), 1):
+            if header.startswith(b"diff --git "):
+                self.assertIn(b"\n%d\t%s\n" % (line, header), shown)
+        self.assertEqual(reconstruct_patch(entry.parent), raw)
 
-    def test_small_review_quotes_opaque_paths_even_without_a_diff_index(self):
-        """Git's quoted filenames must stay distinct in the reviewer text fallback."""
+    def test_small_review_keeps_opaque_paths_distinct_in_navigation(self):
+        """Git's quoted filenames must stay distinct in inventory and patch pages."""
         gw.git(self.root, "config", "core.quotePath", "false")
         for name in (b"plain-\xff.py", b"plain-\xfe.py", b"quoted-\t\xff.py", b"plain-\\377.py"):
             (self.root / os.fsdecode(name)).write_text("changed\n")
@@ -1402,7 +1439,8 @@ class ReviewWorkflowTests(WorkflowCase):
         payload = payload_of(prompt)
         manifest, _ = package(payload)
         artifacts = manifest["artifacts"]
-        self.assertNotIn("diff-index.txt", artifacts)
+        entry = bounded_entry(self, manifest["navigation"])
+        index = entry.read_text()
         span = payload["boundaries"]["diff_range"]
         raw = gw.git(self.root, "diff", "--name-status", span, "--", raw=True)
         self.assertIn(b"plain-\xff.py", raw)
@@ -1411,7 +1449,9 @@ class ReviewWorkflowTests(WorkflowCase):
         quoted = gw.git(self.root, "-c", "core.quotePath=true", "diff", "--name-status", span, "--", raw=True)
         self.assertEqual(inventory.encode(), quoted)
         for name in (r"plain-\377.py", r"plain-\376.py", r"quoted-\t\377.py", r"plain-\\377.py"):
+            self.assertIn(name, index)
             self.assertIn(name, patch)
+        self.assertEqual(reconstruct_patch(entry.parent), patch.encode("utf-8"))
 
     def test_the_handoff_states_the_reviewer_sandbox_instead_of_leaving_it_to_be_found(self):
         """A managed round runs read-only, so an unstated limit costs part of every attempt."""
@@ -1422,6 +1462,13 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIn("Ignore the CLI working directory", prompt)
         self.assertIn("inspect_path(entry='.')", prompt)
         self.assertIn("recorded-validation.json", prompt)
+        payload = payload_of(prompt)
+        entry = Path(payload["navigation"]["entry"])
+        self.assertEqual(entry.relative_to(Path(payload["manifest"]["path"]).parent).as_posix(),
+                         "nav/index-000001.txt")
+        self.assertIn("Start at navigation.entry (nav/index-000001.txt)", prompt)
+        self.assertIn("Resume at the first missing physical line with a narrower slice", prompt)
+        self.assertIn("return INCONCLUSIVE with the unresolved page and line range", prompt)
 
     def test_a_managed_result_cannot_overwrite_a_newer_native_round(self):
         """A saved verdict cannot accept work if another round opens before reconciliation."""
@@ -1443,18 +1490,39 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIn("Latest native", private["output"]["report"]["text"])
 
     def test_managed_reviewer_reads_its_own_evidence_before_cleanup(self):
+        """The managed scope grant can read a linked patch without opening earlier pages."""
+        from agent_box import role_tools
+
         marker = "MANAGED_REVIEW_DIFF_EVIDENCE"
-        (self.root / "managed.py").write_text(marker + "\n")
-        gw.git(self.root, "add", "managed.py")
+        (self.root / "earlier.py").write_text("short\n" * 3000)
+        (self.root / "managed.py").write_text("short\n" * 200 + marker + "\n" + "short\n" * 200)
+        gw.git(self.root, "add", "earlier.py", "managed.py")
         gw.git(self.root, "commit", "-m", "managed evidence fixture")
         artifact_paths = []
 
         def provider(route, role, root, prompt, *, read_paths, **kwargs):
             manifest, paths = package(payload_of(prompt))
-            artifact_paths.extend(paths)
+            entry = Path(manifest["navigation"]["entry"])
+            artifact_paths.extend([*paths, entry.parent])
             self.assertEqual(list(read_paths), [paths[0].parent])
             self.assertTrue(all(path.is_file() for path in paths))
-            self.assertIn(marker, Path(manifest["artifacts"]["full.diff"]["path"]).read_text())
+            index = role_tools.file_tool(root, read_paths, "inspect_path", {"path": str(entry)})
+            assert_bounded_page(self, index.encode())
+            link = re.search(r"\tmanaged\.py\n  patch=(\S+)", index)
+            self.assertIsNotNone(link)
+            self.assertEqual(link[1], "f0002-p000001.txt")
+            page = entry.with_name(link[1])
+            seen = set()
+            while True:
+                self.assertNotIn(page, seen)
+                seen.add(page)
+                result = role_tools.file_tool(root, read_paths, "inspect_path", {"path": str(page), "limit": 2000})
+                assert_bounded_page(self, result.encode())
+                if "+" + marker in result:
+                    break
+                following = re.search(r"^[0-9]+\tNext: (\S+)$", result, re.MULTILINE)
+                self.assertIsNotNone(following)
+                page = page.with_name(following[1])
             return answer()
 
         with patch.object(workflow, "run", side_effect=managed_runner(provider)):
@@ -1733,8 +1801,8 @@ class ReviewWorkflowTests(WorkflowCase):
                                                text_settings=WorkflowConfig(text_max_bytes=1048576))
             path = workflow.review_evidence_path(root, "7", "parent")
             self.assertEqual(sorted(item.name for item in path.iterdir()),
-                             ["changed-paths.txt", "full.diff", "handoff.txt", "manifest.json", "page-000001.txt",
-                              "recorded-validation.json", "subtask-1.md", "subtask-2.md", "task.md"])
+                             ["changed-paths.txt", "full.diff", "handoff.txt", "manifest.json", "nav",
+                              "page-000001.txt", "recorded-validation.json", "subtask-1.md", "subtask-2.md", "task.md"])
             self.assertIn("Second acceptance", (path / "subtask-1.md").read_text())
             self.assertIn("First acceptance", (path / "subtask-2.md").read_text())
             reading = required_reading(prompt)
@@ -2271,6 +2339,125 @@ class ReviewerInputTests(unittest.TestCase):
                 workflow.write_review_evidence(root, "1", "fixture", {}, {}, "", None)
             self.assertEqual(list(neighbor.iterdir()), [])
 
+    def test_read_delegation_input_rejects_tampered_navigation(self):
+        """A valid descriptor cannot authorize navigation pages that differ from the prepared round."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            gw.git(root, "switch", "-c", "ab/1-review")
+            (root / "review.py").write_text("original\n")
+            gw.git(root, "add", "review.py")
+            gw.git(root, "commit", "-m", "record reviewed change")
+            scope = committed_scope(root)
+            identity = workflow.delegation_identity(root, BINDING)
+            fingerprint = workflow.scope_fingerprint(scope["head"], scope["base_head"])
+            task = Task("1", "1", "Review")
+
+            cases = (("changed", "Review navigation page checksum mismatch"),
+                     ("missing", "Cannot verify review navigation"),
+                     ("foreign", "Review navigation inventory mismatch"),
+                     ("symlink", "Unknown delegation input content"))
+            for fault, message in cases:
+                with self.subTest(fault=fault):
+                    prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", fault,
+                                                       text_settings=WorkflowConfig())
+                    descriptor = workflow.review_descriptor(identity, task, fingerprint, fault)
+                    workflow.bind_delegation_input(root, descriptor, prompt, local_evidence=True)
+                    entry = Path(payload_of(prompt)["navigation"]["entry"])
+                    page = entry.with_name("f0001-p000001.txt")
+                    if fault == "changed":
+                        original = page.read_bytes()
+                        self.assertIn(b"+original", original)
+                        page.chmod(0o600)
+                        page.write_bytes(original.replace(b"+original", b"+injected"))
+                        page.chmod(0o400)
+                    elif fault == "missing":
+                        page.unlink()
+                    elif fault == "foreign":
+                        foreign = entry.with_name("index-999999.txt")
+                        foreign.write_bytes(entry.read_bytes())
+                        foreign.chmod(0o400)
+                    else:
+                        foreign = Path(directory) / "moved-page.txt"
+                        page.rename(foreign)
+                        page.symlink_to(foreign)
+                    with self.assertRaisesRegex(AgentBoxError, message):
+                        workflow.read_delegation_input(root, descriptor)
+
+    def test_interrupted_evidence_write_cleans_unpublished_navigation(self):
+        """The package writer must retire a partially materialized navigation stage after interruption."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            scope = committed_scope(root)
+            base, head = scope["base_head"], scope["head"]
+            boundaries = {"base_commit": base, "head_commit": head, "diff_range": f"{base}...{head}"}
+            path = workflow.review_evidence_path(root, "1", "interrupted")
+
+            def interrupt(package_dir, *_):
+                pending = Path(tempfile.mkdtemp(prefix=".pending-nav-", dir=package_dir))
+                (pending / "index-000001.txt").write_text("partially written page\n")
+                raise KeyboardInterrupt("interrupted navigation")
+
+            with patch.object(workflow, "build_review_navigation", side_effect=interrupt), \
+                 self.assertRaisesRegex(KeyboardInterrupt, "interrupted navigation"):
+                workflow.write_review_evidence(root, "1", "interrupted", boundaries, {"task.md": "Review"}, "", None)
+            self.assertFalse(path.exists())
+            self.assertEqual(list(workflow.WORKFLOW_STATE.rglob(".pending-nav-*")), [])
+
+    def test_concurrent_review_packages_isolate_navigation_and_cleanup(self):
+        """Concurrent preparations for one task keep independent pages and cleanup boundaries."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            gw.git(root, "switch", "-c", "ab/1-review")
+            scopes = []
+            for round_id in ("first", "second"):
+                (root / "review.py").write_text(round_id + "\n")
+                gw.git(root, "add", "review.py")
+                gw.git(root, "commit", "-m", round_id)
+                scopes.append(committed_scope(root))
+            task = Task("1", "1", "Review")
+            barrier = Barrier(2, timeout=10)
+            build = workflow.build_review_navigation
+
+            def overlap(*args):
+                barrier.wait()
+                return build(*args)
+
+            def prepare(round_id, scope):
+                prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", round_id,
+                                                   text_settings=WorkflowConfig())
+                manifest, _ = package(payload_of(prompt))
+                nav_dir = Path(manifest["navigation"]["root"])
+                patch = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
+                return nav_dir, patch
+
+            with patch.object(workflow, "build_review_navigation", side_effect=overlap), \
+                 ThreadPoolExecutor(max_workers=2) as executor:
+                (first, first_patch), (second, second_patch) = executor.map(prepare, ("first", "second"), scopes)
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.parent.parent, second.parent.parent)
+            self.assertIn(b"\n+first\n", first_patch)
+            self.assertIn(b"\n+second\n", second_patch)
+            self.assertEqual(reconstruct_patch(first), first_patch)
+            self.assertEqual(reconstruct_patch(second), second_patch)
+
+            for filename, message in (
+                ("foreign.txt", "Unknown delegation input content"),
+                ("index-000099.txt", "Review navigation inventory mismatch"),
+            ):
+                foreign = first / filename
+                with self.subTest(filename=filename):
+                    foreign.write_text("outside the workflow's ownership\n")
+                    files = {path: path.read_bytes() for path in first.parent.rglob("*") if path.is_file()}
+                    with self.assertRaisesRegex(AgentBoxError, rf"{message}.*{re.escape(filename)}"):
+                        workflow.cleanup_review_evidence(first.parent)
+                    self.assertEqual({path: path.read_bytes() for path in files}, files)
+                foreign.unlink(missing_ok=True)
+            workflow.cleanup_review_evidence(first.parent)
+            self.assertFalse(first.exists())
+            self.assertEqual(reconstruct_patch(second), second_patch)
+            workflow.cleanup_review_evidence(second.parent)
+            self.assertFalse(second.exists())
+
     def test_reviewer_handoff_fails_closed_when_a_regular_instruction_cannot_be_read(self):
         """A verdict must not proceed with missing mandatory repository rules."""
         with tempfile.TemporaryDirectory() as directory:
@@ -2340,16 +2527,23 @@ class ReviewerInputTests(unittest.TestCase):
             large = workflow.reviewer_handoff(root, "main", task, task, [task], brief, committed_scope(root), "", "large",
                                               text_settings=WorkflowConfig(text_max_bytes=1048576))
             self.assertNotIn(diff_marker, large)
-            self.assertLess(abs(len(large) - len(small)), 1000)
-            large_manifest, _ = package(payload_of(large))
+            self.assertLess(abs(len(large.encode()) - len(small.encode())), 1000)
+            large_payload = payload_of(large)
+            large_manifest, _ = package(large_payload)
+            large_manifest_path = Path(large_payload["manifest"]["path"])
+            self.assertLess(abs(large_manifest_path.stat().st_size - manifest_path.stat().st_size), 1000)
             large_path = Path(large_manifest["artifacts"]["full.diff"]["path"])
-            self.assertGreater(len(large_path.read_text()), 100000)
-            locations = Path(large_manifest["artifacts"]["diff-index.txt"]["path"]).read_text()
-            self.assertIn("large.py", locations)
-            self.assertIn("\tpatch=", locations)
-            self.assertIn("\thunks=", locations)
+            self.assertGreater(large_path.stat().st_size, 100000)
+            self.assertGreater(large_manifest["navigation"]["pages"], manifest["navigation"]["pages"])
+            entry = bounded_entry(self, large_manifest["navigation"])
+            locations = entry.read_text()
+            self.assertIn("\tlarge.py\n  patch=f0003-p000001.txt", locations)
+            self.assertIn("  hunks=f0001-p000001.txt@L", locations)
+            small_nav = Path(manifest["navigation"]["root"])
             workflow.cleanup_review_evidence(large_path.parent)
             workflow.cleanup_review_evidence(manifest_path.parent)
+            self.assertFalse(entry.parent.exists())
+            self.assertFalse(small_nav.exists())
             self.assertFalse(large_path.exists())
 
     def test_deep_unicode_rename_keeps_bounded_inventory_and_index_rows(self):
@@ -2371,29 +2565,20 @@ class ReviewerInputTests(unittest.TestCase):
             prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", committed_scope(root),
                                                "", "deep-rename",
                                                text_settings=WorkflowConfig(text_max_bytes=1048576))
-            self.assertIn("diff-index-lines.txt, changed-paths-lines.txt", prompt)
             manifest, _ = package(payload_of(prompt))
+            entry = bounded_entry(self, manifest["navigation"])
             artifacts = manifest["artifacts"]
-            for name in ("changed-paths", "diff-index"):
-                with self.subTest(name=name):
-                    original = Path(artifacts[f"{name}.txt"]["path"]).read_bytes().splitlines()
-                    rename_line, expected = next((number, row) for number, row in enumerate(original, 1)
-                                                 if row.startswith(b"R100\t"))
-                    self.assertGreater(len(expected), 4096)
-                    if name == "diff-index":
-                        self.assertIn(b"\tpatch=", expected)
-                    rows = Path(artifacts[f"{name}-lines.txt"]["path"]).read_bytes().splitlines()
-                    recovered = bytearray()
-                    for row in rows:
-                        prefix, fragment = row.split(b"\t", 1)
-                        line, offset = map(int, prefix.split(b":"))
-                        self.assertLessEqual(len(fragment), 1024)
-                        if line == rename_line:
-                            self.assertEqual(offset, len(recovered))
-                            recovered.extend(fragment)
-                    self.assertEqual(recovered, expected)
-            workflow.cleanup_review_evidence(Path(artifacts["full.diff"]["path"]).parent)
-            self.assertFalse(Path(artifacts["diff-index-lines.txt"]["path"]).exists())
+            inventory = Path(artifacts["changed-paths.txt"]["path"]).read_bytes().splitlines()
+            rename, expected = next((number, row) for number, row in enumerate(inventory, 1)
+                                    if row.startswith(b"R100\t"))
+            self.assertGreater(len(expected), 4096)
+            indexes = sorted(entry.parent.glob("index-*.txt"))
+            self.assertEqual(join_fragments(self, indexes, b"F%d" % rename), expected)
+            self.assertIn(b"  patch=f%04d-p000001.txt" % rename, b"".join(page.read_bytes() for page in indexes))
+            patch_path = Path(artifacts["full.diff"]["path"])
+            self.assertEqual(reconstruct_patch(entry.parent), patch_path.read_bytes())
+            workflow.cleanup_review_evidence(patch_path.parent)
+            self.assertFalse(entry.parent.exists())
 
     def test_submodule_settings_cannot_expand_the_parent_patch_or_break_its_index(self):
         """Index the enclosing gitlink without exposing another repository's log or source."""
@@ -2425,14 +2610,33 @@ class ReviewerInputTests(unittest.TestCase):
                     self.assertIn(included, expected)
                     prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", mode,
                                                        text_settings=WorkflowConfig(text_max_bytes=1048576))
-                    self.assertIn("diff --git", prompt)
                     manifest, _ = package(payload_of(prompt))
                     artifacts = manifest["artifacts"]
                     actual = Path(artifacts["full.diff"]["path"]).read_bytes()
                     self.assertNotIn(included, actual)
                     self.assertEqual(actual, gw.git(root, "diff", "--submodule=short", span, "--", raw=True))
                     self.assertIn("M\tnested", Path(artifacts["changed-paths.txt"]["path"]).read_text())
-                    self.assertIn("nested\tpatch=", Path(artifacts["diff-index.txt"]["path"]).read_text())
+                    self.assertTrue(manifest["navigation"]["indexed"])
+                    entry = bounded_entry(self, manifest["navigation"])
+                    self.assertIn(b"\tM\tnested\n  patch=", entry.read_bytes())
+                    self.assertEqual(reconstruct_patch(entry.parent), actual)
+
+                    # Exercise the fallback with Git's actual inline submodule formats.
+                    options = tuple(arg for arg in gw.COMMITTED_DIFF if arg != "--submodule=short")
+                    with patch.object(gw, "COMMITTED_DIFF", options):
+                        prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope,
+                                                           "", f"{mode}-unindexed",
+                                                           text_settings=WorkflowConfig(text_max_bytes=1048576))
+                    manifest, _ = package(payload_of(prompt))
+                    actual = Path(manifest["artifacts"]["full.diff"]["path"]).read_bytes()
+                    self.assertIn(b"\nSubmodule nested ", actual)
+                    self.assertEqual(actual, expected)
+                    self.assertFalse(manifest["navigation"]["indexed"])
+                    entry = bounded_entry(self, manifest["navigation"])
+                    index = entry.read_bytes()
+                    self.assertIn(b"\tM\tnested\n", index)
+                    self.assertIn(b"\npatch: patch-000001.txt (pages=", index)
+                    self.assertEqual(reconstruct_patch(entry.parent), actual)
 
     def test_explicit_larger_limit_keeps_all_required_content_and_compact_metadata_still_has_its_own_bound(self):
         """A deliberate larger budget preserves requirements; a tiny metadata budget still fails early."""

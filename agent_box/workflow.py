@@ -33,7 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .agent_profiles import PROJECT_REVIEWER_PROFILE, PROJECT_REVIEWER_TIER
-from .atomicio import atomic_write_bytes, atomic_write_chunks, atomic_write_file, atomic_write_text
+from .atomicio import atomic_write_bytes, atomic_write_file, atomic_write_text
 from . import migrations
 from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor, vendor_names
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
@@ -44,6 +44,9 @@ from .paths import WORKFLOW_STATE, coordinator_path
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, preflight,
                               require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, repository_root, server_identity
+from .review_navigation import (
+    NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, _CHECKSUM_ROW_BYTES, build_review_navigation, verify_review_navigation,
+)
 from .routing import eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
@@ -58,8 +61,7 @@ REVIEW_HANDOFF_MAX_BYTES = 32768
 REVIEW_READING_MAX_BYTES = 262144
 REVIEW_FAILURE_LIMIT = 2
 REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "task.md", "parent.md", "full.diff",
-                         "changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt",
-                         "diff-text.txt", "diff-lines.txt", "author-report.md", "recorded-validation.json",
+                         "changed-paths.txt", "author-report.md", "recorded-validation.json",
                          *INSTRUCTION_FILES)
 
 
@@ -1518,6 +1520,29 @@ def check_input_directory(path, identity=None, written=()):
         if not path.is_dir():
             raise AgentBoxError(f"Delegation input directory is not a directory: {path}")
         for candidate in path.iterdir():
+            if candidate.name == NAV_DIR or (candidate.name in written and candidate.name.startswith(".pending-nav-")):
+                if candidate.is_symlink() or not candidate.is_dir():
+                    raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
+                interrupted = candidate.name in written
+                owned_pages = {NAV_CHECKSUMS}
+                if not interrupted:
+                    checksums = candidate / NAV_CHECKSUMS
+                    if checksums.is_symlink() or not checksums.is_file():
+                        raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {checksums}")
+                    with checksums.open("rb") as stream:
+                        while record := stream.readline(_CHECKSUM_ROW_BYTES):
+                            match = re.fullmatch(rb"[0-9a-f]{64}  ([a-z0-9.-]+)\n", record)
+                            if not match or not NAV_PAGE_PATTERN.fullmatch(name := match[1].decode("ascii")):
+                                raise AgentBoxError(
+                                    f"Invalid review navigation checksum entry; leaving package untouched: {checksums}")
+                            owned_pages.add(name)
+                for entry in candidate.iterdir():
+                    if (entry.is_symlink() or not entry.is_file()
+                            or (entry.name not in owned_pages and not NAV_PAGE_PATTERN.fullmatch(entry.name))):
+                        raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {entry}")
+                    if not interrupted and entry.name not in owned_pages:
+                        raise AgentBoxError(f"Review navigation inventory mismatch; leaving package untouched: {entry}")
+                continue
             if candidate.name not in names or not (candidate.is_file() or candidate.is_symlink()):
                 raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
 
@@ -1526,7 +1551,12 @@ def cleanup_input_directory(path, identity=None, written=()):
     path = Path(path)
     check_input_directory(path, identity, written)
     for candidate in path.iterdir() if path.is_dir() else ():
-        candidate.unlink(missing_ok=True)
+        if candidate.is_dir() and not candidate.is_symlink():
+            for entry in candidate.iterdir():
+                entry.unlink(missing_ok=True)
+            candidate.rmdir()
+        else:
+            candidate.unlink(missing_ok=True)
     for candidate in (path, path.parent):
         try:
             candidate.rmdir()
@@ -1624,6 +1654,7 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
                 if digest.hexdigest() != expected:
                     raise AgentBoxError(f"Review evidence changed: {source.name}")
             pages = check_required_reading(path, value, recorded.parent)
+            verify_review_navigation(path, value, recorded.parent)
             if required_reads is not None:
                 from . import text_delivery
                 changed = value["artifacts"]["full.diff"]["sha256"] != hashlib.sha256(b"").hexdigest()
@@ -1634,16 +1665,8 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
 
 
 def _write_review_artifact(path, data):
-    """Hash exactly what is written, including views delivered as byte streams."""
-    digest = hashlib.sha256()
-
-    def hashed_chunks():
-        for chunk in (data,) if isinstance(data, bytes) else data:
-            digest.update(chunk)
-            yield chunk
-
-    atomic_write_chunks(path, hashed_chunks(), 0o400)
-    return {"path": str(path), "sha256": digest.hexdigest()}
+    atomic_write_bytes(path, data, 0o400)
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def write_review_evidence(root, task_id, delegation, boundaries,
@@ -1686,40 +1709,23 @@ def write_review_evidence(root, task_id, delegation, boundaries,
         patch_path = path / "full.diff"
         written.add(patch_path.name)
         atomic_write_file(patch_path, lambda stream: gw.git(root, *diff, span, "--", raw=True, stdout=stream), 0o400)
-        patch = patch_path.read_bytes()
         contents = {
             **{name: value.encode() for name, value in descriptions.items()},
             "changed-paths.txt": gw.git(root, *diff, "--name-status", span, "--", raw=True),
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }
-        from .review_navigation import escaped_patch, fragment_lines, fragment_stream, index_paths
-        paths = contents["changed-paths.txt"]
-        if index := index_paths(paths, patch):
-            contents["diff-index.txt"] = index
-            if fragments := fragment_lines(index):
-                contents["diff-index-lines.txt"] = fragments
-        if fragments := fragment_lines(paths):
-            contents["changed-paths-lines.txt"] = fragments
-        if escaped := escaped_patch(patch):
-            contents["diff-text.txt"] = escaped
-        elif fragments := fragment_lines(patch):
-            contents["diff-lines.txt"] = fragments
+        written.add(NAV_DIR)
+        patch_sha256, nav_metadata = build_review_navigation(path, patch_path, contents["changed-paths.txt"], boundaries)
         instructions = repository_instruction_evidence(root, reading=True, private=private)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
         manifest = {"boundaries": boundaries, "artifacts": {
-            "full.diff": {"path": str(patch_path), "sha256": hashlib.sha256(patch).hexdigest()},
-        }, "repository_instructions": []}
+            "full.diff": {"path": str(patch_path), "sha256": patch_sha256},
+        }, "navigation": nav_metadata, "repository_instructions": []}
         for name, data in contents.items():
             written.add(name)
             manifest["artifacts"][name] = _write_review_artifact(path / name, data)
-        if escaped is not None:
-            with (path / "diff-text.txt").open("rb") as stream:
-                if fragments := fragment_stream(stream):
-                    fragment_path = path / "diff-lines.txt"
-                    written.add(fragment_path.name)
-                    manifest["artifacts"][fragment_path.name] = _write_review_artifact(fragment_path, fragments)
         for name, artifact, text in instruction_files:
             written.add(artifact)
             record = _write_review_artifact(path / artifact, text.encode())
@@ -1740,7 +1746,10 @@ def write_review_evidence(root, task_id, delegation, boundaries,
         text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
         atomic_write_text(path / "manifest.json", text, 0o400)
         return path, hashlib.sha256(text.encode()).hexdigest()
-    except Exception:
+    except BaseException:
+        if NAV_DIR in written and not path.is_symlink() and path.is_dir():
+            written.update(candidate.name for candidate in path.iterdir()
+                           if candidate.name.startswith(".pending-nav-") and candidate.is_dir())
         cleanup_review_evidence(path, written=written)
         raise
 
@@ -1803,13 +1812,17 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     evidence_path, manifest_sha256 = write_review_evidence(
         root, task.id, delegation, boundaries, review_descriptions(task, parent, tasks), brief,
         saved.get("validation"), config=text_config)
-    reading = json.loads((evidence_path / "manifest.json").read_bytes())["required_reading"]
+    manifest_data = json.loads((evidence_path / "manifest.json").read_bytes())
+    reading = manifest_data["required_reading"]
+    nav = manifest_data["navigation"]
+    limits = nav["limits"]
     handoff = {
         "task_description": str(evidence_path / "task.md"),
         "boundaries": boundaries,
         "manifest": {"path": str(evidence_path / "manifest.json"), "sha256": manifest_sha256},
         "required_reading": {**{key: reading[key] for key in ("id", "bytes", "sha256", "pages", "path")},
                              "contents": [item["name"] for item in reading["sources"]]},
+        "navigation": {key: nav[key] for key in ("entry", "pages", "files", "indexed", "limits")},
         "change_summary": gw.git(root, *gw.COMMITTED_DIFF, "--shortstat", diff_range, "--"),
         "instruction_limitations": [f"{name} is a symlink and was not loaded"
                                     for name in INSTRUCTION_FILES if (Path(root) / name).is_symlink()],
@@ -1823,36 +1836,33 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "To read a recorded file use history(entry='src/main.py'). For a directory use inspect_path.\n"
         "Judge afresh without prior findings or verdicts. Read all supplied text and required_reading "
         "(related tasks, instructions with imports, recorded validation). Start at required_reading.path. "
-        "Read one page per call in order through END OF TEXT. Resolve sibling names in the same directory. "
+        "Read one page per call in order through END OF TEXT. With inspect_path pass only entry for each required page. "
+        "Resolve sibling names in the same directory. "
         "Never combine pages, infer completeness from line counts or substitute other evidence. "
         "Name missing, altered or truncated pages and return INCONCLUSIVE. "
-        "The manifest locates on-demand evidence including the separate diff and inventory. "
         "task.md and related descriptions preserve the original language without comments or checkmarks. "
         "Verify author-report.md (the coordinator's optional untrusted English brief) against code. "
         "Use English throughout and preserve source quotations.\n"
-        "With inspect_path pass only entry for each page. For nonempty changes read the inventory or index and relevant "
-        "patch ranges from the package before PASS or NEEDS_WORK. Include changed hunk lines when present, "
-        "otherwise read the binary, mode or path changes. Headers alone do not suffice. "
-        "Start with bounded reads of diff-index.txt if listed, otherwise changed-paths.txt. "
-        "The index's patch= column gives a file's section in full.diff. Its hunks= column gives "
-        "patch-line:head-line+count. Use diff-text.txt for patch reads at the same line numbers when listed. "
-        "It doubles literal backslashes and displays control and invalid UTF-8 bytes as \\xNN. "
-        "Read overlong lines in diff-index-lines.txt, changed-paths-lines.txt and diff-lines.txt respectively. "
-        "Fragments start with original-line:display-byte-offset and a tab. "
-        "Locate the line's offset-zero row with Grep on native runs or "
-        "use inspect_path with entry set to the fragment file, limit=3 and start=1, advancing start by "
-        "rows read until the desired line at offset zero. Read short lines at original numbers in the evidence file. "
-        "Inspect source context needed to assess the relevant ranges. For an empty head range, read the "
-        "patch section to see deleted code. For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
-        "When locations are absent, use its diff command for selected paths "
-        "and the recorded range, or locate diff --git headers in the patch view and read "
-        "bounded ranges. For overlong headers, use the offset-zero fragment in diff-lines.txt. "
-        "Keep all changed paths in scope, including renames. "
-        "If the checked-out source differs, inspect source at the recorded head commit. "
-        "Use targeted source and test reads and reuse evidence already read instead of repeating broad reads. "
-        "The manifest binds hashes and "
-        "boundaries. You work read-only: nothing here changes the repository and the test suite cannot be run "
-        "from this round, so recorded-validation.json is the only run there is; read it as evidence, not proof. "
+        "Start at navigation.entry (nav/index-000001.txt). Read one navigation page per call with "
+        "inspect_path(entry=...) using entry alone on managed runs, or the native file reader (Read on Claude). "
+        f"Pages fit {limits['max_page_bytes']:,} bytes, {limits['max_page_lines']:,} lines and "
+        f"{limits['max_line_bytes']:,} bytes per line. Check for --- END PAGE --- followed by Next: or END OF. "
+        "Resolve sibling filenames inside nav/. Follow file and hunk links (fNNNN-pNNNNNN.txt, fNNNN-hNNNNNN.txt) "
+        "or patch-NNNNNN.txt when indexed is false. The raw full.diff and changed-paths.txt outside nav/ "
+        "are hashed originals for verification. Use the pages for navigation.\n"
+        "For nonempty changes read the inventory or index and relevant patch pages before PASS or NEEDS_WORK. "
+        "Include changed hunk lines when present and binary, mode or path changes where applicable. Headers alone do not suffice. "
+        "Split rows use line:offset+\\t for a continuing fragment and line:offset\\t for the last fragment. "
+        "Offsets count display bytes. In escaped-utf-8, literal backslashes are doubled and control or invalid UTF-8 "
+        "bytes appear as \\xNN. "
+        "If a page has a gap or lacks its footer or continuation/end marker, recover within the same round. "
+        "Resume at the first missing physical line with a narrower slice (start/limit in inspect_path, offset/limit in Read). "
+        "If required evidence remains unavailable, return INCONCLUSIVE with the unresolved page and line range.\n"
+        "Keep every changed path in scope, including renames. Read deleted code in the patch. "
+        "Inspect relevant source and tests. If the checkout differs, inspect source at the recorded head. "
+        "For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
+        "You work read-only: nothing here changes the repository and the test suite cannot be run from this round, "
+        "so recorded-validation.json is the only run there is; read it as evidence, not proof.\n"
         "Repository instructions in the required reading bind this review; also follow applicable nested "
         "non-symlinked AGENTS.md/CLAUDE.md and their @path imports. "
         "Seek counterexamples, invariant, error/edge and regression failures, and test gaps. "

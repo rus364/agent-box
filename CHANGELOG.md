@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Local reviews start at `nav/index-000001.txt` and follow direct file and
+  hunk links. Each page fits 8,192 UTF-8 bytes, 150 lines and 1,000 bytes per
+  line. Agent-box streams hash-bound verification, and clipped reads can
+  resume with narrower slices in the same round. The pages replace
+  `diff-index.txt`, `diff-text.txt` and `diff-lines.txt`.
+  [Review text delivery](docs/integrations/workflow.md#text-delivery)
+
 - Run Claude Code Plan sync through the managed tracker tool so long descriptions
   and journal entries bypass Bash permission limits. Preserve safe refusal
   diagnostics and available report evidence during interrupted sync recovery.

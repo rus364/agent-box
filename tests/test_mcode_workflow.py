@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from agent_box import (api_models, config, external_launch, mcode_account, mcode_bridge, mcode_launch,
                        mcode_result, role_tools, provider_runner, workflow)
+from agent_box import review_navigation as nav
 from agent_box.errors import AgentBoxError
 from agent_box.external_config import MCODE_FORMATS, parse_connections
 from agent_box.launch_options import parse_spec
@@ -1874,52 +1875,64 @@ open('consumed', 'w').close()
                         role_tools.file_tool(self.root, [], "inspect_path", dict(path=entry), protected=hidden)
                 home.unlink()
 
+    @staticmethod
+    def build_single_file_review(package, diff):
+        package.mkdir()
+        raw = package / "full.diff"
+        raw.write_bytes(diff)
+        _, navigation = nav.build_review_navigation(package, raw, b"x\n",
+                                                     dict(base_commit="base", head_commit="head"))
+        return Path(navigation["entry"])
+
     def test_only_complete_ordered_reads_from_the_round_can_authorize_review(self):
-        """Partial, missing and same-named project files cannot prove delivery of the supplied package."""
-        import hashlib
+        """Only ordered required pages and change evidence from the assigned round count."""
         import subprocess
-        from agent_box.text_delivery import page_files
+        from agent_box.text_delivery import page_files, required_reads
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp)
             package = private / "evidence"
-            package.mkdir()
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n--- a/x\n+++ b/x\n"
+                                                  b"@@ -1 +1 @@\n-old\n+new\n")
+            patch_page = index.with_name("f0001-p000001.txt")
+            (self.root / nav.NAV_DIR).mkdir()
+            for page in (index, patch_page):
+                (self.root / page.relative_to(package)).write_bytes(page.read_bytes())
             pages = list(page_files(package, b"x" * 300, 256))
             for name, content in pages:
                 (package / name).write_bytes(content)
                 (self.root / name).write_bytes(content)
             first, last = (name for name, _ in pages)
-            reading = dict(pages=[hashlib.sha256(content).hexdigest() for _, content in pages], changes=True)
+            reading = required_reads(pages, changes=True)
             route = {"assignment": {"required_reads": reading}}
             server, _ = role_tools.server(route, "reviewer", private, self.root, [package])
+
             def inspect(entry, **options):
                 command = [server["command"], *server["args"]]
                 args = dict(entry=str(entry), **options)
                 call = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=args))
                 reply = subprocess.check_output(command, input=json.dumps(call) + "\n", text=True)
                 self.assertNotIn("isError", json.loads(reply)["result"])
+
             inspect(package / last)
             inspect(package / first, limit=1)
             inspect(first)
             inspect(package / last)
+            self.assertFalse((private / "read-page-1").exists())
+            self.assertFalse((private / "read-page-2").exists())
             inspect(package / first)
             self.assertFalse(role_tools.reading_delivered(private, dict(reading, changes=False)))
             inspect(package / last)
             self.assertTrue(role_tools.reading_delivered(private, dict(reading, changes=False)))
-            inspect(package / "changed-paths.txt")
-            (package / "diff-index.txt").write_text("change\nmore\n")
-            (package / "full.diff").write_text("diff --git a/x b/x\n--- a/x\n+++ b/x\n"
-                                               "@@ -1,2 +1,2 @@\n context\n-old\n+new\n")
-            for name in ("full.diff", "diff-index.txt"):
-                inspect(package / name, offset=999, limit=1)
+
+            inspect(index.relative_to(package))
+            inspect(patch_page.relative_to(package))
             self.assertFalse((private / "read-inventory").exists())
             self.assertFalse((private / "read-patch").exists())
-            inspect(package / "full.diff", limit=1)
-            inspect(package / "full.diff", start=2, limit=4)
-            inspect(package / "full.diff", start=6, limit=1, offset=4)
-            inspect(package / "full.diff", start=20)
-            inspect(package / "diff-index.txt")
+            inspect(index)
+            self.assertTrue((private / "read-inventory").exists())
             self.assertFalse(role_tools.reading_delivered(private, reading))
-            inspect(package / "full.diff", start=6, limit=2, offset=999)
+            inspect(patch_page)
+            self.assertTrue((private / "read-patch").exists())
             self.assertTrue(role_tools.reading_delivered(private, reading))
 
     @staticmethod
@@ -1934,60 +1947,99 @@ open('consumed', 'w').close()
         return json.loads(output.getvalue())["result"]
 
     def test_patch_receipt_skips_repeat_scans_without_changing_line_numbers(self):
-        """A later view still uses LF boundaries, even across a new server for the same attempt."""
+        """Recovery preserves Git's LF positions, and one receipt avoids rescanning the patch."""
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp)
             package = private / "evidence"
-            package.mkdir()
-            raw = package / "full.diff"
-            raw.write_bytes(b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\r+fake\n+new\n")
-            (package / "diff-text.txt").write_bytes(raw.read_bytes())
-            (package / "diff-lines.txt").write_bytes(b"4:0\t+new\n")
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\r+fake\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            original = page.read_bytes()
+            rows = original.decode().splitlines()
             route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
             server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
-            def inspect(entry, start):
-                reply = self.inspect_reply(server, package / entry, start=start, limit=1)
-                return reply["content"][0]["text"]
+
+            def inspect(entry, *, error=False, **options):
+                reply = self.inspect_reply(server, entry, **options)
+                self.assertEqual(bool(reply.get("isError")), error, reply)
+                text = reply["content"][0]["text"]
+                data = text.encode()
+                lines = data.splitlines(keepends=True)
+                self.assertLessEqual(len(data), nav.NAV_PAGE_MAX_BYTES)
+                self.assertLessEqual(len(lines), nav.NAV_PAGE_MAX_LINES)
+                self.assertLessEqual(max(map(len, lines), default=0), nav.NAV_LINE_MAX_BYTES)
+                return text
+
+            def recover(row):
+                start = rows.index(row) + 1
+                text = inspect(page, start=start, limit=1)
+                self.assertEqual(text, f"{start}\t{row}\n[more at line {start + 1}]")
+                return text
+
+            receipt = private / "read-patch"
             with patch.object(role_tools, "_patch_delivered", wraps=role_tools._patch_delivered) as scan:
-                inspect("full.diff", 1)
-                self.assertFalse((private / "read-patch").exists())
-                inspect("full.diff", 3)
-                self.assertTrue((private / "read-patch").exists())
-                for view in ("full.diff", "diff-text.txt"):
-                    self.assertEqual(inspect(view, 4), "4\t+new\n")
-                self.assertEqual(inspect("diff-lines.txt", 1), "1\t4:0\t+new\n")
-                self.assertEqual(scan.call_count, 2)
+                recover("1\tdiff --git a/x b/x")
+                self.assertFalse(receipt.exists())
+                self.assertEqual(nav.nav_patch_line_numbers(recover("3\t-old\\x0d+fake")), {3})
+                self.assertTrue(receipt.exists())
+                self.assertEqual(inspect(page).encode(), original)
+                self.assertEqual(nav.nav_patch_line_numbers(recover("4\t+new")), {4})
+                self.assertEqual([call.args[1] for call in scan.call_args_list], [{1}, {3}])
                 self.assertFalse(failed.exists())
 
-    def test_patch_credit_follows_changed_lines_across_all_display_views(self):
-        """A header, context or fragment label must not substitute for the changed source."""
-        from agent_box.review_navigation import escaped_patch, fragment_lines
-        def credit(name, start, **options):
-            return role_tools.file_tool(self.root, [], "inspect_path", dict(path=name, start=start, limit=1,
-                                        **options), with_source=True)[1]
+            self.assertEqual(inspect(page.with_name("missing.txt")), "Not found")
+            oversized = page.with_name("f0001-p000002.txt")
+            oversized.write_bytes(original + b"x\n" * nav.NAV_PAGE_MAX_BYTES)
+            invalid = (
+                (page, {"start": 0}),
+                (page, {"limit": 9999}),
+                (page, {"offset": -1}),
+                (page.parent / ".." / "full.diff", {}),
+                (oversized, {}),
+            )
+            diagnostic = role_tools.DIAGNOSTIC_MESSAGES["tool_error"]
+            for entry, options in invalid:
+                with self.subTest(entry=entry, options=options):
+                    self.assertEqual(inspect(entry, error=True, **options), diagnostic)
+            page.chmod(0o600)
+            page.write_bytes(original.replace(nav.NAV_HEADER_PREFIX, b"invalid ", 1))
+            self.assertEqual(inspect(page, error=True), diagnostic)
 
-        raw = self.root / "full.diff"
-        header = b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n"
-        long = b"x" * 70000
-        patch = (header + b"@@ -1,2 +1,2 @@\n " + long + b"\r+fake\n--- old\n+++ " + long +
-                 b"\n\\ No newline at end of file\n" + header)
-        raw.write_bytes(patch)
-        view = b"".join(escaped_patch(patch))
-        (self.root / "diff-text.txt").write_bytes(view)
-        rows = list(fragment_lines(view))
-        (self.root / "diff-lines.txt").write_bytes(b"".join(rows))
-        for name in ("full.diff", "diff-text.txt"):
-            for n in range(1, 16):
-                with self.subTest(name=name, line=n):
-                    self.assertEqual(credit(name, n), n in (8, 9))
-            self.assertFalse(credit(name, 7, offset=70002))
-            self.assertTrue(credit(name, 9, offset=67000))
-        for n in (1, 2, len(rows) - 1, len(rows)):
-            self.assertEqual(credit("diff-lines.txt", n), rows[n - 1].startswith(b"9:"))
-        self.assertFalse(credit("diff-lines.txt", len(rows), offset=len(rows[-1]) - 1))
-        raw.write_bytes(header + b"@@ -0,0 +1 @@\n+\n")
-        self.assertTrue(credit("full.diff", 7))
-        self.assertFalse(credit("full.diff", 7, offset=1))
+    def test_patch_credit_follows_changed_lines_across_all_display_views(self):
+        """Patch receipts require real changed lines even when an offset exposes a forged row label."""
+        header = (b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n"
+                  b"@@ -1,2 +1,2 @@\n")
+        diff = header + b" 8\t+fake\r\xff\\" + b"x" * 70000 + b"\n--- old\n+\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, diff)
+            first = index.with_name("f0001-p000001.txt")
+            route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+            server, _ = role_tools.server(route, "reviewer", private, self.root, [package])
+            receipt = private / "read-patch"
+
+            def inspect(entry, **options):
+                reply = self.inspect_reply(server, entry, **options)
+                self.assertNotIn("isError", reply)
+                return reply["content"][0]["text"]
+
+            first_text = inspect(first)
+            self.assertFalse(receipt.exists())
+            start, row = next((i, row) for i, row in enumerate(first_text.splitlines(), 1)
+                              if row.startswith("7:0+\t"))
+            offset = row.index("8\t+fake")
+            recovered = inspect(first, start=start, limit=1, offset=offset)
+            self.assertTrue(recovered.startswith(f"{start}\t8\t+fake\\x0d\\xff\\\\"))
+            self.assertEqual(nav.nav_patch_line_numbers(recovered), {8})
+            self.assertFalse(receipt.exists())
+
+            changed = next(page for page in first.parent.glob("f0001-p*.txt") if b"\n9\t+\n" in page.read_bytes())
+            changed_text = inspect(changed)
+            self.assertTrue(receipt.exists())
+            receipt.unlink()
+            start = changed_text.splitlines().index("9\t+") + 1
+            self.assertTrue(inspect(changed, start=start, limit=1).startswith(f"{start}\t9\t+\n"))
+            self.assertTrue(receipt.exists())
 
     def test_metadata_only_reviews_require_an_actual_file_change(self):
         """Binary files, empty files and pure moves have no added or deleted hunk lines."""
@@ -3026,12 +3078,24 @@ prompt = sys.stdin.read()
 handoff = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])[0]
 pages = handoff["required_reading"]
 root = Path(pages["path"]).parent
-patch = "diff-text.txt" if (root / "diff-text.txt").is_file() else "full.diff"
-entries = [f"page-{i:06d}.txt" for i in range(1, pages["pages"] + 1)] + ["changed-paths.txt", patch] + extra
-calls = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(name="inspect_path",
-                arguments=dict(entry=str(root / name))))) + "\n" for i, name in enumerate(entries))
-replies = subprocess.check_output([server["command"], *server["args"]], input=calls, text=True)
-assert all(not json.loads(line)["result"].get("isError") for line in replies.splitlines())
+command = [server["command"], *server["args"]]
+
+def inspect(entry):
+    call = dict(id=1, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=str(entry))))
+    reply = json.loads(subprocess.check_output(command, input=json.dumps(call) + "\n", text=True))["result"]
+    assert not reply.get("isError"), reply
+    return reply["content"][0]["text"]
+
+for i in range(1, pages["pages"] + 1):
+    inspect(root / f"page-{i:06d}.txt")
+entry = Path(handoff["navigation"]["entry"])
+assert entry.relative_to(root).as_posix() == "nav/index-000001.txt"
+index = inspect(entry)
+patch = next(line.split()[1] for line in index.splitlines() if line.startswith("patch: "))
+assert patch in ("f0001-p000001.txt", "patch-000001.txt")
+assert "\n--- END PAGE ---\n" in inspect(entry.with_name(patch))
+for entry in extra:
+    inspect(entry)
 """
             incomplete = f"extra = {[str(self.root / 'binary')]!r}\n" + reader
             reason = "Verdict: INCONCLUSIVE\n\nCannot decode binary as UTF-8."

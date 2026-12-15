@@ -831,20 +831,53 @@ round's hashed files and refuses changed or missing pages before a managed launc
 and when a result is recorded. Required reading has a fixed 262,144-byte bound
 that `text_max_bytes` does not change; above it the round refuses before it is
 reserved and the user decides how to reduce the scope.
-The complete Git inventory in `changed-paths.txt` and the saved `full.diff`
-remain hashed evidence. Review refuses changes touching known private
-integration paths, including deletions and either side of a rename.
-This includes removed MiniMax profiles in a home-directory checkout.
-Repository instruction imports must stay inside the checkout. They cannot
-include private inputs, Git metadata, workflow state, symlinks or hard-linked files.
-Keep workflow storage distinct from the checkout root. Submodule patches
-show the commit change without including another repository's files.
-For a large patch, an optional bounded `diff-index.txt`
-adds file sections and a preview of hunk locations in
-`patch-line:head-line+count` form. Renames keep both paths. Binary and
-metadata-only changes still have a patch range. Start with the index when
-available. Otherwise use the inventory with the recorded Git range or locate
-patch headers. Read exact source and diff ranges on demand.
+Review refuses changes touching known private integration paths, including
+deletions and either side of a rename. This includes removed MiniMax profiles
+in a home-directory checkout. Repository instruction imports must stay inside
+the checkout. They cannot include private inputs, Git metadata, workflow
+state, symlinks or hard-linked files. Keep workflow storage distinct from the
+checkout root. Submodule patches show the commit change without including
+another repository's files.
+
+**Local review navigation.** Native and managed reviewers start at
+`navigation.entry` (`nav/index-000001.txt`). Read one page per call. Managed
+Codex, Claude and MiniMax use `inspect_path(entry=...)` with only the supplied
+absolute page path. Native Claude uses `Read` and native Codex uses its file
+reader. A complete page has at most **8,192 UTF-8 bytes**, **150 lines** and
+**1,000 bytes per line**, including headers, footers, links and escaping. The
+budgets reserve room for physical line number prefixes on recovery slices.
+
+Resolve sibling links inside `nav/`. In indexed rounds, each changed path
+links to its first file patch page (`fNNNN-pNNNNNN.txt`). Each file has up to
+eight inline hunk locations or a link to a paged hunk index
+(`fNNNN-hNNNNNN.txt`). Unindexed rounds, such as inline or log submodule
+patches and patches with unmatched headers, list every path across
+`index-NNNNNN.txt` and link to consecutive `patch-NNNNNN.txt` pages. The
+inventory keeps both sides of renames. The exact `full.diff` and
+`changed-paths.txt` originals stay outside `nav/` as hashed verification
+artifacts. For nonempty changes, read the inventory and the relevant patch
+content before `PASS` or `NEEDS_WORK`, including changed lines and metadata
+where applicable.
+
+Page headers identify the recorded base and head. Patch pages give original
+line ranges and retain deletions, binary and mode metadata, and submodule
+changes. With `encoding: escaped-utf-8`, `\\` represents a literal backslash
+and `\xNN` represents a control byte or a byte from invalid UTF-8. Split rows
+use `line:offset+\t` for continuing fragments and `line:offset\t` for the last
+fragment. Offsets count displayed UTF-8 bytes. Fragments preserve character
+and escape boundaries, so consecutive pages reconstruct the patch exactly.
+
+Check for gaps and for `--- END PAGE ---` followed by `Next:` or an `END OF`
+marker. If a tool clips a page, use a narrower slice of that page in the same
+round, starting at the first missing physical line. Use `start` and `limit`
+in `inspect_path` or `offset` and `limit` in `Read`. If required evidence
+remains unavailable, return `INCONCLUSIVE` and name the unresolved page and
+line range.
+
+The page links cover ordinary navigation with fixed read bounds. The
+guarantee applies to each emitted navigation page. Independent shell commands,
+unrestricted search, arbitrary combined tool calls, lower downstream limits
+and model comprehension are outside that guarantee.
 
 Oversized supplemental notes and captured managed reports get one managed summary
 from the effective scout route. A session `--scout` pin takes precedence over

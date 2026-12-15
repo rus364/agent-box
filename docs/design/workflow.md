@@ -206,29 +206,37 @@ with existing-only branch switching. It never recreates lost work from base.
   `- [SEVERITY] path:line — text`; workflow reads only the verdict and
   severities. A JSON schema was rejected: external APIs ignored it, and a valid
   verdict wrapped in narration then cost a round.
-- **Input package.** Base and head, a diff shortstat and a manifest (path and
-  SHA-256) of temporary read-only files: `task.md`, `parent.md` for a subtask
-  or one `subtask-N.md` per subtask for a parent, the full diff, the changed
-  paths, recorded validation, repository instructions and the brief as
-  `author-report.md`. The diff and path inventory retain Git's output bytes
-  with color disabled and path quoting enabled for text-only readers.
-  Patches with control bytes such as NUL or CR, or with invalid UTF-8, get a
-  reversible text view with the same line numbers.
-  Overlong lines in the patch, path inventory, or index get a numbered
-  view with fragments of at most 1,024 display bytes. The original files
-  remain available.
-  For large patches, an optional bounded index locates files and hunks in the
-  saved patch. Inline and log submodule blocks keep their original patch and
-  use the path inventory for navigation. The handoff omits checkmarks,
-  comments, history and earlier verdicts. Each description starts with the task's
-  number, ID and URL. The prompt states the round's own boundary — read-only,
-  unable to run the suite — so recorded validation is read as the only run.
-  Only `task.md` and the brief are inlined; the related descriptions,
-  instructions and validation are one paged required reading derived from
-  those hashed files. Inlining them was rejected: the assignment grew with
-  every subtask and the delivery limit refused exactly the final parent review.
-  Artifacts are removed once the result is recorded or the managed run fails;
-  oversized handoff metadata fails closed.
+- **Input package.** The local handoff records base and head, a Git shortstat
+  and a hash-bound manifest of temporary read-only evidence. `full.diff` and
+  `changed-paths.txt` preserve Git's output bytes with color disabled and
+  path quoting enabled. Reviewers enter at `nav/index-000001.txt` and follow
+  bounded inventory, file, hunk and patch pages. Workflow checks the originals
+  and the page set against the recorded scope before delivery and before
+  accepting a result.
+
+  `nav/checksums.sha256` holds the ordered page hashes and is itself hashed in
+  the manifest. `handoff.navigation` and `manifest.navigation` have O(1)
+  fields as pages grow. Page construction and checksum verification stream
+  with O(1) auxiliary memory in patch size and page count. Construction uses
+  the already materialized Git path inventory. The package ownership check
+  holds a set of page names.
+
+  Eager pages let native and managed reviewers follow the same links to
+  verified, read-only files at the cost of preparation time and disk usage.
+  An on-demand reader would save page storage and move rendering and
+  integrity checks into the read path. Managed reviewers have the private
+  scope MCP reader. Native Claude reviewers have only `Read`, `Grep` and
+  `Glob`, so an on-demand CLI or private MCP reader would require a second
+  navigation path for that route.
+
+  The handoff omits checkmarks, comments, history and earlier verdicts.
+  Only `task.md` and the brief are inlined. Related task descriptions,
+  repository instructions and recorded validation form one paged required
+  reading derived from hashed files. Each description starts with its task
+  number, ID and URL. The reviewer has read-only access and uses recorded
+  validation as the test evidence. Required reading has its own delivery
+  limit. Workflow removes artifacts once the result is recorded or the
+  managed run fails. Oversized handoff metadata fails closed.
 - **What the reviewer judges.** Only what the repository shows. Requirements
   about tracker state or operator actions are closed by the coordinator and
   listed as limitations, never findings or INCONCLUSIVE. A reviewer that
@@ -280,38 +288,32 @@ with existing-only branch switching. It never recreates lost work from base.
 
 ### Navigation measurements
 
-The local native and managed entry points build the same review package. A
-four-file integration fixture delivered a 13,873-byte handoff, one 77-byte
-required page and a separate 32,612-byte patch through both routes. Packaging
-took 10–15 ms locally. Native result ingestion records the verdict without
-provider usage or reviewer wall time.
+Local fixture measurements cover navigation preparation, hash verification and
+cleanup on the patch shapes exercised for #114. Disk usage includes
+`checksums.sha256` and excludes the retained Git originals. Memory is peak
+traced allocation for the reported phase.
 
-A managed Codex review of the large final-review change (#113, round 13) saved
-a 17,081-byte handoff and 13,091 bytes of required reading in four pages, with
-the 184,053-byte patch separate. In rounds 10–12 on this task, diff and
-inventory reads returned 142–187 kB per round and source, test and
-documentation reads returned 311–412 kB. Provider counters reported
-2.37–2.60 million input tokens, including 2.21–2.45 million cached input
-tokens, with 9.6–10.7 thousand output tokens. Observed wall times were about
-four minutes per round.
+| Fixture and patch size | Pages / files | Disk, logical / allocated | Prep (peak memory) | Verify (peak memory) | Cleanup | Max page (bytes / lines / bytes per line) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 23 files, 110 hunks (111,433 B) | 24 / 25 | 133,536 B / 200,704 B | 34.2 ms (412 KiB) | 3.7 ms (283 KiB) | 1.3 ms | 5,821 / 96 / 174 |
+| 32 MiB single line, plain UTF-8 (33,554,477 B) | 4,876 / 4,877 | 35.5 MB / 40.3 MB | 1.13 s (732 KiB) | 496.5 ms (283 KiB) | 175.6 ms | 7,241 / 17 / 996 |
+| 32 MiB single line, escaped NUL and invalid UTF-8 (33,554,477 B) | 4,876 / 4,877 | 35.5 MB / 40.3 MB | 1.24 s (733 KiB) | 492.2 ms (283 KiB) | 223.5 ms | 7,249 / 17 / 996 |
 
-On the same committed diff from round 13 (`8b0d8d5...972d1be`, 23 files and
-110 hunks), reading the inventory and numbered file headers returned 2,349
-bytes. Including the numbered headers for the first 32 hunks per file
-increased that to 10,641 bytes. Reading `diff-index.txt` returned 2,353 bytes
-with the same 23 file locations and 108 hunk locations. The 78% reduction
-applies to the matched file-and-hunk lookup. The file-only lookup uses about
-the same number of bytes as the index with hunk previews.
+The synthetic 23-file fixture reached the final file's hunk in two reads
+(`index-000001.txt` then `f0023-p000001.txt`). Both 32 MiB fixtures
+reconstructed the patch byte for byte.
 
-When previews exceed the index cap, file ranges remain available if they
-fit. Under a 96 MiB process address-space limit, indexing a synthetic
-two-million-line patch completed, and a 12 MB patch with four million short
-lines and one overlong line produced a 5,068-byte fragment file. The native
-entry point also prepared and verified a Git patch with one 32 MiB line,
-both as plain UTF-8 and with legacy bytes that needed a text view. Git writes
-the patch directly to disk, and fragment and text views are streamed. A
-provider-token comparison would need matched review runs. An automatic scout
-would also need to earn back its own usage while preserving review coverage.
+Before bounded navigation, both local entry points packaged a four-file
+fixture in 10–15 ms (13,873-byte handoff, 77-byte required page, 32,612-byte
+patch). Managed Codex review #113 (round 13) saved a 17,081-byte handoff and
+13,091 bytes of required reading in four pages, alongside a 184,053-byte
+patch. Rounds 10–12 returned 142–187 kB per round for diff and inventory
+reads and 311–412 kB for source, test and documentation reads. Provider counters
+reported 2.37–2.60 million input tokens, including 2.21–2.45 million cached
+input tokens, and 9.6–10.7 thousand output tokens. Observed wall times were
+about four minutes per round. A transport or provider-token comparison for
+bounded navigation requires matched reviewer runs. Native result ingestion
+records the verdict without provider usage or reviewer wall time.
 
 ## Model routing
 

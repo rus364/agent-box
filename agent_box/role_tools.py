@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -912,13 +913,17 @@ def source_access():
         raise SourcePermissionError from exc
 
 
-PATCH_VIEWS = ("full.diff", "diff-text.txt", "diff-lines.txt")
+PATCH_VIEWS = ("full.diff",)
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
               with_source=False, patch_receipt=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
+    from agent_box.review_navigation import (
+        NAV_DIR, NAV_HEADER_PREFIX, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN, NAV_PATCH_PAGE_PATTERN,
+        nav_page_fits, nav_patch_line_numbers,
+    )
     path = Path(args["path"])
     target = root / path
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
@@ -942,6 +947,15 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         if (info.st_dev, info.st_ino) in excluded:
             raise ValueError
 
+    def patch_delivery(directory, selected):
+        raw = os.open("full.diff", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(raw, "rb") as stream:
+            info = os.fstat(raw)
+            check_entry(info)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError
+            return _patch_delivered(stream, selected)
+
     create = name in ("save_file", "destination")
     # Keep the directory open across replacement. Never follow a project link
     # or truncate an inode that could have another name outside the checkout.
@@ -950,7 +964,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             # Traversal and any second read of the original patch need the
             # same missing-evidence response as the final source file.
             stack.enter_context(source_access())
-        fd = None
+        fd = base_fd = None
         parent = base
         for part in [str(base), *parts[:-1]]:
             if create and fd is not None:
@@ -960,6 +974,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 parent /= part
             fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             stack.callback(os.close, fd)
+            if base_fd is None:
+                base_fd = fd
             check_entry(os.fstat(fd))
             if git_metadata(fd):
                 raise ValueError
@@ -1034,6 +1050,33 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         # profile or another checkout. The directory grant cannot prove otherwise.
         if regular and opened.st_nlink != 1:
             raise ValueError
+        in_nav = (base in paths and len(parts) == 2 and parts[0] == NAV_DIR
+                  and bool(NAV_PAGE_PATTERN.fullmatch(leaf)))
+        if in_nav:
+            if not regular or info.st_size > NAV_PAGE_MAX_BYTES:
+                raise ValueError
+            raw = os.read(src, NAV_PAGE_MAX_BYTES + 1)
+            if (len(raw) != info.st_size or not raw.startswith(NAV_HEADER_PREFIX)
+                    or not raw.endswith(b"\n") or not nav_page_fits(raw)):
+                raise ValueError
+            page_text = raw.decode("utf-8")
+            if args.keys() & {"start", "limit", "offset"}:
+                text, _, source = _read_page(io.StringIO(page_text), args)
+                if not nav_page_fits(text.encode("utf-8")):
+                    raise ValueError
+            else:
+                text, source = page_text, True
+            if not with_source:
+                return text
+            if NAV_PATCH_PAGE_PATTERN.fullmatch(leaf):
+                if not source or patch_receipt is not None and patch_receipt.exists():
+                    return text, False
+                # A recovery offset can expose text that looks like a row label.
+                rows = text.partition("\n")[2] if args.get("offset") else text
+                selected = nav_patch_line_numbers(rows)
+                return text, bool(selected) and patch_delivery(base_fd, selected)
+            return text, source and regular
+
         patch = with_source and leaf in PATCH_VIEWS
         if stat.S_ISDIR(info.st_mode):
             if git_metadata(src):
@@ -1052,26 +1095,17 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                         text = raw.decode("utf-8")
                         return (text, True) if with_source else text
                     os.lseek(src, 0, os.SEEK_SET)
-            # Git and both companion views number lines by LF, even when
-            # a source contains a lone CR followed by patch-like text.
+            # Git numbers lines by LF, including when a line contains a lone CR.
             newline = "\n" if patch else ""
             lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline=newline, closefd=False))
         if not with_source:
             return page(lines, args)
         selected = set() if patch else None
-        text, _, source = _read_page(lines, args, selected=selected, fragments=leaf.endswith("-lines.txt"))
+        text, _, source = _read_page(lines, args, selected=selected)
         if patch and source:
-            # Keep LF numbering in every view. Only the first delivery needs
-            # a second pass through the original patch to qualify the slice.
             if patch_receipt is not None and patch_receipt.exists():
                 return text, False
-            raw = os.open("full.diff", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
-            with os.fdopen(raw, "rb") as stream:
-                info = os.fstat(raw)
-                check_entry(info)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError
-                source = _patch_delivered(stream, selected)
+            source = patch_delivery(fd, selected)
         return text, source and regular
 
 
@@ -1105,7 +1139,7 @@ def _patch_delivered(stream, selected):
     return detail and not text
 
 
-def _read_page(lines, args, *, selected=None, fragments=False):
+def _read_page(lines, args, *, selected=None):
     start, count = args.get("start", 1), args.get("limit", 200)
     offset = args.get("offset", 0)
     if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
@@ -1147,17 +1181,12 @@ def _read_page(lines, args, *, selected=None, fragments=False):
         if i != previous:
             result.append(f"{i}\t")
             previous, cursor = i, 0
-            number, prefix = i, 0
-            if fragments:
-                # Number and byte offset belong to the view, not the source.
-                match = re.match(r"([0-9]+):[0-9]+\t", line)
-                number, prefix = (int(match[1]), match.end()) if match else (None, len(line))
         skip = min(len(line), max(0, offset - cursor)) if i == start else 0
         shown = line[skip:skip + 65536 - size]
-        if number and shown[max(0, prefix - cursor - skip):].strip():
+        if shown.strip():
             source = True
             if selected is not None:
-                selected.add(number)
+                selected.add(i)
         cursor += len(line)
         result.append(shown)
         if skip + len(shown) < len(line):
@@ -1175,15 +1204,18 @@ def delivery_lock(private, *, timeout=None):
 
 def record_delivery(private, reading, entry, text):
     """Only complete pages from this attempt can advance the ordered reading."""
+    from agent_box.review_navigation import NAV_DIR, NAV_INDEX_PAGE_PATTERN, NAV_PATCH_PAGE_PATTERN
     if match := re.fullmatch(r"page-([0-9]{6})\.txt", entry):
         index = int(match[1])
         if (1 <= index <= len(reading["pages"])
                 and (index == 1 or (private / f"read-page-{index - 1}").exists())
                 and hashlib.sha256(text.encode()).hexdigest() == reading["pages"][index - 1]):
             (private / f"read-page-{index}").touch()
-    elif entry in ("changed-paths.txt", "changed-paths-lines.txt", "diff-index.txt", "diff-index-lines.txt"):
+    elif entry == "changed-paths.txt" or (
+            entry.startswith(f"{NAV_DIR}/") and NAV_INDEX_PAGE_PATTERN.fullmatch(entry.removeprefix(f"{NAV_DIR}/"))):
         (private / "read-inventory").touch()
-    elif entry in PATCH_VIEWS:
+    elif entry in PATCH_VIEWS or (
+            entry.startswith(f"{NAV_DIR}/") and NAV_PATCH_PAGE_PATTERN.fullmatch(entry.removeprefix(f"{NAV_DIR}/"))):
         (private / "read-patch").touch()
 
 
@@ -1194,6 +1226,7 @@ def reading_delivered(private, reading):
 
 
 def serve(config, work_fds=()):
+    from agent_box.review_navigation import NAV_DIR
     role = config["role"]
     root = Path(config["root"])
     catalog = tools(role)
@@ -1247,7 +1280,7 @@ def serve(config, work_fds=()):
                         # root. A reviewer receives it alongside the checkout.
                         reading = config["assignment"].get("required_reads")
                         track = (name == "inspect_path" and reading is not None and (
-                            role == "reviewer" and evidence and target.parent == paths[0]
+                            role == "reviewer" and evidence and target.parent in (paths[0], paths[0] / NAV_DIR)
                             or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
                         private = Path(config["failed"]).parent
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
@@ -1255,7 +1288,8 @@ def serve(config, work_fds=()):
                                            with_source=track, patch_receipt=private / "read-patch")
                         text, source = output if track else (output, False)
                         if source:
-                            delivered = (private, reading, target.name, text)
+                            entry_name = target.relative_to(paths[0]).as_posix() if role == "reviewer" and evidence else target.name
+                            delivered = (private, reading, entry_name, text)
                     except FileNotFoundError:
                         if name != "inspect_path":
                             raise

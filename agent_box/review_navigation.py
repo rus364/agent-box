@@ -1,142 +1,651 @@
-"""Locate file changes in a saved Git patch without making the reviewer scan it."""
+"""Build round-local review pages from the exact Git evidence."""
 from __future__ import annotations
 
 import codecs
+import hashlib
+import os
 import re
-from collections.abc import Iterator
-from itertools import chain, islice
-from typing import BinaryIO
+import shutil
+import stat
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
+from pathlib import Path
 
-from .text_delivery import PAGE_BYTES, chunks
+from .errors import AgentBoxError
 
-_MIN_PATCH_BYTES = 4 * PAGE_BYTES
-_MAX_INDEX_BYTES = 16 * PAGE_BYTES
-_MAX_HUNKS_PER_PATH = 32
-_TEXT_CHUNK_BYTES = 65536
-_LINE_FRAGMENT_BYTES = PAGE_BYTES // 4
-_TEXT_CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
-_LONG_LINE = re.compile(rb"^[^\n]{%d}" % (PAGE_BYTES + 1), re.MULTILINE)
-_FILE = re.compile(rb"^diff --git ", re.MULTILINE)
-_HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+NAV_PAGE_MAX_BYTES = 8192
+NAV_PAGE_MAX_LINES = 150
+NAV_LINE_MAX_BYTES = 1000
+NAV_DIR = "nav"
+NAV_ENTRY = "index-000001.txt"
+NAV_CHECKSUMS = "checksums.sha256"
+NAV_HEADER_PREFIX = b"agent-box review-nav "
+NAV_PAGE_PATTERN = re.compile(r"^(?:index-[0-9]{6,}|patch-[0-9]{6,}|f[0-9]{4,}-[ph][0-9]{6,})\.txt$")
+NAV_PATCH_PAGE_PATTERN = re.compile(r"^(?:patch-[0-9]{6,}|f[0-9]{4,}-p[0-9]{6,})\.txt$")
+NAV_INDEX_PAGE_PATTERN = re.compile(r"^(?:index-[0-9]{6,}|f[0-9]{4,}-h[0-9]{6,})\.txt$")
 
-
-def _patch_chunks(patch: bytes):
-    return (patch[start:start + _TEXT_CHUNK_BYTES] for start in range(0, len(patch), _TEXT_CHUNK_BYTES))
-
-
-def escaped_patch(patch: bytes) -> Iterator[bytes] | None:
-    """Keep LF offsets when a text reader cannot show the original patch bytes."""
-    if not _TEXT_CONTROL.search(patch):
-        try:
-            for _ in codecs.iterdecode(_patch_chunks(patch), "utf-8"):
-                pass
-            return None
-        except UnicodeDecodeError:
-            pass
-
-    # Escape literal backslashes before the decoder introduces its own escapes.
-    escaped = (_TEXT_CONTROL.sub(lambda match: b"\\x%02x" % ord(match[0]), chunk.replace(b"\\", b"\\\\"))
-               for chunk in _patch_chunks(patch))
-    return (chunk.encode("utf-8") for chunk in codecs.iterdecode(escaped, "utf-8", errors="backslashreplace"))
-
-
-def _line_fragments(text: bytes) -> Iterator[bytes]:
-    source = memoryview(text)
-    number = 1
-    previous = 0
-    for match in _LONG_LINE.finditer(text):
-        start = match.start()
-        number += text.count(b"\n", previous, start)
-        end = text.find(b"\n", match.end())
-        if end < 0:
-            end = len(text)
-        for offset, fragment in chunks(source[start:end], _LINE_FRAGMENT_BYTES):
-            yield b"%d:%d\t" % (number, offset) + fragment + b"\n"
-        previous = start
+_INLINE_HUNKS_PER_FILE = 8
+_CHUNK_BYTES = 65536
+# Allow for the scope reader's three-digit physical line number and tab.
+_READER_PREFIX = 4
+_ROW_BYTES = NAV_LINE_MAX_BYTES - _READER_PREFIX
+_CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
+_ESCAPE = re.compile(rb"\\(?:\\|x[0-9a-fA-F]{2})?")
+_SECTION = re.compile(rb"^(diff --git |Submodule )", re.MULTILINE)
+_SECTION_OVERLAP = len(b"diff --git ") - 1
+# Git hunk positions fit within 64 bits. Keep seek hints bounded even when a
+# malformed header imitates a location.
+_HUNK = re.compile(rb"^@@ -[0-9]{1,20}(?:,[0-9]{1,20})? \+([0-9]{1,20}(?:,[0-9]{1,20})?) @@")
+_ROW = re.compile(rb"([1-9][0-9]*)(?::(0|[1-9][0-9]*)(\+)?)?\t")
+_SLICED_ROW = re.compile(rb"[1-9][0-9]*\t" + _ROW.pattern)
+_CONTENT = b"--- CONTENT ---"
+_END = b"--- END PAGE ---"
+_NO_LF = b"trailing_newline: no"
+_LIMITS = {"max_page_bytes": NAV_PAGE_MAX_BYTES, "max_page_lines": NAV_PAGE_MAX_LINES,
+           "max_line_bytes": NAV_LINE_MAX_BYTES}
+_CHECKSUM_ROW_BYTES = 64 + 2 + 255 + 1
 
 
-def _optional_fragments(fragments: Iterator[bytes]) -> Iterator[bytes] | None:
-    first = next(fragments, None)
-    return chain((first,), fragments) if first is not None else None
+def unescape_bytes(data: bytes) -> bytes:
+    """Undo display escaping and reject a partially delivered escape."""
+    def unescape(token):
+        value = token[0]
+        if value == b"\\\\":
+            return b"\\"
+        if len(value) == 4:
+            return bytes((int(value[2:], 16),))
+        raise AgentBoxError("Incomplete review navigation escape")
+
+    return _ESCAPE.sub(unescape, data)
 
 
-def fragment_lines(text: bytes) -> Iterator[bytes] | None:
-    """Deliver only overlong lines, with no complete line or output copy."""
-    return _optional_fragments(_line_fragments(text))
+def _escape_controls(match):
+    return b"\\x%02x" % match[0][0]
 
 
-def _stream_line(stream: BinaryIO, first: bytes) -> Iterator[bytes]:
-    part = first
-    while part and not part.endswith(b"\n"):
-        yield part
-        part = stream.readline(_TEXT_CHUNK_BYTES)
-    yield part.removesuffix(b"\n")
+class _Encoding:
+    def __init__(self):
+        self.decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def feed(self, chunk, *, final=False):
+        if self.decoder is not None:
+            try:
+                if _CONTROL.search(chunk):
+                    self.decoder = None
+                else:
+                    self.decoder.decode(chunk, final=final)
+            except UnicodeDecodeError:
+                self.decoder = None
+
+    def label(self):
+        self.feed(b"", final=True)
+        return "escaped-utf-8" if self.decoder is None else "utf-8"
 
 
-def _stream_line_fragments(stream: BinaryIO) -> Iterator[bytes]:
-    number = 0
-    while first := stream.readline(PAGE_BYTES + 1):
-        number += 1
-        if len(first) - first.endswith(b"\n") <= PAGE_BYTES:
-            continue
-        offset = 0
-        for text in codecs.iterdecode(_stream_line(stream, first), "utf-8"):
-            data = text.encode("utf-8")
-            for start, fragment in chunks(data, _LINE_FRAGMENT_BYTES):
-                yield b"%d:%d\t" % (number, offset + start) + fragment + b"\n"
-            offset += len(data)
+@dataclass(frozen=True)
+class _Patch:
+    sha256: str
+    size: int
+    trailing_newline: bool
+    encoding: str
+    indexed: bool
 
 
-def fragment_stream(stream: BinaryIO) -> Iterator[bytes] | None:
-    """Locate long lines in a rendered patch while keeping its buffer on disk."""
-    return _optional_fragments(_stream_line_fragments(stream))
+def _scan_patch(source, files):
+    digest = hashlib.sha256()
+    encoding = _Encoding()
+    size = sections = 0
+    indexed = bool(files)
+    overlap = b""
+    at_line_start = True
+    # A section prefix may straddle blocks, but its preceding byte determines
+    # whether it is a real LF-delimited header.
+    for chunk in iter(lambda: source.read(_CHUNK_BYTES), b""):
+        digest.update(chunk)
+        encoding.feed(chunk)
+        data = overlap + chunk
+        if indexed:
+            for match in _SECTION.finditer(data):
+                if match.end() <= len(overlap) or (match.start() == 0 and not at_line_start):
+                    continue
+                if match[1] == b"Submodule " or (not sections and size - len(overlap) + match.start() != 0):
+                    indexed = False
+                    break
+                sections += 1
+                if sections > files:
+                    indexed = False
+                    break
+        size += len(chunk)
+        if len(data) > _SECTION_OVERLAP:
+            at_line_start = data[-_SECTION_OVERLAP - 1] == 10
+        overlap = data[-_SECTION_OVERLAP:]
+    return _Patch(digest.hexdigest(), size, not size or overlap.endswith(b"\n"), encoding.label(),
+                  indexed and sections == files)
 
 
-def index_paths(paths: bytes, patch: bytes) -> bytes | None:
-    """Build a bounded index of Git's name-status rows and saved patch locations."""
-    if (not paths or len(patch) <= _MIN_PATCH_BYTES
-            or len(paths) >= _MAX_INDEX_BYTES):
-        return None
+def _chunks(data, start=0, end=None):
+    if end is None:
+        end = len(data)
+    for offset in range(start, end, _CHUNK_BYTES):
+        yield data[offset:min(offset + _CHUNK_BYTES, end)]
 
-    # An inline or log submodule block does not have one patch section per
-    # inventory row. Keep its complete patch available through the fallback.
-    if patch.startswith(b"Submodule ") or b"\nSubmodule " in patch:
-        return None
 
-    # Multiline byte matching uses LF boundaries without allocating a copy of
-    # every line in a large patch.
-    rows = paths.removesuffix(b"\n").split(b"\n")
-    starts = [match.start() for match in islice(_FILE.finditer(patch), len(rows) + 1)]
-    if len(starts) != len(rows) or starts[0] != 0:
-        return None
+def _inventory_rows(data):
+    if data:
+        end = len(data) - data.endswith(b"\n")
+        start = 0
+        while (newline := data.find(b"\n", start, end)) != -1:
+            yield _chunks(data, start, newline)
+            start = newline + 1
+        yield _chunks(data, start, end)
 
-    ranges = []
-    indexed = []
-    first_line = 1
-    for row, start, end in zip(rows, starts, [*starts[1:], len(patch)]):
-        last_line = first_line + patch.count(b"\n", start, end) - patch.endswith(b"\n", start, end)
-        hunks = []
+
+def _display(parts, encoding):
+    if encoding == "utf-8":
+        # Decode incrementally so cuts between input chunks never bisect UTF-8.
+        decoded = codecs.iterdecode(parts, "utf-8")
+    else:
+        escaped = (_CONTROL.sub(_escape_controls, part.replace(b"\\", b"\\\\")) for part in parts)
+        decoded = codecs.iterdecode(escaped, "utf-8", errors="backslashreplace")
+    for part in decoded:
+        yield part.encode("utf-8")
+
+
+def _safe_cut(data, start, end, escaped):
+    while data[end] & 0xc0 == 0x80:
+        end -= 1
+    if escaped:
+        for token in _ESCAPE.finditer(data, start, end + 3):
+            if token.start() < end < token.end():
+                return token.start()
+    return end
+
+
+def _format_row(label, parts, encoding):
+    """Keep fragment offsets in displayed UTF-8 bytes for either encoding."""
+    carry = b""
+    offset = 0
+    prefix = label + b"\t"
+    for part in _display(parts, encoding):
+        data = carry + part
+        start = 0
+        while len(data) - start > _ROW_BYTES - len(prefix) - 1:
+            more = label + b":%d+\t" % offset
+            end = _safe_cut(data, start, start + _ROW_BYTES - len(more) - 1, encoding == "escaped-utf-8")
+            if end <= start:
+                raise AgentBoxError("Review navigation position is too large")
+            yield more + data[start:end] + b"\n"
+            offset += end - start
+            prefix = label + b":%d\t" % offset
+            start = end
+        carry = data[start:]
+    yield prefix + carry + b"\n"
+
+
+def nav_page_fits(data: bytes) -> bool:
+    """Check the full display budget, including a final line without an LF."""
+    if len(data) > NAV_PAGE_MAX_BYTES:
+        return False
+    lines = data.splitlines(keepends=True)
+    return len(lines) <= NAV_PAGE_MAX_LINES and all(len(line) <= NAV_LINE_MAX_BYTES for line in lines)
+
+
+def _assert_page(data):
+    if not data.startswith(NAV_HEADER_PREFIX) or not data.endswith(b"\n") or not nav_page_fits(data):
+        raise AgentBoxError("Invalid review navigation page bounds")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AgentBoxError("Invalid review navigation page encoding") from exc
+
+
+class _Pages:
+    """Keep the current page pending until its exact continuation is known."""
+
+    def __init__(self, emit, template, header, ending, *, largest_line=0):
+        self.emit = emit
+        self.template = template
+        self.header = header
+        self.ending = ending
+        self.largest_line = largest_line
+        self.number = 1
+        self.body = bytearray()
+        self.line_count = 0
+        self.first = self.last = 0
+        self._set_budget()
+
+    def _name(self, number):
+        return self.template.format(number)
+
+    def _header(self, first, last):
+        position = f" (lines {first}..{last})" if self.largest_line else ""
+        return self.header + f"page: {self.number}{position}\n".encode() + _CONTENT + b"\n"
+
+    def _next(self):
+        return f"Next: {self._name(self.number + 1)}\n".encode()
+
+    def _set_budget(self):
+        header = self._header(self.largest_line, self.largest_line)
+        footers = (self._next(), self.ending)
+        metadata = len(header) + len(_END) + 1 + max(map(len, footers))
+        metadata_lines = header.count(b"\n") + 1 + max(footer.count(b"\n") for footer in footers)
+        self.byte_budget = NAV_PAGE_MAX_BYTES - metadata - NAV_PAGE_MAX_LINES * _READER_PREFIX
+        self.line_budget = NAV_PAGE_MAX_LINES - metadata_lines
+
+    def _write(self, footer):
+        data = self._header(self.first, self.last) + self.body + _END + b"\n" + footer
+        self.emit(self._name(self.number), data)
+
+    def add(self, row, line=0):
+        if len(self.body) + len(row) > self.byte_budget or self.line_count == self.line_budget:
+            self._write(self._next())
+            self.number += 1
+            self.body.clear()
+            self.line_count = 0
+            self._set_budget()
+        if not self.line_count:
+            self.first = line
+        self.last = line
+        self.body.extend(row)
+        self.line_count += 1
+
+    def finish(self):
+        self._write(self.ending)
+
+
+def _header(kind, scope):
+    return NAV_HEADER_PREFIX + kind.encode() + b"\nscope: " + scope + b"\n"
+
+
+def _patch_name(file, page):
+    return f"f{file:04d}-p{page:06d}.txt" if file else f"patch-{page:06d}.txt"
+
+
+def _patch_lines(source, digest, indexed):
+    def line_parts(part):
+        while part:
+            digest.update(part)
+            yield part.removesuffix(b"\n")
+            if part.endswith(b"\n"):
+                break
+            part = source.readline(_CHUNK_BYTES)
+
+    file = 0
+    for number, first in enumerate(iter(lambda: source.readline(_CHUNK_BYTES), b""), 1):
+        if indexed and first.startswith(b"diff --git "):
+            file += 1
+        yield file, number, first, line_parts(first)
+
+
+def _inline_hunks(hunks):
+    prefix = b"  hunks="
+    row = prefix
+    for number, head, name in hunks:
+        item = name.encode() + b"@L%d(+%s)" % (number, head)
+        addition = item if row == prefix else b", " + item
+        if len(row) + len(addition) >= _ROW_BYTES:
+            yield row + b"\n"
+            prefix = row = b"  hunks+="
+            addition = item
+        row += addition
+    if row != prefix:
+        yield row + b"\n"
+
+
+def _patch_files(emit, source, scope, patch, files):
+    digest = hashlib.sha256()
+    for file, lines in groupby(_patch_lines(source, digest, patch.indexed), itemgetter(0)):
+        if patch.indexed and not 1 <= file <= files:
+            raise AgentBoxError("Review patch changed during navigation build")
+        header = _header("patch", scope)
+        template = "patch-{:06d}.txt"
+        if file:
+            template = f"f{file:04d}-p" + "{:06d}.txt"
+            header += b"file: %d/%d\n" % (file, files)
+        header += b"encoding: " + patch.encoding.encode() + b"\n"
+        if file and file < files:
+            ending = f"END OF FILE {file}/{files} (next file: {_patch_name(file + 1, 1)})\n".encode()
+        else:
+            ending = b"END OF PATCH\n"
+            if not patch.trailing_newline:
+                ending += _NO_LF + b"\n"
+        pages = _Pages(emit, template, header, ending, largest_line=patch.size)
+        previews = []
         hunk_count = 0
-        previous = start
-        line = first_line
-        for match in _HUNK.finditer(patch, start, end):
+        hunk_pages = None
+        first_line = 0
+        for _, number, first, parts in lines:
+            if not first_line:
+                first_line = number
+            rendered = _format_row(b"%d" % number, parts, patch.encoding)
+            pages.add(next(rendered), number)
+            page = pages.number
+            for row in rendered:
+                pages.add(row, number)
+            if not file or not (match := _HUNK.match(first)):
+                continue
             hunk_count += 1
-            if len(hunks) < _MAX_HUNKS_PER_PATH:
-                line += patch.count(b"\n", previous, match.start())
-                previous = match.start()
-                head_start, count = match.groups()
-                hunks.append(b"%d:%s+%s" % (line, head_start, count or b"1"))
-        entry = row + b"\tpatch=%d-%d" % (first_line, last_line)
-        first_line = last_line + 1
-        ranges.append(entry)
-        if hunks:
-            entry += b"\thunks=" + b",".join(hunks)
-        if hunk_count > len(hunks):
-            entry += b"\t%d more hunks in patch" % (hunk_count - len(hunks))
-        indexed.append(entry)
+            previews.append((number, match[1], _patch_name(file, page)))
+            if hunk_count <= _INLINE_HUNKS_PER_FILE:
+                continue
+            if hunk_pages is None:
+                hunk_pages = _Pages(emit, f"f{file:04d}-h" + "{:06d}.txt",
+                                    _header("hunks", scope) + b"file: %d/%d\n" % (file, files),
+                                    b"END OF HUNK INDEX\n")
+            for index, (line, head, name) in enumerate(previews, hunk_count - len(previews) + 1):
+                hunk_pages.add(b"H%d\tL%d +%s -> %s\n" % (index, line, head, name.encode()))
+            previews.clear()
+        pages.finish()
+        if hunk_pages:
+            hunk_pages.finish()
+            hints = [f"  hunks=f{file:04d}-h000001.txt ({hunk_count} hunks)\n".encode()]
+        else:
+            hints = list(_inline_hunks(previews))
+        yield first_line, number, pages.number, hints
+    if digest.hexdigest() != patch.sha256:
+        raise AgentBoxError("Review patch changed during navigation build")
 
-    for entries in (indexed, ranges):
-        index = b"\n".join(entries)
-        if len(index) <= _MAX_INDEX_BYTES:
-            return index
+
+def _write_navigation(emit, source, scope, patch, paths_bytes, files):
+    header = _header("index", scope) + b"indexed: " + (b"yes\n" if patch.indexed else b"no\n")
+    if not patch.size:
+        if source.read(1):
+            raise AgentBoxError("Review patch changed during navigation build")
+        index = _Pages(emit, "index-{:06d}.txt", header, b"END OF INDEX\n")
+        index.add(b"No changes in " + scope + b"\n")
+        index.finish()
+        return
+
+    inventory = _Encoding()
+    for chunk in _chunks(paths_bytes):
+        inventory.feed(chunk)
+    encoding = inventory.label()
+    header += b"inventory_encoding: " + encoding.encode() + b"\n"
+    patches = _patch_files(emit, source, scope, patch, files)
+    if patch.indexed:
+        header += b"patch: f0001-p000001.txt\n"
+    else:
+        _, last, pages, _ = next(patches)
+        header += b"patch: patch-000001.txt (pages=%d, lines=1..%d)\n" % (pages, last)
+        next(patches, None)  # Finish the second-pass digest check.
+
+    index = _Pages(emit, "index-{:06d}.txt", header, b"END OF INDEX\n")
+    rows = _inventory_rows(paths_bytes)
+    for file, row in enumerate(rows, 1):
+        for rendered in _format_row(b"F%d" % file, row, encoding):
+            index.add(rendered)
+        if patch.indexed:
+            section = next(patches, None)
+            if section is None:
+                raise AgentBoxError("Review patch changed during navigation build")
+            first, last, pages, hints = section
+            index.add(b"  patch=%s pages=%d lines=%d-%d\n" % (_patch_name(file, 1).encode(), pages, first, last))
+            for hint in hints:
+                index.add(hint)
+    if next(patches, None) is not None:
+        raise AgentBoxError("Review patch changed during navigation build")
+    index.finish()
+
+
+def build_review_navigation(package_dir: Path, patch_path: Path, paths_bytes: bytes,
+                            boundaries: dict) -> tuple[str, dict]:
+    """Publish bounded pages only after the second pass matches the original digest."""
+    base, head = boundaries["base_commit"], boundaries["head_commit"]
+    if any(not isinstance(commit, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", commit)
+           for commit in (base, head)):
+        raise AgentBoxError("Invalid review navigation commit boundaries")
+    scope = f"{base}...{head}".encode()
+    files = paths_bytes.count(b"\n") + bool(paths_bytes and not paths_bytes.endswith(b"\n"))
+    root = package_dir / NAV_DIR
+    with patch_path.open("rb") as source:
+        patch = _scan_patch(source, files)
+        source.seek(0)
+        pending = Path(tempfile.mkdtemp(prefix=".pending-nav-", dir=package_dir))
+        page_count = 0
+        hashes = hashlib.sha256()
+        try:
+            pending.chmod(0o700)
+            with (pending / NAV_CHECKSUMS).open("wb") as checksums:
+                def emit(name, data):
+                    nonlocal page_count
+                    _assert_page(data)
+                    fd = os.open(pending / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+                    with os.fdopen(fd, "wb") as output:
+                        output.write(data)
+                        os.fchmod(fd, 0o400)
+                    record = f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+                    checksums.write(record)
+                    hashes.update(record)
+                    page_count += 1
+
+                try:
+                    _write_navigation(emit, source, scope, patch, paths_bytes, files)
+                except UnicodeDecodeError as exc:
+                    raise AgentBoxError("Review patch changed during navigation build") from exc
+                os.fchmod(checksums.fileno(), 0o400)
+            if os.path.lexists(root):
+                raise AgentBoxError("Review navigation already exists")
+            os.rename(pending, root)
+        except BaseException:
+            shutil.rmtree(pending)
+            raise
+    return patch.sha256, {
+        "root": str(root), "entry": str(root / NAV_ENTRY), "checksums_path": str(root / NAV_CHECKSUMS),
+        "checksums_sha256": hashes.hexdigest(), "pages": page_count, "files": files,
+        "indexed": patch.indexed, "encoding": patch.encoding, "limits": dict(_LIMITS),
+    }
+
+
+@contextmanager
+def _open_nav(root):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise AgentBoxError("Invalid review navigation directory permissions")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _open_regular(fd, name):
+    file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(file, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o400:
+            raise AgentBoxError("Invalid review navigation file permissions or type")
+        yield stream, info.st_size
+
+
+def _read_page(fd, name):
+    with _open_regular(fd, name) as (stream, size):
+        if size > NAV_PAGE_MAX_BYTES:
+            raise AgentBoxError("Review navigation page is too large")
+        data = stream.read(NAV_PAGE_MAX_BYTES + 1)
+    if len(data) != size:
+        raise AgentBoxError("Review navigation page changed during read")
+    _assert_page(data)
+    return data
+
+
+def _check_order(name, positions):
+    # Emitters can interleave index, patch and hunk files. Each family is
+    # monotonic, so duplicates can be rejected without a filename set.
+    if name.startswith("f"):
+        file, kind, page = re.fullmatch(r"f([0-9]+)-([ph])([0-9]+)\.txt", name).groups()
+        file, page = int(file), int(page)
+        if file < 1 or name != f"f{file:04d}-{kind}{page:06d}.txt":
+            raise AgentBoxError("Invalid review navigation page name")
+    else:
+        kind, page = name[:-4].split("-")
+        file, page = 0, int(page)
+        if name != f"{kind}-{page:06d}.txt":
+            raise AgentBoxError("Invalid review navigation page name")
+    old_file, old_page = positions.get(kind, (0, 0))
+    if not ((file == old_file and page == old_page + 1) or (file > old_file and page == 1)):
+        raise AgentBoxError("Duplicate or out-of-order review navigation page")
+    positions[kind] = file, page
+
+
+def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directory: Path) -> None:
+    """Check the hash-bound page inventory through a pinned directory descriptor."""
+    try:
+        nav = manifest["navigation"]
+        boundaries = manifest["boundaries"]
+        expected_scope = f"scope: {boundaries['base_commit']}...{boundaries['head_commit']}".encode()
+        root = recorded_directory / NAV_DIR
+        if (nav["root"] != str(root) or nav["entry"] != str(root / NAV_ENTRY)
+                or nav["checksums_path"] != str(root / NAV_CHECKSUMS)
+                or type(nav["pages"]) is not int or nav["pages"] < 1
+                or type(nav["files"]) is not int or nav["files"] < 0
+                or type(nav["indexed"]) is not bool or nav["encoding"] not in ("utf-8", "escaped-utf-8")
+                or nav["limits"] != _LIMITS or not re.fullmatch(r"[0-9a-f]{64}", nav["checksums_sha256"])):
+            raise AgentBoxError("Invalid review navigation manifest")
+        with _open_nav(package_dir / NAV_DIR) as fd:
+            digest = hashlib.sha256()
+            positions = {}
+            count = 0
+            with _open_regular(fd, NAV_CHECKSUMS) as (checksums, _):
+                while record := checksums.readline(_CHECKSUM_ROW_BYTES + 1):
+                    count += 1
+                    match = re.fullmatch(rb"([0-9a-f]{64})  ([a-z0-9.-]+)\n", record)
+                    if not match or count > nav["pages"]:
+                        raise AgentBoxError("Invalid review navigation checksum entry")
+                    name = match[2].decode("ascii")
+                    if len(record) > _CHECKSUM_ROW_BYTES or not NAV_PAGE_PATTERN.fullmatch(name):
+                        raise AgentBoxError("Unsafe review navigation page reference")
+                    _check_order(name, positions)
+                    page = _read_page(fd, name)
+                    if hashlib.sha256(page).hexdigest().encode() != match[1]:
+                        raise AgentBoxError("Review navigation page checksum mismatch")
+                    _, page_scope, _ = page.split(b"\n", 2)
+                    if page_scope != expected_scope:
+                        raise AgentBoxError("Review navigation page scope mismatch")
+                    digest.update(record)
+            with os.scandir(fd) as entries:
+                disk_count = sum(1 for _ in entries)
+            if (count != nav["pages"] or "index" not in positions or disk_count != count + 1
+                    or digest.hexdigest() != nav["checksums_sha256"]):
+                raise AgentBoxError("Review navigation inventory mismatch")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise AgentBoxError("Cannot verify review navigation") from exc
+
+
+def nav_patch_line_numbers(text: str) -> set[int]:
+    """Read diff line positions from complete pages or numbered scope-reader slices."""
+    numbers = set()
+    in_content = False
+    numbered = False
+    for line in text.encode("utf-8").split(b"\n"):
+        physical, separator, content = line.partition(b"\t")
+        if line.startswith(NAV_HEADER_PREFIX):
+            if line != NAV_HEADER_PREFIX + b"patch":
+                return set()
+        elif separator and physical.isdigit() and content.startswith(NAV_HEADER_PREFIX):
+            if content != NAV_HEADER_PREFIX + b"patch":
+                return set()
+            numbered = True
+        elif line == _CONTENT or (physical.isdigit() and content == _CONTENT):
+            in_content = True
+            numbered = line != _CONTENT
+        elif line == _END or (physical.isdigit() and content == _END):
+            break
+        elif in_content and not numbered and (match := _ROW.match(line)):
+            numbers.add(int(match[1]))
+        elif (numbered or not in_content) and (match := _SLICED_ROW.match(line)):
+            numbers.add(int(match[1]))
+    return numbers
+
+
+def _page_parts(data, kind):
+    lines = data[:-1].split(b"\n")
+    if lines[0] != NAV_HEADER_PREFIX + kind:
+        raise AgentBoxError("Unexpected review navigation page kind")
+    start, end = lines.index(_CONTENT), lines.index(_END)
+    if start >= end or not lines[1].startswith(b"scope: "):
+        raise AgentBoxError("Invalid review navigation page structure")
+    return lines[1:start], lines[start + 1:end], lines[end + 1:]
+
+
+def _patch_link(file, page, files, footer):
+    if footer == [b"Next: " + _patch_name(file, page + 1).encode()]:
+        return file, page + 1
+    if file and file < files:
+        ending = f"END OF FILE {file}/{files} (next file: {_patch_name(file + 1, 1)})".encode()
+        if footer == [ending]:
+            return file + 1, 1
     return None
+
+
+def reconstruct_patch(nav_dir: Path) -> bytes:
+    """Follow the patch chain, checking displayed positions before undoing escaping."""
+    try:
+        with _open_nav(nav_dir) as fd:
+            return _reconstruct(fd)
+    except (OSError, IndexError, ValueError) as exc:
+        raise AgentBoxError("Cannot reconstruct review navigation patch") from exc
+
+
+def _reconstruct(fd):
+    header, rows, footer = _page_parts(_read_page(fd, NAV_ENTRY), b"index")
+    scope = header[0]
+    if header[1] == b"indexed: yes" and b"patch: f0001-p000001.txt" in header:
+        file = 1
+    elif header[1] == b"indexed: no" and any(line.startswith(b"patch: patch-000001.txt ") for line in header):
+        file = 0
+    elif (header[1] == b"indexed: no" and rows == [b"No changes in " + scope.removeprefix(b"scope: ")]
+          and footer == [b"END OF INDEX"]):
+        return b""
+    else:
+        raise AgentBoxError("Invalid review navigation entry")
+
+    raw = bytearray()
+    page = line = 1
+    offset = files = 0
+    encoding = None
+    while True:
+        header, rows, footer = _page_parts(_read_page(fd, _patch_name(file, page)), b"patch")
+        if file and not files:
+            match = re.fullmatch(rb"file: 1/([1-9][0-9]*)", header[1])
+            if not match:
+                raise AgentBoxError("Invalid review navigation file count")
+            files = int(match[1])
+        location = [scope, b"file: %d/%d" % (file, files)] if file else [scope]
+        if encoding is None:
+            encoding = header[len(location)]
+        if encoding not in (b"encoding: utf-8", b"encoding: escaped-utf-8"):
+            raise AgentBoxError("Invalid review navigation encoding")
+        first = line
+        if not rows:
+            raise AgentBoxError("Empty review navigation patch page")
+        for row in rows:
+            match = _ROW.match(row)
+            if (not match or int(match[1]) != line
+                    or (match[2] is None and offset) or (match[2] is not None and int(match[2]) != offset)
+                    or (match[2] is not None and not offset and not match[3])):
+                raise AgentBoxError("Non-consecutive review navigation patch position")
+            display = row[match.end():]
+            if match[2] is not None and not display:
+                raise AgentBoxError("Empty review navigation patch fragment")
+            raw.extend(unescape_bytes(display) if encoding == b"encoding: escaped-utf-8" else display)
+            if match[3]:
+                offset += len(display)
+            else:
+                offset = 0
+                raw.extend(b"\n")
+                line += 1
+        last = line if offset else line - 1
+        if header != location + [encoding, b"page: %d (lines %d..%d)" % (page, first, last)]:
+            raise AgentBoxError("Review navigation patch page range mismatch")
+        following = _patch_link(file, page, files, footer)
+        if following is not None and (not offset or following[0] == file):
+            file, page = following
+            continue
+        if (offset or file != files or footer not in ([b"END OF PATCH"], [b"END OF PATCH", _NO_LF])):
+            raise AgentBoxError("Invalid review navigation patch continuation")
+        if footer[-1] == _NO_LF:
+            raw.pop()
+        return bytes(raw)
