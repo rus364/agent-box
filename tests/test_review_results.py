@@ -142,7 +142,7 @@ class ReviewResultTests(unittest.TestCase):
     def test_a_native_round_retires_managed_input_after_the_execution_lock_is_released(self):
         """The next round cleans up after a kill, once it can acquire the execution lock."""
         with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            with patch.object(workflow, "cleanup_review_evidence"):
+            with patch.object(workflow, "cleanup_delegation_input"):
                 self.review()
         state = workflow.read_review_state(self.root, BINDING, self.task)
         package = workflow.review_evidence_path(self.root, "1", state["pending"])
