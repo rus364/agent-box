@@ -2021,7 +2021,7 @@ open('consumed', 'w').close()
             self.assertFalse(failed.exists())
 
     def test_patch_receipt_skips_repeat_scans_without_changing_line_numbers(self):
-        """Recovery preserves Git's LF positions, and one receipt avoids rescanning the patch."""
+        """Navigation recovery preserves Git line numbers and grants credit for changed rows."""
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp)
             package = private / "evidence"
@@ -2057,7 +2057,7 @@ open('consumed', 'w').close()
                 self.assertTrue(receipt.exists())
                 self.assertEqual(inspect(page).encode(), numbered(original))
                 self.assertEqual(nav.nav_patch_line_numbers(recover("4\t+new")), {4})
-                self.assertEqual([call.args[1] for call in scan.call_args_list], [{1}, {3}])
+                self.assertEqual(scan.call_args_list, [])
                 self.assertFalse(failed.exists())
 
             self.assertEqual(inspect(self.root / "missing.txt"), "Not found")

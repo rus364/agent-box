@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -1216,6 +1217,73 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertFalse(package_dir.exists())
         record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
         self.assertNotIn("cleanup_pending", record)
+
+    def test_native_inconclusive_retries_deferred_cleanup_for_stale_receipt(self):
+        """A stale verdict closes the round and can still retire its input once the ledger is readable."""
+        opened = self.native_round()
+        round_id = opened["round"]
+        package_dir = self.delegation_input(opened).parent
+        checksums = package_dir / "nav/checksums.sha256"
+        checksums.chmod(0o000)
+        try:
+            (self.root / "later.py").write_text("value = 2\n")
+            gw.git(self.root, "add", "later.py")
+            gw.git(self.root, "commit", "-m", "Change the reviewed head")
+
+            result = self.native_result(
+                "Verdict: INCONCLUSIVE\nUnable to read nav/checksums.sha256.\n", round_id=round_id,
+            )
+            self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "stale"))
+            self.assertEqual(result["reconciliation"]["changes"], ["head"])
+            state = workflow.read_review_state(self.root, BINDING, self.task)
+            record, = state["results"]
+            self.assertEqual(record["round"], round_id)
+            self.assertIs(record["cleanup_pending"], True)
+            self.assertTrue(package_dir.is_dir())
+        finally:
+            if checksums.exists():
+                checksums.chmod(0o400)
+
+        retried = self.run_workflow("review-result", "1", f"--round={round_id}", "--reconcile")
+        self.assertEqual(retried["reconciliation"]["status"], "stale")
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertNotIn("cleanup_pending", record)
+        self.assertFalse(package_dir.exists())
+
+    def test_cleanup_delegation_input_rejects_foreign_manifest_and_navigation(self):
+        """Cleanup must preserve foreign pages even when the replacement metadata authenticates them."""
+        opened = self.native_round()
+        package_dir = self.delegation_input(opened).parent
+        descriptor = json.loads((package_dir / "descriptor.json").read_text())
+
+        (self.root / "foreign.py").write_text("value = 2\n")
+        gw.git(self.root, "add", "foreign.py")
+        gw.git(self.root, "commit", "-m", "Create foreign review evidence")
+        scope = committed_scope(self.root)
+        fingerprint = workflow.scope_fingerprint(scope["head"], scope["base_head"])
+        identity = workflow.delegation_identity(self.root, BINDING)
+        foreign = workflow.review_descriptor(identity, self.task, fingerprint, "foreign")
+        prompt = workflow.reviewer_handoff(
+            self.root, "main", self.task, self.task, [self.task], "", scope, "", foreign["delegation"],
+            text_settings=self.config.workflow, text_config=self.config,
+        )
+        workflow.bind_delegation_input(self.root, foreign, prompt, local_evidence=True)
+        foreign_dir = workflow.delegation_input_path(self.root, foreign)
+        self.assertNotEqual(foreign["input"]["manifest_sha256"], descriptor["input"]["manifest_sha256"])
+
+        for name in ("descriptor.json", "manifest.json"):
+            target = package_dir / name
+            target.unlink()
+            shutil.copy2(foreign_dir / name, target)
+        nav = package_dir / "nav"
+        shutil.rmtree(nav)
+        shutil.copytree(foreign_dir / "nav", nav)
+        expected = {page.name: page.read_bytes() for page in (foreign_dir / "nav").iterdir()}
+        self.assertIn("f0001-p000001.txt", expected)
+
+        with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
+            workflow.cleanup_delegation_input(self.root, descriptor)
+        self.assertEqual({page.name: page.read_bytes() for page in nav.iterdir()}, expected)
 
     def test_native_inconclusive_does_not_clean_up_files_added_to_navigation_checksums(self):
         """A valid-looking ledger entry must not let cleanup delete a foreign file."""

@@ -940,7 +940,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     from agent_box.review_navigation import (
         NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
         NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
-        nav_patch_line_numbers, verify_nav_page_digest,
+        nav_patch_delivered, verify_nav_page_digest,
     )
     path = Path(args["path"])
     target = root / path
@@ -1088,7 +1088,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     or os.fstat(src).st_ctime_ns != info.st_ctime_ns):
                 raise NavigationEvidenceError
             # Use the same LF-delimited physical lines for numbering and recovery.
-            lines = io.StringIO(raw.decode("utf-8"))
+            page_text = raw.decode("utf-8")
+            lines = io.StringIO(page_text)
             recovery = bool(args.keys() & {"start", "limit", "offset"})
             if recovery:
                 try:
@@ -1104,16 +1105,16 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 raise NavigationEvidenceError
             if not with_source:
                 return text
-            rows = text
-            if recovery and args.get("offset") and text.startswith(f"{args.get('start', 1)}\t"):
-                # A partial physical line can expose text that looks like a row label.
-                rows = text.partition("\n")[2]
             if NAV_PATCH_PAGE_PATTERN.fullmatch(leaf):
                 if not source or patch_receipt is not None and patch_receipt.exists():
                     return text, False
-                selected = nav_patch_line_numbers(rows)
-                return text, bool(selected) and patch_delivery(base_fd, selected)
+                return text, nav_patch_delivered(page_text, text, start=args.get("start", 1),
+                                                 offset=args.get("offset", 0))
             if NAV_INDEX_PAGE_PATTERN.fullmatch(leaf):
+                rows = text
+                if recovery and args.get("offset") and text.startswith(f"{args.get('start', 1)}\t"):
+                    # A partial physical line can expose text that looks like a row label.
+                    rows = text.partition("\n")[2]
                 return text, source and nav_inventory_delivered(rows)
             return text, False
 

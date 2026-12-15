@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from agent_box import git_workflow as gw
 from agent_box import review_navigation as nav
+from agent_box import role_tools
 from agent_box.errors import AgentBoxError
 
 
@@ -394,32 +395,58 @@ class ReviewNavigationTests(unittest.TestCase):
                     nav.verify_review_navigation(package, {"navigation": metadata, "boundaries": self.boundaries}, package)
 
     def test_cleanup_uses_only_the_sorted_manifest_bound_ledger(self):
-        """A foreign page cannot become eligible for cleanup by changing the ledger."""
+        """Cleanup keeps using the saved round binding after evidence is replaced."""
+        def write_binding(package, metadata):
+            manifest = json.dumps({"navigation": metadata, "boundaries": self.boundaries}).encode("utf-8")
+            (package / "manifest.json").write_bytes(manifest)
+            digest = hashlib.sha256(manifest).hexdigest()
+            descriptor = package / "descriptor.json"
+            descriptor.write_text(json.dumps({"input": {"manifest_sha256": digest}}), encoding="utf-8")
+            descriptor.chmod(0o400)
+            return digest
+
         package, metadata = self.build(b"+original\n" * 300)
         package.chmod(0o700)
         directory = package / nav.NAV_DIR
-        manifest = {"navigation": metadata, "boundaries": self.boundaries}
-        (package / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        expected_manifest_sha256 = write_binding(package, metadata)
         checksums = directory / nav.NAV_CHECKSUMS
-        records = checksums.read_text(encoding="ascii").splitlines(keepends=True)
-        names = [record.split()[1] for record in records]
+        content = checksums.read_bytes()
+        names = [record.split()[1].decode("ascii") for record in content.splitlines()]
         self.assertEqual(names, sorted(set(names)))
 
-        nav_fd, ledger_size = nav.verify_nav_ledger_for_cleanup(package, directory)
-        self.addCleanup(os.close, nav_fd)
-        for name in names:
-            with self.subTest(page=name):
-                self.assertTrue(nav.ledger_contains_page(nav_fd, ledger_size, name))
-        foreign = "index-000099.txt"
-        self.assertFalse(nav.ledger_contains_page(nav_fd, ledger_size, foreign))
+        nav_fd, ledger_stream, ledger_size, ledger_identity = nav.verify_nav_ledger_for_cleanup(package, directory)
+        try:
+            for name in names:
+                with self.subTest(page=name):
+                    self.assertTrue(nav.ledger_contains_page(nav_fd, ledger_stream, ledger_size, ledger_identity, name))
+            foreign = "index-000099.txt"
+            self.assertFalse(nav.ledger_contains_page(nav_fd, ledger_stream, ledger_size, ledger_identity, foreign))
 
-        records.append(f"{hashlib.sha256(b'foreign page').hexdigest()}  {foreign}\n")
-        records.sort(key=lambda record: record.split()[1])
-        checksums.chmod(0o600)
-        checksums.write_text("".join(records), encoding="ascii")
-        checksums.chmod(0o400)
+            replacement = directory / "replacement"
+            changed = content.replace(nav.NAV_ENTRY.encode("ascii"), foreign.encode("ascii"))
+            self.assertNotEqual(changed, content)
+            replacement.write_bytes(changed)
+            replacement.chmod(0o400)
+            replacement.replace(checksums)
+            self.assertEqual(checksums.stat().st_size, ledger_size)
+            self.assertFalse(nav.ledger_contains_page(nav_fd, ledger_stream, ledger_size, ledger_identity,
+                                                     "patch-000001.txt"))
+        finally:
+            ledger_stream.close()
+            os.close(nav_fd)
+
         with self.assertRaisesRegex(AgentBoxError, "Invalid review navigation checksum ledger"):
             nav.verify_nav_ledger_for_cleanup(package, directory)
+
+        other, other_metadata = self.build(b"+replacement\n", package=self.root / "other")
+        other_manifest_sha256 = write_binding(other, other_metadata)
+        self.assertNotEqual(other_manifest_sha256, expected_manifest_sha256)
+        directory.rename(self.root / "old-nav")
+        (other / nav.NAV_DIR).rename(directory)
+        for filename in ("descriptor.json", "manifest.json"):
+            (other / filename).replace(package / filename)
+        with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
+            nav.verify_nav_ledger_for_cleanup(package, directory, expected_manifest_sha256=expected_manifest_sha256)
 
     def test_page_digest_verifies_delivered_bytes_against_the_round(self):
         """A matching page entry alone cannot authorize a changed ledger or scope."""
@@ -568,9 +595,28 @@ class ReviewNavigationTests(unittest.TestCase):
         page = (package / nav.NAV_DIR / "patch-000001.txt").read_text().splitlines(keepends=True)
         numbered = [f"{i}\t{line}" for i, line in enumerate(page, 1)]
         self.assertEqual(nav.nav_patch_line_numbers("".join(numbered)), {1, 2, 3})
-        self.assertEqual(nav.nav_patch_line_numbers("".join(numbered[5:7])), {1, 2})
+        self.assertEqual(nav.nav_patch_line_numbers("".join(numbered[6:8])), {1, 2})
         self.assertEqual(nav.nav_patch_line_numbers("7\t2:993+\tfragment\n"), {2})
         self.assertEqual(nav.nav_patch_line_numbers("".join(numbered[-2:])), set())
+
+    def test_scope_patch_slice_counts_a_complete_row_after_an_exhausted_start(self):
+        """A recovery slice can omit its starting line and still deliver the next changed row."""
+        package, metadata = self.build(b"@@ -1 +1 @@\n-old\n+new\n")
+        repository = self.root / "repo"
+        repository.mkdir()
+        page = package / nav.NAV_DIR / "patch-000001.txt"
+        lines = page.read_text().splitlines(keepends=True)
+        hunk = "1\t@@ -1 +1 @@\n"
+        start = lines.index(hunk) + 1
+        scope = f"{self.boundaries['base_commit']}...{self.boundaries['head_commit']}"
+        binding = metadata["checksums_sha256"], scope
+
+        text, delivered = role_tools.file_tool(
+            repository, (package,), "inspect_path", {"path": str(page), "start": start, "limit": 2, "offset": len(hunk)},
+            with_source=True, nav_binding=binding,
+        )
+        self.assertTrue(text.startswith(f"{start + 1}\t2\t-old\n"))
+        self.assertTrue(delivered)
 
     def test_inventory_delivery_requires_inventory_content_in_the_visible_slice(self):
         """Reading headers or auxiliary index pages must leave the inventory receipt pending."""

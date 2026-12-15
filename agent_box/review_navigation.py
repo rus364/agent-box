@@ -15,6 +15,7 @@ from heapq import merge
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+from typing import BinaryIO
 
 from .errors import AgentBoxError
 
@@ -37,7 +38,12 @@ _ROW_BYTES = NAV_LINE_MAX_BYTES - _READER_PREFIX
 _CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
 _ESCAPE = re.compile(rb"\\(?:\\|x[0-9a-fA-F]{2})?")
 _SECTION = re.compile(rb"^(diff --git |Submodule )", re.MULTILINE)
-_SECTION_OVERLAP = len(b"diff --git ") - 1
+_PATCH_PREFIX_OVERLAP = len(b"diff --git ") - 1
+_HUNK_PREFIX = b"@@ -"
+_HUNK_START = re.compile(rb"^" + _HUNK_PREFIX, re.MULTILINE)
+PATCH_METADATA_PREFIXES = (b"Binary files ", b"old mode ", b"new mode ", b"new file mode ",
+                           b"deleted file mode ", b"rename from ", b"rename to ", b"copy from ", b"copy to ")
+_PATCH_STATE = re.compile(rb"state: hunk=([01]) text=([01]) cont=([01])")
 # Git hunk positions fit within 64 bits. Keep seek hints bounded even when a
 # malformed header imitates a location.
 _HUNK = re.compile(rb"^@@ -[0-9]{1,20}(?:,[0-9]{1,20})? \+([0-9]{1,20}(?:,[0-9]{1,20})?) @@")
@@ -97,6 +103,7 @@ class _Patch:
     trailing_newline: bool
     encoding: str
     indexed: bool
+    has_text_hunks: bool
 
 
 def _scan_patch(source, files):
@@ -104,14 +111,18 @@ def _scan_patch(source, files):
     encoding = _Encoding()
     size = sections = 0
     indexed = bool(files)
+    has_text_hunks = False
     overlap = b""
     at_line_start = True
-    # A section prefix may straddle blocks, but its preceding byte determines
+    # A header prefix may straddle blocks, but its preceding byte determines
     # whether it is a real LF-delimited header.
     for chunk in iter(lambda: source.read(_CHUNK_BYTES), b""):
         digest.update(chunk)
         encoding.feed(chunk)
         data = overlap + chunk
+        if not has_text_hunks:
+            has_text_hunks = any(match.end() > len(overlap) and (match.start() > 0 or at_line_start)
+                                 for match in _HUNK_START.finditer(data))
         if indexed:
             for match in _SECTION.finditer(data):
                 if match.end() <= len(overlap) or (match.start() == 0 and not at_line_start):
@@ -124,11 +135,11 @@ def _scan_patch(source, files):
                     indexed = False
                     break
         size += len(chunk)
-        if len(data) > _SECTION_OVERLAP:
-            at_line_start = data[-_SECTION_OVERLAP - 1] == 10
-        overlap = data[-_SECTION_OVERLAP:]
+        if len(data) > _PATCH_PREFIX_OVERLAP:
+            at_line_start = data[-_PATCH_PREFIX_OVERLAP - 1] == 10
+        overlap = data[-_PATCH_PREFIX_OVERLAP:]
     return _Patch(digest.hexdigest(), size, not size or overlap.endswith(b"\n"), encoding.label(),
-                  indexed and sections == files)
+                  indexed and sections == files, has_text_hunks)
 
 
 def _chunks(data, start=0, end=None):
@@ -217,12 +228,14 @@ def _assert_page(data):
 class _Pages:
     """Keep the current page pending until its exact continuation is known."""
 
-    def __init__(self, emit, template, header, ending, *, largest_line=0):
+    def __init__(self, emit, template, header, ending, *, largest_line=0, has_text_hunks=None):
         self.emit = emit
         self.template = template
         self.header = header
         self.ending = ending
         self.largest_line = largest_line
+        self.has_text_hunks = has_text_hunks
+        self.first_in_hunk = self.first_continues_detail = False
         self.number = 1
         self.body = bytearray()
         self.line_count = 0
@@ -234,7 +247,11 @@ class _Pages:
 
     def _header(self, first, last):
         position = f" (lines {first}..{last})" if self.largest_line else ""
-        return self.header + f"page: {self.number}{position}\n".encode() + _CONTENT + b"\n"
+        header = self.header
+        if self.has_text_hunks is not None:
+            header += b"state: hunk=%d text=%d cont=%d\n" % (
+                self.first_in_hunk, self.has_text_hunks, self.first_continues_detail)
+        return header + f"page: {self.number}{position}\n".encode() + _CONTENT + b"\n"
 
     def _next(self):
         return f"Next: {self._name(self.number + 1)}\n".encode()
@@ -253,7 +270,7 @@ class _Pages:
         data = header + self.body + _end_page(total_lines) + b"\n" + footer
         self.emit(self._name(self.number), data)
 
-    def add(self, row, line=0):
+    def add(self, row, line=0, *, in_hunk=False, continues_detail=False):
         if len(self.body) + len(row) > self.byte_budget or self.line_count == self.line_budget:
             self._write(self._next())
             self.number += 1
@@ -262,6 +279,8 @@ class _Pages:
             self._set_budget()
         if not self.line_count:
             self.first = line
+            self.first_in_hunk = in_hunk
+            self.first_continues_detail = continues_detail
         self.last = line
         self.body.extend(row)
         self.line_count += 1
@@ -309,6 +328,15 @@ def _inline_hunks(hunks):
         yield row + b"\n"
 
 
+def _patch_in_hunk(line, in_hunk):
+    return not line.startswith(b"diff --git ") and (in_hunk or line.startswith(_HUNK_PREFIX))
+
+
+def _patch_detail(line, in_hunk, *, include_metadata):
+    return ((in_hunk and line.startswith((b"+", b"-")))
+            or (include_metadata and line.startswith(PATCH_METADATA_PREFIXES)))
+
+
 def _patch_files(emit, source, scope, patch, files, sections):
     digest = hashlib.sha256()
     section_count = 0
@@ -327,14 +355,17 @@ def _patch_files(emit, source, scope, patch, files, sections):
             ending = b"END OF PATCH\n"
             if not patch.trailing_newline:
                 ending += _NO_LF + b"\n"
-        pages = _Pages(emit, template, header, ending, largest_line=patch.size)
+        pages = _Pages(emit, template, header, ending, largest_line=patch.size,
+                       has_text_hunks=patch.has_text_hunks)
         previews = []
         hunk_count = 0
         hunk_pages = None
         first_line = 0
+        in_hunk = False
         for _, number, first, parts in lines:
             if not first_line:
                 first_line = number
+            in_hunk = _patch_in_hunk(first, in_hunk)
             label = b"%d" % number
             if sections is not None and _SECTION.match(first):
                 section_count += 1
@@ -344,17 +375,18 @@ def _patch_files(emit, source, scope, patch, files, sections):
                 page = None
                 for row in _format_row(render_label, parts, patch.encoding):
                     fragment = row[len(render_label):]
-                    pages.add(label + fragment, number)
+                    pages.add(label + fragment, number, in_hunk=in_hunk)
                     if page is None:
                         page = pages.number
                     sections.add(section_label + fragment)
                 sections.add(b"  patch=%s line=%d\n" % (_patch_name(0, page).encode(), number))
                 continue
             rendered = _format_row(label, parts, patch.encoding)
-            pages.add(next(rendered), number)
+            pages.add(next(rendered), number, in_hunk=in_hunk)
             page = pages.number
+            detail = _patch_detail(first, in_hunk, include_metadata=True)
             for row in rendered:
-                pages.add(row, number)
+                pages.add(row, number, in_hunk=in_hunk, continues_detail=detail)
             match = _HUNK.match(first)
             if sections is not None:
                 if match:
@@ -774,44 +806,65 @@ def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes, *,
             and len(lines) == 3 and lines[1] == expected_scope_line)
 
 
-def verify_nav_ledger_for_cleanup(package_dir: Path, nav_dir: Path) -> tuple[int, int]:
-    """Return the authenticated directory descriptor and ledger size. The caller closes the descriptor."""
+def verify_nav_ledger_for_cleanup(
+    package_dir: Path, nav_dir: Path, *, expected_manifest_sha256: str | None = None,
+) -> tuple[int, BinaryIO, int, tuple[int, ...]]:
+    """Return the authenticated directory and ledger stream. The caller closes both."""
     if nav_dir != package_dir / NAV_DIR:
         raise AgentBoxError("Review navigation is outside its package")
     try:
-        with _open_nav(package_dir) as base_fd:
-            nav_fd = _open_nav_directory(NAV_DIR, dir_fd=base_fd)
-            try:
-                try:
-                    with _open_regular(base_fd, "descriptor.json") as (stream, _):
-                        descriptor = json.load(stream)
-                except FileNotFoundError:
-                    manifest_sha256 = None
-                else:
-                    manifest_sha256 = descriptor["input"]["manifest_sha256"]
-                    if not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
-                        raise AgentBoxError("Invalid review evidence manifest digest")
-                binding = _manifest_nav_binding(base_fd, manifest_sha256)
-                ledger = authenticate_nav_ledger(base_fd, nav_fd, binding=binding)
+        with ExitStack() as opened:
+            with _open_nav(package_dir) as base_fd:
+                nav_fd = _open_nav_directory(NAV_DIR, dir_fd=base_fd)
+                opened.callback(os.close, nav_fd)
+                if expected_manifest_sha256 is None:
+                    try:
+                        with _open_regular(base_fd, "descriptor.json") as (stream, _):
+                            descriptor = json.load(stream)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        expected_manifest_sha256 = descriptor["input"]["manifest_sha256"]
+                        if not isinstance(expected_manifest_sha256, str):
+                            raise AgentBoxError("Invalid review evidence manifest digest")
+                if (expected_manifest_sha256 is not None
+                        and not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256)):
+                    raise AgentBoxError("Invalid review evidence manifest digest")
+                binding = _manifest_nav_binding(base_fd, expected_manifest_sha256)
+                cache = {}
+                ledger = authenticate_nav_ledger(base_fd, nav_fd, binding=binding, cache=cache)
                 if ledger is None:
                     raise AgentBoxError("Invalid review navigation checksum ledger")
-                return nav_fd, ledger[1]
-            except BaseException:
-                os.close(nav_fd)
-                raise
+                authenticated_identity = cache[_nav_cache_key(nav_fd, binding)][0]
+                ledger_fd = os.open(NAV_CHECKSUMS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=nav_fd)
+                try:
+                    ledger_stream = os.fdopen(ledger_fd, "rb")
+                except BaseException:
+                    os.close(ledger_fd)
+                    raise
+                opened.callback(ledger_stream.close)
+                info = os.fstat(ledger_stream.fileno())
+                identity = _ledger_identity(info)
+                # A replacement can have the same length as the authenticated ledger.
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o400
+                        or identity != authenticated_identity or identity != _named_ledger_identity(nav_fd)
+                        or identity[2] != ledger[1]):
+                    raise AgentBoxError("Review navigation checksum ledger changed after authentication")
+            opened.pop_all()
+            return nav_fd, ledger_stream, ledger[1], identity
     except (OSError, KeyError, TypeError, ValueError, RecursionError) as exc:
         raise AgentBoxError("Cannot verify review navigation ledger for cleanup") from exc
 
 
-def ledger_contains_page(nav_fd: int, ledger_size: int, name: str) -> bool:
-    """Check membership in an authenticated ledger while scanning cleanup entries."""
+def ledger_contains_page(nav_fd: int, ledger_stream: BinaryIO, ledger_size: int,
+                         ledger_identity: tuple[int, ...], name: str) -> bool:
+    """Check membership against the pinned ledger while scanning cleanup entries."""
     if not NAV_PAGE_PATTERN.fullmatch(name):
         return False
     try:
-        with _open_regular(nav_fd, NAV_CHECKSUMS) as (stream, size):
-            identity = _ledger_identity(os.fstat(stream.fileno()))
-            return (size == ledger_size == identity[2] and _lookup_checksum(stream, size, name) is not None
-                    and _ledger_unchanged(nav_fd, stream, identity))
+        return (_ledger_unchanged(nav_fd, ledger_stream, ledger_identity)
+                and _lookup_checksum(ledger_stream, ledger_size, name) is not None
+                and _ledger_unchanged(nav_fd, ledger_stream, ledger_identity))
     except (AgentBoxError, OSError):
         return False
 
@@ -862,6 +915,36 @@ def nav_patch_line_numbers(text: str) -> set[int]:
         elif (numbered or not in_content) and (match := _SLICED_ROW.match(line)):
             numbers.add(int(match[1]))
     return numbers
+
+
+def nav_patch_delivered(page_text: str, delivered_text: str, *, start: int = 1, offset: int = 0) -> bool:
+    """Recognize complete changed rows in the authenticated page and its delivered slice."""
+    try:
+        header, rows, _ = _page_parts(page_text.encode("utf-8"), b"patch")
+        state = _PATCH_STATE.fullmatch(header[-2])
+    except (AgentBoxError, IndexError, ValueError):
+        return False
+    if state is None:
+        return False
+    in_hunk, has_text_hunks, continues_detail = (value == b"1" for value in state.groups())
+    # A continued Git metadata line is outside a hunk and only counts in a patch without text hunks.
+    detail = continues_detail and (in_hunk or not has_text_hunks)
+    full_page = not offset and delivered_text == page_text
+    delivered = set(delivered_text.encode("utf-8").split(b"\n"))
+    for physical, row in enumerate(rows, len(header) + 3):
+        match = _ROW.match(row)
+        if not match:
+            return False
+        if match[2] in (None, b"0"):
+            display = row[match.end():]
+            in_hunk = _patch_in_hunk(display, in_hunk)
+            detail = _patch_detail(display, in_hunk, include_metadata=not has_text_hunks)
+        # Only the requested physical line can start at a nonzero offset.
+        if offset > 0 and physical == start:
+            continue
+        if detail and (full_page or b"%d\t%s" % (physical, row) in delivered):
+            return True
+    return False
 
 
 def _page_parts(data, kind):
@@ -943,7 +1026,9 @@ def _reconstruct(fd):
                 raw.extend(b"\n")
                 line += 1
         last = line if offset else line - 1
-        if header != location + [encoding, b"page: %d (lines %d..%d)" % (page, first, last)]:
+        state = header[-2]
+        if (not _PATCH_STATE.fullmatch(state)
+                or header != location + [encoding, state, b"page: %d (lines %d..%d)" % (page, first, last)]):
             raise AgentBoxError("Review navigation patch page range mismatch")
         following = _patch_link(file, page, files, footer)
         if following is not None and (not offset or following[0] == file):

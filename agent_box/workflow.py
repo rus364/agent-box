@@ -676,7 +676,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 save_review_state(root, binding, task, state)
             except OSError:
                 record.update(status="error", changes=[], reason="Reconciliation state write failed: OSError")
-        elif reconcile and record["status"] == "applied":
+        elif reconcile:
             if record.get("cleanup_pending"):
                 try:
                     cleanup_delegation_input(root, descriptor)
@@ -684,7 +684,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     save_review_state(root, binding, task, state)
                 except (AgentBoxError, OSError):
                     record["cleanup_pending"] = True
-            current_final = applied_final_status(root, adapter, task, config, descriptor)
+            if record["status"] == "applied":
+                current_final = applied_final_status(root, adapter, task, config, descriptor)
         return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
 
 
@@ -1530,11 +1531,11 @@ def cleanup_review_evidence(path, written=()):
     cleanup_input_directory(path, written=written)
 
 
-def check_cleanup_navigation_entry(path, entry, dir_fd, ledger_size):
+def check_cleanup_navigation_entry(path, entry, dir_fd, ledger):
     if entry.is_file(follow_symlinks=False):
         if entry.name == NAV_CHECKSUMS or (
-                NAV_PAGE_PATTERN.fullmatch(entry.name) if ledger_size is None
-                else ledger_contains_page(dir_fd, ledger_size, entry.name)):
+                NAV_PAGE_PATTERN.fullmatch(entry.name) if ledger is None
+                else ledger_contains_page(dir_fd, *ledger, entry.name)):
             return
     raise AgentBoxError(f"Unknown delegation input content: {path / entry.name}")
 
@@ -1546,7 +1547,7 @@ def require_input_directory_identity(path, dir_fd, parent_fd=None):
 
 
 @contextlib.contextmanager
-def checked_input_directory(path, identity, written):
+def checked_input_directory(path, identity, written, *, manifest_sha256=None):
     """Keep validated directories open so cleanup never reopens them by name."""
     for parent in (path, *path.parents):
         if parent.is_symlink():
@@ -1577,7 +1578,7 @@ def checked_input_directory(path, identity, written):
                 if not entry.is_dir(follow_symlinks=False):
                     raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
                 sub_fd = stack.enter_context(open_directory(name, pkg_fd))
-                ledger_size = None
+                ledger = None
                 if name not in written:
                     with os.scandir(sub_fd) as children:
                         empty = next(children, None) is None
@@ -1585,45 +1586,52 @@ def checked_input_directory(path, identity, written):
                         directories.append((name, sub_fd, None))
                         continue
                     try:
-                        nav_fd, ledger_size = verify_nav_ledger_for_cleanup(path, candidate)
+                        nav_fd, ledger_stream, ledger_size, ledger_identity = verify_nav_ledger_for_cleanup(
+                            path, candidate, expected_manifest_sha256=manifest_sha256,
+                        )
                     except AgentBoxError as exc:
                         raise AgentBoxError(
                             f"Invalid review navigation checksum entry or ledger binding; leaving package untouched: "
                             f"{candidate / NAV_CHECKSUMS} ({exc})") from exc
                     stack.callback(os.close, nav_fd)
+                    stack.callback(ledger_stream.close)
                     require_input_directory_identity(candidate, nav_fd, pkg_fd)
                     sub_fd = nav_fd
+                    ledger = ledger_stream, ledger_size, ledger_identity
                 with os.scandir(sub_fd) as children:
                     for child in children:
-                        check_cleanup_navigation_entry(candidate, child, sub_fd, ledger_size)
-                directories.append((name, sub_fd, ledger_size))
+                        check_cleanup_navigation_entry(candidate, child, sub_fd, ledger)
+                directories.append((name, sub_fd, ledger))
         yield pkg_fd, directories, files
 
 
-def check_input_directory(path, identity=None, written=()):
+def check_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
     """Unknown contents and path indirections are never workflow cleanup targets."""
-    with checked_input_directory(Path(path).absolute(), identity, written):
+    with checked_input_directory(Path(path).absolute(), identity, written, manifest_sha256=manifest_sha256):
         pass
 
 
-def cleanup_input_directory(path, identity=None, written=()):
+def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
     path = Path(path).absolute()
-    with checked_input_directory(path, identity, written) as package:
+    with checked_input_directory(path, identity, written, manifest_sha256=manifest_sha256) as package:
         if package is None:
             return
         pkg_fd, directories, files = package
-        for name, sub_fd, ledger_size in directories:
+        for name, sub_fd, ledger in directories:
             candidate = path / name
             require_input_directory_identity(candidate, sub_fd, pkg_fd)
             with os.scandir(sub_fd) as children:
                 for child in children:
-                    if ledger_size is None and name not in written:
+                    if ledger is None and name not in written:
                         raise AgentBoxError(f"Unexpected content in empty delegation input directory: {candidate}")
-                    check_cleanup_navigation_entry(candidate, child, sub_fd, ledger_size)
+                    check_cleanup_navigation_entry(candidate, child, sub_fd, ledger)
                     if child.name != NAV_CHECKSUMS:
                         with contextlib.suppress(FileNotFoundError):
                             os.unlink(child.name, dir_fd=sub_fd)
-            if ledger_size is not None or name in written:
+            if ledger is not None or name in written:
+                if ledger is not None:
+                    ledger_stream, _, _ = ledger
+                    ledger_stream.close()
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(NAV_CHECKSUMS, dir_fd=sub_fd)
             require_input_directory_identity(candidate, sub_fd, pkg_fd)
@@ -1646,7 +1654,8 @@ def delegation_input_path(root, descriptor):
 def cleanup_delegation_input(root, descriptor):
     if "input" in descriptor:
         path = delegation_input_path(root, descriptor)
-        cleanup_input_directory(path, descriptor["input"]["directory"])
+        artifact = descriptor["input"]
+        cleanup_input_directory(path, artifact["directory"], manifest_sha256=artifact.get("manifest_sha256"))
 
 
 def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False):
@@ -1684,7 +1693,7 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
             or recorded.parents[len(suffix.parts) - 1].resolve() != WORKFLOW_STATE.resolve()):
         raise AgentBoxError("Delegation input path differs from the prepared package")
     try:
-        check_input_directory(path, artifact["directory"])
+        check_input_directory(path, artifact["directory"], manifest_sha256=artifact.get("manifest_sha256"))
     except OSError as exc:
         raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
     try:
