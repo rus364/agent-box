@@ -313,6 +313,71 @@ class UninstallTests(UninstallTestCase):
             self.assertEqual(self._uninstall("--purge", "--yes"), 0)
             self.assertFalse(self.state.exists())
 
+    def test_purge_inside_relocated_provider_homes_preserves_late_edits_and_recovery_files(self):
+        """The same retirement window applies to a provider home relocated below launcher state."""
+        from agent_box import agent_profiles
+        self._installed_state()
+        codex, claude = self.state / "codex", self.config_root / "claude"
+        with mock.patch.multiple(runtime, CODEX_HOME=codex, CLAUDE_HOME=claude):
+            profile = codex / "agents/ab-scout.toml"
+            agent_profiles.reconcile_file(profile, "owned", [])
+            rename = os.rename
+
+            def save(source, destination):
+                rename(source, destination)
+                if source == profile:
+                    profile.write_text("editor save")
+
+            with mock.patch.object(os, "rename", save):
+                self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertEqual(profile.read_text(), "editor save")
+            saved = claude / "agents/.agent-box-retire-12345678/ab-worker.md.saved"
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            profile.rename(saved)
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertEqual(saved.read_text(), "editor save")
+            saved.rename(self.root / "rescued")
+            saved.parent.rmdir()
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
+    def test_purge_protects_a_new_scout_or_marker_after_the_original_was_claimed(self):
+        """An editor can recreate a live name after the last ownership check, including during confirmation."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
+        account = bridge.paths.mcode_state_root(self.state, "1" * 16) / "work"
+        account.mkdir(parents=True)
+        (account / bridge.LOCK).touch()
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        folder = account / "agents/ab-scout"
+        rename = os.rename
+
+        def save(source, destination):
+            rename(source, destination)
+            if Path(source).name == target.name:
+                target.write_text("editor save")
+
+        def confirm(_):
+            target.write_text("editor save")
+            return "yes"
+
+        for timing in ("retirement", "confirmation"):
+            for name in ("agent.md", "agent.md.agent-box"):
+                target = folder / name
+                runtime.apply_config(None, mcode_session=(account, (), (), True, None, False, models))
+                with self.subTest(timing=timing, name=name):
+                    if timing == "retirement":
+                        with mock.patch.object(os, "rename", save):
+                            self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+                    else:
+                        with mock.patch("builtins.input", side_effect=confirm):
+                            self.assertEqual(self._uninstall("--purge", podman="/bin/true"), 1)
+                    self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+                    self.assertEqual(target.read_text(), "editor save")
+                    target.rename(self.root / f"{timing}-{name}")
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+        self.assertFalse(self.state.exists())
+
     def test_purge_refuses_to_destroy_edited_workspace_scout_or_its_recovery_files(self):
         """An informational preservation becomes a blocker when purge would erase that directory."""
         self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))

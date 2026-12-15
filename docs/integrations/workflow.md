@@ -140,6 +140,8 @@ and retries at the next launch. Managed roles remain available.
 If native profile cleanup fails during uninstall, agent-box reports the
 profile, removes independent rendered credentials and defers any requested
 purge. Resolve the conflict and repeat the uninstall command.
+If a provider home is inside agent-box state, move any reported edited
+roles and recovery files outside that state before retrying `--purge`.
 Where leases are unavailable, updates and removal of Claude and Codex
 profiles keep displaced files under the reported private `.saved` names.
 Close editors and inspect those files before deleting them. MiniMax uses

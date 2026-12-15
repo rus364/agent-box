@@ -17,6 +17,7 @@ from .speed import configuration_error, native_limitation
 
 
 PROFILE_SUFFIXES = {"codex": ".toml", "claude": ".md"}
+RECOVERY_DIRECTORY = re.compile(r"\.agent-box-(?:edit|retire)-[a-z0-9_]{8}")
 PROJECT_REVIEWER_TIER = "project"
 
 
@@ -177,24 +178,36 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
     return current == expected and hashlib.sha256(current).hexdigest() in digests
 
 
+def _report_survivors(path, marker, messages):
+    # A live name can be recreated independently of the file we retired.
+    # Never open an unclaimed replacement, including links and special files.
+    for entry in (path, marker):
+        try:
+            entry.lstat()
+        except FileNotFoundError:
+            continue
+        messages.append(f"Preserved user-owned or edited agent profile: {entry}")
+
+
 def reconcile_file(path, content, messages, *, temporary=False, check=False):
     """All providers share two-phase ownership, including MiniMax's nested profile."""
     marker = path.with_name(path.name + ".agent-box")
     saved, stamp = read_shared_file(marker, preserve_special=True)
     digests = ownership_digests(saved)
     if temporary and content is None and not digests:
+        _report_survivors(path, marker, messages)
         return
     original, info = read_shared_file(path, preserve_special=True)
     current = hashlib.sha256(original).hexdigest() if original is not None else None
     # A marker without its file is an interrupted creation/removal.
     intact = bool(digests) and (current in digests or info is None)
+    if (info is not None or stamp is not None) and not intact:
+        messages.append(f"Preserved user-owned or edited agent profile: {path}")
+        return
     if check:
         if intact:
             messages.append(f"MiniMax: idle ab-scout cleanup pending at {path}. "
                             "Close editors and retry agent-box config apply.")
-        return
-    if (info is not None or stamp is not None) and not intact:
-        messages.append(f"Preserved user-owned or edited agent profile: {path}")
         return
     # An unattended temporary role must be removable without leaving a backup.
     recoveries = None if temporary else messages
@@ -203,6 +216,7 @@ def reconcile_file(path, content, messages, *, temporary=False, check=False):
             if info is not None:
                 retire_shared_file(path, original, info, recoveries=recoveries)
             retire_shared_file(marker, saved, stamp, recoveries=recoveries)
+            _report_survivors(path, marker, messages)
         return
     if not has_toml_spelling(content):
         # Any configured field can carry a lone surrogate, which
@@ -267,8 +281,7 @@ def sync_mcode(home, models, *, check=False, preserved=None):
         # The displaced copies themselves survive a crash or a lost report.
         with os.scandir(fd) as entries:
             for entry in entries:
-                if (re.fullmatch(r"\.agent-box-(?:edit|retire)-[a-z0-9_]{8}", entry.name)
-                        and entry.is_dir(follow_symlinks=False)):
+                if RECOVERY_DIRECTORY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
                     messages.append(f"MiniMax: inspect preserved scout files in {location}/{entry.name}")
         try:
             from .mcode_bridge import profile_idle
@@ -283,6 +296,32 @@ def sync_mcode(home, models, *, check=False, preserved=None):
                 preserved.extend(line.replace(str(directory), str(location)) for line in messages)
                 return []
         return [line.replace(str(directory), str(location)) for line in messages]
+
+
+def purge_warnings(codex_home, claude_home, roots):
+    """Relocated provider homes can put unowned edits inside the trees about to be removed."""
+    warnings = []
+    for provider, home in (("codex", codex_home), ("claude", claude_home)):
+        directory = Path(home) / "agents"
+        try:
+            # Leave shared directory links alone just as sync does. Purge
+            # unlinks a nested link without walking its external target.
+            target = Path(home).resolve(strict=True) / "agents"
+            if not any(target.is_relative_to(root) for root in roots):
+                continue
+            if stat.S_ISLNK(target.lstat().st_mode):
+                warnings.append(f"Move the user-owned profile link outside agent-box state before purge: {target}")
+                continue
+            suffix = PROFILE_SUFFIXES[provider]
+            for entry in target.iterdir():
+                if (entry.match(f"ab-*{suffix}") or entry.match(f"ab-*{suffix}.agent-box")
+                        or RECOVERY_DIRECTORY.fullmatch(entry.name)):
+                    warnings.append(f"Move preserved profile files outside agent-box state before purge: {entry}")
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError) as exc:
+            warnings.append(f"Cannot verify profile cleanup in {directory}: {exc}")
+    return warnings
 
 
 def sync(config, codex_home, claude_home):

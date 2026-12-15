@@ -528,7 +528,7 @@ def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=
     return [notice.replace(str(pinned), str(directory)) for notice in report]
 
 
-def cleanup_profile(directory, *, only_pending=False, preserved=None, purge_roots=()):
+def cleanup_profile(directory, *, only_pending=False, preserved=None, purge_roots=(), verify_only=False):
     """A stopped box can leave a registration. Never create state during maintenance."""
     def purging(path):
         if not purge_roots:
@@ -538,6 +538,16 @@ def cleanup_profile(directory, *, only_pending=False, preserved=None, purge_root
 
     busy = f"MiniMax: finish the active session in {directory} before purge"
     try:
+        if verify_only:
+            # An editor can save during confirmation, even after the ownership
+            # marker or session lock has disappeared. Never reapply here.
+            from .agent_profiles import sync_mcode
+            if not purging(directory):
+                return []
+            notices = sync_mcode(directory, None, check=True)
+            if not profile_idle(directory):
+                notices.append(busy)
+            return notices
         # Opening without O_CREAT distinguishes an absent lock from an
         # inaccessible one even where Path.exists() suppresses both errors.
         with profile_lock(directory, create=False) as (folder, lock):
@@ -580,12 +590,13 @@ def _workspace_directories(parent, report):
                     yield entry
 
 
-def cleanup_profiles(state_root, config=None, *, preserved=None, purge_roots=()):
+def cleanup_profiles(state_root, config=None, *, preserved=None, purge_roots=(), verify_only=False):
     """Include named native profiles even if the interrupted launch used --profile."""
     report = []
 
     def cleanup(directory, *, only_pending=False):
-        report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved, purge_roots=purge_roots))
+        report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved,
+                                      purge_roots=purge_roots, verify_only=verify_only))
 
     try:
         selected = selected_directory(environment=mcode_account.configured_environment(config))

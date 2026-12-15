@@ -5017,6 +5017,13 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                 print("Keeping configuration and state.")
                 purge = False
         if purge:
+            survivors = mcode_bridge.cleanup_profiles(STATE_ROOT, purge_roots=purge_roots, verify_only=True)
+            survivors.extend(agent_profiles.purge_warnings(CODEX_HOME, CLAUDE_HOME, purge_roots))
+            if survivors:
+                cleanup_errors.extend(survivors)
+                print("Keeping agent-box configuration and state. Resolve the reported profile changes before purge.")
+                purge = False
+        if purge:
             for workspace_id in clusters:
                 k3s.remove(workspace_id, None, data=True)
             if clusters:

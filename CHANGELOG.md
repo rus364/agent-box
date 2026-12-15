@@ -23,6 +23,14 @@
   apply to every candidate. Managed Plan sync uses scoped tracker tools and
   records confirmed task and comment IDs across all three CLIs.
 
+- MiniMax Code 0.8.8 can run a [native read-only scout](docs/integrations/minimax.md#native-scout).
+  Save a built-in model with explicit effort in `workflow.scout.models`.
+  Launch the coordinator with the same model and effort, `--advisor off`
+  and `--no-ptc`. Other roles and unverified sessions use managed execution.
+  After switching to MiniMax, recover a recorded native review with
+  `agent-box workflow review-result ID --round=ROUND --reconcile`.
+  Submit a pending raw answer from the original Claude or Codex session.
+
 - Before upgrading, check [named connections](docs/integrations/external-providers.md#native-codex-options).
   Move `shell_environment_policy` from named Codex connections to native
   Codex settings. Move XDG directory overrides, `HERDR_APP_HOME`,
