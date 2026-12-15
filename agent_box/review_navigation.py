@@ -648,7 +648,7 @@ def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directo
             count = family_count = largest_page = 0
             has_entry = False
             with _open_regular(fd, NAV_CHECKSUMS) as (checksums, size):
-                identity = _ledger_identity(os.fstat(checksums.fileno()))
+                identity = _file_revision(os.fstat(checksums.fileno()))
                 for expected, name in _ordered_checksums(checksums, size, digest):
                     count += 1
                     if count > nav["pages"]:
@@ -704,16 +704,16 @@ def _lookup_checksum(stream, size, name: str) -> str | None:
     return None
 
 
-def _ledger_identity(info):
+def _file_revision(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _named_ledger_identity(nav_fd):
-    return _ledger_identity(os.stat(NAV_CHECKSUMS, dir_fd=nav_fd, follow_symlinks=False))
+    return _file_revision(os.stat(NAV_CHECKSUMS, dir_fd=nav_fd, follow_symlinks=False))
 
 
 def _ledger_unchanged(nav_fd, stream, identity):
-    return (_ledger_identity(os.fstat(stream.fileno())) == identity
+    return (_file_revision(os.fstat(stream.fileno())) == identity
             and _named_ledger_identity(nav_fd) == identity)
 
 
@@ -749,7 +749,7 @@ def authenticate_nav_ledger(base_fd: int, nav_fd: int, *, binding: tuple[str, st
         expected_scope_line = f"scope: {scope}".encode()
         digest = hashlib.sha256()
         with _open_regular(nav_fd, NAV_CHECKSUMS) as (stream, size):
-            if _ledger_identity(os.fstat(stream.fileno())) != identity:
+            if _file_revision(os.fstat(stream.fileno())) != identity:
                 return None
             for _ in _ordered_checksums(stream, size, digest):
                 pass
@@ -773,7 +773,7 @@ def _authenticated_checksum(base_fd, nav_fd, name, binding, cache):
         if (cached_scope, cached_size) != authenticated:
             return None
         with _open_regular(nav_fd, NAV_CHECKSUMS) as (stream, _):
-            if _ledger_identity(os.fstat(stream.fileno())) != identity:
+            if _file_revision(os.fstat(stream.fileno())) != identity:
                 return None
             digest = _lookup_checksum(stream, size, name)
             if _ledger_unchanged(nav_fd, stream, identity):
@@ -844,7 +844,7 @@ def verify_nav_ledger_for_cleanup(
                     raise
                 opened.callback(ledger_stream.close)
                 info = os.fstat(ledger_stream.fileno())
-                identity = _ledger_identity(info)
+                identity = _file_revision(info)
                 # A replacement can have the same length as the authenticated ledger.
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o400
                         or identity != authenticated_identity or identity != _named_ledger_identity(nav_fd)
@@ -865,6 +865,29 @@ def ledger_contains_page(nav_fd: int, ledger_stream: BinaryIO, ledger_size: int,
         return (_ledger_unchanged(nav_fd, ledger_stream, ledger_identity)
                 and _lookup_checksum(ledger_stream, ledger_size, name) is not None
                 and _ledger_unchanged(nav_fd, ledger_stream, ledger_identity))
+    except (AgentBoxError, OSError):
+        return False
+
+
+def ledger_page_matches(nav_fd: int, ledger_stream: BinaryIO, ledger_size: int,
+                        ledger_identity: tuple[int, ...], name: str) -> bool:
+    """Check that a cleanup target still holds the bytes bound to its name."""
+    if not NAV_PAGE_PATTERN.fullmatch(name):
+        return False
+    try:
+        if not _ledger_unchanged(nav_fd, ledger_stream, ledger_identity):
+            return False
+        expected = _lookup_checksum(ledger_stream, ledger_size, name)
+        if expected is None:
+            return False
+        with _open_regular(nav_fd, name) as (stream, size):
+            revision = _file_revision(os.fstat(stream.fileno()))
+            if size > NAV_PAGE_MAX_BYTES:
+                return False
+            data = stream.read(NAV_PAGE_MAX_BYTES + 1)
+            return (len(data) == size and hashlib.sha256(data).hexdigest() == expected
+                    and _ledger_unchanged(nav_fd, ledger_stream, ledger_identity)
+                    and _file_revision(os.stat(name, dir_fd=nav_fd, follow_symlinks=False)) == revision)
     except (AgentBoxError, OSError):
         return False
 

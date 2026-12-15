@@ -1250,6 +1250,27 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertNotIn("cleanup_pending", record)
         self.assertFalse(package_dir.exists())
 
+    def test_bind_delegation_input_rejects_changed_prepared_manifest(self):
+        """Binding must keep the manifest digest published in the handoff."""
+        scope = committed_scope(self.root)
+        fingerprint = workflow.scope_fingerprint(scope["head"], scope["base_head"])
+        identity = workflow.delegation_identity(self.root, BINDING)
+        descriptor = workflow.review_descriptor(identity, self.task, fingerprint, "prepared")
+        prompt = workflow.reviewer_handoff(
+            self.root, "main", self.task, self.task, [self.task], "", scope, "", descriptor["delegation"],
+            text_settings=self.config.workflow, text_config=self.config,
+        )
+        prepared_manifest = payload_of(prompt)["manifest"]
+        manifest = Path(prepared_manifest["path"])
+        manifest.chmod(0o600)
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+        manifest.chmod(0o400)
+
+        with self.assertRaisesRegex(AgentBoxError, "^Review evidence manifest changed before binding$"):
+            workflow.bind_delegation_input(
+                self.root, descriptor, prompt, local_evidence=True, expected_manifest_sha256=prepared_manifest["sha256"],
+            )
+
     def replace_review_metadata_and_navigation(self, package_dir, original_descriptor):
         """Use a genuine foreign round so its replacement metadata can authenticate its pages."""
         (self.root / "foreign.py").write_text("value = 2\n")
@@ -1287,6 +1308,22 @@ class ReviewWorkflowTests(WorkflowCase):
 
         with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
             workflow.cleanup_delegation_input(self.root, descriptor)
+        self.assertEqual({page.name: page.read_bytes() for page in (package_dir / "nav").iterdir()}, expected)
+
+    def test_next_native_round_uses_saved_binding_to_retire_abandoned_input(self):
+        """An abandoned round cannot grant ownership through replacement metadata."""
+        opened = self.native_round()
+        package_dir = self.delegation_input(opened).parent
+        descriptor = json.loads((package_dir / "descriptor.json").read_text())
+        state = workflow.read_review_state(self.root, BINDING, self.task)
+        self.assertEqual(state["pending_input"], {
+            key: descriptor["input"][key] for key in ("directory", "manifest_sha256")
+        })
+        expected = self.replace_review_metadata_and_navigation(package_dir, descriptor)
+        workflow.check_input_directory(package_dir)
+
+        next_round = self.native_round()
+        self.assertNotEqual(next_round["round"], opened["round"])
         self.assertEqual({page.name: page.read_bytes() for page in (package_dir / "nav").iterdir()}, expected)
 
     def test_managed_timeout_cleanup_uses_bound_descriptor(self):
@@ -1327,6 +1364,23 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
             workflow.cleanup_delegation_input(self.root, descriptor)
         self.assertEqual(extra.read_bytes(), content)
+
+    def test_native_inconclusive_preserves_replaced_navigation_page(self):
+        """An intact ledger names the owned bytes, so a replacement must survive cleanup."""
+        opened = self.native_round()
+        page = self.delegation_input(opened).parent / "nav/index-000001.txt"
+        foreign_content = b"Foreign page to preserve.\n"
+        page.unlink()
+        page.write_bytes(foreign_content)
+        page.chmod(0o400)
+
+        result = self.native_result(
+            "Verdict: INCONCLUSIVE\nChanged nav/index-000001.txt.\n", round_id=opened["round"],
+        )
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertIs(record["cleanup_pending"], True)
+        self.assertEqual(page.read_bytes(), foreign_content)
 
     def test_native_inconclusive_does_not_clean_up_files_added_to_navigation_checksums(self):
         """A valid-looking ledger entry must not let cleanup delete a foreign file."""

@@ -45,7 +45,7 @@ from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFa
                               require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, repository_root, server_identity
 from .review_navigation import (
-    NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page,
+    NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
     verify_nav_ledger_for_cleanup, verify_review_navigation,
 )
 from .routing import eligible_weights, reserve_excluded, select
@@ -387,6 +387,15 @@ def read_review_state(root, binding, task):
                          or not isinstance(value.get("ceiling_reason"), str)
                          or not value["ceiling_reason"].strip()))):
             raise ValueError("invalid budget structure")
+        if "pending_input" in value:
+            pending_input = value["pending_input"]
+            directory = pending_input.get("directory") if isinstance(pending_input, dict) else None
+            if (not value.get("pending") or value.get("pending_backend") not in ("native", "managed")
+                    or not isinstance(directory, dict) or directory.keys() != {"device", "inode"}
+                    or any(type(part) is not int or part < 0 for part in directory.values())
+                    or not isinstance(digest := pending_input.get("manifest_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise ValueError("invalid pending review input binding")
         results = value.get("results", [])
         if (not isinstance(results, list) or len(results) > review_results.MAX_FILES
                 or any(not isinstance(item, dict) or not isinstance(item.get("round"), str)
@@ -433,7 +442,8 @@ def require_review_budget(task, budget):
             f"workflow review-budget {task.id} --reason TEXT")
 
 
-def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None):
+def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None,
+                 pending_input=None):
     """Open a round under the caller's review lock.
 
     Every start counts as a failure until a verdict clears it: a killed process
@@ -463,6 +473,9 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         # this same lock so a late verdict cannot slip between these writes.
         previous = dict(state)
         state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
+        state.pop("pending_input", None)
+        if pending_input is not None:
+            state["pending_input"] = {key: pending_input[key] for key in ("directory", "manifest_sha256")}
         try:
             save_evidence(root, task, saved)
             save_review_state(root, binding, task, state)
@@ -485,8 +498,12 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         # The execution lock excludes earlier managed runs, so their unanswered input can be retired.
         # A cloud round keeps its input whatever opens next: the request is already published, and that
         # text is what stops the next round from paying the bot for a question it was asked once.
+        old_path = review_evidence_path(root, task.id, unanswered)
         with contextlib.suppress(AgentBoxError, OSError):
-            cleanup_review_evidence(review_evidence_path(root, task.id, unanswered))
+            if prior_input := previous.get("pending_input"):
+                cleanup_input_directory(old_path, prior_input["directory"], manifest_sha256=prior_input["manifest_sha256"])
+            else:
+                cleanup_review_evidence(old_path)
     return review_budget_summary(state, limit)
 
 
@@ -683,6 +700,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             record.update(status="applied", changes=[], reason="Result applied to its original scope")
                             state.pop("pending", None)
                             state.pop("pending_backend", None)
+                            state.pop("pending_input", None)
             except (AgentBoxError, OSError, ValueError) as exc:
                 # Error text can include tracker/provider payloads; retain only its type publicly.
                 record.update(status="error", changes=[], reason=stage + " failed: " + type(exc).__name__,
@@ -1546,13 +1564,18 @@ def cleanup_review_evidence(path, written=()):
     cleanup_input_directory(path, written=written)
 
 
-def check_cleanup_navigation_entry(path, entry, dir_fd, ledger):
-    if entry.is_file(follow_symlinks=False):
-        if entry.name == NAV_CHECKSUMS or (
-                NAV_PAGE_PATTERN.fullmatch(entry.name) if ledger is None
-                else ledger_contains_page(dir_fd, *ledger, entry.name)):
+def check_cleanup_navigation_entry(path, entry, dir_fd, ledger, *, verify_page_bytes):
+    name = entry.name
+    if verify_page_bytes and ledger is not None and name != NAV_CHECKSUMS:
+        if ledger_page_matches(dir_fd, *ledger, name):
             return
-    raise AgentBoxError(f"Unknown delegation input content: {path / entry.name}")
+        if ledger_contains_page(dir_fd, *ledger, name):
+            raise AgentBoxError(f"Review navigation page changed; leaving package untouched: {path / name}")
+    elif entry.is_file(follow_symlinks=False):
+        if name == NAV_CHECKSUMS or (NAV_PAGE_PATTERN.fullmatch(name) if ledger is None
+                                    else ledger_contains_page(dir_fd, *ledger, name)):
+            return
+    raise AgentBoxError(f"Unknown delegation input content: {path / name}")
 
 
 def require_input_directory_identity(path, dir_fd, parent_fd=None):
@@ -1562,7 +1585,7 @@ def require_input_directory_identity(path, dir_fd, parent_fd=None):
 
 
 @contextlib.contextmanager
-def checked_input_directory(path, identity, written, *, manifest_sha256=None):
+def checked_input_directory(path, identity, written, *, manifest_sha256=None, verify_page_bytes=False):
     """Keep validated directories open so cleanup never reopens them by name."""
     for parent in (path, *path.parents):
         if parent.is_symlink():
@@ -1615,7 +1638,8 @@ def checked_input_directory(path, identity, written, *, manifest_sha256=None):
                     ledger = ledger_stream, ledger_size, ledger_identity
                 with os.scandir(sub_fd) as children:
                     for child in children:
-                        check_cleanup_navigation_entry(candidate, child, sub_fd, ledger)
+                        check_cleanup_navigation_entry(candidate, child, sub_fd, ledger,
+                                                       verify_page_bytes=verify_page_bytes)
                 directories.append((name, sub_fd, ledger))
         yield pkg_fd, directories, files
 
@@ -1628,7 +1652,8 @@ def check_input_directory(path, identity=None, written=(), *, manifest_sha256=No
 
 def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
     path = Path(path).absolute()
-    with checked_input_directory(path, identity, written, manifest_sha256=manifest_sha256) as package:
+    with checked_input_directory(path, identity, written, manifest_sha256=manifest_sha256,
+                                 verify_page_bytes=True) as package:
         if package is None:
             return
         pkg_fd, directories, files = package
@@ -1639,7 +1664,7 @@ def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=
                 for child in children:
                     if ledger is None and name not in written:
                         raise AgentBoxError(f"Unexpected content in empty delegation input directory: {candidate}")
-                    check_cleanup_navigation_entry(candidate, child, sub_fd, ledger)
+                    check_cleanup_navigation_entry(candidate, child, sub_fd, ledger, verify_page_bytes=True)
                     if child.name != NAV_CHECKSUMS:
                         with contextlib.suppress(FileNotFoundError):
                             os.unlink(child.name, dir_fd=sub_fd)
@@ -1673,12 +1698,21 @@ def cleanup_delegation_input(root, descriptor):
         cleanup_input_directory(path, artifact["directory"], manifest_sha256=artifact.get("manifest_sha256"))
 
 
-def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False):
+def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False, expected_manifest_sha256=None):
     """A reviewer round publishes one owner-read-only input bound to its descriptor."""
     path = delegation_input_path(root, descriptor)
-    if path.resolve().is_relative_to(Path(root).resolve()):
+    resolved = path.resolve()
+    if resolved.is_relative_to(Path(root).resolve()):
         raise AgentBoxError("Delegation input must be outside the repository; relocate workflow state")
-    check_input_directory(path)
+    manifest_sha256 = None
+    if local_evidence:
+        if resolved != path:
+            raise AgentBoxError(f"Delegation input directory has a symlink: {path}")
+        manifest = review_package_file(path, path, str(path / "manifest.json"))
+        manifest_sha256 = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        if expected_manifest_sha256 is not None and manifest_sha256 != expected_manifest_sha256:
+            raise AgentBoxError("Review evidence manifest changed before binding")
+    check_input_directory(path, manifest_sha256=manifest_sha256)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         descriptor["input"] = {"path": str(path / "handoff.txt"),
@@ -1687,14 +1721,14 @@ def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False):
                                "ctime_ns": (path / "handoff.txt").lstat().st_ctime_ns,
                                "directory": file_identity(path.lstat())}
         if local_evidence:
-            descriptor["input"]["manifest_sha256"] = hashlib.sha256((path / "manifest.json").read_bytes()).hexdigest()
+            descriptor["input"]["manifest_sha256"] = manifest_sha256
         atomic_write_text(path / "descriptor.json", json.dumps(descriptor, sort_keys=True), 0o400)
         read_delegation_input(root, descriptor)
     except BaseException:
         if "input" in descriptor:
             cleanup_delegation_input(root, descriptor)
         else:
-            cleanup_input_directory(path)
+            cleanup_input_directory(path, manifest_sha256=manifest_sha256)
         raise
 
 
@@ -1916,6 +1950,17 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     evidence_path, manifest_sha256 = write_review_evidence(
         root, task.id, delegation, boundaries, review_descriptions(task, parent, tasks), brief,
         saved.get("validation"), config=text_config)
+    try:
+        return _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language,
+                                        text_settings, text_config)
+    except BaseException:
+        with contextlib.suppress(AgentBoxError, OSError):
+            cleanup_input_directory(evidence_path, manifest_sha256=manifest_sha256)
+        raise
+
+
+def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language,
+                             text_settings, text_config):
     manifest_data = json.loads((evidence_path / "manifest.json").read_bytes())
     reading = manifest_data["required_reading"]
     nav = manifest_data["navigation"]
@@ -1927,7 +1972,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "required_reading": {**{key: reading[key] for key in ("id", "bytes", "sha256", "pages", "path")},
                              "contents": [item["name"] for item in reading["sources"]]},
         "navigation": {"entry": nav["entry"]},
-        "change_summary": gw.git(root, *gw.COMMITTED_DIFF, "--shortstat", diff_range, "--"),
+        "change_summary": gw.git(root, *gw.COMMITTED_DIFF, "--shortstat", boundaries["diff_range"], "--"),
         "instruction_limitations": [f"{name} is a symlink and was not loaded"
                                     for name in INSTRUCTION_FILES if (Path(root) / name).is_symlink()],
         "scope_note": review_context.strip() or None,
@@ -1988,7 +2033,6 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     prompt += instructions("reviewer")
     prompt = render_handoff("reviewer", handoff, prompt)
     if len(prompt.encode()) > REVIEW_HANDOFF_MAX_BYTES:
-        cleanup_review_evidence(evidence_path)
         raise AgentBoxError(
             f"Compact reviewer handoff exceeds {REVIEW_HANDOFF_MAX_BYTES} bytes; shorten repository path metadata")
     prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root)
@@ -2815,6 +2859,13 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     tier = config.workflow.effective_tier(task.tier)
     round_id = secrets.token_urlsafe(18)
 
+    def prepare_local_handoff(saved):
+        prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
+                                  config.workflow.languages().engineering,
+                                  text_settings=config.workflow, text_config=config)
+        handoff, _ = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])
+        return prompt, handoff["manifest"]["sha256"]
+
     def round_evidence():
         gw.require_clean(root)
         head, fork = gw.head_sha(root), gw.base_commit(root, base)
@@ -2834,21 +2885,25 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             saved = round_evidence()
             require_review_budget(task, read_review_budget(root, binding, task, limit))
             prepare(config)
+            prompt, manifest_sha256 = prepare_local_handoff(saved)
+            descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             try:
-                prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
-                                          config.workflow.languages().engineering,
-                                          text_settings=config.workflow, text_config=config)
-                descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
                 if expected:
                     descriptor["native"] = {**expected, "managed": managed_retry}
-                bind_delegation_input(root, descriptor, prompt, local_evidence=True)
+                bind_delegation_input(root, descriptor, prompt, local_evidence=True,
+                                      expected_manifest_sha256=manifest_sha256)
                 from .text_delivery import publish
                 # The reviewer reads these pages before the protected round accepts its answer.
                 artifact = publish(prompt, config, protected=True)
                 budget = start_review(root, binding, task, limit, round_id, fingerprint, "native",
-                                      settings=settings, final_review=final)
+                                      settings=settings, final_review=final, pending_input=descriptor["input"])
             except BaseException:
-                cleanup_review_evidence(review_evidence_path(root, task.id, round_id))
+                with contextlib.suppress(AgentBoxError, OSError):
+                    if "input" in descriptor:
+                        cleanup_delegation_input(root, descriptor)
+                    else:
+                        cleanup_input_directory(delegation_input_path(root, descriptor),
+                                                manifest_sha256=manifest_sha256)
                 raise
         profile = expected["profile"] if expected else unpinned_profile
         spawn_options = ({"model": expected["model"], "reasoning_effort": expected["effort"]}
@@ -2924,7 +2979,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     agent_proxy_environment(config, os.environ)
     selected, preflight_failures = managed_review_route(selected)
     output = None
+    manifest_sha256 = None
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
+    package_path = delegation_input_path(root, descriptor)
     repository = repository_key(root)
 
     def completed(value):
@@ -2939,19 +2996,18 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         with lock(root, "review"):
             saved = round_evidence()
             prepare(config)
-            prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
-                                      config.workflow.languages().engineering,
-                                      text_settings=config.workflow, text_config=config)
+            prompt, manifest_sha256 = prepare_local_handoff(saved)
             assignment = {"review_head": saved["head"], "required_reads": {}}
             managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
-            bind_delegation_input(root, descriptor, prompt, local_evidence=True)
+            bind_delegation_input(root, descriptor, prompt, local_evidence=True,
+                                  expected_manifest_sha256=manifest_sha256)
             delivered = read_delegation_input(root, descriptor, required_reads=assignment["required_reads"])
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
-                         settings=settings, final_review=final)
+                         settings=settings, final_review=final, pending_input=descriptor["input"])
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, delivered,
                         assignment=assignment,
-                        read_paths=[review_evidence_path(root, task.id, round_id)], on_completed=completed,
+                        read_paths=[package_path], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, repository, task.id, round_id)))
             except ProviderFailures as exc:
                 failures = read_review_budget(root, binding, task, limit)["failures"]
@@ -2964,8 +3020,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         if output is None:
             if "input" in descriptor:
                 cleanup_delegation_input(root, descriptor)
-            else:
-                cleanup_review_evidence(review_evidence_path(root, task.id, round_id))
+            elif manifest_sha256 is not None:
+                with contextlib.suppress(AgentBoxError, OSError):
+                    cleanup_input_directory(package_path, manifest_sha256=manifest_sha256)
     return review_result(root, binding, adapter, task, config, round_id, reconcile=True)
 
 
@@ -3032,6 +3089,7 @@ def native_result(args, root, binding, adapter, config, task):
             if state.get("pending") == round_id:
                 state.pop("pending", None)
                 state.pop("pending_backend", None)
+                state.pop("pending_input", None)
                 save_review_state(root, binding, task, state)
         with contextlib.suppress(AgentBoxError, OSError):
             cleanup_delegation_input(root, descriptor)
