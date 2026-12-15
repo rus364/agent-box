@@ -118,12 +118,20 @@ host stays the source of truth; changes made in the box disappear with it.
 
 ## Remote Control
 
-- Codex Remote Control runs a private app-server per session; the terminal
-  connects over a private Unix socket. No public port is opened and the shared
-  Codex daemon is never started, stopped or reconfigured. The server receives
-  the launch's `-c` overrides, model and permission settings, in the same
-  provider home, project directory and namespaces; `config.toml` and profiles
-  are not rewritten.
+- Codex Remote Control runs a private app-server per session. After a short
+  probe, the terminal connects over its private Unix socket while a slow remote
+  transport retries in the background. The same app-server owns the terminal's
+  conversation throughout. Pairing requires a confirmed connection and runs
+  only before the TUI starts. The monitor keeps the terminal quiet until exit.
+  The server opens no public port and receives the launch's `-c` overrides,
+  model and permission settings in the same provider home, project directory
+  and namespaces. `config.toml` and profiles are not rewritten by the launcher.
+- When the saved opt-in is enabled, host `apply_config` runs
+  `codex app-server daemon disable-remote-control` against the effective
+  `CODEX_HOME` and reports a warning if the installed command fails. The two
+  servers share a Remote Control identity. agent-box leaves the daemon's
+  process lifecycle alone. To restore native access, turn off the agent-box
+  setting and run `codex app-server daemon enable-remote-control`.
 - The one-session-per-`CODEX_HOME` slot is a lock. Detaching keeps it; a normal
   exit stops the server's process group, including its npm launcher and a
   server past the graceful timeout. A forced supervisor kill can leave the

@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Event, Thread
 from pathlib import Path
 
 from .errors import AgentBoxError
@@ -24,6 +26,10 @@ from .paths import CODEX_REMOTE_LOCK, SESSION_TEMP_ROOT, expand_user
 
 START_TIMEOUT = 10
 CONNECT_TIMEOUT = 30
+INITIAL_CONNECT_WAIT = 0.5
+INITIAL_POLL_INTERVAL = 0.1
+CONNECT_HELP = ("check network/VPN access to ChatGPT or disable Remote Control on the native Codex daemon "
+                "(codex app-server daemon disable-remote-control)")
 MAX_REPLY = 8 * 1024 * 1024
 
 
@@ -77,6 +83,25 @@ def claude_preflight(executable: str) -> None:
     if (result.returncode or not isinstance(account, dict) or not account.get("loggedIn")
             or account.get("authMethod") != "claude.ai" or account.get("apiProvider") != "firstParty"):
         raise Unavailable("Claude Remote Control requires first-party claude.ai login")
+
+
+def reconcile_native_daemon(codex_home: Path) -> list[str]:
+    """Release the shared Remote Control slot before private sessions enroll."""
+    executable = shutil.which("codex")
+    if executable is None:
+        return []
+    try:
+        result = subprocess.run([executable, "app-server", "daemon", "disable-remote-control"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                                env={**host_k3s.probe_environment(), "CODEX_HOME": str(codex_home)})
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    else:
+        if result.returncode == 0:
+            return ["disabled native Codex daemon Remote Control "
+                    "(re-enable outside agent-box with: codex app-server daemon enable-remote-control)"]
+    return ["warning: could not disable native Codex daemon Remote Control. "
+            "If Remote Control conflicts, run codex app-server daemon disable-remote-control"]
 
 
 def codex_commands(command: list[str]) -> tuple[list[str], list[str], Path]:
@@ -357,24 +382,31 @@ def wait_for_client(command: list[str], server: subprocess.Popen | None = None, 
             signal.signal(signal.SIGINT, previous)
 
 
-def connected_status(rpc: Rpc) -> dict:
+def connection_status(rpc: Rpc) -> dict:
+    status = rpc.call("remoteControl/status/read", {})
+    if status.get("status") not in ("connecting", "errored", "connected"):
+        raise Unavailable("Codex Remote Control is unavailable for this account/configuration")
+    return status
+
+
+def connected_status(rpc: Rpc, *, timeout=CONNECT_TIMEOUT, interval=0.5, raise_on_timeout=True) -> dict | None:
     """Enrollment retries can recover from errored; pairing needs a live transport."""
-    deadline = time.monotonic() + CONNECT_TIMEOUT
+    deadline = time.monotonic() + timeout
     announced = False
     while True:
-        status = rpc.call("remoteControl/status/read", {})
-        if status.get("status") == "connected":
+        status = connection_status(rpc)
+        if status["status"] == "connected":
             return status
-        if status.get("status") not in {"connecting", "errored"}:
-            raise Unavailable("Codex Remote Control is unavailable for this account/configuration")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise Unavailable("Codex Remote Control did not connect; phone access is unavailable; "
-                              "check network/VPN access to ChatGPT and retry a new session")
-        if not announced:
+            if raise_on_timeout:
+                raise Unavailable(f"Codex Remote Control did not connect; phone access is unavailable; {CONNECT_HELP}, "
+                                  "then retry a new session")
+            return None
+        if raise_on_timeout and not announced:
             print("agent-box: waiting for Codex Remote Control to connect", file=sys.stderr)
             announced = True
-        time.sleep(min(0.5, remaining))
+        time.sleep(min(interval, remaining))
 
 
 def paired_client(rpc: Rpc, status: dict) -> bool:
@@ -404,6 +436,55 @@ def pairing_notice(rpc: Rpc, status: dict) -> None:
           "----------------------------\n", file=sys.stderr)
 
 
+def wait_for_connecting_client(client: list[str], server: subprocess.Popen, rpc: UnixRpc,
+                               connection: socket.socket, deadline: float) -> int:
+    """Keep the private server under the live TUI while phone access catches up."""
+    stop_event = Event()
+    outcome: tuple[str, bool | str] | None = None
+
+    def monitor_connection() -> None:
+        nonlocal outcome
+        try:
+            while not stop_event.is_set():
+                status = connection_status(rpc)
+                if status["status"] == "connected":
+                    outcome = ("connected", paired_client(rpc, status))
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    outcome = ("timeout", "Codex Remote Control did not connect during this session; "
+                               f"phone access was unavailable; {CONNECT_HELP}")
+                    return
+                stop_event.wait(min(0.5, remaining))
+        except Unavailable as exc:
+            if not stop_event.is_set():
+                outcome = ("unavailable", str(exc))
+        except (OSError, ValueError, KeyError):
+            if not stop_event.is_set():
+                outcome = ("unavailable", "could not check Codex Remote Control; phone access is unconfirmed")
+
+    print("agent-box: Codex Remote Control is still connecting; starting Codex now "
+          "(phone access will attach if it connects)", file=sys.stderr)
+    monitor = Thread(target=monitor_connection, daemon=True)
+    try:
+        monitor.start()
+        result = wait_for_client(client, server)
+    finally:
+        stop_event.set()
+        with contextlib.suppress(OSError):
+            connection.shutdown(socket.SHUT_RDWR)
+        connection.close()
+        if monitor.ident is not None:
+            monitor.join(timeout=2)
+    if result >= 0 and server.poll() is None and outcome:
+        if outcome[0] in {"timeout", "unavailable"}:
+            print(f"agent-box: {outcome[1]}", file=sys.stderr)
+        elif outcome == ("connected", False):
+            print("agent-box: Codex Remote Control connected during this session, but no paired device "
+                  "was registered; start a new session to show a pairing code", file=sys.stderr)
+    return result
+
+
 def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False) -> int:
     client_started = False
     try:
@@ -423,15 +504,20 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False) ->
                     if process.poll() is not None or time.monotonic() >= deadline:
                         raise Unavailable("Codex Remote Control server could not start")
                     time.sleep(0.05)
+                args, tail = options(client)
+                client = [client[0], *args, "--remote", f"unix://{endpoint}", *tail]
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.settimeout(START_TIMEOUT)
                     connection.connect(str(endpoint))
                     rpc = UnixRpc(connection)
                     rpc.initialize()
-                    status = connected_status(rpc)
+                    deadline = time.monotonic() + CONNECT_TIMEOUT
+                    status = connected_status(rpc, timeout=INITIAL_CONNECT_WAIT,
+                                              interval=INITIAL_POLL_INTERVAL, raise_on_timeout=False)
+                    if status is None:
+                        client_started = True
+                        return wait_for_connecting_client(client, process, rpc, connection, deadline)
                     pairing_notice(rpc, status)
-                args, tail = options(client)
-                client = [client[0], *args, "--remote", f"unix://{endpoint}", *tail]
                 print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
                 client_started = True
                 return wait_for_client(client, process)

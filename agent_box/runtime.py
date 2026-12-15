@@ -4781,6 +4781,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     writers (notification credentials and hooks, status line,
     Claude skill links, runtime render) are skipped: the snapshot does not
     carry those sections, so reconciling them would remove host state.
+    The native Codex daemon is reconciled only when the saved opt-in is enabled.
 
     Returns the human-facing lines describing what happened, so every caller
     renders the same report instead of each narrating its own.
@@ -4796,6 +4797,9 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
         notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
         from . import codex_settings
         report.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", config.host.notifications.enabled))
+        if config.agents.codex.remote_control:
+            from . import remote_control
+            report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
         sync_tracker_runtime(config)
 
     wanted = managed_skills(config)

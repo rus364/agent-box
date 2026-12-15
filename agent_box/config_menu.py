@@ -62,7 +62,12 @@ HELP = {
     "agents.claude.statusline.custom_usage": "Show the custom command block in the status line and `agent-box usage all`. Off skips running the command and keeps its saved text.",
     "agents.claude.statusline.command": "Extra segment in Claude's status line and `agent-box usage all`: shell command whose first output line is shown after provider usage; empty shows nothing. Runs where the line is drawn (Claude's status line runs inside the box), cached 60s, 5s timeout, failures show —. Pass keys via environment, not in the command.",
     "agents.codex": "Codex interactive session settings, including --host.",
-    "agents.codex.remote_control": "Request Remote Control through a private app-server; one agent-box RC session per CODEX_HOME. Unsupported launches keep the ordinary CLI. Off leaves native behavior unchanged.",
+    "agents.codex.remote_control": (
+        "Request Remote Control through a private app-server for new interactive Codex sessions. "
+        "Unsupported launches keep the ordinary CLI. Only one Remote Control server can stay online per CODEX_HOME, so host config apply disables "
+        "Remote Control on the native Codex daemon. To use the native daemon for Remote Control again, "
+        "turn this off and run codex app-server daemon enable-remote-control."
+    ),
     "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to Codex container launches. Off by default; leaves the CLI's own sandbox, approvals and your explicit arguments effective. On can prevent remote /resume. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
     "agents.codex.native_agent_wait": "Cache-aware waiting for native Codex subagents in tracked workflow sessions. Global only.",
     "agents.codex.native_agent_wait.enabled": "Set the root coordinator's default wait interval for native subagents. Off leaves Codex's native wait default unchanged.",

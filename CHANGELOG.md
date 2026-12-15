@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Codex opens the terminal promptly while Remote Control connects. Host
+  config apply with Codex Remote Control enabled disables phone access on
+  the native Codex daemon to avoid a conflict. To restore native phone
+  access, turn off the agent-box setting and run
+  `codex app-server daemon enable-remote-control`.
+  [Codex Remote Control](docs/integrations/remote-control.md#codex)
+
 - Bundled host and workspace tmux sessions now retain up to 1,000,000 lines of
   scrollback per pane (up from 20,000). Existing tmux servers and panes keep
   their startup limit; end sessions with `agent-box --host stop` or

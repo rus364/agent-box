@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import remote_control as rc, runtime
+from agent_box import agent_profiles, codex_settings, config_menu, remote_control as rc, runtime
 from agent_box.config import Config
 from agent_box.paths import HOST_LAUNCHER
 
@@ -256,6 +256,83 @@ class RemoteControlTests(unittest.TestCase):
                 self.assertTrue(output.getvalue().endswith('----------------------------\n\n'))
 
 
+class NativeCodexDaemonTests(unittest.TestCase):
+    def test_host_apply_disables_native_remote_control_only_for_the_saved_opt_in(self):
+        """Host apply uses the effective home without registering the daemon as a cluster child."""
+        config = Config()
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+            home = Path(temp) / 'codex'
+            stack.enter_context(mock.patch.multiple(
+                runtime, CODEX_HOME=home, CLAUDE_HOME=Path(temp) / 'claude',
+                AGENT_SKILLS_DIR=Path(temp) / 'skills', MANAGED_SKILLS_SOURCE=Path(temp) / 'shipped',
+                NOTIFY_CREDENTIALS=Path(temp) / 'notify.json',
+                ensure_state_dirs=mock.DEFAULT, sync_tracker_runtime=mock.DEFAULT,
+                sync_managed_skills=mock.DEFAULT, claude_skill_links=mock.DEFAULT,
+            ))
+            for module, name in ((runtime.notify_module, 'sync_credentials'),
+                                 (codex_settings, 'reconcile_notify'), (runtime, 'apply_desktop_settings'),
+                                 (runtime.mcode_bridge, 'cleanup_profiles'), (agent_profiles, 'sync')):
+                stack.enter_context(mock.patch.object(module, name, return_value=[]))
+            stack.enter_context(mock.patch.dict(os.environ, {'CODEX_HOME': '/unused',
+                                                              rc.host_k3s.CHILD_ENV: 'owner'}, clear=True))
+            executable = '/test/bin/codex'
+            which = stack.enter_context(mock.patch.object(rc.shutil, 'which', return_value=executable))
+            run = stack.enter_context(mock.patch.object(rc.subprocess, 'run',
+                                                       return_value=subprocess.CompletedProcess([], 0)))
+
+            config.agents.codex.remote_control = True
+            report = runtime.apply_config(config)
+            which.assert_called_once_with('codex')
+            run.assert_called_once_with([executable, 'app-server', 'daemon', 'disable-remote-control'],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                                        env={'CODEX_HOME': str(home)})
+            self.assertIn('disabled native Codex daemon Remote Control', '\n'.join(report))
+
+            which.reset_mock()
+            run.reset_mock()
+            run.side_effect = subprocess.TimeoutExpired(executable, 10, stderr=b'private diagnostic')
+            warning = '\n'.join(runtime.apply_config(config))
+            self.assertIn('warning: could not disable native Codex daemon Remote Control', warning)
+            self.assertNotIn('private diagnostic', warning)
+
+            which.reset_mock()
+            run.reset_mock()
+            runtime.apply_config(config, session=True)
+            config.agents.codex.remote_control = False
+            runtime.apply_config(config)
+            which.assert_not_called()
+            run.assert_not_called()
+
+    def test_missing_codex_skips_reconciliation(self):
+        """A box-only Codex installation needs no host daemon change."""
+        with mock.patch.object(rc.shutil, 'which', return_value=None), \
+             mock.patch.object(rc.subprocess, 'run') as run:
+            self.assertEqual(rc.reconcile_native_daemon(Path('/test/codex')), [])
+            run.assert_not_called()
+
+    def test_daemon_failure_produces_a_static_warning(self):
+        """CLI failures must leave apply usable without exposing raw diagnostics."""
+        command = ['/test/codex']
+        for result in (subprocess.CompletedProcess(command, 1, stderr=b'private diagnostic'),
+                       subprocess.TimeoutExpired(command, 10, stderr=b'private diagnostic'),
+                       OSError('private diagnostic')):
+            with self.subTest(result=type(result).__name__), \
+                 mock.patch.object(rc.shutil, 'which', return_value=command[0]), \
+                 mock.patch.object(rc.subprocess, 'run', **(
+                     {'side_effect': result} if isinstance(result, Exception) else {'return_value': result})):
+                report = rc.reconcile_native_daemon(Path('/test/codex'))
+                self.assertEqual(len(report), 1)
+                self.assertIn('warning:', report[0])
+                self.assertIn('codex app-server daemon disable-remote-control', report[0])
+                self.assertNotIn('private diagnostic', report[0])
+
+    def test_config_help_explains_the_native_daemon_tradeoff(self):
+        """Users need the restoration command before turning on agent-box Remote Control."""
+        help_text = config_menu.help_for(('agents', 'codex', 'remote_control'))
+        self.assertIn('host config apply disables Remote Control on the native Codex daemon', help_text)
+        self.assertIn('codex app-server daemon enable-remote-control', help_text)
+
+
 FAKE_CODEX = r'''
 import base64, hashlib, json, os, signal, socket, subprocess, sys, time
 from pathlib import Path
@@ -274,13 +351,18 @@ def response(message):
     elif method == 'config/read': result = {'config': {'model_provider':os.environ.get('RC_TEST_PROVIDER', 'openai')}}
     elif method == 'account/read': result = {'account': {'type':os.environ.get('RC_TEST_ACCOUNT', 'chatgpt')}}
     elif method == 'remoteControl/status/read':
-        state = next(states, state)
+        release = os.environ.get('RC_TEST_RELEASE_FILE')
+        state = 'connected' if release and Path(release).exists() else next(states, state)
         event('status', state=state)
+        if os.environ.get('RC_TEST_BLOCK_STATUS'):
+            while True: time.sleep(.1)
         result = {'status':state, 'environmentId':'test-env'}
     elif method == 'remoteControl/client/list':
+        event('client-list', state=state)
         if state != 'connected': return {'id':message['id'], 'error':{'message':'not connected'}}
         result = {'data': [{'clientId':'test-phone'}] if os.environ.get('RC_TEST_PAIRED') else []}
     elif method == 'remoteControl/pairing/start':
+        event('pairing', state=state)
         if state != 'connected': return {'id':message['id'], 'error':{'message':'not connected'}}
         if os.environ.get('RC_TEST_PAIR_FAIL'): return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
         result = {'manualPairingCode':'TEST-CODE'}
@@ -324,14 +406,39 @@ if 'app-server' in args:
                             length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
                             connection.sendall(b'\x81'+length+payload)
 
+elif args == ['--help']:
+    print('    --no-daemon')
 else:
     if os.environ.get('RC_TEST_HANDLE_INT'):
         signal.signal(signal.SIGINT, lambda *_: event('client_interrupt'))
     event('client', remote='--remote' in args)
     if os.environ.get('RC_TEST_WAIT') == '1':
         while True: time.sleep(.1)
+    wait_file = os.environ.get('RC_TEST_WAIT_FILE')
+    while wait_file and not Path(wait_file).exists():
+        time.sleep(.02)
     sys.exit(23)
 '''
+
+
+MONITORED_SESSION = """
+import sys
+from pathlib import Path
+from agent_box import remote_control as rc
+
+finished, timeout = sys.argv[1:3]
+if timeout:
+    rc.CONNECT_TIMEOUT = float(timeout)
+
+class ObservedMonitor(rc.Thread):
+    def run(self):
+        super().run()
+        # Signal that the wrapper has recorded the result, before letting the TUI exit.
+        Path(finished).touch()
+
+rc.Thread = ObservedMonitor
+raise SystemExit(rc.main(sys.argv[3:]))
+"""
 
 
 class CodexLifecycleTests(unittest.TestCase):
@@ -377,21 +484,47 @@ class CodexLifecycleTests(unittest.TestCase):
         except FileNotFoundError:
             return []
 
-    def launch(self, *args, **env):
-        process = subprocess.Popen([sys.executable, str(HOST_LAUNCHER), '_session', 'codex', str(self.fake), *args],
+    def launch(self, *args, session_options=(), monitor_done=None, connect_timeout=None, **env):
+        session = ['codex', *session_options, str(self.fake), *args]
+        if monitor_done is None:
+            entry = [str(HOST_LAUNCHER), '_session']
+        else:
+            timeout = '' if connect_timeout is None else str(connect_timeout)
+            entry = ['-c', MONITORED_SESSION, str(monitor_done), timeout]
+        process = subprocess.Popen([sys.executable, *entry, *session],
                                    env=dict(self.environment, **env), stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
         self.processes.append(process)
         return process
 
-    def wait_event(self, kind):
+    def wait_event(self, kind, *, after=0):
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            matches = [event for event in self.events() if event['kind'] == kind]
+            matches = [event for event in self.events()[after:] if event['kind'] == kind]
             if matches:
                 return matches[-1]
             time.sleep(.02)
         self.fail(f'No {kind} event: {self.events()}')
+
+    def wait_monitor(self, marker):
+        deadline = time.monotonic() + 8
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue(marker.exists(), 'Remote Control monitor did not finish')
+
+    def assert_quiet_tui(self, process):
+        self.assertIsNone(process.poll())
+        os.set_blocking(process.stderr.fileno(), False)
+        os.set_blocking(process.stdout.fileno(), False)
+        try:
+            self.assertEqual(os.read(process.stderr.fileno(), 4096), (
+                b'agent-box: Codex Remote Control is still connecting; starting Codex now '
+                b'(phone access will attach if it connects)\n'))
+            with self.assertRaises(BlockingIOError):
+                os.read(process.stdout.fileno(), 4096)
+        finally:
+            os.set_blocking(process.stderr.fileno(), True)
+            os.set_blocking(process.stdout.fileno(), True)
 
     def assert_gone(self, pid):
         with self.assertRaises(ProcessLookupError):
@@ -423,7 +556,7 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def test_second_session_falls_back_and_does_not_stop_the_first(self):
         """One slot is shared by all launchers using the same Codex home."""
-        first = self.launch(RC_TEST_WAIT='1')
+        first = self.launch(RC_TEST_WAIT='1', RC_TEST_STATUSES='connecting')
         first_client = self.wait_event('client')
         first_server = self.wait_event('server')
         second = self.launch('-p', 'custom')
@@ -474,10 +607,91 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(process.wait(timeout=10), 23)
         self.assertTrue(self.wait_event('client')['remote'])
         self.assertIn(b'Pairing code:', process.stderr.read())
+        events = self.events()
+        pairing = self.wait_event('pairing')
+        self.assertEqual(pairing['state'], 'connected')
+        self.assertLess(events.index(pairing), events.index(self.wait_event('client')))
+
+    def check_delayed_connection(self, *, paired):
+        release = self.home / 'connect'
+        quit_file = self.home / 'quit'
+        monitor_done = self.home / 'monitor-done'
+        process = self.launch('fixture input', monitor_done=monitor_done, RC_TEST_STATUSES='connecting,errored',
+                              RC_TEST_RELEASE_FILE=str(release), RC_TEST_WAIT_FILE=str(quit_file),
+                              RC_TEST_PAIRED='1' if paired else '')
+        client = self.wait_event('client')
+        server = self.wait_event('server')
+        self.assertIn('fixture input', client['args'])
+        self.assertTrue(client['remote'])
+        self.assertIn('unix://' + server['path'], client['args'])
+        release.touch()
+        self.wait_monitor(monitor_done)
+
+        events = self.events()
+        connected = next(event for event in events if event['kind'] == 'status' and event['state'] == 'connected')
+        self.assertLess(events.index(client), events.index(connected))
+        client_list = self.wait_event('client-list')
+        self.assertEqual(client_list['pid'], server['pid'])
+        self.assertEqual(client_list['state'], 'connected')
+        self.assertEqual([event for event in events if event['kind'] == 'server'], [server])
+        self.assertEqual([event for event in events if event['kind'] == 'client'], [client])
+        self.assertFalse(any(event['kind'] == 'pairing' for event in events))
+        self.assert_quiet_tui(process)
+        quit_file.touch()
+        self.assertEqual(process.wait(timeout=8), 23)
+        self.assert_gone(server['pid'])
+        self.assertFalse(Path(server['path']).parent.exists())
+        return process.stderr.read()
+
+    def test_paired_device_connects_to_the_same_private_server_after_the_client_starts(self):
+        """An already paired phone can attach without losing the first terminal conversation."""
+        self.assertEqual(self.check_delayed_connection(paired=True), b'')
+
+    def test_delayed_unpaired_connection_explains_pairing_after_the_client_exits(self):
+        """A late connection must never put a pairing secret over the active terminal."""
+        output = self.check_delayed_connection(paired=False)
+        self.assertIn(b'no paired device was registered; start a new session to show a pairing code', output)
+        self.assertNotIn(b'Pairing code:', output)
+
+    def test_unreachable_transport_leaves_the_remote_client_usable_and_reports_timeout_at_exit(self):
+        """Permanent connecting or errored status limits phone access without replaying input."""
+        for status in ('connecting', 'errored'):
+            with self.subTest(status=status):
+                after = len(self.events())
+                quit_file = self.home / (status + '-quit')
+                monitor_done = self.home / (status + '-done')
+                # Exercise the terminal outcome without a real 30-second delay.
+                process = self.launch(monitor_done=monitor_done, connect_timeout=0,
+                                      RC_TEST_STATUSES=status, RC_TEST_WAIT_FILE=str(quit_file))
+                client = self.wait_event('client', after=after)
+                self.assertTrue(client['remote'])
+                self.wait_monitor(monitor_done)
+                self.assert_quiet_tui(process)
+                quit_file.touch()
+                self.assertEqual(process.wait(timeout=8), 23)
+                output = process.stderr.read()
+                self.assertIn(b'phone access was unavailable', output)
+                self.assertIn(b'check network/VPN', output)
+                self.assertIn(b'codex app-server daemon disable-remote-control', output)
+                self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()[after:]))
+
+    def test_ineligible_transport_falls_back_with_desktop_and_checkout_grants(self):
+        """An ineligible status must respect the selected local launch path on its first poll."""
+        roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
+        process = self.launch('fixture input', session_options=['--herdr-fallback', '--local-handoffs', *roots],
+                              RC_TEST_STATUSES='disabled')
+        self.assertEqual(process.wait(timeout=8), 23)
+        self.assertEqual([event['state'] for event in self.events() if event['kind'] == 'status'], ['disabled'])
+        client = self.wait_event('client')
+        self.assertFalse(client['remote'])
+        self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',
+                                          'fixture input'])
+        self.assert_gone(self.wait_event('server')['pid'])
+        self.assertIn(b'account/configuration', process.stderr.read())
 
     def test_ctrl_c_during_connection_wait_cleans_server_without_starting_client(self):
         """Cancelling startup must not wait for the VPN or launch a fallback session."""
-        process = self.launch(RC_TEST_STATUSES='connecting')
+        process = self.launch(RC_TEST_STATUSES='connecting', RC_TEST_BLOCK_STATUS='1')
         self.wait_event('status')
         server = self.wait_event('server')
         os.killpg(process.pid, signal.SIGINT)
@@ -487,7 +701,7 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def test_ctrl_c_in_running_client_does_not_stop_its_server(self):
         """The TUI owns Ctrl-C once running; cancelling a turn must keep RC alive."""
-        process = self.launch(RC_TEST_WAIT='1', RC_TEST_HANDLE_INT='1')
+        process = self.launch(RC_TEST_WAIT='1', RC_TEST_HANDLE_INT='1', RC_TEST_STATUSES='connecting')
         self.wait_event('client')
         server = self.wait_event('server')
         os.killpg(process.pid, signal.SIGINT)
@@ -500,7 +714,7 @@ class CodexLifecycleTests(unittest.TestCase):
 
     def test_server_death_ends_only_its_terminal_without_replaying_prompt(self):
         """Restarting the original command after a live server crash could duplicate work."""
-        process = self.launch('do work', RC_TEST_WAIT='1')
+        process = self.launch('do work', RC_TEST_WAIT='1', RC_TEST_STATUSES='connecting')
         client = self.wait_event('client')
         server = self.wait_event('server')
         os.kill(server['pid'], signal.SIGKILL)

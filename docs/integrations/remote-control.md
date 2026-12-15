@@ -9,9 +9,9 @@ session from the provider's own app or web interface. Enable
 The setting applies to new interactive terminal launches, in boxes and with
 `--host`. Running sessions, batch commands and workflow delegates
 (`claude -p`, `codex exec`) are unaffected, and `--[no-]remote-control`
-overrides it for one launch. Off means the ordinary provider command with no
-agent-box involvement. Whenever a launch cannot use Remote Control, it starts
-normally with a short notice.
+overrides it for one launch. When automatic Remote Control is off, agent-box
+uses the ordinary provider command. Ineligible launches also use the ordinary
+command and show a short notice.
 
 ## MiniMax Code
 
@@ -39,20 +39,39 @@ Telegram channels and browser arguments are not rewritten.
 
 ## Codex
 
-agent-box checks the effective Codex configuration and ChatGPT login, starts a
-private app-server for the session and connects the terminal to it. If a paired
-device is already registered, nothing is asked; otherwise a short-lived pairing
-code is printed before the terminal UI starts (it stays in the scrollback).
-Keep the session running while pairing, and restart it for a new code. No
-public port is opened and the shared Codex daemon is not touched.
+agent-box checks the effective Codex configuration and ChatGPT login, then
+starts a private app-server for this session. Once its Unix socket is ready,
+the launcher briefly checks Remote Control. If the transport is still
+connecting or retrying, the terminal opens on that same server and you can
+start a conversation while the transport retries for up to 30 seconds.
+An already paired device can open that conversation when the transport connects.
+The socket is private and the server opens no public port.
 
-Before pairing, the launcher waits for the remote transport to connect, allowing
-transient failures to recover within a 30-second retry window; Ctrl-C cancels startup.
-If it cannot connect,
-the notice identifies the local-only fallback: that session has no phone access.
-Check network/VPN access to ChatGPT, then start a new session. A working terminal
-alone does not prove Remote Control connected; host and container routes can both
-be affected by a router's selective VPN rules or TLS handling.
+When Remote Control connects during startup, a session without a registered
+device shows a short-lived pairing code before the terminal UI opens. Keep
+the session running while pairing. When the transport connects after the
+terminal opens, agent-box keeps pairing codes out of the live UI. If you
+still need to pair, exit and start a new session when the transport is
+reachable to display a code. Ctrl-C cancels startup before the terminal opens.
+
+If transport retries expire, you can keep using the conversation locally.
+The launcher reports the timeout after you exit. Check network/VPN access to
+ChatGPT before retrying in a new session. Host and workspace routes can both
+be affected by selective VPN rules or TLS handling.
+
+The native Codex managed daemon and the private app-server share the same
+Remote Control identity for one `CODEX_HOME`. If the daemon is already online,
+the private server can receive `HTTP 409 Conflict`. With
+`agents.codex.remote_control` enabled, host config apply runs
+`codex app-server daemon disable-remote-control` with that `CODEX_HOME` when
+Codex is installed on the host. To restore Remote Control on the native
+daemon, turn off the setting in agent-box and run
+`codex app-server daemon enable-remote-control` yourself.
+
+For one launch without automatic phone access, use
+`agent-box --no-remote-control codex` in a workspace or
+`agent-box --host --no-remote-control codex` on the host. The saved opt-in
+still applies to future launches.
 
 - **Use the same conversation.** Send the first message in the terminal, then
   open that conversation on the phone. A conversation started on the phone is a
@@ -68,7 +87,9 @@ be affected by a router's selective VPN rules or TLS handling.
 - **Ordinary launch instead** for named profiles (`-p`/`--profile`), custom or
   local providers, explicit `--remote`, resume or fork, worktrees, `--add-dir`,
   unrecognized options, a missing ChatGPT login, or a server that fails to
-  start or pair. [External API launches](external-providers.md) never use it.
+  start or reports an ineligible transport at startup. A failed pairing
+  request before the terminal starts also falls back.
+  [External API launches](external-providers.md) never use it.
 - Codex's remote terminal mode does not load locally configured runtime
   environments; turn Remote Control off when you need them.
 
