@@ -587,13 +587,14 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         current_final = None
         if reconcile and record["status"] not in ("stale", "superseded", "applied", "invalid_input"):
             stage = "input verification and cleanup"
+            local_inconclusive = (value.get("backend") in ("native", "managed")
+                                  and output["report"]["verdict"] == "INCONCLUSIVE")
             try:
                 if not record.get("input_checked"):
                     try:
                         read_delegation_input(root, descriptor)
                     except (AgentBoxError, OSError):
-                        # A native INCONCLUSIVE can explain the missing or damaged input.
-                        if value.get("backend") != "native" or output["report"]["verdict"] != "INCONCLUSIVE":
+                        if not local_inconclusive:
                             record.update(
                                 status="invalid_input", changes=["canonical_input"],
                                 reason="Canonical input changed after dispatch; result retained without acceptance")
@@ -602,7 +603,12 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     else:
                         record["input_checked"] = True
                         save_review_state(root, binding, task, state)
-                cleanup_delegation_input(root, descriptor)
+                if local_inconclusive and not record.get("input_checked"):
+                    # A cleanup refusal must not strand a non-accepting verdict.
+                    with contextlib.suppress(AgentBoxError, OSError):
+                        cleanup_delegation_input(root, descriptor)
+                else:
+                    cleanup_delegation_input(root, descriptor)
                 if state.get("pending") != record["round"]:
                     record.update(status="superseded", changes=["round"],
                                   reason="A newer or completed round prevents acceptance")

@@ -220,24 +220,27 @@ class ReviewNavigationTests(unittest.TestCase):
         link = re.search(rb"^sections: (\S+)$", entry, re.MULTILINE)
         self.assertIsNotNone(link)
         sections = (directory / link[1].decode()).read_bytes()
-        self.assertIn(b"L1 -> patch-000001.txt\tSubmodule sub abc..def:\n", sections)
+        self.assertIn(b"S1\tSubmodule sub abc..def:\n  patch=patch-000001.txt line=1\n", sections)
 
-        file = re.search(rb"^L([0-9]+) -> (patch-[0-9]+\.txt)\tdiff --git a/late b/late$", sections, re.MULTILINE)
-        hunk = re.search(rb"^H\tL([0-9]+) \+12 -> (patch-[0-9]+\.txt)$", sections, re.MULTILINE)
+        file = re.search(rb"^S2\tdiff --git a/late b/late\n"
+                         rb"  patch=(?P<page>patch-[0-9]+\.txt) line=(?P<line>[0-9]+)$",
+                         sections, re.MULTILINE)
+        hunk = re.search(rb"^H\tL(?P<line>[0-9]+) \+12 -> (?P<page>patch-[0-9]+\.txt)$",
+                         sections, re.MULTILINE)
         self.assertIsNotNone(file)
         self.assertIsNotNone(hunk)
-        self.assertEqual(int(file[1]), 2402)
-        self.assertEqual(int(hunk[1]), 2403)
+        self.assertEqual(int(file["line"]), 2402)
+        self.assertEqual(int(hunk["line"]), 2403)
         for match in (file, hunk):
-            self.assertNotEqual(match[2], b"patch-000001.txt")
-        file_page = (directory / file[2].decode()).read_bytes()
-        self.assertIn(file[1] + b"\tdiff --git a/late b/late\n", file_page)
-        hunk_page = (directory / hunk[2].decode()).read_bytes()
-        self.assertIn(hunk[1] + b"\t@@ -8 +12 @@\n", hunk_page)
+            self.assertNotEqual(match["page"], b"patch-000001.txt")
+        file_page = (directory / file["page"].decode()).read_bytes()
+        self.assertIn(file["line"] + b"\tdiff --git a/late b/late\n", file_page)
+        hunk_page = (directory / hunk["page"].decode()).read_bytes()
+        self.assertIn(hunk["line"] + b"\t@@ -8 +12 @@\n", hunk_page)
         self.assertIn(b"2405\t+marked change\n", hunk_page)
 
-    def test_unindexed_section_pages_bound_escaped_previews_and_continue_without_inventory(self):
-        """Every hunk remains reachable when no name-status rows are available."""
+    def test_unindexed_section_pages_bound_escaped_headers_and_continue_without_inventory(self):
+        """The full escaped header and every hunk remain reachable without name-status rows."""
         long_header = b"diff --git " + ("東京🦊".encode() + b"\\\x01\xff") * 6000
         hunks = [f"@@ -{line} +{line} @@\n-old\n+new\n".encode() for line in range(1, 301)]
         raw = long_header + b"\n" + b"".join(hunks)
@@ -248,18 +251,15 @@ class ReviewNavigationTests(unittest.TestCase):
         entry = (directory / nav.NAV_ENTRY).read_bytes()
         self.assertIn(b"sections: sections-000001.txt\n", entry)
         self.assertFalse(nav.nav_inventory_delivered(entry.decode()))
-        first = (directory / "sections-000001.txt").read_bytes()
-        preview = re.search(rb"^L1 -> patch-000001\.txt\t(.+)\.\.\.$", first, re.MULTILINE)
-        self.assertIsNotNone(preview)
-        self.assertIn(rb"\\\x01\xff", preview[1])
-        self.assertTrue(long_header.startswith(nav.unescape_bytes(preview[1])))
 
         selector = "sections-000001.txt"
+        section_rows = []
         observed = []
         count = 0
         while selector:
             count += 1
             page = (directory / selector).read_bytes()
+            section_rows.extend(row for row in page.splitlines() if row.startswith((b"S1:", b"  patch=")))
             positions = re.findall(rb"^H\tL([0-9]+) \+([0-9]+) -> ", page, re.MULTILINE)
             observed.extend((int(line), int(head)) for line, head in positions)
             following = re.search(rb"^Next: (\S+)$", page, re.MULTILINE)
@@ -270,6 +270,54 @@ class ReviewNavigationTests(unittest.TestCase):
             self.assertEqual(selector, f"sections-{count + 1:06d}.txt")
         self.assertGreater(count, 1)
         self.assertEqual(observed, [(2 + 3 * (head - 1), head) for head in range(1, 301)])
+
+        self.assertGreater(len(section_rows), 2)
+        self.assertEqual(section_rows[-1], b"  patch=patch-000001.txt line=1")
+        self.assertIn(rb"\\\x01\xff", section_rows[0])
+        display_offset = 0
+        decoded = bytearray()
+        fragments = section_rows[:-1]
+        for index, row in enumerate(fragments, 1):
+            position, fragment = row.split(b"\t", 1)
+            more = b"+" if index < len(fragments) else b""
+            self.assertEqual(position, b"S1:%d%s" % (display_offset, more))
+            display_offset += len(fragment)
+            decoded.extend(nav.unescape_bytes(fragment))
+        self.assertEqual(decoded, long_header)
+
+    def test_unindexed_sections_keep_distinct_long_path_suffixes_with_direct_links(self):
+        """Files sharing an overlong prefix remain distinguishable and directly reachable."""
+        prefix = b"shared-directory/" * 70
+        alpha = prefix + b"alpha.py"
+        beta = prefix + b"beta.py"
+        headers = (b"diff --git a/%s b/%s" % (alpha, alpha), b"diff --git a/%s b/%s" % (beta, beta))
+        alpha_change = (b"--- a/%s\n+++ b/%s\n@@ -1 +1,300 @@\n-old\n" % (alpha, alpha) + b"+new\n" * 300)
+        raw = headers[0] + b"\n" + alpha_change + headers[1] + b"\nold mode 100644\nnew mode 100755\n"
+        package, metadata = self.build(raw)
+        self.assertFalse(metadata["indexed"])
+        directory = package / nav.NAV_DIR
+        page = (directory / "sections-000001.txt").read_bytes()
+        lines = [b"%d\t" % number + row for number, row in enumerate(page.splitlines(keepends=True), 1)]
+        self.assertLess(sum(map(len, lines)), nav.NAV_PAGE_MAX_BYTES)
+        self.assertLess(len(lines), nav.NAV_PAGE_MAX_LINES)
+        self.assertLess(max(map(len, lines)), nav.NAV_LINE_MAX_BYTES)
+        self.assertTrue(page.endswith(b"END OF SECTION INDEX\n"))
+
+        positions = (1, alpha_change.count(b"\n") + 2)
+        selectors = []
+        for section, (header, position) in enumerate(zip(headers, positions), 1):
+            match = re.search(rb"^((?:S%d:[0-9]+\+?\t[^\n]+\n)+)"
+                              rb"  patch=(patch-[0-9]{6}\.txt) line=([0-9]+)$" % section,
+                              page, re.MULTILINE)
+            self.assertIsNotNone(match)
+            rows, selector, line = match.groups()
+            fragments = [row.split(b"\t", 1)[1] for row in rows.splitlines()]
+            self.assertEqual(b"".join(fragments), header)
+            self.assertEqual(int(line), position)
+            patch_page = (directory / selector.decode()).read_bytes()
+            self.assertRegex(patch_page, rb"(?m)^" + line + rb":0\+\tdiff --git a/")
+            selectors.append(selector)
+        self.assertNotEqual(selectors[0], selectors[1])
 
     def test_inventory_escapes_and_fragments_do_not_lose_odd_bytes(self):
         """Fallback inventory paging uses reversible offsets even for an overlong path row."""

@@ -1954,7 +1954,7 @@ open('consumed', 'w').close()
         )
         unindexed = b"Submodule x 0123456..89abcde:\n  > Updated dependency\n"
         for diff, name, row in ((indexed, "f0001-h000001.txt", "\nH1\t"),
-                                (unindexed, "sections-000001.txt", "\nL1 -> ")):
+                                (unindexed, "sections-000001.txt", "\n  patch=patch-000001.txt line=1\n")):
             with self.subTest(page=name), tempfile.TemporaryDirectory() as tmp:
                 private = Path(tmp)
                 package = private / "evidence"
@@ -2074,6 +2074,35 @@ open('consumed', 'w').close()
                 self.assertEqual(reply["content"][0]["text"], diagnostic)
                 self.assertTrue(unreadable.exists())
                 self.assertFalse(failed.exists())
+
+    def test_unlisted_navigation_page_allows_corrected_read(self):
+        """A mistyped page selector must leave the round usable for a corrected read."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            manifest = json.loads((package / "manifest.json").read_bytes())
+            reading = dict(pages=[], changes=True, nav_checksums_sha256=manifest["navigation"]["checksums_sha256"],
+                           nav_scope="base...head")
+            route = {"assignment": {"required_reads": reading}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+            unreadable = private / "unreadable-source"
+            receipt = private / "read-patch"
+
+            reply = self.inspect_reply(server, index.with_name("f0099-p000001.txt"))
+            self.assertNotIn("isError", reply)
+            self.assertEqual(reply["content"][0]["text"], "Not found")
+            self.assertFalse(unreadable.exists())
+            self.assertFalse(failed.exists())
+            self.assertFalse(receipt.exists())
+
+            reply = self.inspect_reply(server, page)
+            self.assertNotIn("isError", reply)
+            self.assertEqual(reply["content"][0]["text"].encode(), page.read_bytes())
+            self.assertTrue(receipt.exists())
+            self.assertFalse(unreadable.exists())
+            self.assertFalse(failed.exists())
 
     def test_dispatch_binding_rejects_coordinated_navigation_replacement(self):
         """A matching page, ledger and manifest cannot change the dispatched evidence."""

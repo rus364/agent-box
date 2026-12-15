@@ -1161,6 +1161,52 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(workflow.read_evidence(self.root, self.task)["review"]["verdict"], "INCONCLUSIVE")
         self.assertFalse(handoff.parent.exists())
 
+    def test_native_inconclusive_preserves_package_with_truncated_navigation_checksums(self):
+        """A damaged ownership ledger must leave the package intact and let the verdict close the round."""
+        opened = self.native_round()
+        package_dir = self.delegation_input(opened).parent
+        descriptor = json.loads((package_dir / "descriptor.json").read_text())
+        checksums = package_dir / "nav/checksums.sha256"
+        checksums.chmod(0o600)
+        checksums.write_bytes(checksums.read_bytes()[:-1])
+        checksums.chmod(0o400)
+
+        def package_contents():
+            return {path.relative_to(package_dir): path.read_bytes() if path.is_file() else None
+                    for path in package_dir.rglob("*")}
+
+        remaining = package_contents()
+
+        for operation in (workflow.read_delegation_input, workflow.cleanup_delegation_input):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaisesRegex(AgentBoxError, "Invalid review navigation checksum entry"):
+                    operation(self.root, descriptor)
+
+        result = self.native_result(
+            "Verdict: INCONCLUSIVE\nDamaged nav/checksums.sha256.\n", round_id=opened["round"],
+        )
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+        self.assertEqual(package_contents(), remaining)
+
+    def test_managed_inconclusive_cleans_up_package_with_missing_patch_page(self):
+        """A missing page with an intact ownership ledger still allows the round to close and clean up."""
+        (self.root / "change.py").write_text("value = 1\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "Add reviewed change")
+
+        def provider(route, role, root, prompt, *, read_paths, **kwargs):
+            (Path(read_paths[0]) / "nav/f0001-p000001.txt").unlink()
+            return answer("Verdict: INCONCLUSIVE\nMissing nav/f0001-p000001.txt.\n")
+
+        with patch.object(workflow, "run", side_effect=managed_runner(provider)) as runner:
+            result = self.run_workflow("review", "1", "--managed")
+
+        runner.assert_called_once()
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+        self.assertFalse(self.delegation_input(result).parent.exists())
+
     def test_managed_reviews_use_exact_bytes_and_clean_only_owned_packages(self):
         """A changed input after dispatch keeps the verdict private; a failure retires its input unspent."""
         for outcome in ("success", "failure", "symlink", "replaced-package", "unknown-file"):

@@ -935,8 +935,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
         NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
-        NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_patch_line_numbers,
-        verify_nav_page_digest,
+        NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
+        nav_patch_line_numbers, verify_nav_page_digest,
     )
     path = Path(args["path"])
     target = root / path
@@ -1005,7 +1005,13 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         try:
             info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
             check_entry(info)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if in_nav:
+                listed = nav_page_listed(base_fd, fd, leaf, binding=nav_binding, cache=nav_cache)
+                if listed is not False:
+                    raise NavigationEvidenceError from exc
+                # Close the evidence guard so the selector miss can reach serve().
+                stack.close()
             if not create:
                 raise
             info = None

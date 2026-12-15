@@ -298,20 +298,9 @@ def _inline_hunks(hunks):
         yield row + b"\n"
 
 
-def _section_row(first, number, page, encoding):
-    link = b"L%d -> %s\t" % (number, _patch_name(0, page).encode())
-    # Keep long path previews readable in one row. The linked patch retains
-    # every fragment of the original header.
-    preview = next(_display((first.removesuffix(b"\n"),), encoding))
-    limit = _ROW_BYTES - len(link) - 1
-    if len(preview) > limit:
-        end = _safe_cut(preview, 0, limit - len(b"..."), encoding == "escaped-utf-8")
-        preview = preview[:end] + b"..."
-    return link + preview + b"\n"
-
-
 def _patch_files(emit, source, scope, patch, files, sections):
     digest = hashlib.sha256()
+    section_count = 0
     for file, lines in groupby(_patch_lines(source, digest, patch.indexed), itemgetter(0)):
         if patch.indexed and not 1 <= file <= files:
             raise AgentBoxError("Review patch changed during navigation build")
@@ -335,7 +324,22 @@ def _patch_files(emit, source, scope, patch, files, sections):
         for _, number, first, parts in lines:
             if not first_line:
                 first_line = number
-            rendered = _format_row(b"%d" % number, parts, patch.encoding)
+            label = b"%d" % number
+            if sections is not None and _SECTION.match(first):
+                section_count += 1
+                section_label = b"S%d" % section_count
+                # Reserve room for both labels so one pass can feed both page streams.
+                render_label = max(section_label, label, key=len)
+                page = None
+                for row in _format_row(render_label, parts, patch.encoding):
+                    fragment = row[len(render_label):]
+                    pages.add(label + fragment, number)
+                    if page is None:
+                        page = pages.number
+                    sections.add(section_label + fragment)
+                sections.add(b"  patch=%s line=%d\n" % (_patch_name(0, page).encode(), number))
+                continue
+            rendered = _format_row(label, parts, patch.encoding)
             pages.add(next(rendered), number)
             page = pages.number
             for row in rendered:
@@ -344,8 +348,6 @@ def _patch_files(emit, source, scope, patch, files, sections):
             if sections is not None:
                 if match:
                     sections.add(b"H\tL%d +%s -> %s\n" % (number, match[1], _patch_name(0, page).encode()))
-                elif _SECTION.match(first):
-                    sections.add(_section_row(first, number, page, patch.encoding))
                 continue
             if not match:
                 continue
@@ -597,26 +599,43 @@ def load_nav_digests(base_fd: int, nav_fd: int, *, expected_checksums_sha256: st
         return None
 
 
+def _cached_nav_digests(base_fd, nav_fd, binding, cache):
+    if cache is not None:
+        try:
+            directory = os.fstat(nav_fd)
+            checksums = os.stat(NAV_CHECKSUMS, dir_fd=nav_fd, follow_symlinks=False)
+        except OSError:
+            return None
+        key = (directory.st_dev, directory.st_ino, binding)
+        revision = (checksums.st_dev, checksums.st_ino, checksums.st_ctime_ns)
+        cached = cache.get(key)
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+    checksums_sha256, scope = binding if binding is not None else (None, None)
+    ledger = load_nav_digests(base_fd, nav_fd, expected_checksums_sha256=checksums_sha256, expected_scope=scope)
+    if ledger is not None and cache is not None:
+        cache[key] = revision, ledger
+    return ledger
+
+
+def nav_page_listed(base_fd: int, nav_fd: int, name: str, *,
+                    binding: tuple[str, str] | None = None, cache: dict | None = None) -> bool | None:
+    """Distinguish an unlisted selector from missing bound evidence."""
+    ledger = _cached_nav_digests(base_fd, nav_fd, binding, cache)
+    if ledger is None:
+        return None
+    _, digests = ledger
+    return name in digests
+
+
 def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes, *,
                            binding: tuple[str, str] | None = None, cache: dict | None = None) -> bool:
     """Verify the bytes of every page against the round's authenticated ledger."""
     if not NAV_PAGE_PATTERN.fullmatch(name):
         return False
-    key = ledger = None
-    if cache is not None:
-        try:
-            info = os.fstat(nav_fd)
-        except OSError:
-            return False
-        key = (info.st_dev, info.st_ino, binding)
-        ledger = cache.get(key)
+    ledger = _cached_nav_digests(base_fd, nav_fd, binding, cache)
     if ledger is None:
-        checksums_sha256, scope = binding if binding is not None else (None, None)
-        ledger = load_nav_digests(base_fd, nav_fd, expected_checksums_sha256=checksums_sha256, expected_scope=scope)
-        if ledger is None:
-            return False
-        if cache is not None:
-            cache[key] = ledger
+        return False
     expected_scope_line, digests = ledger
     expected = digests.get(name)
     lines = raw.split(b"\n", 2)
