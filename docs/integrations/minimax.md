@@ -128,8 +128,10 @@ managed before dispatch. Run
 Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
 during the session. If a directory moves during publication, agent-box
 checks the original directory and retires unchanged files there. The
-observer keeps that directory open across launch and session exit. The
-last observer removes the owned file and marker, preserving editor saves.
+observer keeps that directory open across launch and session exit.
+If it moves, the last observer holding that directory removes its owned
+file and marker, preserving editor saves. Sessions that joined after
+the move keep their account's shared hooks and browser registrations.
 Keep the directories in place until the session ends. If you move one,
 check the new location for edits. Maintenance commands use the normal path.
 If `agents` or `agents/ab-scout` is a link or a regular file, agent-box

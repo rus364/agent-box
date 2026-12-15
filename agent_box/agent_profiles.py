@@ -287,6 +287,9 @@ class ScoutDirectory:
         self.fd = None
 
     def retain(self, fd):
+        # A later launch in the same account may no longer see this
+        # directory. Keep its users counted across dup and observer exec.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         self.fd = os.dup(fd)
         self.lifetime.callback(os.close, self.fd)
 
@@ -299,6 +302,15 @@ class ScoutDirectory:
                 fd = nested[-1][1]
                 os.stat("agent.md.agent-box", dir_fd=fd, follow_symlinks=False)
                 self.retain(fd)
+
+    def detached(self, folder):
+        # Even a provider whose observer died still has the account lock.
+        # Only retire early when its current profile cannot be affected.
+        if self.fd is not None:
+            with contextlib.ExitStack() as stack, contextlib.suppress(OSError):
+                nested = _open_scout(Path(f"/proc/self/fd/{folder}"), stack, create=False, notices=[])
+                return not nested or not os.path.samestat(os.fstat(self.fd), os.fstat(nested[-1][1]))
+        return False
 
 
 def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
@@ -318,7 +330,7 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
             if content is not None and active_scout is not None:
                 active_scout.retain(fd)
         else:
-            # Only the last observer retires an already published role.
+            # The last observer of this directory may outlive its name.
             fd = active_scout.fd
             location = Path(os.readlink(f"/proc/self/fd/{fd}"))
         directory = Path(f"/proc/self/fd/{fd}")
@@ -348,21 +360,15 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
         return [line.replace(str(directory), str(location)) for line in messages]
 
 
-def guard_removal(directory, name, entries, *, provider_home, named_credentials):
-    """A displaced role and its marker can survive even outside the original provider layout."""
-    scout = profile_name("scout")
+def guard_removal(directory, name, is_directory, *, provider_home, named_credentials):
+    """A late save can survive without either its original directory name or its partner."""
     base = name.removesuffix(".agent-box")
     role = base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))
-    protected = (entries[name] and RECOVERY_DIRECTORY.fullmatch(name)
-                 or provider_home and name == "agents" and not entries[name])
-    if not named_credentials:
-        pair = base in entries and base + ".agent-box" in entries
-        if directory.name == "agents" and name == scout and not entries[name]:
-            protected = True
-        if role and (directory.name == "agents" or pair):
-            protected = True
-        if base == "agent.md" and (directory.parts[-2:] == ("agents", scout) or pair):
-            protected = True
+    protected = (is_directory and RECOVERY_DIRECTORY.fullmatch(name)
+                 or provider_home and name == "agents" and not is_directory
+                 or not named_credentials and (
+                     role or base == "agent.md"
+                     or directory.name == "agents" and name == profile_name("scout") and not is_directory))
     if protected:
         raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
 

@@ -331,6 +331,9 @@ class UninstallTests(UninstallTestCase):
             with mock.patch.object(os, "rename", save):
                 self.assertEqual(self._uninstall("--purge", "--yes"), 1)
             self.assertEqual(profile.read_text(), "editor save")
+            profile = profile.parent.rename(codex / "renamed") / profile.name
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertEqual(profile.read_text(), "editor save")
             saved = claude / "agents/.agent-box-retire-12345678/ab-worker.md.saved"
             saved.parent.mkdir(parents=True, exist_ok=True)
             profile.rename(saved)
@@ -438,6 +441,31 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         self.assertEqual(self._uninstall("--purge", "--yes"), 1)
         self.assertEqual((moved / "agent.md").read_text(), "personal")
         moved.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
+    def test_purge_preserves_a_lone_editor_save_after_a_moved_scout_retires(self):
+        """The live name can return after its partner is no longer needed for cleanup."""
+        self._installed_state()
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        account = self.state / "custom"
+        moved = self.state / "renamed"
+        rename = os.rename
+
+        def save(source, target):
+            rename(source, target)
+            if Path(source).name == name:
+                (moved / name).write_text("late")
+
+        for name in ("agent.md", "agent.md.agent-box"):
+            with self.subTest(name=name):
+                with (mock.patch.object(os, "rename", save),
+                      runtime.mcode_bridge.registrations(account, (), scout=models)):
+                    (account / "agents/ab-scout").rename(moved)
+                self.assertEqual(list(moved.iterdir()), [moved / name])
+                for _ in range(2):
+                    self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+                    self.assertEqual((moved / name).read_text(), "late")
+                moved.rename(self.root / name)
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
     def test_named_credential_files_are_not_profiles_or_recovery_directories(self):

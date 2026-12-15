@@ -1,4 +1,5 @@
 """MiniMax can finish successfully with a failed child, wrong model or incomplete summary."""
+import contextlib
 import copy
 import json
 import os
@@ -113,6 +114,31 @@ class NativeScoutTests(WorkflowCase):
         self.assertFalse(mcode_scout.eligible(self.config, self.spec))
         agent_profiles.sync_mcode(self.home, None)
         self.assertEqual(self.profile.read_text(), "personal")
+
+    def test_last_observer_of_a_moved_role_retires_it_while_account_hooks_stay_live(self):
+        """A sibling joining after the move cannot clean the old directory on account exit."""
+        for holders in (1, 2):
+            for edited in (False, True):
+                with self.subTest(holders=holders, edited=edited), contextlib.ExitStack() as stack:
+                    account = self.home / f"session-{holders}-{edited}"
+                    owners = [stack.enter_context(contextlib.ExitStack()) for _ in range(holders)]
+                    for owner in owners:
+                        owner.enter_context(mcode_bridge.registrations(account, (), scout=self.models))
+                    moved = (account / "agents/ab-scout").rename(account / "moved")
+                    profile = moved / "agent.md"
+                    if edited:
+                        profile.write_text("personal")
+                    hooks = account / "hooks.json"
+                    with mcode_bridge.registrations(account, (), events=("Stop",), scout=self.models):
+                        for owner in owners:
+                            self.assertTrue(profile.exists())
+                            owner.close()
+                        if edited:
+                            self.assertEqual(profile.read_text(), "personal")
+                        else:
+                            self.assertFalse(list(moved.iterdir()))
+                        self.assertIn("Stop", json.loads(hooks.read_bytes())["hooks"])
+                    self.assertNotIn("Stop", json.loads(hooks.read_bytes())["hooks"])
 
     def test_only_owned_nested_profiles_retire_and_links_are_never_followed(self):
         """A MiniMax-owned instance ID and a sibling directory must survive retirement."""

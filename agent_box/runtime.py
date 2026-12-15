@@ -4928,7 +4928,7 @@ def _uninstall_tree(root, *, remove, credentials=False):
         with guard:
             for name, is_directory in names.items():
                 try:
-                    agent_profiles.guard_removal(directory, name, names, provider_home=provider_home,
+                    agent_profiles.guard_removal(directory, name, is_directory, provider_home=provider_home,
                                                  named_credentials=named_credentials)
                     if is_directory:
                         with workflow_state.open_directory(name, folder) as child:

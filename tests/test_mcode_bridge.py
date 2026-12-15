@@ -503,6 +503,20 @@ input()
         self.assertEqual(bridge.cleanup_profile(self.root), [])
         self.assertEqual(json.loads(self.registry.read_text()), self.original)
 
+    def test_a_live_provider_without_its_observer_keeps_the_current_scout(self):
+        """Losing the observer drops its directory descriptor but the provider still holds the session lock."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        profile = self.root / "agents/ab-scout/agent.md"
+        with bridge.profile_lock(self.root, create=True) as (folder, lock):
+            bridge.apply_profile(self.root, folder, scout=models)
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            fcntl.flock(folder, fcntl.LOCK_UN)
+            with bridge.registrations(self.root, (), scout=models):
+                self.assertTrue(profile.is_file())
+            self.assertTrue(profile.is_file())
+        self.assertEqual(bridge.cleanup_profile(self.root), [])
+        self.assertFalse(profile.exists())
+
     def test_empty_user_event_lists_survive_overlap_and_abandoned_hook_cleanup(self):
         """The original empty key matters both to the user and to the Herdr policy digest."""
         path = self.root / "hooks.json"

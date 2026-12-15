@@ -221,9 +221,9 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             report.extend(reconcile_skills(directory, skills, retiring, check))
         except (ValueError, OSError) as exc:
             report.append(f"MiniMax: cannot update shared skills in {directory}: {exc}")
-    # Wait for the last observer. Even through a native alias, the scout's
-    # digest marker supplies its own publication evidence.
-    if retiring:
+    # A pinned role can retire independently while other sessions still
+    # need the shared registrations. Its marker supplies ownership evidence.
+    if retiring or active_scout is not None:
         from .agent_profiles import sync_mcode
         try:
             report.extend(sync_mcode(directory, scout, check=check, preserved=preserved, active_scout=active_scout))
@@ -624,6 +624,14 @@ def cleanup_profiles(state_root, config=None, *, preserved=None):
     return report
 
 
+def retire_profile(directory, folder, lock, active_scout):
+    """The account and a moved scout directory can have different last observers."""
+    last = idle(lock)
+    if last or (active_scout.detached(folder) and idle(active_scout.fd)):
+        return apply_profile(directory, folder, retiring=last, active_scout=active_scout)
+    return []
+
+
 @contextlib.contextmanager
 def registrations(directory, names, events=(), skills=None, *, session=True, launch=None, scout=None, observer=None):
     """Serialize short edits separately from the shared lifetime of overlapping sessions."""
@@ -659,10 +667,12 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         try:
             source = SKILLS_VIEW if skills and not warning else None
             from .agent_profiles import ScoutDirectory
-            active_scout = ScoutDirectory(stack)
+            lifetime = stack.enter_context(contextlib.ExitStack())
+            active_scout = ScoutDirectory(lifetime)
             if not retiring:
                 active_scout.join(folder)
-            report = apply_profile(directory, folder, names, events, retiring, source, scout=scout, active_scout=active_scout)
+            report = apply_profile(directory, folder, names, events, retiring, source, scout=scout,
+                                   active_scout=active_scout if retiring else None)
             if warning:
                 report.append(warning)
             installed = True
@@ -682,11 +692,12 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
                 return
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
-            if installed and idle(lock):
-                report.extend(apply_profile(directory, folder, active_scout=active_scout))
+            if installed:
+                report.extend(retire_profile(directory, folder, lock, active_scout))
 
         # Without an observer we must not hold a sibling's registrations
         # alive. Keep the same account and namespace/skill byte locks through exec.
+        lifetime.close()
         fcntl.flock(lock, fcntl.LOCK_UN)
         fcntl.flock(folder, fcntl.LOCK_UN)
         yield report
@@ -752,7 +763,9 @@ def session_events(settings, pid):
 def watch():
     """A detached observer follows the provider through exec and tmux detach."""
     pid = os.getppid()
-    with contextlib.ExitStack() as stack:
+    # Release the role descriptor before unlocking the account for the
+    # next observer, including when we inherited it before opening the lock.
+    with contextlib.ExitStack() as stack, contextlib.ExitStack() as lifetime:
         request = json.load(sys.stdin)
         if request["pid"] != pid:
             return
@@ -760,13 +773,13 @@ def watch():
         events = session_events(request, pid)
         directory = Path(request["directory"])
         from .agent_profiles import ScoutDirectory
-        active_scout = ScoutDirectory(stack)
+        active_scout = ScoutDirectory(lifetime)
         try:
             # Validate inherited descriptors before opening any other files.
             if (fd := request.get("scout_fd")) is not None:
                 if type(fd) is not int or fd < 3 or not stat.S_ISDIR(os.fstat(fd).st_mode):
                     raise AgentBoxError("MiniMax: invalid scout directory")
-                stack.callback(os.close, fd)
+                lifetime.callback(os.close, fd)
                 os.set_inheritable(fd, False)
                 active_scout.fd = fd
             try:
@@ -794,8 +807,7 @@ def watch():
             serve(pid, life, server, browsers, events)
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
-            if idle(lock):
-                apply_profile(directory, folder, active_scout=active_scout)
+            retire_profile(directory, folder, lock, active_scout)
 
 
 def start_observer(directory, settings):

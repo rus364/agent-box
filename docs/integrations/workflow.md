@@ -142,8 +142,12 @@ and retries at the next launch. Managed roles remain available.
 If native profile cleanup fails during uninstall, agent-box reports the
 profile, removes independent rendered credentials and defers any requested
 purge. Resolve the conflict and repeat the uninstall command.
-If a provider home is inside agent-box state, move any reported edited
-roles and recovery files outside that state before retrying `--purge`.
+Move reported roles and recovery files outside agent-box state before
+retrying `--purge`. An editor save can outlive both the original directory
+name and the marker. Purge therefore stops at `agent.md`, `ab-*.md`,
+`ab-*.toml` or their `.agent-box` markers even in a renamed directory.
+Rendered kubeconfig and YC credential copies can use those names and
+are still removed.
 Close editors first. A save during removal can stop the command after
 other files or local volumes have already been deleted.
 Where leases are unavailable, updates and removal of Claude and Codex
