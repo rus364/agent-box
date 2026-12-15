@@ -745,6 +745,21 @@ class DelegateCommandTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=ANSWER):
             self.assertEqual(self.delegate("scout")["response"], ANSWER)
 
+    def test_native_scout_handoffs_check_capacity_without_reserving_an_unstarted_process(self):
+        """Saturation blocks scouts across providers but a returned handoff is not a running child."""
+        self.config.workflow.scout.limit = 1
+        for provider, model, effort in (("claude", "scout-fallback", "low"), ("codex", "scout-model", "high")):
+            with self.subTest(provider=provider), routing_session(provider):
+                flags = ("--model", f"{provider}:{model}:{effort}")
+                with workflow_state.scout_slot(self.root, 1):
+                    with self.assertRaisesRegex(AgentBoxError, "scout slots are busy"):
+                        self.delegate("scout", *flags)
+                    if provider == "claude":
+                        self.assertEqual(self.delegate("worker", "--native")["profile"], "ab-worker")
+                self.assertEqual(self.delegate("scout", *flags)["profile"], "ab-scout")
+                with patch.object(workflow, "run", return_value=ANSWER):
+                    self.assertEqual(self.delegate("scout", "--managed")["response"], ANSWER)
+
     def test_scout_keeps_its_slot_after_dispatch_even_before_the_first_read(self):
         """An orphaned CLI can still be waiting for a model, including a page-only summary."""
         from agent_box import config, text_summary

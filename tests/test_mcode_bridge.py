@@ -962,10 +962,51 @@ input()
         self.assertEqual(os.readlink(saved), "first")
         self.assertIn(str(saved), str(error.exception))
 
+    def test_registry_or_skill_conflicts_cannot_strand_a_displaced_role(self):
+        """Account repairs can retry later, but the observer is about to lose the moved directory."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        write = bridge.atomicio.write_shared_json
+        rename = os.rename
+
+        def save(path, *args, **kwargs):
+            if moved.exists() and path.name == filename:
+                path.write_text('{"editor":true}')
+            write(path, *args, **kwargs)
+
+        def replace(source, target):
+            if source.name != link.name:
+                return rename(source, target)
+            source.unlink()
+            source.symlink_to("first")
+            rename(source, target)
+            source.symlink_to("second")
+
+        for filename in ("mcp.json", "hooks.json", "skills"):
+            with self.subTest(filename=filename):
+                root = self.root / filename.split(".")[0]
+                moved = root / "moved"
+                dest = bridge.SKILLS_VIEW / "demo"
+                link = root / "skills" / bridge.skill_link_name(dest)
+                with (self.assertRaises(bridge.SharedFileConflict),
+                      mock.patch.object(bridge.atomicio, "write_shared_json", save),
+                      mock.patch.object(os, "rename", replace),
+                      bridge.registrations(root, {ISOLATED}, ("Stop",), scout=models)):
+                    (root / "agents/ab-scout").rename(moved)
+                    self.assertTrue((moved / "agent.md").exists())
+                    if filename == "skills":
+                        link.parent.mkdir()
+                        link.symlink_to(dest)
+                if filename == "skills":
+                    self.assertEqual(os.readlink(link), "second")
+                else:
+                    self.assertEqual((root / filename).read_text(), '{"editor":true}')
+                self.assertFalse(list(moved.iterdir()))
+
     def test_conflicting_hook_write_retracts_only_this_launches_new_servers(self):
         """Rollback must preserve a sibling's server and any settings edited after publication."""
         path = self.root / "hooks.json"
         write = bridge.atomicio.write_shared_json
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
 
         def save(target, *args, **kwargs):
             if target.name == path.name:
@@ -976,6 +1017,14 @@ input()
                     self.registry.write_text(json.dumps(doc))
                 raise bridge.SharedFileConflict("concurrent save")
             write(target, *args, **kwargs)
+
+        edited = False
+        with (mock.patch.object(bridge.atomicio, "write_shared_json", save),
+              self.assertRaises(bridge.SharedFileConflict),
+              bridge.registrations(self.root, {ISOLATED}, ["Stop"], scout=models)):
+            self.fail("published a role after a startup conflict")
+        self.assertFalse((self.root / "agents/ab-scout").exists())
+        self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
 
         with bridge.registrations(self.root, {ISOLATED}):
             for edited in (False, True):

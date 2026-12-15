@@ -2512,8 +2512,8 @@ def final_execution(config, task, candidate, provider=None):
 
 def scout_diagnostics(config):
     return {"scout_limit": config.workflow.scout.limit,
-            "scout_slots": "Managed scouts started by workflow delegate share these repository slots; "
-                           "the coordinator counts its own native scouts. With workflow enabled, "
+            "scout_slots": "Count your native and managed scouts together until completion. Managed processes hold "
+                           "checkout slots. Native handoffs check capacity only at issue. With workflow enabled, "
                            "agent-box interactive Codex launches set native subagent capacity to this limit "
                            "plus a separate coordinator slot in V2; existing or independent IDE sessions "
                            "are not reconfigured."}
@@ -2604,12 +2604,21 @@ def delegate(args, root, binding, adapter, config):
     prompt += grants
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
+    if args.role == "scout":
+        slot = scout_slot(root, config.workflow.scout.limit)
+    elif route:
+        slot = contextlib.nullcontext()
+    else:
+        slot = lock(root, "work", handoff=True)
     if route:
         issuer = None
         if "mcode" in route["native"]:
             from . import mcode_scout
             issuer = mcode_scout.handoff_issuer(config, root)
-        artifact = text_delivery.publish(prompt, config, issuer=issuer)
+        # Do not issue a handoff on a saturated checkout. The coordinator
+        # controls native lifetime, including whether a child starts at all.
+        with slot:
+            artifact = text_delivery.publish(prompt, config, issuer=issuer)
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
                    "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result"}
@@ -2620,7 +2629,6 @@ def delegate(args, root, binding, adapter, config):
             handoff["result_command"] += f" --mcode-scout {artifact['id']}"
         return handoff
     # A worker shares the working tree with validation; scouts only read, up to their limit.
-    slot = lock(root, "work", handoff=True) if args.role == "worker" else scout_slot(root, config.workflow.scout.limit)
     from .role_tools import worker_runtime
     with contextlib.ExitStack() as delivery:
         try:

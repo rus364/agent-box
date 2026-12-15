@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from unittest.mock import patch
 
-from agent_box import agent_profiles, mcode, mcode_bridge, mcode_scout, text_delivery, workflow
+from agent_box import agent_profiles, mcode, mcode_bridge, mcode_scout, text_delivery, workflow, workflow_state
 from agent_box.delegation import profile_instructions
 from agent_box.errors import AgentBoxError
 from test_text_delivery import delivered_bytes
@@ -52,6 +52,16 @@ class NativeScoutTests(WorkflowCase):
 
     def launch(self, *flags):
         return self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), *flags)
+
+    def test_a_full_checkout_cannot_issue_a_foreground_task(self):
+        """A managed scout may have occupied the last slot since the coordinator inspected the route."""
+        self.config.workflow.scout.limit = 1
+        with routing_session("mcode"):
+            with workflow_state.scout_slot(self.root, 1):
+                for flags in ((), ("--native",), ("--model", "mcode:minimax/MiniMax-M4#thinking:low")):
+                    with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "scout slots are busy"):
+                        self.launch(*flags)
+            self.assertIn("task_call", self.launch())
 
     def test_managed_only_opener_does_not_hide_a_native_scout_selected_at_launch(self):
         """Keep the managed preference while rendering the first eligible native fallback."""

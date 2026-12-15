@@ -343,6 +343,11 @@ A MiniMax coordinator needs a configured managed reviewer.
   subagents inherit the session's speed. Fast is accepted only for models known
   to support it, and external API candidates support only `inherit`.
 - **Scouts** may run in parallel up to `workflow.scout.limit` (default 3).
+  Each coordinator counts its managed and native scouts together through
+  completion. Managed processes hold checkout slots while running. A native
+  handoff needs a free slot when issued, then releases it because only the
+  coordinator can observe the actual launch and completion. To enforce the
+  limit across separate sessions, use `--managed` for all their scouts.
 
 A project can replace any role's list in `.agent-box.json`; a project list
 replaces the global one whole.

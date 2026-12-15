@@ -180,6 +180,18 @@ def update_registry(path, doc, data, info, *, publishing, check, compact=False):
 def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, preserved=None,
               active_scout=None, *, check=False):
     report = []
+
+    def reconcile_scout():
+        from .agent_profiles import sync_mcode
+        try:
+            report.extend(sync_mcode(directory, scout, check=check, preserved=preserved, active_scout=active_scout))
+        except (OSError, ValueError) as exc:
+            report.append(f"MiniMax: cannot reconcile ab-scout in {directory}: {exc}")
+
+    # The last observer can lose a moved directory on any later conflict.
+    # Publication, conversely, must wait for successful registration.
+    if not scout and (retiring or active_scout is not None):
+        reconcile_scout()
     if names or events:
         # This launcher already runs the client imports with -I -S. Verify that
         # its executable can still be launched, including in a uv installation.
@@ -221,14 +233,8 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
             report.extend(reconcile_skills(directory, skills, retiring, check))
         except (ValueError, OSError) as exc:
             report.append(f"MiniMax: cannot update shared skills in {directory}: {exc}")
-    # A pinned role can retire independently while other sessions still
-    # need the shared registrations. Its marker supplies ownership evidence.
-    if retiring or active_scout is not None:
-        from .agent_profiles import sync_mcode
-        try:
-            report.extend(sync_mcode(directory, scout, check=check, preserved=preserved, active_scout=active_scout))
-        except (OSError, ValueError) as exc:
-            report.append(f"MiniMax: cannot reconcile ab-scout in {directory}: {exc}")
+    if retiring and scout:
+        reconcile_scout()
     return report
 
 
