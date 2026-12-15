@@ -252,10 +252,10 @@ def user_settings(directory, filename):
     return doc
 
 
-def _billing_setting(raw):
-    """Inspect the same settings snapshot used for recovery without starting a second CLI."""
+def _config_fields(raw):
+    """Use the same top-level settings for account detection and billing selection."""
     from .atomicio import parse_shared_json
-    from .yaml_mapping import fields, scalar_value, single_inline_field
+    from .yaml_mapping import fields
 
     lines = [line for line in raw.decode("utf-8-sig").splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
@@ -264,24 +264,48 @@ def _billing_setting(raw):
     if lines and lines[-1].split("#", 1)[0].strip() == "...":
         lines.pop()
     if not lines:
-        return None
-    key = "minimaxModelSource"
+        return None, {}
     if lines[0].lstrip().startswith("{"):
         doc = parse_shared_json("\n".join(lines))
         if not isinstance(doc, dict) or "<<" in doc:
             raise ValueError
-        source = doc.get(key, "token_plan")
+        return None, doc
+    indent = len(lines[0]) - len(lines[0].lstrip())
+    mapping = {item.key: item for item in fields(lines, 0, len(lines), indent)}
+    if any(name.startswith(("---", "...")) for name in mapping):
+        raise ValueError
+    return lines, mapping
+
+
+def staged_config(folder):
+    """A staged profile has no session lock. Distinguish it from YC by keys alone."""
+    path = Path(f"/proc/self/fd/{folder}/config.yaml")
+    raw, _ = read_shared_file(path, preserve_special=True)
+    if not raw:
+        return False
+    try:
+        _, settings = _config_fields(raw)
+    except (ValueError, RecursionError):
+        return False
+    return ("minimaxModelSource" in settings or "minimax_api" in settings
+            or {"defaultModel", "custom_provider"} <= settings.keys())
+
+
+def _billing_setting(raw):
+    """Inspect the same settings snapshot used for recovery without starting a second CLI."""
+    from .yaml_mapping import fields, scalar_value, single_inline_field
+
+    lines, mapping = _config_fields(raw)
+    key = "minimaxModelSource"
+    if lines is None:
+        source = mapping.get(key, "token_plan")
         if source == "token_plan":
             return None
-        api = doc.get("minimax_api")
+        api = mapping.get("minimax_api")
         if not isinstance(api, dict) or "<<" in api:
             raise ValueError
         value = api.get("apiKey")
     else:
-        indent = len(lines[0]) - len(lines[0].lstrip())
-        mapping = {item.key: item for item in fields(lines, 0, len(lines), indent)}
-        if any(name.startswith(("---", "...")) for name in mapping):
-            raise ValueError
         source = scalar_value(lines, mapping[key]) if key in mapping else "token_plan"
         if source == "token_plan":
             return None

@@ -40,10 +40,12 @@ def check_account_location(directory):
         raise AgentBoxError(f"Choose a MiniMax account outside the rendered credential store: {directory}")
 
 
-def refuse_account_store(names, directory):
-    # Rendered files can have any basename. Only directories with account
-    # state distinguish a mixed store from ordinary credential copies.
-    if any(names.get(key) for key in ("auth", "v2", "sessions", "preferences", paths.MCODE_SCOUT_RECOVERY)):
+def refuse_account_store(folder, names, directory, *, store_root=True):
+    # A nested cache may have version directories such as v2. Check for
+    # account evidence before interpreting their names as MiniMax state.
+    state = store_root or LOCK in names or names.get("auth")
+    if ((state and any(names.get(key) for key in ("auth", "v2", "sessions", "preferences", paths.MCODE_SCOUT_RECOVERY)))
+            or "config.yaml" in names and mcode_account.staged_config(folder)):
         raise AgentBoxError(
             f"MiniMax account at {directory} shares a disposable credential store. "
             "Move the account out of that store before continuing.")
@@ -66,7 +68,7 @@ def check_credential_store(directory, *, child=None):
             location = directory if parent is None else directory / name
             with os.scandir(folder) as entries:
                 names = {e.name: e.is_dir(follow_symlinks=False) for e in entries}
-            refuse_account_store(names, location)
+            refuse_account_store(folder, names, location)
             if LOCK in names and stat.S_ISREG(os.stat(LOCK, dir_fd=folder, follow_symlinks=False).st_mode):
                 stack.enter_context(purge_guard(folder, location, named_credentials=True))
             parent = folder

@@ -4949,11 +4949,9 @@ def _uninstall_tree(root, *, remove, credentials=False):
         guard = (mcode_bridge.purge_guard(folder, directory, named_credentials=named_credentials)
                  if has_lock else nullcontext())
         with guard:
-            # A nested cache can have version directories such as v2.
-            # Launched accounts have a lock, even after the client exits.
-            if credentials and (has_lock or named_credentials or names.get("auth")
-                                or directory == cloud.runtime_dir(directory.parent.name)):
-                mcode_bridge.refuse_account_store(names, directory)
+            if credentials:
+                store_root = named_credentials or directory == cloud.runtime_dir(directory.parent.name)
+                mcode_bridge.refuse_account_store(folder, names, directory, store_root=store_root)
             for name, is_directory in names.items():
                 try:
                     agent_profiles.guard_removal(directory, name, is_directory, provider_home=provider_home,

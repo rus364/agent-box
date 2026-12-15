@@ -541,6 +541,51 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             launch.assert_not_called()
             self.assertFalse(directory.exists())
 
+    def test_staged_minimax_settings_survive_refresh_and_uninstall_before_first_use(self):
+        """A staged API profile can share YC's filename before MiniMax creates its state directories."""
+        self._installed_state()
+        yc = self.root / "yc"
+        yc.mkdir()
+        (yc / "config.yaml").write_text("profiles:\n  work:\n    federation-id: demo\n")
+        self.enterContext(mock.patch.object(cloud, "YC_CONFIG_DIR", yc))
+        enabled = Config()
+        enabled.credentials.cloud.enabled = True
+        enabled.credentials.cloud.yc = ["work"]
+        cases = (
+            (cloud.runtime_dir("ws"), "minimaxModelSource: minimax_api_key\nminimax_api: {apiKey: fixture-only}\n"),
+            (cloud.runtime_dir("ws") / "credentials/stale", '{"defaultModel":"local","custom_provider":{}}'),
+            (kubeconfigs.runtime_dir("ws"), '\ufeff---\n# staged\n"minimaxModelSource": token_plan\n'),
+        )
+        for index, (directory, data) in enumerate(cases):
+            with self.subTest(directory=directory):
+                directory.mkdir(parents=True, exist_ok=True)
+                target = directory / "config.yaml"
+                target.write_text(data)
+                refresh = kubeconfigs.sync if directory == kubeconfigs.runtime_dir("ws") else cloud._sync_yc
+                for config in (enabled, Config()):
+                    with self.assertRaisesRegex(AgentBoxError, "MiniMax") as result:
+                        refresh(config, "ws")
+                    self.assertNotIn("fixture-only", str(result.exception))
+                    self.assertEqual(target.read_text(), data)
+                self.assertEqual(self._uninstall(), 1)
+                self.assertEqual(target.read_text(), data)
+                target.rename(self.root / f"rescued-{index}")
+                self.assertEqual(self._uninstall(), 0)
+
+    def test_named_config_copies_and_links_do_not_claim_account_ownership(self):
+        """A comment, nested setting or link target cannot turn rendered credentials into a profile."""
+        self._installed_state()
+        target = self.root / "personal"
+        target.write_text("minimaxModelSource: token_plan\n")
+        (cloud.runtime_dir("ws") / "config.yaml").symlink_to(target)
+        (cloud.runtime_dir("ws") / "credentials/config.yaml").write_bytes(b"\xff")
+        (kubeconfigs.runtime_dir("ws") / "config.yaml").write_text(
+            "# minimaxModelSource: token_plan\nkind: Config\nmetadata:\n  minimax_api: fixture\n")
+        self.assertEqual(self._uninstall(), 0)
+        self.assertEqual(target.read_text(), "minimaxModelSource: token_plan\n")
+        self.assertFalse(self.cloud_copies.exists())
+        self.assertFalse(self.kubeconfig_copies.exists())
+
     def test_an_idle_account_cannot_be_deleted_as_a_set_of_rendered_credentials(self):
         """A plain uninstall and a later credential refresh both own the copies but not a mixed account."""
         self._installed_state()
