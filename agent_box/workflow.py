@@ -66,23 +66,27 @@ REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "tas
                          *INSTRUCTION_FILES)
 
 
-def review_input_names(path, written=()):
-    """A parent round's subtask files vary, so the round's own manifest names them, never a pattern.
+def review_input_names(dir_fd, written=()):
+    """A parent round's subtask files vary, so the round's own manifest names them.
 
-    A pattern would claim any matching file someone else left in the package.
     `written` covers a failed write that never reached the manifest.
     """
     names = {*REVIEW_EVIDENCE_FILES, *written}
-    manifest = Path(path) / "manifest.json"
     try:
-        if manifest.is_file() and not manifest.is_symlink():
-            data = json.loads(manifest.read_text())
-            names.update(Path(item["path"]).name for item in data["artifacts"].values())
-            names.update(Path(item["artifact_path"]).name for item in data.get("repository_instructions", []))
-            from .text_delivery import page_name
-            names.update(page_name(index) for index in range(1, data.get("required_reading", {}).get("pages", 0) + 1))
+        fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return names
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as manifest:
+                data = json.load(manifest)
+        finally:
+            os.close(fd)
+        names.update(Path(item["path"]).name for item in data["artifacts"].values())
+        names.update(Path(item["artifact_path"]).name for item in data.get("repository_instructions", []))
+        from .text_delivery import page_name
+        names.update(page_name(index) for index in range(1, data.get("required_reading", {}).get("pages", 0) + 1))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass  # An unreadable manifest names nothing extra; its files stay unknown and untouched.
+        pass  # An unreadable manifest cannot identify additional files for cleanup.
     return names
 
 
@@ -604,12 +608,15 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     else:
                         record["input_checked"] = True
                         save_review_state(root, binding, task, state)
-                if local_inconclusive and not record.get("input_checked"):
-                    # A cleanup refusal must not strand a non-accepting verdict.
-                    with contextlib.suppress(AgentBoxError, OSError):
-                        cleanup_delegation_input(root, descriptor)
-                else:
+                try:
                     cleanup_delegation_input(root, descriptor)
+                except (AgentBoxError, OSError):
+                    if not local_inconclusive or record.get("input_checked"):
+                        raise
+                    # The damaged input can be retired after this verdict is recorded.
+                    record["cleanup_pending"] = True
+                else:
+                    record.pop("cleanup_pending", None)
                 if state.get("pending") != record["round"]:
                     record.update(status="superseded", changes=["round"],
                                   reason="A newer or completed round prevents acceptance")
@@ -670,6 +677,13 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             except OSError:
                 record.update(status="error", changes=[], reason="Reconciliation state write failed: OSError")
         elif reconcile and record["status"] == "applied":
+            if record.get("cleanup_pending"):
+                try:
+                    cleanup_delegation_input(root, descriptor)
+                    record.pop("cleanup_pending", None)
+                    save_review_state(root, binding, task, state)
+                except (AgentBoxError, OSError):
+                    record["cleanup_pending"] = True
             current_final = applied_final_status(root, adapter, task, config, descriptor)
         return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
 
@@ -1516,83 +1530,113 @@ def cleanup_review_evidence(path, written=()):
     cleanup_input_directory(path, written=written)
 
 
-def check_input_directory(path, identity=None, written=()):
-    """Unknown contents and path indirections are never workflow cleanup targets."""
-    path = Path(path).absolute()
+def check_cleanup_navigation_entry(path, entry, dir_fd, ledger_size):
+    if entry.is_file(follow_symlinks=False):
+        if entry.name == NAV_CHECKSUMS or (
+                NAV_PAGE_PATTERN.fullmatch(entry.name) if ledger_size is None
+                else ledger_contains_page(dir_fd, ledger_size, entry.name)):
+            return
+    raise AgentBoxError(f"Unknown delegation input content: {path / entry.name}")
+
+
+def require_input_directory_identity(path, dir_fd, parent_fd=None):
+    current = os.stat(path.name if parent_fd is not None else path, dir_fd=parent_fd, follow_symlinks=False)
+    if not os.path.samestat(os.fstat(dir_fd), current):
+        raise AgentBoxError(f"Delegation input directory was replaced; leaving it untouched: {path}")
+
+
+@contextlib.contextmanager
+def checked_input_directory(path, identity, written):
+    """Keep validated directories open so cleanup never reopens them by name."""
     for parent in (path, *path.parents):
         if parent.is_symlink():
             raise AgentBoxError(f"Delegation input directory is a symlink: {parent}")
         if parent == review_storage_root():
             break
-    if path.exists():
-        names = review_input_names(path, written)
-        if identity is not None and file_identity(path.lstat()) != identity:
+    if not path.exists() and not path.is_symlink():
+        yield None
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            pkg_fd = stack.enter_context(open_directory(path))
+        except NotADirectoryError as exc:
+            raise AgentBoxError(f"Delegation input directory is not a directory: {path}") from exc
+        if identity is not None and file_identity(os.fstat(pkg_fd)) != identity:
             raise AgentBoxError("Delegation input package was replaced; leaving it untouched")
-        if not path.is_dir():
-            raise AgentBoxError(f"Delegation input directory is not a directory: {path}")
-        for candidate in path.iterdir():
-            if candidate.name == NAV_DIR or (candidate.name in written and candidate.name.startswith(".pending-nav-")):
-                if candidate.is_symlink() or not candidate.is_dir():
+        names = review_input_names(pkg_fd, written)
+        files, directories = set(), []
+        with os.scandir(pkg_fd) as entries:
+            for entry in entries:
+                name = entry.name
+                candidate = path / name
+                if name != NAV_DIR and not (name in written and name.startswith(".pending-nav-")):
+                    if name not in names or not (entry.is_file(follow_symlinks=False) or entry.is_symlink()):
+                        raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
+                    files.add(name)
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
                     raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
-                with os.scandir(candidate) as entries:
-                    if candidate.name in written:
-                        for entry in entries:
-                            if (not entry.is_file(follow_symlinks=False)
-                                    or (entry.name != NAV_CHECKSUMS and not NAV_PAGE_PATTERN.fullmatch(entry.name))):
-                                raise AgentBoxError(
-                                    f"Unknown delegation input content; leaving package untouched: {candidate / entry.name}")
+                sub_fd = stack.enter_context(open_directory(name, pkg_fd))
+                ledger_size = None
+                if name not in written:
+                    with os.scandir(sub_fd) as children:
+                        empty = next(children, None) is None
+                    if empty:
+                        directories.append((name, sub_fd, None))
                         continue
-                    if next(entries, None) is None:
-                        continue
-                try:
-                    nav_fd, ledger_size = verify_nav_ledger_for_cleanup(path, candidate)
-                except AgentBoxError as exc:
-                    raise AgentBoxError(
-                        f"Invalid review navigation checksum entry or ledger binding; leaving package untouched: "
-                        f"{candidate / NAV_CHECKSUMS} ({exc})") from exc
-                try:
-                    with os.scandir(nav_fd) as entries:
-                        for entry in entries:
-                            if (not entry.is_file(follow_symlinks=False)
-                                    or (entry.name != NAV_CHECKSUMS
-                                        and not ledger_contains_page(nav_fd, ledger_size, entry.name))):
-                                raise AgentBoxError(
-                                    f"Unknown delegation input content; leaving package untouched: {candidate / entry.name}")
-                finally:
-                    os.close(nav_fd)
-                continue
-            if candidate.name not in names or not (candidate.is_file() or candidate.is_symlink()):
-                raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
+                    try:
+                        nav_fd, ledger_size = verify_nav_ledger_for_cleanup(path, candidate)
+                    except AgentBoxError as exc:
+                        raise AgentBoxError(
+                            f"Invalid review navigation checksum entry or ledger binding; leaving package untouched: "
+                            f"{candidate / NAV_CHECKSUMS} ({exc})") from exc
+                    stack.callback(os.close, nav_fd)
+                    require_input_directory_identity(candidate, nav_fd, pkg_fd)
+                    sub_fd = nav_fd
+                with os.scandir(sub_fd) as children:
+                    for child in children:
+                        check_cleanup_navigation_entry(candidate, child, sub_fd, ledger_size)
+                directories.append((name, sub_fd, ledger_size))
+        yield pkg_fd, directories, files
+
+
+def check_input_directory(path, identity=None, written=()):
+    """Unknown contents and path indirections are never workflow cleanup targets."""
+    with checked_input_directory(Path(path).absolute(), identity, written):
+        pass
 
 
 def cleanup_input_directory(path, identity=None, written=()):
-    path = Path(path)
-    check_input_directory(path, identity, written)
-    if not path.is_dir():
-        return
-    metadata = (path / "manifest.json", path / "descriptor.json")
-    for candidate in path.iterdir():
-        if candidate in metadata:
-            continue
-        if candidate.is_dir() and not candidate.is_symlink():
-            checksums = NAV_CHECKSUMS if candidate.name == NAV_DIR else None
-            with os.scandir(candidate) as entries:
-                for entry in entries:
-                    if entry.name != checksums:
-                        (candidate / entry.name).unlink(missing_ok=True)
-            if checksums is not None:
-                (candidate / checksums).unlink(missing_ok=True)
-            candidate.rmdir()
-        else:
-            candidate.unlink(missing_ok=True)
-    # A retry needs the ledger and its binding while any navigation pages remain.
-    for candidate in metadata:
-        candidate.unlink(missing_ok=True)
-    for candidate in (path, path.parent):
-        try:
-            candidate.rmdir()
-        except OSError:
-            break
+    path = Path(path).absolute()
+    with checked_input_directory(path, identity, written) as package:
+        if package is None:
+            return
+        pkg_fd, directories, files = package
+        for name, sub_fd, ledger_size in directories:
+            candidate = path / name
+            require_input_directory_identity(candidate, sub_fd, pkg_fd)
+            with os.scandir(sub_fd) as children:
+                for child in children:
+                    if ledger_size is None and name not in written:
+                        raise AgentBoxError(f"Unexpected content in empty delegation input directory: {candidate}")
+                    check_cleanup_navigation_entry(candidate, child, sub_fd, ledger_size)
+                    if child.name != NAV_CHECKSUMS:
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(child.name, dir_fd=sub_fd)
+            if ledger_size is not None or name in written:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(NAV_CHECKSUMS, dir_fd=sub_fd)
+            require_input_directory_identity(candidate, sub_fd, pkg_fd)
+            os.rmdir(name, dir_fd=pkg_fd)
+        # A retry needs the ledger binding while any navigation pages remain.
+        metadata = ("manifest.json", "descriptor.json")
+        for name in (*files.difference(metadata), *metadata):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=pkg_fd)
+        require_input_directory_identity(path, pkg_fd)
+    path.rmdir()
+    with contextlib.suppress(OSError):
+        path.parent.rmdir()
 
 
 def delegation_input_path(root, descriptor):

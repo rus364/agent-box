@@ -1190,19 +1190,32 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(package_contents(), remaining)
 
     def test_native_inconclusive_closes_round_with_unreadable_navigation_checksums(self):
-        """An unreadable ledger must allow a native reviewer to close the round as INCONCLUSIVE."""
+        """An unreadable ledger must allow the verdict to close the round and defer cleanup until repair."""
         opened = self.native_round()
-        checksums = self.delegation_input(opened).parent / "nav/checksums.sha256"
+        round_id = opened["round"]
+        package_dir = self.delegation_input(opened).parent
+        checksums = package_dir / "nav/checksums.sha256"
         checksums.chmod(0o000)
         try:
             result = self.native_result(
-                "Verdict: INCONCLUSIVE\nUnable to read nav/checksums.sha256.\n", round_id=opened["round"],
+                "Verdict: INCONCLUSIVE\nUnable to read nav/checksums.sha256.\n", round_id=round_id,
             )
+            self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+            state = workflow.read_review_state(self.root, BINDING, self.task)
+            self.assertNotIn("pending", state)
+            record, = state["results"]
+            self.assertEqual(record["round"], round_id)
+            self.assertIs(record["cleanup_pending"], True)
+            self.assertTrue(package_dir.is_dir())
         finally:
-            checksums.chmod(0o400)
+            if checksums.exists():
+                checksums.chmod(0o400)
 
-        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
-        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+        retried = self.run_workflow("review-result", "1", f"--round={round_id}", "--reconcile")
+        self.assertEqual((retried["verdict"], retried["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        self.assertFalse(package_dir.exists())
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertNotIn("cleanup_pending", record)
 
     def test_native_inconclusive_does_not_clean_up_files_added_to_navigation_checksums(self):
         """A valid-looking ledger entry must not let cleanup delete a foreign file."""
@@ -2586,7 +2599,7 @@ class ReviewerInputTests(unittest.TestCase):
             gw.git(root, "commit", "-m", "change reviewed file")
             scope = committed_scope(root)
             task = Task("1", "1", "Review")
-            unlink, rmdir = Path.unlink, Path.rmdir
+            unlink, rmdir = os.unlink, os.rmdir
 
             for stop in ("after-page", "before-nav-rmdir"):
                 with self.subTest(stop=stop):
@@ -2594,36 +2607,75 @@ class ReviewerInputTests(unittest.TestCase):
                                                        text_settings=WorkflowConfig())
                     manifest, _ = package(payload_of(prompt))
                     nav = Path(manifest["navigation"]["root"])
-                    pages = set(nav.glob("*.txt"))
+                    pages = {page.name for page in nav.glob("*.txt")}
                     self.assertGreater(len(pages), 1)
 
-                    def interrupt_unlink(path, *, missing_ok=False):
-                        unlink(path, missing_ok=missing_ok)
-                        if path in pages:
+                    def interrupt_unlink(name, *, dir_fd=None):
+                        unlink(name, dir_fd=dir_fd)
+                        if name in pages:
                             raise OSError("interrupted navigation cleanup")
 
-                    def interrupt_rmdir(path):
-                        if path == nav:
+                    def interrupt_rmdir(name, *, dir_fd=None):
+                        if name == nav.name:
                             raise OSError("interrupted navigation cleanup")
-                        rmdir(path)
+                        rmdir(name, dir_fd=dir_fd)
 
                     if stop == "after-page":
-                        interruption = patch.object(Path, "unlink", interrupt_unlink)
+                        interruption = patch.object(os, "unlink", interrupt_unlink)
                     else:
-                        interruption = patch.object(Path, "rmdir", interrupt_rmdir)
+                        interruption = patch.object(os, "rmdir", interrupt_rmdir)
                     with interruption, self.assertRaisesRegex(OSError, "interrupted navigation cleanup"):
                         workflow.cleanup_review_evidence(nav.parent)
 
                     self.assertTrue(nav.is_dir())
-                    remaining = set(nav.iterdir())
+                    remaining = {entry.name for entry in nav.iterdir()}
                     if stop == "after-page":
-                        self.assertIn(nav / "checksums.sha256", remaining)
+                        self.assertIn("checksums.sha256", remaining)
                         self.assertEqual(len(remaining & pages), len(pages) - 1)
                     else:
                         self.assertFalse(remaining)
 
                     workflow.cleanup_review_evidence(nav.parent)
                     self.assertFalse(nav.parent.exists())
+
+    def test_review_evidence_cleanup_leaves_replacement_navigation_untouched(self):
+        """Cleanup must unlink through the original directory descriptor if the nav path is replaced."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            gw.git(root, "switch", "-c", "ab/1-review")
+            (root / "review.py").write_text("change\n")
+            gw.git(root, "add", "review.py")
+            gw.git(root, "commit", "-m", "change reviewed file")
+            scope = committed_scope(root)
+            task = Task("1", "1", "Review")
+            prompt = workflow.reviewer_handoff(root, "main", task, task, [task], "", scope, "", "replaced-nav",
+                                               text_settings=WorkflowConfig())
+            manifest, _ = package(payload_of(prompt))
+            nav = Path(manifest["navigation"]["root"])
+            moved_nav = nav.with_name("nav-old")
+            original_nav = nav.stat()
+            pages = {page.name for page in nav.glob("*.txt")}
+            self.assertTrue(pages)
+            foreign = nav / "foreign.txt"
+            foreign_content = b"outside the workflow's ownership\n"
+            unlink = os.unlink
+
+            def replace_nav_before_page_unlink(name, *, dir_fd=None):
+                if name in pages and not moved_nav.exists():
+                    nav.rename(moved_nav)
+                    nav.mkdir(mode=0o700)
+                    foreign.write_bytes(foreign_content)
+                self.assertIsNotNone(dir_fd)
+                self.assertTrue(os.path.samestat(os.fstat(dir_fd), original_nav))
+                unlink(name, dir_fd=dir_fd)
+
+            with patch.object(os, "unlink", side_effect=replace_nav_before_page_unlink), \
+                 self.assertRaisesRegex(AgentBoxError, "Delegation input directory was replaced"):
+                workflow.cleanup_input_directory(nav.parent)
+
+            self.assertEqual(list(nav.iterdir()), [foreign])
+            self.assertEqual(foreign.read_bytes(), foreign_content)
+            self.assertEqual(list(moved_nav.iterdir()), [])
 
     def test_reviewer_handoff_fails_closed_when_a_regular_instruction_cannot_be_read(self):
         """A verdict must not proceed with missing mandatory repository rules."""
