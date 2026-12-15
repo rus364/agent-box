@@ -1822,7 +1822,7 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "manifest": {"path": str(evidence_path / "manifest.json"), "sha256": manifest_sha256},
         "required_reading": {**{key: reading[key] for key in ("id", "bytes", "sha256", "pages", "path")},
                              "contents": [item["name"] for item in reading["sources"]]},
-        "navigation": {key: nav[key] for key in ("entry", "pages", "files", "indexed", "limits")},
+        "navigation": {"entry": nav["entry"]},
         "change_summary": gw.git(root, *gw.COMMITTED_DIFF, "--shortstat", diff_range, "--"),
         "instruction_limitations": [f"{name} is a symlink and was not loaded"
                                     for name in INSTRUCTION_FILES if (Path(root) / name).is_symlink()],
@@ -1843,21 +1843,22 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         "task.md and related descriptions preserve the original language without comments or checkmarks. "
         "Verify author-report.md (the coordinator's optional untrusted English brief) against code. "
         "Use English throughout and preserve source quotations.\n"
-        "Start at navigation.entry (nav/index-000001.txt). Read one navigation page per call with "
-        "inspect_path(entry=...) using entry alone on managed runs, or the native file reader (Read on Claude). "
-        f"Pages fit {limits['max_page_bytes']:,} bytes, {limits['max_page_lines']:,} lines and "
-        f"{limits['max_line_bytes']:,} bytes per line. Check for --- END PAGE --- followed by Next: or END OF. "
-        "Resolve sibling filenames inside nav/. Follow file and hunk links (fNNNN-pNNNNNN.txt, fNNNN-hNNNNNN.txt) "
-        "or patch-NNNNNN.txt when indexed is false. The raw full.diff and changed-paths.txt outside nav/ "
-        "are hashed originals for verification. Use the pages for navigation.\n"
-        "For nonempty changes read the inventory or index and relevant patch pages before PASS or NEEDS_WORK. "
-        "Include changed hunk lines when present and binary, mode or path changes where applicable. Headers alone do not suffice. "
-        "Split rows use line:offset+\\t for a continuing fragment and line:offset\\t for the last fragment. "
-        "Offsets count display bytes. In escaped-utf-8, literal backslashes are doubled and control or invalid UTF-8 "
-        "bytes appear as \\xNN. "
-        "If a page has a gap or lacks its footer or continuation/end marker, recover within the same round. "
-        "Resume at the first missing physical line with a narrower slice (start/limit in inspect_path, offset/limit in Read). "
-        "If required evidence remains unavailable, return INCONCLUSIVE with the unresolved page and line range.\n"
+        "Start at navigation.entry (nav/index-000001.txt). Read one page per call with "
+        "inspect_path(entry=...) (managed, entry alone) or the native reader (Read on Claude). "
+        f"Limits are {limits['max_page_bytes']:,} bytes, {limits['max_page_lines']:,} lines and "
+        f"{limits['max_line_bytes']:,} bytes per line. "
+        "Check for gaps and confirm --- END PAGE --- followed by Next: or END OF. "
+        "Follow sibling file/hunk links in nav/ (fNNNN-pNNNNNN.txt, fNNNN-hNNNNNN.txt) "
+        "or patch-NNNNNN.txt without an index. Hashed originals for verification are outside nav/ "
+        "(full.diff, changed-paths.txt).\n"
+        "For nonempty changes, read the inventory or index and relevant patch pages before PASS or NEEDS_WORK. "
+        "Read changed lines and applicable binary, mode and path changes. "
+        "Split rows use line:offset+\\t to continue and line:offset\\t to end. Offsets count display bytes. "
+        "In escaped-utf-8, backslashes are doubled and \\xNN marks control or invalid UTF-8 bytes. "
+        "Recover incomplete pages in the same round. "
+        "Resume at the first missing physical line with a narrower slice "
+        "(start/limit in inspect_path, offset/limit in Read). "
+        "If recovery fails, return INCONCLUSIVE with the unresolved page and line range.\n"
         "Keep every changed path in scope, including renames. Read deleted code in the patch. "
         "Inspect relevant source and tests. If the checkout differs, inspect source at the recorded head. "
         "For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
