@@ -128,6 +128,45 @@ class NativeScoutTests(WorkflowCase):
             agent_profiles.sync_mcode(self.home, self.models)
         self.assertFalse((target / "agent.md").exists())
 
+    def test_moving_either_scout_directory_during_publication_retires_only_owned_files(self):
+        """The observer cannot rediscover a detached directory after the publisher closes it."""
+        reconcile = agent_profiles.reconcile_file
+        for parent in (False, True):
+            for edit in ("none", "file", "marker", "interrupted"):
+                with self.subTest(parent=parent, edit=edit):
+                    root = self.home / f"account-{parent}-{edit}"
+                    root.mkdir()
+                    other = root / "replacement"
+                    other.mkdir()
+                    moved = root / "moved"
+                    account_roles = root / "agents"
+                    target = account_roles if parent else account_roles / "ab-scout"
+                    profile = (moved / "ab-scout" if parent else moved) / "agent.md"
+                    marker = profile.with_name("agent.md.agent-box")
+
+                    def move(path, content, *args, **kwargs):
+                        if content:
+                            target.rename(moved)
+                            target.symlink_to(other)
+                        result = reconcile(path, content, *args, **kwargs)
+                        if content:
+                            if edit in ("file", "marker"):
+                                (profile if edit == "file" else marker).write_text("personal")
+                            if edit == "interrupted":
+                                raise OSError("interrupted publication")
+                        return result
+
+                    with patch.object(agent_profiles, "reconcile_file", move):
+                        with mcode_bridge.registrations(root, (), scout=self.models) as notices:
+                            self.assertFalse(list(other.iterdir()))
+                            if edit in ("file", "marker"):
+                                self.assertEqual((profile if edit == "file" else marker).read_text(), "personal")
+                            else:
+                                self.assertFalse(profile.exists())
+                                self.assertFalse(marker.exists())
+                            self.assertIn(str(moved), str(notices))
+                            self.assertNotIn("/proc/self/fd", str(notices))
+
     def test_two_saves_during_retirement_keep_both_edits_and_report_the_recovery_path(self):
         """A second save can take the live name before the first one is restored."""
         root = Path(self.directory.name) / "other"

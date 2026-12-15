@@ -177,7 +177,8 @@ def update_registry(path, doc, data, info, *, publishing, check, compact=False):
         atomicio.write_shared_json(path, doc, data, info, compact=compact)
 
 
-def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, preserved=None, *, check=False):
+def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, preserved=None,
+              active_scout=None, *, check=False):
     report = []
     if names or events:
         # This launcher already runs the client imports with -I -S. Verify that
@@ -225,7 +226,7 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
     if retiring:
         from .agent_profiles import sync_mcode
         try:
-            report.extend(sync_mcode(directory, scout, check=check, preserved=preserved))
+            report.extend(sync_mcode(directory, scout, check=check, preserved=preserved, active_scout=active_scout))
         except (OSError, ValueError) as exc:
             report.append(f"MiniMax: cannot reconcile ab-scout in {directory}: {exc}")
     return report
@@ -532,13 +533,14 @@ def check_profile():
 
 
 def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False, scout=None,
-                  preserved=None):
+                  preserved=None, active_scout=None):
     """An account can be renamed while we hold its lock. Never edit the replacement."""
     from . import runtime
     pinned = Path(f"/proc/self/fd/{folder}")
     try:
         notices = [] if preserved is not None else None
-        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills, only_pending, scout, notices))
+        session = (pinned, names, events, retiring, skills, only_pending, scout, notices, active_scout)
+        report = runtime.apply_config(None, mcode_session=session)
     except SharedFileConflict as exc:
         raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
     if preserved is not None:
@@ -656,7 +658,11 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         installed = False
         try:
             source = SKILLS_VIEW if skills and not warning else None
-            report = apply_profile(directory, folder, names, events, retiring, source, scout=scout)
+            from .agent_profiles import ScoutDirectory
+            active_scout = ScoutDirectory(stack)
+            if not retiring:
+                active_scout.join(folder)
+            report = apply_profile(directory, folder, names, events, retiring, source, scout=scout, active_scout=active_scout)
             if warning:
                 report.append(warning)
             installed = True
@@ -664,7 +670,7 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
             fcntl.flock(folder, fcntl.LOCK_UN)
             try:
                 if observer:
-                    observer(directory, launch)
+                    observer(directory, dict(launch or {}, scout_fd=active_scout.fd))
             except (OSError, ValueError, AgentBoxError) as exc:
                 if not scout or names or events or skills:
                     raise
@@ -677,7 +683,7 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
             if installed and idle(lock):
-                report.extend(apply_profile(directory, folder))
+                report.extend(apply_profile(directory, folder, active_scout=active_scout))
 
         # Without an observer we must not hold a sibling's registrations
         # alive. Keep the same account and namespace/skill byte locks through exec.
@@ -753,7 +759,16 @@ def watch():
         browsers = request["browsers"]
         events = session_events(request, pid)
         directory = Path(request["directory"])
+        from .agent_profiles import ScoutDirectory
+        active_scout = ScoutDirectory(stack)
         try:
+            # Validate inherited descriptors before opening any other files.
+            if (fd := request.get("scout_fd")) is not None:
+                if type(fd) is not int or fd < 3 or not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise AgentBoxError("MiniMax: invalid scout directory")
+                stack.callback(os.close, fd)
+                os.set_inheritable(fd, False)
+                active_scout.fd = fd
             try:
                 life = pidfd.open_process(pid)
             except OSError:
@@ -768,6 +783,8 @@ def watch():
             folder, lock = stack.enter_context(profile_lock(directory, create=True))
             if profile_identity(folder, lock) != request["account"]:
                 raise AgentBoxError("MiniMax directory changed before observer startup")
+            if active_scout.fd is None:
+                active_scout.join(folder)
             fcntl.flock(folder, fcntl.LOCK_UN)
         except (AgentBoxError, OSError, ValueError) as exc:
             print(json.dumps({"error": str(exc)}), flush=True)
@@ -778,13 +795,17 @@ def watch():
         finally:
             fcntl.flock(folder, fcntl.LOCK_EX)
             if idle(lock):
-                apply_profile(directory, folder)
+                apply_profile(directory, folder, active_scout=active_scout)
 
 
 def start_observer(directory, settings):
     from . import runtime
+    # Reopening by name here can miss a move between publication and
+    # acknowledgement. Only the observer inherits the directory, never mcode.
+    fd = settings.get("scout_fd")
     observer = subprocess.Popen([*runtime.helper(), "_mcode-watch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, start_new_session=True)
+                                stderr=subprocess.DEVNULL, start_new_session=True,
+                                pass_fds=() if fd is None else (fd,))
     with observer.stdin:
         observer.stdin.write(json.dumps({"pid": os.getpid(), "directory": str(directory),
                                          **settings}).encode())

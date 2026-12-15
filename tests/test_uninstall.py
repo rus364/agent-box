@@ -426,6 +426,20 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         self.assertEqual(session.returncode, 0)
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
+    def test_purge_recognizes_an_edited_scout_pair_moved_during_the_session(self):
+        """Retiring the observer must not turn a preserved detached edit into disposable state."""
+        self._installed_state()
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        account = self.state / "custom"
+        moved = account / "renamed"
+        with runtime.mcode_bridge.registrations(account, (), scout=models):
+            (account / "agents/ab-scout").rename(moved)
+            (moved / "agent.md").write_text("personal")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertEqual((moved / "agent.md").read_text(), "personal")
+        moved.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
     def test_named_credential_files_are_not_profiles_or_recovery_directories(self):
         """A rendered credential can have the same basename as a provider's private directory."""
         self._installed_state()
@@ -434,7 +448,8 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         (yc / "credentials").mkdir(parents=True)
         self.enterContext(mock.patch.object(kubeconfigs, "KUBECONFIG_DIR", kube))
         self.enterContext(mock.patch.object(cloud, "YC_CONFIG_DIR", yc))
-        names = ["agents", "ab-scout.toml", ".agent-box-edit-12345678", runtime.mcode_bridge.LOCK]
+        names = ["agents", "ab-scout.toml", "ab-scout.toml.agent-box", "agent.md", "agent.md.agent-box",
+                 ".agent-box-edit-12345678", runtime.mcode_bridge.LOCK]
         for name in names:
             (kube / name).write_text("kind: Config\n")
             (yc / "credentials" / name).write_text("fixture")

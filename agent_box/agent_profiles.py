@@ -244,72 +244,125 @@ def mcode_scout(models):
     return spec if spec["model"] else None
 
 
-def sync_mcode(home, models, *, check=False, preserved=None):
-    """Pin both nested directories. Writers hold the account lock."""
+def _open_scout(home, stack, *, create, notices):
     from .workflow_state import open_directory
+
+    nested = []
+    directory = location = home
+    for name in ("agents", profile_name("scout")):
+        location = location / name
+        if create:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(directory / name, 0o700)
+        try:
+            fd = stack.enter_context(open_directory(directory / name))
+        except FileNotFoundError:
+            if create:
+                raise
+            return []
+        except OSError as exc:
+            # Never follow a foreign link to look for ownership.
+            if (create or exc.errno not in (errno.ENOTDIR, errno.ELOOP)
+                    or stat.S_ISDIR((directory / name).lstat().st_mode)):
+                raise
+            notices.append(f"MiniMax: preserved user-owned entry at {location}. Native scout unavailable.")
+            return []
+        nested.append((location, fd))
+        directory = Path(f"/proc/self/fd/{fd}")
+    return nested
+
+
+def _still_named(directories):
+    try:
+        return all(os.path.samestat(os.fstat(fd), path.lstat()) for path, fd in directories)
+    except OSError:
+        return False
+
+
+class ScoutDirectory:
+    """Keep one close-on-exec descriptor until the observer takes over retirement."""
+
+    def __init__(self, lifetime):
+        self.lifetime = lifetime
+        self.fd = None
+
+    def retain(self, fd):
+        self.fd = os.dup(fd)
+        self.lifetime.callback(os.close, self.fd)
+
+    def join(self, folder):
+        # An overlapping launch can become the last observer of a role
+        # published by a sibling, even when it did not request a scout.
+        with contextlib.ExitStack() as stack, contextlib.suppress(OSError):
+            nested = _open_scout(Path(f"/proc/self/fd/{folder}"), stack, create=False, notices=[])
+            if nested:
+                fd = nested[-1][1]
+                os.stat("agent.md.agent-box", dir_fd=fd, follow_symlinks=False)
+                self.retain(fd)
+
+
+def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
+    """Pin both nested directories. Writers hold the account lock."""
     spec = None if check else mcode_scout(models)
     content = content_for("mcode", "scout", None, spec, models) if spec else None
     messages = []
     with contextlib.ExitStack() as stack:
-        directory = home
-        location = home
-        for name in ("agents", profile_name("scout")):
-            location = location / name
-            if content is not None:
-                try:
-                    os.mkdir(directory / name, 0o700)
-                except FileExistsError:
-                    pass
-            try:
-                fd = stack.enter_context(open_directory(directory / name))
-            except FileNotFoundError:
-                if content is None:
+        if content is not None or active_scout is None or active_scout.fd is None:
+            nested = _open_scout(home, stack, create=content is not None, notices=messages)
+            if not nested:
+                if preserved is not None:
+                    preserved.extend(messages)
                     return []
-                raise
-            except OSError as exc:
-                # A foreign path cannot contain a role we installed through
-                # pinned directories. Never walk it to look for ownership.
-                if (content is not None or exc.errno not in (errno.ENOTDIR, errno.ELOOP)
-                        or stat.S_ISDIR((directory / name).lstat().st_mode)):
-                    raise
-                notice = f"MiniMax: preserved user-owned entry at {location}. Native scout unavailable."
-                if preserved is None:
-                    return [notice]
-                preserved.append(notice)
-                return []
-            directory = Path(f"/proc/self/fd/{fd}")
-        # The detached observer has no user-facing output at retirement.
-        # The displaced copies themselves survive a crash or a lost report.
+                return messages
+            location, fd = nested[-1]
+            if content is not None and active_scout is not None:
+                active_scout.retain(fd)
+        else:
+            # Only the last observer retires an already published role.
+            fd = active_scout.fd
+            location = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        directory = Path(f"/proc/self/fd/{fd}")
         with os.scandir(fd) as entries:
             for entry in entries:
                 if RECOVERY_DIRECTORY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                    messages.append(f"MiniMax: inspect preserved scout files in {location}/{entry.name}")
+                    messages.append(f"MiniMax: inspect preserved scout files in {directory}/{entry.name}")
+        path = directory / "agent.md"
         try:
             from .mcode_bridge import profile_idle
             if not check or profile_idle(home):
-                reconcile_file(directory / "agent.md", content, messages, temporary=True, check=check)
-        except AgentBoxError as exc:
-            # Keep recovery paths usable after both pinned directory descriptors close.
+                try:
+                    reconcile_file(path, content, messages, temporary=True, check=check)
+                finally:
+                    # A failed write can already have published the prepared
+                    # marker. Retire through the pinned path before closing it.
+                    if content is not None and not _still_named(nested):
+                        location = Path(os.readlink(directory))
+                        messages.append(f"MiniMax: scout directory moved to {location}. Retry with a stable directory.")
+                        reconcile_file(path, None, messages, temporary=True)
+        except (AgentBoxError, OSError) as exc:
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
         else:
-            # Successful retirement can still report an intentional preservation.
             if preserved is not None and not check and not content:
                 preserved.extend(line.replace(str(directory), str(location)) for line in messages)
                 return []
         return [line.replace(str(directory), str(location)) for line in messages]
 
 
-def guard_removal(directory, name, *, is_directory, provider_home):
-    """Profiles can belong to a custom account no longer selected by any environment variable."""
+def guard_removal(directory, name, entries, *, provider_home, named_credentials):
+    """A displaced role and its marker can survive even outside the original provider layout."""
     scout = profile_name("scout")
     base = name.removesuffix(".agent-box")
-    protected = (is_directory and RECOVERY_DIRECTORY.fullmatch(name)
-                 or provider_home and name == "agents" and not is_directory)
-    if directory.name == "agents":
-        protected = (protected or (name == scout and not is_directory)
-                     or (base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))))
-    elif directory.parts[-2:] == ("agents", scout):
-        protected = protected or base == "agent.md"
+    role = base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))
+    protected = (entries[name] and RECOVERY_DIRECTORY.fullmatch(name)
+                 or provider_home and name == "agents" and not entries[name])
+    if not named_credentials:
+        pair = base in entries and base + ".agent-box" in entries
+        if directory.name == "agents" and name == scout and not entries[name]:
+            protected = True
+        if role and (directory.name == "agents" or pair):
+            protected = True
+        if base == "agent.md" and (directory.parts[-2:] == ("agents", scout) or pair):
+            protected = True
     if protected:
         raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
 
@@ -348,8 +401,7 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts):
             except (AgentBoxError, OSError) as exc:
                 conflicts.append(str(exc).replace(str(pinned), str(directory)))
         messages.extend(line.replace(str(pinned), str(directory)) for line in report)
-        if (not os.path.samestat(os.fstat(home), directory.parent.lstat())
-                or not os.path.samestat(os.fstat(folder), directory.lstat())):
+        if not _still_named(((directory.parent, home), (directory, folder))):
             raise ProfileRefreshError(f"Profile directory changed: {directory}. Retry agent-box config apply.")
 
 

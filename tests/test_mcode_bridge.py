@@ -653,6 +653,41 @@ input()
                 self.assertFalse(target.exists())
                 self.assertNotIn("ab-scout", str(bridge.check_profile()[1]))
 
+    def test_observer_retires_the_original_scout_if_its_directory_moves_before_or_after_startup(self):
+        """A fresh lookup during handoff or on exit could miss the published role."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        for timing in ("startup", "active"):
+            with self.subTest(timing=timing):
+                root = self.root / timing
+                root.mkdir()
+                source = root / "agents/ab-scout"
+                moved = root / "moved"
+
+                def move():
+                    source.rename(moved)
+                    source.mkdir()
+                    (source / "agent.md").write_text("personal")
+
+                def observe(directory, launch):
+                    fd = launch["scout_fd"]
+                    self.assertFalse(os.get_inheritable(fd))
+                    self.assertTrue(os.path.samestat(os.fstat(fd), source.stat()))
+                    request = dict(launch, directory=str(root), pid=os.getppid(), scout_fd=os.dup(fd))
+                    if timing == "startup":
+                        move()
+                    with (mock.patch("sys.stdin", io.StringIO(json.dumps(request))),
+                          mock.patch.object(bridge, "serve", side_effect=lambda *a: move() if timing == "active" else None),
+                          mock.patch.object(bridge, "idle", return_value=True),
+                          contextlib.redirect_stdout(io.StringIO()) as ack):
+                        bridge.watch()
+                    self.assertEqual(json.loads(ack.getvalue()), [])
+                    self.assertFalse(list(moved.iterdir()))
+
+                launch = dict(browsers={}, notifications=False)
+                with (mock.patch.dict(os.environ),
+                      bridge.registrations(root, (), scout=models, launch=launch, observer=observe)):
+                    self.assertEqual((source / "agent.md").read_text(), "personal")
+
     def test_detached_observer_recovery_is_visible_after_it_exits(self):
         """The launch acknowledgement precedes cleanup, so a later check must find displaced edits."""
         models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]

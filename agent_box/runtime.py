@@ -4914,12 +4914,11 @@ def _uninstall_tree(root, *, remove, credentials=False):
         # pair named "agents" and ".agent-box-mcode.lock". Still descend
         # into directories and check for actual roles and recovery copies.
         has_lock = mcode_bridge.LOCK in names
-        provider_home = directory in (CLAUDE_HOME, CODEX_HOME)
-        if has_lock and not provider_home:
-            provider_home = directory not in (
-                kubeconfigs.runtime_dir(directory.name),
-                cloud.runtime_dir(directory.parent.parent.name) / "credentials",
-            )
+        named_credentials = credentials and directory in (
+            kubeconfigs.runtime_dir(directory.name),
+            cloud.runtime_dir(directory.parent.parent.name) / "credentials",
+        )
+        provider_home = directory in (CLAUDE_HOME, CODEX_HOME) or (has_lock and not named_credentials)
         if provider_home:
             # Check the role tree before touching the rest of this account.
             independent = False
@@ -4929,7 +4928,8 @@ def _uninstall_tree(root, *, remove, credentials=False):
         with guard:
             for name, is_directory in names.items():
                 try:
-                    agent_profiles.guard_removal(directory, name, is_directory=is_directory, provider_home=provider_home)
+                    agent_profiles.guard_removal(directory, name, names, provider_home=provider_home,
+                                                 named_credentials=named_credentials)
                     if is_directory:
                         with workflow_state.open_directory(name, folder) as child:
                             complete = visit(child, directory / name, independent)

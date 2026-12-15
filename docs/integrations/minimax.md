@@ -126,7 +126,12 @@ managed before dispatch. Run
 `agent-box workflow inspect TASK` from the session. Use the returned route.
 
 Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
-during the session. The last observer retires the owned file and marker.
+during the session. If a directory moves during publication, agent-box
+checks the original directory and retires unchanged files there. The
+observer keeps that directory open across launch and session exit. The
+last observer removes the owned file and marker, preserving editor saves.
+Keep the directories in place until the session ends. If you move one,
+check the new location for edits. Maintenance commands use the normal path.
 If `agents` or `agents/ab-scout` is a link or a regular file, agent-box
 leaves it untouched and uses managed scouting. Cleanup skips link targets.
 If an editor prevents retirement, `agent-box config check mcode` reports
