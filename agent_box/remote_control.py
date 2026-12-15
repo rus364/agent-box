@@ -534,12 +534,12 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
 
         monitor = Thread(target=monitor_connection, daemon=True)
         try:
-            if server.poll() is not None:
-                raise Unavailable("Codex Remote Control server exited before the terminal started")
             try:
                 monitor.start()
             except RuntimeError:
                 raise Unavailable("could not start Codex Remote Control monitor") from None
+            if server.poll() is not None:
+                raise Unavailable("Codex Remote Control server exited before the terminal started")
             print("agent-box: Codex Remote Control setup is still in progress. Starting Codex now "
                   f"(an already paired device will attach if it connects; to pair a new device, {PAIRING_HELP})",
                   file=sys.stderr)
