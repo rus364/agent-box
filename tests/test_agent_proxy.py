@@ -644,7 +644,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
         session = runtime.TmuxSession('codex-123456789abc', self.root / 'codex-123456789abc.status')
         env_file = runtime.session_environment_path(session, self.root)
         runtime.write_session_environment(env_file, self.proxy.environment())
-        with (mock.patch.object(runtime, 'tmux_sessions', return_value=[session.name]),
+        with (mock.patch.object(runtime.shutil, 'which', return_value='/usr/bin/tmux'),
+              mock.patch.object(runtime, 'tmux_sessions', return_value=[session.name]),
               mock.patch.object(runtime.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0))):
             self.assertEqual(runtime.stop_host_sessions(self.root), [session.name])
         self.assertFalse(env_file.exists())
