@@ -33,7 +33,8 @@ def check_account_location(directory):
     roots = runtime.rendered_credential_roots()
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
         roots += (paths.YC_CONFIG_DIR, paths.KUBECONFIG_DIR, paths.CONTAINER_TRACKER_RUNTIME_DIR,
-                  paths.CONTAINER_POLICY_RUNTIME_DIR, paths.AWS_CONFIG_DIR)
+                  paths.CONTAINER_POLICY_RUNTIME_DIR, paths.AWS_CONFIG_DIR,
+                  paths.CONTAINER_HELM_CONFIG_DIR, paths.CONTAINER_CONTAINERS_CONFIG_DIR)
     target = directory.resolve()
     if any(target.is_relative_to(root.resolve()) for root in roots):
         raise AgentBoxError(f"Choose a MiniMax account outside the rendered credential store: {directory}")

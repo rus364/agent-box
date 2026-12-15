@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -404,7 +403,8 @@ def sync(config, workspace_id: str) -> list[str]:
     """Render the chosen logins for one workspace, or remove them; return what could not be forwarded."""
     registries, directory = config.credentials.registries, runtime_dir(workspace_id)
     if not registries.active:
-        shutil.rmtree(directory, ignore_errors=True)
+        from .runtime import remove_credential_tree
+        remove_credential_tree(directory)
         return []
     directory.mkdir(parents=True, exist_ok=True)
     directory.chmod(0o700)

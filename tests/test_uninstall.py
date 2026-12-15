@@ -556,6 +556,48 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 account.rename(self.root / name)
         self.assertEqual(self._uninstall(), 0)
 
+    def test_nested_cache_version_is_not_an_account(self):
+        """A generic v2 directory in a disposable cache carries no account ownership."""
+        cache = kubeconfigs.runtime_dir("ws") / "cache/discovery/group/v2"
+        cache.mkdir(parents=True)
+        (cache / "resources.json").write_text("{}")
+        self.assertEqual(kubeconfigs.sync(Config(), "ws"), [])
+        self.assertFalse(cache.exists())
+
+    def test_credential_refresh_protects_nested_accounts_at_the_point_of_removal(self):
+        """A stale directory or a replacement file can hide a whole account below the store root."""
+        from agent_box import aws_cloud
+        self._installed_state()
+        yc = self.root / "yc"
+        (yc / "credentials").mkdir(parents=True)
+        (yc / "credentials/work").write_text("copy")
+        (yc / "config.yaml").write_text("profiles:\n  work:\n    federation-id: demo\n")
+        self.enterContext(mock.patch.object(cloud, "YC_CONFIG_DIR", yc))
+        enabled = Config()
+        enabled.credentials.cloud.enabled = True
+        enabled.credentials.cloud.yc = ["work"]
+        for index, (root, refresh, selected) in enumerate((
+                (cloud.runtime_dir("ws") / "credentials/stale", cloud._sync_yc, enabled),
+                (cloud.runtime_dir("ws") / "credentials/work", cloud._sync_yc, enabled),
+                (cloud.runtime_dir("ws") / "credentials/deep/work", cloud._sync_yc, Config()),
+                (kubeconfigs.runtime_dir("ws") / "cache/work", kubeconfigs.sync, Config()),
+                (aws_cloud.runtime_dir("ws") / "cli/cache/work", aws_cloud.sync, Config()),
+                (registries.runtime_dir("ws") / "helm/work", registries.sync, Config()))):
+            with self.subTest(root=root):
+                if root.is_file():
+                    root.unlink()
+                with self._plain_minimax_session(root):
+                    with self.assertRaisesRegex(AgentBoxError, "active session"):
+                        refresh(selected, "ws")
+                    login = root / "auth/prod/login"
+                    login.parent.mkdir(parents=True)
+                    login.write_text("personal")
+                with self.assertRaisesRegex(AgentBoxError, "MiniMax"):
+                    refresh(selected, "ws")
+                self.assertEqual(login.read_text(), "personal")
+                root.rename(self.root / f"saved-{index}")
+                self.assertEqual(refresh(selected, "ws"), [])
+
     def test_named_credential_lock_lookalikes_do_not_redirect_cleanup(self):
         """The writable YC store can contain a replacement link or directory instead of a file."""
         self._installed_state()

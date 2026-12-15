@@ -18,7 +18,6 @@ the copy, which stays exact.
 from __future__ import annotations
 
 import re
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -294,10 +293,11 @@ def sync(config, workspace_id: str, *, k3s_config: Path | None = None) -> list[s
     """Copy the chosen kubeconfigs for one workspace, or remove them; return what may not work."""
     from . import mcode_bridge
     chosen, directory = config.credentials.kubernetes, runtime_dir(workspace_id)
-    mcode_bridge.check_credential_store(directory)
     if not mounts(config, workspace_id):
-        shutil.rmtree(directory, ignore_errors=True)
+        from .runtime import remove_credential_tree
+        remove_credential_tree(directory)
         return []
+    mcode_bridge.check_credential_store(directory)
     directory.mkdir(parents=True, exist_ok=True)
     directory.chmod(0o700)
     problems: list[str] = []

@@ -54,10 +54,10 @@ need to resolve in each environment where you use the profile.
 Choose an account outside agent-box's rendered credential stores.
 Login and session launches reject those locations before creating account
 files. Ordinary uninstall removes the stores even when forwarding is off.
-If an existing account shares a kubeconfig or YC credential directory,
-uninstall and refresh stop on account directories such as `auth`, `v2`
-or `preferences`. Close the client and move the account to a separate
-directory before retrying. A copied file named `agents` or
+Uninstall and refresh check the directories they remove, including
+stale subdirectories and directories replaced by credential files.
+If a client is active or account data survives there, close the client
+and move the account to a separate directory before retrying. A copied file named `agents` or
 `.agent-box-mcode.lock` alone is still a disposable credential.
 
 Use different data directories for simultaneous host and box sessions.

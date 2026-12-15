@@ -4905,6 +4905,19 @@ def rendered_credential_roots():
             kubeconfigs.KUBECONFIG_RUNTIME_DIR, cloud.CLOUD_RUNTIME_DIR)
 
 
+def remove_credential_tree(root, *, parent=None):
+    """Refresh and uninstall must protect the same data at the actual removal boundary."""
+    if parent is not None:
+        # Keep the caller's no-follow directory even if the box renames it.
+        root = Path(f"/proc/self/fd/{parent}") / root
+    errors = _uninstall_tree(root, remove=True, credentials=True)
+    if errors:
+        message = "\n".join(errors)
+        if parent is not None:
+            message = message.replace(str(root.parent), os.readlink(root.parent))
+        raise AgentBoxError(message)
+
+
 def _uninstall_tree(root, *, remove, credentials=False):
     """Inspect the names we actually remove. An editor can save after preflight."""
     from . import agent_profiles
@@ -4936,7 +4949,10 @@ def _uninstall_tree(root, *, remove, credentials=False):
         guard = (mcode_bridge.purge_guard(folder, directory, named_credentials=named_credentials)
                  if has_lock else nullcontext())
         with guard:
-            if credentials and (has_lock or named_credentials or directory == cloud.runtime_dir(directory.parent.name)):
+            # A nested cache can have version directories such as v2.
+            # Launched accounts have a lock, even after the client exits.
+            if credentials and (has_lock or named_credentials or names.get("auth")
+                                or directory == cloud.runtime_dir(directory.parent.name)):
                 mcode_bridge.refuse_account_store(names, directory)
             for name, is_directory in names.items():
                 try:

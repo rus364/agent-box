@@ -24,7 +24,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -149,10 +148,11 @@ def mounts(config, workspace_id: str) -> list[tuple[Path, Path, bool]]:
 
 
 def _remove(dir_fd: int, name: str) -> None:
-    """Whatever the box left under this name goes, without following it anywhere."""
+    """Remove rendered entries without following links or discarding mixed accounts."""
     try:
         if _is_directory(dir_fd, name):
-            shutil.rmtree(name, dir_fd=dir_fd)
+            from .runtime import remove_credential_tree
+            remove_credential_tree(name, parent=dir_fd)
         else:
             os.unlink(name, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -185,7 +185,7 @@ def _write(dir_fd: int, name: str, data: bytes) -> None:
             os.fsync(handle.fileno())
         if _is_directory(dir_fd, name):
             # A rename cannot replace a directory the box put in the way.
-            shutil.rmtree(name, dir_fd=dir_fd)
+            _remove(dir_fd, name)
         os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         with suppress(FileNotFoundError):
@@ -211,10 +211,11 @@ def _sync_yc(config, workspace_id: str) -> list[str]:
     """
     cloud, directory = config.credentials.cloud, runtime_dir(workspace_id)
     from . import mcode_bridge
-    mcode_bridge.check_credential_store(directory, child="credentials")
     if not cloud.active or not cloud.yc:
-        shutil.rmtree(directory, ignore_errors=True)
+        from .runtime import remove_credential_tree
+        remove_credential_tree(directory)
         return []
+    mcode_bridge.check_credential_store(directory, child="credentials")
     found, problems = _read()
     forwarded = [name for name in cloud.yc if name in found.blocks]
     problems += [f"yc profile {name} is not in {YC_CONFIG_DIR / 'config.yaml'}; untick it in agent-box config"
