@@ -252,44 +252,15 @@ def user_settings(directory, filename):
     return doc
 
 
-def _config_fields(raw, *, keys_only=False):
-    """Use the same top-level settings for account detection and billing selection."""
+def _config_fields(raw):
     from .atomicio import parse_shared_json
-    from .yaml_mapping import fields
+    from .yaml_mapping import document_lines, fields
 
-    lines = [line for line in raw.decode("utf-8-sig").splitlines()
-             if line.strip() and not line.lstrip().startswith("#")]
-    first = 0
-    while first < len(lines) and lines[first].startswith("%"):
-        first += 1
-    start = lines[first].lstrip() if first < len(lines) else ""
-    if re.match(r"---(?=[ \t#]|$)", start):
-        content = start[3:].lstrip()
-        lines = ([content] if content and not content.startswith("#") else []) + lines[first + 1:]
-    elif first:
-        raise ValueError
-    if lines and lines[-1].split("#", 1)[0].strip() == "...":
-        lines.pop()
-    if keys_only:
-        # Root properties do not affect ownership by key. Billing still needs a strict parse.
-        for index, line in enumerate(lines):
-            content = line.lstrip()
-            rest = content
-            while prop := re.match(r"(?:&[^\s,\[\]{}#]+|!(?:<[^>]+>|[^\s,\[\]{}#]*))", rest):
-                rest = rest[prop.end():].lstrip()
-            if rest and not rest.startswith("#"):
-                lines = [line[:len(line) - len(content)] + rest, *lines[index + 1:]]
-                break
-        else:
-            return None, {}
+    lines = document_lines(raw)
     if not lines:
         return None, {}
     if lines[0].lstrip().startswith("{"):
-        from .yaml_mapping import flow_keys
-        text = "\n".join(lines)
-        if keys_only:
-            return None, dict.fromkeys(flow_keys(text))
-        doc = parse_shared_json(text)
+        doc = parse_shared_json("\n".join(lines))
         if not isinstance(doc, dict) or "<<" in doc:
             raise ValueError
         return None, doc
@@ -302,16 +273,18 @@ def _config_fields(raw, *, keys_only=False):
 
 def staged_config(folder):
     """A staged profile has no session lock. Distinguish it from YC by keys alone."""
+    from .yaml_mapping import document_lines, top_level_keys
+
     path = Path(f"/proc/self/fd/{folder}/config.yaml")
     raw, _ = read_shared_file(path, preserve_special=True)
     if not raw:
         return False
     try:
-        _, settings = _config_fields(raw, keys_only=True)
+        keys = top_level_keys(document_lines(raw))
     except (ValueError, RecursionError):
         return False
-    return ("minimaxModelSource" in settings or "minimax_api" in settings
-            or {"defaultModel", "custom_provider"} <= settings.keys())
+    return ("minimaxModelSource" in keys or "minimax_api" in keys
+            or {"defaultModel", "custom_provider"} <= keys)
 
 
 def _billing_setting(raw):

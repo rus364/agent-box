@@ -9,11 +9,17 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from agent_box import launch_options, mcode, paths, runtime
+from agent_box import launch_options, mcode, mcode_launch, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
+from agent_box.provider_runner import ProviderFailure
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
+
+
+def _mountinfo(*destinations):
+    return "".join(f"{index} 1 1:2 / {path} rw - ext4 /dev/fixture rw\n"
+                   for index, path in enumerate(("/", *destinations), 2)).encode()
 
 
 class MiniMaxLaunchTests(IsolatedRuntimeTest):
@@ -936,6 +942,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """A broken preload must not block a corrected nested launch or suggest an image rebuild."""
         with (tempfile.TemporaryDirectory() as directory,
               mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(Path, "read_bytes", return_value=_mountinfo()),
               mock.patch.dict(os.environ, {"NODE_OPTIONS": "--require=/absent"})):
             cli = Path(directory) / "mcode"
             cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {mcode.VERSION}\n')
@@ -1504,6 +1511,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """Installing a host CLI cannot repair the executable in an already running box."""
         with (tempfile.TemporaryDirectory() as directory,
               mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(Path, "read_bytes", return_value=_mountinfo()),
               mock.patch.dict(os.environ, {}, clear=True),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
             cli = Path(directory) / "mcode"
@@ -1539,10 +1547,66 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_local_image_probe_is_clean_from_the_first_process(self):
         """A clean inner version command cannot undo a preload in the outer shell."""
-        with mock.patch.dict(os.environ, LD_PRELOAD="/untrusted", NODE_OPTIONS="--require=untrusted"), \
+        with mock.patch.object(runtime, "inside_box", return_value=False), \
+                mock.patch.dict(os.environ, LD_PRELOAD="/untrusted", NODE_OPTIONS="--require=untrusted"), \
                 mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"PATH=/bin\0")) as run:
             mcode.check_image()
             self.assertEqual(run.call_args.kwargs["env"], {"PATH": os.defpath})
+
+    def test_local_image_probe_rejects_protected_mounts_before_running(self):
+        """A version string from an overlaid executable cannot establish image ownership."""
+        destinations = (
+            ("/opt", "/opt"),
+            ("/opt/agent-box-mcode", "/opt/agent-box-mcode"),
+            ("/usr/bin/node", "/usr/bin/node"),
+            ("/usr/local/bin/mcode", "/usr/local/bin/mcode"),
+            (r"/opt/agent-box-mcode/with\040space\011tab\012newline\134slash",
+             "/opt/agent-box-mcode/with space\ttab\nnewline\\slash"),
+        )
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"PATH=/bin\0")) as run):
+            for path, decoded in destinations:
+                with (self.subTest(path=path),
+                      mock.patch.object(Path, "read_bytes", return_value=_mountinfo(path))):
+                    with self.assertRaisesRegex(AgentBoxError, "bundled MiniMax") as error:
+                        mcode.check_image()
+                    self.assertIn(f"Mount at {decoded} overlaps", str(error.exception))
+            run.assert_not_called()
+
+    def test_local_image_probe_accepts_normal_workspace_mounts(self):
+        """The root filesystem and unrelated mounts still permit the version probe."""
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(Path, "read_bytes", autospec=True,
+                                return_value=_mountinfo("/project", "/proc", "/tmp", "/opt/other", "/opt\r")) as mounts,
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"BASE=kept\0")) as run):
+            self.assertEqual(mcode.check_image(), {"BASE": "kept"})
+        mounts.assert_called_once_with(Path("/proc/self/mountinfo"))
+        run.assert_called_once()
+
+    def test_local_image_probe_blocks_launch_when_mountinfo_is_unreadable(self):
+        """Without the live mount table, a workspace cannot vouch for the probed binary."""
+        with (mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(Path, "read_bytes", side_effect=PermissionError("fixture")),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"BASE=kept\0")) as run):
+            with self.assertRaisesRegex(AgentBoxError, "Cannot verify.*mounts"):
+                mcode.check_image()
+        run.assert_not_called()
+
+    def test_nested_host_and_managed_role_check_live_mounts(self):
+        """Both routes must reject a mount inherited from a shell-first workspace."""
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(Path, "read_bytes", return_value=_mountinfo("/opt")),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"BASE=kept\0")) as run,
+              mock.patch.object(subprocess, "call") as call):
+            with self.assertRaisesRegex(AgentBoxError, "bundled MiniMax"):
+                runtime.host_main("mcode", ["--version"])
+            with self.assertRaisesRegex(ProviderFailure, "bundled MiniMax") as role:
+                mcode_launch.role_environment(Path(directory), {})
+            self.assertTrue(role.exception.before_work)
+            self.assertFalse((Path(directory) / "profile").exists())
+        run.assert_not_called()
+        call.assert_not_called()
 
     def test_admitted_image_requires_the_pinned_binary(self):
         """Probe the actual launch target before a disappearing pane can hide a version error."""

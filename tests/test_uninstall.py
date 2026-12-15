@@ -630,6 +630,14 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             (kubeconfigs.runtime_dir("ws"), "--- !!map {minimaxModelSource: minimax_api_key}\n"),
             (cloud.runtime_dir("ws"), "&profile # account\n!!map\nminimaxModelSource: token_plan\n"),
             (cloud.runtime_dir("ws"), "--- &profile !<tag:yaml.org,2002:map>\nminimaxModelSource: token_plan\n"),
+            (cloud.runtime_dir("ws"), "minimaxModelSource: minimax_api_key\n? minimax_api\n: {apiKey: fixture-only}\n"),
+            (cloud.runtime_dir("ws"), "? minimaxModelSource\n: token_plan\n"),
+            (cloud.runtime_dir("ws"), "{? minimaxModelSource: token_plan}"),
+            (cloud.runtime_dir("ws"), "kind: Profile\n? # staged\n  &source !!str minimaxModelSource\n: token_plan\n"),
+            (cloud.runtime_dir("ws"), "defaults: &defaults {kind: Profile}\n"
+             "&source !!str minimaxModelSource: token_plan\n"
+             "<<: *defaults\nnotes: |\n  example\nitems:\n- {value: x}\n"),
+            (cloud.runtime_dir("ws"), r'{? "\e": ignored, ? &source !<tag:yaml.org,2002:str> minimaxModelSource: token_plan}'),
         )
         for index, (directory, data) in enumerate(cases):
             with self.subTest(case=index):
@@ -648,7 +656,7 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 self.assertEqual(self._uninstall(), 0)
 
     def test_block_whitespace_preserves_the_selected_minimax_billing_source(self):
-        """Both account detection and recovery read the same runtime settings."""
+        """Valid spacing must preserve the selected billing source during recovery."""
         for data, expected in (
                 (b"minimaxModelSource:\ttoken_plan\n", None),
                 (b"minimaxModelSource: 'token_plan'\t# current choice\n", None),
@@ -662,6 +670,8 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         for data in (
                 b"--- &profile\nminimaxModelSource: token_plan\n",
                 b"--- !!map {minimaxModelSource: token_plan}\n",
+                b"? minimaxModelSource\n: token_plan\n",
+                b"{? minimaxModelSource: token_plan}",
                 b"minimaxModelSource: &source token_plan\n",
                 b"minimaxModelSource: !!str token_plan\n"):
             with self.subTest(data=data), self.assertRaises(mcode_account.UnsupportedBillingFormat):
@@ -679,17 +689,21 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             "metadata:\n  minimax_api:\tfixture\nitems:\n- minimaxModelSource: token_plan\n")
         for name, data in (
                 ("directive", "%YAML 1.2\nminimaxModelSource: token_plan\n"),
+                ("comment", "# ? minimaxModelSource\n"),
                 ("plain", "minimaxModelSource:token_plan\n"),
                 ("indentation", "metadata:\n\tname: demo\nminimaxModelSource: token_plan\n"),
+                ("explicit", "? kind\n: Config\n"),
+                ("explicit-nested", "metadata:\n  ? minimax_api\n  : {apiKey: fixture-only}\n"),
+                ("explicit-flow-nested", "{metadata: {? minimax_api: fixture-only}}"),
                 ("anchored", "--- &profile\nkind: Config\n"),
                 ("anchored-nested", "--- &profile\nmetadata:\n  minimaxModelSource: token_plan\n")):
-            invalid = kubeconfigs.runtime_dir(name) / "config.yaml"
-            invalid.parent.mkdir()
-            invalid.write_text(data)
-            if name.startswith("anchored"):
+            with self.subTest(name=name):
+                invalid = kubeconfigs.runtime_dir(name) / "config.yaml"
+                invalid.parent.mkdir()
+                invalid.write_text(data)
                 self.assertEqual(kubeconfigs.sync(Config(), name), [])
                 self.assertFalse(invalid.exists())
-                invalid.parent.mkdir(exist_ok=True)
+                invalid.parent.mkdir()
                 invalid.write_text(data)
         self.assertEqual(self._uninstall(), 0)
         self.assertEqual(target.read_text(), "minimaxModelSource: token_plan\n")

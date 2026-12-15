@@ -162,6 +162,22 @@ def check_image_mounts(destinations):
                                 "Choose a narrower workspace or mount.")
 
 
+def check_local_image_mounts(mountinfo=Path("/proc/self/mountinfo")):
+    """Inspect mounts in the launch's namespace, excluding the workspace rootfs."""
+    try:
+        entries = mountinfo.read_bytes().split(b"\n")
+    except OSError as exc:
+        raise AgentBoxError(f"Cannot verify mounts for the bundled MiniMax Code runtime: {exc}") from exc
+    destinations = []
+    for entry in entries:
+        fields = entry.split(b" ", 5)
+        if len(fields) > 4:
+            path = re.sub(rb"\\([0-3][0-7]{2})", lambda match: bytes([int(match[1], 8)]), fields[4])
+            if path != b"/":
+                destinations.append(os.fsdecode(path))
+    check_image_mounts(destinations)
+
+
 def profiles_mounted():
     """Linux bind mounts may share the parent filesystem's device number."""
     target = os.fsencode(CONTAINER_MCODE_ROOT)
@@ -296,6 +312,8 @@ def version_command():
 
 def check_image(container=None, cwd=None):
     """Probe inside the admitted box and capture its clean environment before tmux."""
+    if container is None and managed_binary("mcode") == BINARY:
+        check_local_image_mounts()
     error = (f"Workspace needs MiniMax Code {VERSION}. Run agent-box build, then "
              "stop the workspace with agent-box stop after saving active sessions and relaunch.")
     prefix = ["podman", "exec", f"--workdir={cwd}", container] if container else []

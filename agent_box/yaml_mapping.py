@@ -1,4 +1,4 @@
-"""Read selected single-line scalars from a YAML block mapping without guessing ambiguous keys."""
+"""Inspect selected YAML mapping keys and scalars while preserving opaque values."""
 from dataclasses import dataclass
 import json
 import re
@@ -7,6 +7,7 @@ import re
 _PAIR = re.compile(
     r"""^ *(?:("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:[ \t]*(.*)|([^\s][^\n]*?):(?:[ \t]+(.*))?)$"""
 )
+_NODE_PROPERTY = re.compile(r"&[^\s,\[\]{}#]+|!(?:<[^>]+>|[^\s,\[\]{}#]*)")
 
 
 @dataclass
@@ -60,9 +61,34 @@ def _scalar(text: str, line: int) -> str:
     return text
 
 
+def document_lines(raw: bytes) -> list[str]:
+    """Keep the document content and require an explicit start after directives."""
+    lines = [line for line in raw.decode("utf-8-sig").splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    first = 0
+    while first < len(lines) and lines[first].startswith("%"):
+        first += 1
+    start = lines[first].lstrip() if first < len(lines) else ""
+    if re.match(r"---(?=[ \t#]|$)", start):
+        content = start[3:].lstrip()
+        lines = ([content] if content and not content.startswith("#") else []) + lines[first + 1:]
+    elif first:
+        raise ValueError
+    if lines and lines[-1].split("#", 1)[0].strip() == "...":
+        lines.pop()
+    return lines
+
+
+def _node_content(text: str) -> str:
+    while prop := _NODE_PROPERTY.match(text):
+        text = text[prop.end():].lstrip()
+    return "" if text.startswith("#") else text
+
+
 def flow_keys(text: str) -> set[str]:
     """Collect outer flow keys only. A quoted comma or nested mapping cannot start an entry."""
-    tokens = re.finditer(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|\#[^\n]*|[{}\[\],:]|[^\s{}\[\],:]+""", text)
+    tokens = re.finditer(_NODE_PROPERTY.pattern +
+                         r"""|"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|#[^\n]*|[{}\[\],:]|[^\s{}\[\],:]+""", text)
     stack, names = [], set()
     key = None
     for token in tokens:
@@ -82,13 +108,63 @@ def flow_keys(text: str) -> set[str]:
             if value == ",":
                 key = ""
             elif value == ":" and key:
-                names.add(_scalar(key, 0))
+                try:
+                    names.add(_scalar(key, 0))
+                except UnsupportedMapping:
+                    pass
                 key = None
             elif key == "":
-                key = value
+                if value != "?" and not _NODE_PROPERTY.fullmatch(value):
+                    key = value
             else:
                 key = None
     raise ValueError
+
+
+def top_level_keys(lines: list[str]) -> set[str]:
+    """Recognize account ownership without interpreting unrelated YAML values."""
+    for index, line in enumerate(lines):
+        content = line.lstrip(" ")
+        if content.startswith("\t"):
+            raise UnsupportedMapping(index)
+        root = _node_content(content)
+        if root:
+            indent = len(line) - len(content)
+            lines = [line[:indent] + root, *lines[index + 1:]]
+            break
+    else:
+        return set()
+    if root.startswith("{"):
+        return flow_keys("\n".join(lines))
+
+    keys = set()
+    for index, line in enumerate(lines):
+        content = line.lstrip(" ")
+        column = len(line) - len(content)
+        if column > indent:
+            continue
+        if content.startswith("\t"):
+            raise UnsupportedMapping(index)
+        if column != indent:
+            continue
+        if not column and re.match(r"(?:---|\.\.\.)(?=[ \t#]|$)", content):
+            break
+        content = _node_content(content)
+        if re.match(r"\?(?=[ \t]|$)", content):
+            key = _node_content(content[1:].lstrip())
+            if not key and index + 1 < len(lines) and lines[index + 1].startswith(" " * indent):
+                key = _node_content(lines[index + 1].lstrip())
+        else:
+            pair = _PAIR.fullmatch(content)
+            if not pair:
+                continue
+            key = pair[1] or pair[3]
+        try:
+            if name := _scalar(key, index):
+                keys.add(name)
+        except UnsupportedMapping:
+            continue
+    return keys
 
 
 def fields(lines: list[str], start: int, end: int, indent: int) -> list[Field]:
