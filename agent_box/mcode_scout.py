@@ -97,10 +97,12 @@ def handoff_issuer(config, root):
 def child_turn(db, owner, title, spec):
     rows = db.execute("""
         SELECT record_json FROM local_runtime_background_tasks
-        WHERE kind='subagent' AND owner_session_id=? AND json_extract(record_json,'$.description')=? LIMIT 2
-        """, (owner, title)).fetchall()
-    (raw,), = rows
-    task = parse_shared_json(raw)
+        WHERE kind='subagent' AND owner_session_id=?
+        """, (owner,))
+    # The host SQLite need not include MiniMax's JSON functions. Stream
+    # records and require exactly one match, even across repeated launches.
+    records = (parse_shared_json(raw) for raw, in rows)
+    task, = (item for item in records if item.get("description") == title)
     meta = task["metadata"]
     require(task["status"] == "succeeded" and not task["isDeleted"] and task["ownerSessionId"] == owner
             and meta["parentSessionId"] == owner and meta["executionMode"] == "foreground"

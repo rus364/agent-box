@@ -4918,13 +4918,17 @@ def _uninstall_tree(root, *, remove, credentials=False):
             kubeconfigs.runtime_dir(directory.name),
             cloud.runtime_dir(directory.parent.parent.name) / "credentials",
         )
+        if has_lock and named_credentials:
+            mode = os.stat(mcode_bridge.LOCK, dir_fd=folder, follow_symlinks=False).st_mode
+            has_lock = stat.S_ISREG(mode)
         provider_home = directory in (CLAUDE_HOME, CODEX_HOME) or (has_lock and not named_credentials)
         if provider_home:
             # Check the role tree before touching the rest of this account.
             independent = False
             if "agents" in names:
                 names = {"agents": names.pop("agents"), **names}
-        guard = mcode_bridge.purge_guard(folder, directory) if has_lock else nullcontext()
+        guard = (mcode_bridge.purge_guard(folder, directory, named_credentials=named_credentials)
+                 if has_lock else nullcontext())
         with guard:
             for name, is_directory in names.items():
                 try:
@@ -4937,7 +4941,7 @@ def _uninstall_tree(root, *, remove, credentials=False):
                             # Never retry recursively on ENOTEMPTY. An editor
                             # may have saved an entry outside our checked set.
                             os.rmdir(name, dir_fd=folder)
-                    elif remove and name != mcode_bridge.LOCK:
+                    elif remove and not (has_lock and name == mcode_bridge.LOCK):
                         os.unlink(name, dir_fd=folder)
                 except failures as exc:
                     if not independent:

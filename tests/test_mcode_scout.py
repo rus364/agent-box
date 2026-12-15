@@ -262,6 +262,36 @@ class NativeScoutTests(WorkflowCase):
         messages.append(dict(assistant, stopReason="stop", content=[dict(type="thinking"), dict(type="text", text=self.text)]))
         return [dict(turn_id=turn, message=item) for item in messages]
 
+    def test_task_selection_needs_no_sqlite_json_functions_and_rejects_ambiguous_titles(self):
+        """The host verifying a paid turn can lack extensions used by the provider's own SQLite."""
+        def without_json(action, arg1, arg2, database, source):
+            if action == sqlite3.SQLITE_FUNCTION and arg2.lower().startswith("json"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connect = sqlite3.connect
+
+        def limited(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_authorizer(without_json)
+            return db
+
+        with patch.object(sqlite3, "connect", limited):
+            launch = self.launch("--native")
+            rows = self.child(launch)
+            self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            args = ("delegate-result", "--mcode-scout", launch["input"]["id"])
+            raw, = self.db.execute("SELECT record_json FROM local_runtime_background_tasks").fetchone()
+            self.db.executemany("INSERT INTO local_runtime_background_tasks VALUES (?,?,?)", [
+                ("subagent", "another", raw), ("other", "root", raw),
+                ("subagent", "root", json.dumps({"description": "other"}))])
+            self.db.commit()
+            self.assertEqual(Path(self.run_workflow(*args)["response_path"]).read_text(), self.text)
+            self.db.execute("INSERT INTO local_runtime_background_tasks VALUES ('subagent','root',?)", (raw,))
+            self.db.commit()
+            with self.assertRaisesRegex(AgentBoxError, "Cannot verify"):
+                self.run_workflow(*args)
+
     def test_long_native_answer_returns_every_byte_without_relaxing_the_assignment_limit(self):
         """A successful child may outgrow both the provider summary and the input budget."""
         launch = self.launch("--native")

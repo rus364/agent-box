@@ -10,6 +10,7 @@ about ownership as the installs were: only what agent-box put there.
 ``--purge`` is the separate, irreversible decision -- it deletes the config
 file, which is where the Telegram and Vikunja tokens live.
 """
+import contextlib
 import io
 import json
 import os
@@ -405,11 +406,8 @@ class UninstallTests(UninstallTestCase):
         profile.rename(self.root / "rescued")
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
-    def test_purge_waits_for_a_plain_minimax_session_in_an_unselected_account(self):
-        """A launch without an observer holds only its admission byte lock through exec."""
-        self._installed_state()
-        account = self.state / "previous"
-        account.mkdir()
+    @contextlib.contextmanager
+    def _plain_minimax_session(self, account):
         code = """
 import sys
 from pathlib import Path
@@ -422,11 +420,19 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                               stdout=subprocess.PIPE, text=True) as session:
             try:
                 self.assertEqual(session.stdout.readline(), "ready\n")
-                self.assertEqual(self._uninstall("--purge", "--yes"), 1)
-                self.assertTrue((account / runtime.mcode_bridge.LOCK).is_file())
+                yield
             finally:
                 session.communicate(input="done\n", timeout=10)
         self.assertEqual(session.returncode, 0)
+
+    def test_purge_waits_for_a_plain_minimax_session_in_an_unselected_account(self):
+        """A launch without an observer holds only its admission byte lock through exec."""
+        self._installed_state()
+        account = self.state / "previous"
+        account.mkdir()
+        with self._plain_minimax_session(account):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertTrue((account / runtime.mcode_bridge.LOCK).is_file())
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
     def test_purge_recognizes_an_edited_scout_pair_moved_during_the_session(self):
@@ -484,22 +490,53 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         (yc / "config.yaml").write_text("profiles:\n" + "".join(f"  {name}:\n    federation-id: demo\n" for name in names))
         self.assertIn("agents", kubeconfigs.discover().files)
         for args in ((), ("--purge", "--yes")):
-            selected = names if args else ["agents"]
             config = Config.from_dict({"credentials": {
-                "kubernetes": {"enabled": True, "files": selected},
-                "cloud": {"enabled": True, "yc": {"profiles": selected}},
+                "kubernetes": {"enabled": True, "files": names},
+                "cloud": {"enabled": True, "yc": {"profiles": names}},
             }})
             with self.subTest(args=args):
                 self.assertEqual(kubeconfigs.sync(config, "ws"), [])
                 self.assertEqual(cloud._sync_yc(config, "ws"), [])
                 for target in (kubeconfigs.runtime_dir("ws"), cloud.runtime_dir("ws") / "credentials"):
-                    self.assertEqual({f.name for f in target.iterdir()}, set(selected))
+                    self.assertEqual({f.name for f in target.iterdir()}, set(names))
+                    (target / runtime.mcode_bridge.LOCK).chmod(0o400)
                 self.assertEqual(self._uninstall(*args), 0)
                 self.assertFalse(self.kubeconfig_copies.exists())
                 self.assertFalse(self.cloud_copies.exists())
                 self.assertEqual(self.state.exists(), not args)
                 self.assertTrue(all((kube / name).is_file() for name in names))
                 self.assertTrue(all((yc / "credentials" / name).is_file() for name in names))
+
+    def test_an_active_account_inside_named_credentials_keeps_its_read_only_lock_until_exit(self):
+        """A real plain client can still have a byte lock when its directory also stores copies."""
+        self._installed_state()
+        account = kubeconfigs.runtime_dir("ws")
+        lock = account / runtime.mcode_bridge.LOCK
+        with self._plain_minimax_session(account):
+            lock.chmod(0o400)
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertTrue(lock.is_file())
+            self.assertTrue((account / "config").exists())
+            self.assertFalse(self.cloud_copies.exists())
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertFalse(account.exists())
+
+    def test_named_credential_lock_lookalikes_do_not_redirect_cleanup(self):
+        """The writable YC store can contain a replacement link or directory instead of a file."""
+        self._installed_state()
+        external = self.root / "original"
+        external.write_text("kept")
+        for name in ("link", "directory"):
+            location = cloud.runtime_dir(name) / "credentials" / runtime.mcode_bridge.LOCK
+            location.parent.mkdir(parents=True)
+            if name == "link":
+                location.symlink_to(external)
+            else:
+                location.mkdir()
+                (location / "copy").write_text("rendered")
+        self.assertEqual(self._uninstall(), 0)
+        self.assertFalse(self.cloud_copies.exists())
+        self.assertEqual(external.read_text(), "kept")
 
     def test_foreign_agents_file_in_a_real_account_still_defers_purge(self):
         """The same spelling at the root of a custom MiniMax account is user-owned."""

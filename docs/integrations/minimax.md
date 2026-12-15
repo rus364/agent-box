@@ -110,7 +110,7 @@ still need separate evidence before claiming parity.
 | Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Managed roles and four API formats | Loopback protocol tests and mixed routes passed. Live named endpoints remain open. |
 | Delegate a research question | Native or managed scout | Native or managed scout | [Foreground scout](#native-scout) or managed | Global host account and synthetic file verified. Host and offline image matched on tool and role controls. |
 | Coordinate a tracked change | Local and PR flows | Same | Same | Eight disposable runs, two directions in each mode on host and image. GitHub and model services simulated. Live PR and bot judgment remain open. |
-| Keep one writer and an independent reviewer | Native profiles or scoped managed tools | Same | Managed workers, reviewers and sync | All 18 managed writer pairs refused overlap. A denied scout save left the sample unchanged. |
+| Keep one writer and an independent reviewer | Native profiles or scoped managed tools | Same | Managed workers, reviewers and sync | All 18 managed writer pairs refused overlap. A denied scout save left the sample unchanged. [Child memory check](#child-memory-check). |
 
 ## Native scout
 
@@ -165,9 +165,28 @@ before dispatch if the native tool is unavailable.
 
 Standalone MiniMax sessions retain their own task tools. An agent-box
 coordinator follows the workflow route. Assigned roles cannot delegate.
-A separate task ID leaves the parent's memory policy in effect in 0.8.8.
 Internal helpers and sibling judgments cannot supply independent review.
 Workers and Plan sync run managed to share grants and writer exclusion.
+
+### Child memory check
+
+From the repository root with `@minimax-ai/code` 0.8.8 and Node on
+`PATH`, run the following on the host or in the workspace image.
+Use the actual binaries if your version manager needs the normal home.
+
+```bash
+mcode --version
+python3 tools/mcode_memory_fixture.py
+```
+
+The probe uses a temporary home, a fresh `MINIMAX_DATA_DIR` and a loopback
+model. It runs `mcode exec --no-ptc --advisor off --permission smart --max-steps 3 --output-format stream-json`
+with a synthetic prompt. The model requests one foreground `task`. The
+probe reads only the test database and compares the two sessions' `memoryPolicy`.
+On both host and image, the IDs differed but `recallEnabled`, `writeEnabled`
+and `recallLocked` were true for both, with the same `recallLockedAtMs`.
+This measures policy. It cannot establish what the child recalled.
+Agent-box therefore uses a separate managed reviewer.
 
 ## Managed workflow roles
 

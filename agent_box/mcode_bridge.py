@@ -12,6 +12,7 @@ import select
 import shlex
 import socket
 import stat
+import struct
 import subprocess
 import sys
 
@@ -424,14 +425,23 @@ def _session_lock(stack, folder, flags):
 
 
 @contextlib.contextmanager
-def purge_guard(folder, directory):
+def purge_guard(folder, directory, *, named_credentials=False):
     """Observer-free launches hold only the admission byte locks through exec."""
     with contextlib.ExitStack() as stack:
-        lock = _session_lock(stack, folder, os.O_RDWR)
+        lock = _session_lock(stack, folder, os.O_RDONLY if named_credentials else os.O_RDWR)
         try:
             fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if named_credentials:
+                # An arbitrary credential copy can share the lock name and
+                # be read-only. The directory lock already fences admissions.
+                # Probe existing byte locks with Linux's 64-bit struct flock.
+                layout = struct.Struct("hhqqi0q")
+                probe = layout.pack(fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+                if layout.unpack(fcntl.fcntl(lock, fcntl.F_GETLK, probe))[0] != fcntl.F_UNLCK:
+                    raise BlockingIOError
+            else:
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise AgentBoxError(f"MiniMax: finish the active session in {directory} before purge") from None
         yield
