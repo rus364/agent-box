@@ -747,8 +747,17 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
                     raise
                 report.append(f"MiniMax: scout observer unavailable, using managed scouting: {exc}")
             else:
-                if observer and scout:
-                    os.environ[mcode.SCOUT_PID] = str(os.getpid())
+                if observer and scout and active_scout.fd is not None:
+                    # Reused profiles bypass publication, including its check
+                    # for unattended removal. Gate new and overlapping runs alike.
+                    try:
+                        supported = atomicio.profile_leases_supported(Path(f"/proc/self/fd/{active_scout.fd}"))
+                    except OSError:
+                        supported = False
+                    if supported:
+                        os.environ[mcode.SCOUT_PID] = str(os.getpid())
+                    else:
+                        report.append("MiniMax: cannot verify file leases, using managed scouting.")
                 yield report
                 return
         finally:

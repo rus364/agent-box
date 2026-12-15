@@ -147,14 +147,15 @@ If `agents` or `agents/ab-scout` is a link or a regular file, agent-box
 leaves it untouched and uses managed scouting. Cleanup skips link targets.
 If an editor prevents retirement, `agent-box config check mcode` reports
 the idle account's pending cleanup. Close the editor and run
-`agent-box config apply` on the same account. If the role directory had
-moved, the observer keeps a private JSON note with its path in the
-account's `.agent-box-scout-recovery` directory. Agent-box never follows
+`agent-box config apply` on the same account. If the directory moved and
+an edit, recovery copy or blocked file remains, the observer records the
+location in a private JSON note under `.agent-box-scout-recovery`. Agent-box never follows
 that stored path automatically. `agent-box config check mcode` and
 cleanup report the note directory even when `agents/ab-scout` is absent.
 Inspect the named directory and any edits, move it back to
 `agents/ab-scout` (or move surviving files outside agent-box state),
-remove the note and its empty directory, and run `agent-box config apply` on the same account.
+remove the note and its empty directory, and run `agent-box config apply`
+on the same account. Move both notes and edits out of state before purge.
 A conflicting profile, ambiguous active turn, different model, default
 effort, external connection or unsupported tool mode keeps the run managed.
 An overlapping session cannot replace a live profile. If only the scout

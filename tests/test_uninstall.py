@@ -444,6 +444,8 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         with runtime.mcode_bridge.registrations(account, (), scout=models):
             (account / "agents/ab-scout").rename(moved)
             (moved / "agent.md").write_text("personal")
+        # Resolve the hint first. The edit itself must still stop purge.
+        (account / ".agent-box-scout-recovery").rename(self.root / "notes")
         self.assertEqual(self._uninstall("--purge", "--yes"), 1)
         self.assertEqual((moved / "agent.md").read_text(), "personal")
         moved.rename(self.root / "rescued")
@@ -468,6 +470,10 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                       runtime.mcode_bridge.registrations(account, (), scout=models)):
                     (account / "agents/ab-scout").rename(moved)
                 self.assertEqual(list(moved.iterdir()), [moved / name])
+                notes = account / ".agent-box-scout-recovery"
+                note, = notes.iterdir()
+                self.assertEqual(json.loads(note.read_text()), str(moved))
+                notes.rename(self.root / (name + "-notes"))
                 for _ in range(2):
                     self.assertEqual(self._uninstall("--purge", "--yes"), 1)
                     self.assertEqual((moved / name).read_text(), "late")

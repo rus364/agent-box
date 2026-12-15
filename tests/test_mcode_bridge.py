@@ -702,6 +702,41 @@ input()
                       bridge.registrations(root, (), scout=models, launch=launch, observer=observe)):
                     self.assertEqual((source / "agent.md").read_text(), "personal")
 
+    def test_moved_edits_and_recovery_copies_stay_discoverable_after_normal_exit(self):
+        """The observer cannot deliver even a successful preservation notice after its client exits."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        for name in ("agent.md", "agent.md.agent-box", ".agent-box-edit-12345678/copy"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with bridge.registrations(root, (), scout=models):
+                    moved = (root / "agents/ab-scout").rename(root / "moved")
+                    (moved / name).parent.mkdir(exist_ok=True)
+                    (moved / name).write_text("personal")
+                notes = root / ".agent-box-scout-recovery"
+                self.assertIn(str(notes), str(bridge.cleanup_profile(root)))
+                note, = notes.iterdir()
+                self.assertEqual(json.loads(note.read_text()), str(moved))
+                self.assertEqual((moved / name).read_text(), "personal")
+
+    def test_crash_leftovers_on_a_lease_free_mount_cannot_enable_native_scouting(self):
+        """An unchanged role can match its digest even when unattended retirement is impossible."""
+        from agent_box import agent_profiles
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        self.assertEqual(agent_profiles.sync_mcode(self.root, models), [])
+        real = fcntl.fcntl
+
+        def no_leases(fd, operation, *args):
+            if operation == fcntl.F_SETLEASE:
+                raise PermissionError("leases disabled")
+            return real(fd, operation, *args)
+
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(fcntl, "fcntl", no_leases):
+            with bridge.registrations(self.root, (), scout=models, observer=mock.Mock()) as report:
+                self.assertNotIn(mcode.SCOUT_PID, os.environ)
+                self.assertIn("managed", str(report))
+        self.assertEqual(bridge.cleanup_profile(self.root), [])
+        self.assertFalse((self.root / "agents/ab-scout/agent.md").exists())
+
     def test_an_open_writer_in_a_moved_role_leaves_a_location_for_manual_recovery(self):
         """After exit the observer is the only process that knows where the editor is saving."""
         models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]

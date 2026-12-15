@@ -368,6 +368,7 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
             fd = active_scout.fd
             location = Path(os.readlink(f"/proc/self/fd/{fd}"))
         directory = Path(f"/proc/self/fd/{fd}")
+        previous = len(messages)
         with os.scandir(fd) as entries:
             for entry in entries:
                 if RECOVERY_DIRECTORY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
@@ -387,13 +388,15 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
                         reconcile_file(path, None, messages, temporary=True)
         except (AgentBoxError, OSError) as exc:
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
-            if not check and _scout_detached(home, fd):
-                location = Path(os.readlink(directory))
-                _scout_recovery(home, messages, location)
         else:
             if preserved is not None and not check and not content:
                 preserved.extend(line.replace(str(directory), str(location)) for line in messages)
                 return []
+        # A successful ownership check can still leave an edit. A detached
+        # observer has no caller to receive either kind of diagnostic.
+        if not check and len(messages) > previous and _scout_detached(home, fd) and os.listdir(fd):
+            location = Path(os.readlink(directory))
+            _scout_recovery(home, messages, location)
         return [line.replace(str(directory), str(location)) for line in messages]
 
 

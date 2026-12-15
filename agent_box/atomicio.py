@@ -274,18 +274,18 @@ def _retire_shared_entry(path, matches, *, retain=None, replacement=None, profil
             directory.rmdir()
 
 
+def profile_leases_supported(parent):
+    """Probe a private inode on this mount so an actual editor cannot affect the result."""
+    with tempfile.TemporaryDirectory(dir=parent) as root:
+        probe = Path(root) / "probe"
+        probe.touch(mode=0o600)
+        return _can_discard_profile(probe, probe.stat(), b"", _shared_attributes(probe))
+
+
 def retire_shared_file(path, original, original_stat, *, recoveries=None):
     conflict = f"{path} changed or could still be open for writing; close editors and retry removal"
     attributes = _snapshot_attributes(path, original_stat, conflict)
-    # A disabled lease facility can return the same error as an active
-    # writer. Probe an inode with no other openers on this mount.
-    retain = None
-    if recoveries is not None:
-        with tempfile.TemporaryDirectory(dir=path.parent) as root:
-            probe = Path(root) / "probe"
-            probe.touch(mode=0o600)
-            if not _can_discard_profile(probe, probe.stat(), b"", _shared_attributes(probe)):
-                retain = recoveries
+    retain = recoveries if recoveries is not None and not profile_leases_supported(path.parent) else None
     matches = _can_discard_profile if retain is None else _matches_exchanged_file
     if not _retire_shared_entry(path, lambda claimed: matches(
             claimed, original_stat, original, attributes), retain=retain, profile=True):
