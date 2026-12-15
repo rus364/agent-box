@@ -98,10 +98,9 @@ conversation can finish that check. Until then automatic recovery is disabled.
 ## What has been checked
 
 Both modes apply unless a row specifies one. The Claude and Codex columns
-describe their existing interfaces. The last column records MiniMax checks
-on Linux amd64 using disposable profiles, local model responses and test
-credentials. A fixture exercises the indicated boundary only. Open checks
-still need separate evidence before claiming parity.
+describe their existing interfaces. MiniMax checks used Linux amd64,
+disposable profiles, local model responses and test credentials unless the
+evidence says otherwise. Open checks still need evidence before claiming parity.
 
 | User action | Claude Code | Codex CLI | MiniMax Code | Evidence and open checks |
 | --- | --- | --- | --- | --- |
@@ -123,6 +122,9 @@ still need separate evidence before claiming parity.
 | Open [Herdr Desktop](herdr.md) and switch terminals | Desktop profiles and hooks | Desktop profiles and hooks | Native program status and observer hooks | Core 0.1.23 showed completion and two simultaneous permission requests. Reattach transferred one pane and its status. Denial left its sibling blocked. Graphical App interaction remains open. |
 | Recover a lost provider | Exact `--resume` | Exact `resume` | Exact `--session` | With synthetic subscription and native API-key profiles, killed a host process and a whole box. Both restored the original prompt. SQLite recorded the second prompt under the same ID. Changed account, policy or worktree refused in tests. |
 | Use named external APIs and workflow roles | Managed and native routes | Managed and native routes | Managed roles and four API formats | Loopback protocol tests and mixed routes passed. Live named endpoints remain open. |
+| [Keep a subscription reserve](workflow.md#models-and-routing) | Applicable Claude subscription windows | Applicable Codex subscription windows | Token Plan five-hour and weekly windows. Native API-key billing supplies no windows. | Fixtures cover reserve fallback and bypass for named APIs. Both MiniMax windows were observed on one Global host account. Live reserve fallback, exhaustion and box quota remain open. |
+| Weight workflow vendors | `claude` or named API weight | `codex` or named API weight | `mcode` or named API weight | Local tests cover Claude/Codex rotation and counters by role and tier. Tests distinguish `mcode` from a named `@mcode` API and select the latter from host and box snapshots. Live mixed balancing remains open. |
+| Route by task tier or pin a session | Tier lists for worker, reviewer and sync. Role flags override tiers, reserve and balancing. | Same | Same, including MiniMax model and effort pins | Local tests cover tier and pin precedence. A mixed fixture selects Claude when the MiniMax tier opener reaches reserve, then selects MiniMax with a session pin. Live mixed routing remains open. |
 | Delegate a research question | Native or managed scout | Native or managed scout | [Foreground scout](#native-scout) or managed | Global host account and synthetic file verified. Host and offline image matched on tool and role controls. |
 | Coordinate a tracked change | Local and PR flows | Same | Same | Eight disposable runs, two directions in each mode on host and image. GitHub and model services simulated. Live PR and bot judgment remain open. |
 | Keep one writer and an independent reviewer | Native profiles or scoped managed tools | Same | Managed workers, reviewers and sync | All 18 managed writer pairs refused overlap. A denied scout save left the sample unchanged. [Child memory check](#child-memory-check). |

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
-from . import api_models
+from . import api_models, speed
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
                               external_model_entry, model_settings, valid_model, valid_name,
@@ -318,7 +318,7 @@ EFFORT_HELP = {
     "ultra": "Codex's highest reasoning level; the slowest and most expensive.",
 }
 SPEED_HELP = {
-    "inherit": "Keep the session's or provider's speed; the only choice for external APIs and native agents.",
+    "inherit": "Keep the session's or provider's speed. Required for MiniMax Code, external APIs and native agents.",
     "standard": "Explicitly turn fast mode off; runs as a managed CLI.",
     "fast": "Request faster output at higher provider usage or cost; runs as a managed CLI.",
 }
@@ -491,8 +491,8 @@ def help_for(path):
     """Return complete help for every static and generated menu entry."""
     dotted = ".".join(path)
     if path[0] == "workflow" and path[-1] == "speed":
-        return ("Inherit preserves session/provider speed; standard explicitly disables fast; fast requests higher speed at higher provider usage/cost. "
-                "Independent of effort. Explicit speed uses managed CLI; native agents inherit speed. External APIs support inherit only.")
+        return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher usage or cost. "
+                "Explicit speed uses managed CLI and is independent of effort.")
     if dotted in HELP:
         return HELP[dotted]
     rel = external(path)
@@ -1231,6 +1231,9 @@ def edit(config, *, project=None):
                 chosen = pick_model(screen, spec)
                 if chosen:
                     spec["provider"], spec["api_provider"], spec["model"] = chosen
+                    # Standard tests CLI and API support without imposing the fast model allowlist.
+                    if speed.configuration_error(spec["provider"], {**spec, "speed": "standard"}):
+                        spec["speed"] = "inherit"
                     changed = True
             elif action == 1:
                 options = candidate_efforts(spec, draft)
@@ -1240,12 +1243,15 @@ def edit(config, *, project=None):
                 if picked is not None:
                     spec["effort"], changed = options[picked], True
             elif action == 2:
-                from .speed import SPEEDS
-                picked = choose(screen, list(SPEEDS), f"{title} / {index + 1} / speed",
-                                SPEEDS.index(spec.get("speed", "inherit")) if spec.get("speed", "inherit") in SPEEDS else 0,
-                                explanation=help_for(("workflow", "speed")), details=[SPEED_HELP[speed] for speed in SPEEDS])
+                restriction = speed.configuration_error(spec["provider"], {**spec, "speed": "standard"})
+                options = ("inherit",) if restriction else speed.SPEEDS
+                current = spec.get("speed", "inherit")
+                picked = choose(screen, list(options), f"{title} / {index + 1} / speed",
+                                options.index(current) if current in options else 0,
+                                explanation=f"{restriction}." if restriction else help_for(("workflow", "speed")),
+                                details=None if restriction else [SPEED_HELP[option] for option in options])
                 if picked is not None:
-                    spec["speed"], changed = SPEEDS[picked], True
+                    spec["speed"], changed = options[picked], True
             elif action == 3 and index:
                 models[index - 1], models[index] = models[index], models[index - 1]
                 index, changed = index - 1, True

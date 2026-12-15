@@ -15,6 +15,7 @@ from unittest import mock
 
 from agent_box import kubeconfigs, launch_options, paths, runtime
 from agent_box.config import Config
+from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 
 STATIC = """\
@@ -202,6 +203,56 @@ class DiscoveryTests(IsolatedKube):
 
 
 class SyncTests(IsolatedKube):
+    def test_runtime_link_cannot_overwrite_a_staged_minimax_profile(self):
+        """Refreshing selected kubeconfigs must leave the linked account and its mode intact."""
+        self.write("config.yaml", STATIC)
+        account = self.root / "custom-minimax"
+        account.mkdir()
+        account.chmod(0o750)
+        files = {"config.yaml": "minimaxModelSource: token_plan\n", "settings": "personal"}
+        for name, data in files.items():
+            (account / name).write_text(data)
+        directory = kubeconfigs.runtime_dir("ws")
+        directory.parent.mkdir(parents=True)
+        directory.symlink_to(account, target_is_directory=True)
+
+        with self.assertRaisesRegex(AgentBoxError, "runtime directory"):
+            kubeconfigs.sync(kube_config(["config.yaml"]), "ws")
+
+        self.assertEqual(directory.readlink(), account)
+        self.assertEqual(account.stat().st_mode & 0o777, 0o750)
+        self.assertEqual({entry.name: entry.read_text() for entry in account.iterdir()}, files)
+
+    def test_non_directory_runtime_path_remains_untouched(self):
+        """A file in the runtime directory's place is a launch error and must be preserved."""
+        directory = kubeconfigs.runtime_dir("ws")
+        directory.parent.mkdir(parents=True)
+        directory.write_text("personal")
+        with self.assertRaisesRegex(AgentBoxError, "runtime directory"):
+            kubeconfigs.sync(kube_config(["config.yaml"]), "ws")
+        self.assertEqual(directory.read_text(), "personal")
+
+    def test_runtime_path_replaced_during_account_check_refuses_refresh(self):
+        """The MiniMax account check must still describe the directory that receives the copies."""
+        self.write("config.yaml", STATIC)
+        directory = kubeconfigs.runtime_dir("ws")
+        directory.mkdir(parents=True)
+        original = self.root / "moved"
+        target = self.root / "target"
+        target.mkdir()
+        check = runtime.mcode_bridge.check_credential_store
+
+        def replace(path):
+            path.rename(original)
+            path.symlink_to(target, target_is_directory=True)
+            check(path)
+
+        with (mock.patch.object(runtime.mcode_bridge, "check_credential_store", side_effect=replace),
+              self.assertRaisesRegex(AgentBoxError, "changed during refresh")):
+            kubeconfigs.sync(kube_config(["config.yaml"]), "ws")
+        self.assertEqual(list(original.iterdir()), [])
+        self.assertEqual(list(target.iterdir()), [])
+
     def test_only_chosen_files_are_copied_byte_for_byte_and_privately(self):
         exact = STATIC.encode() + b"# \xff not UTF-8\r\n"
         self.write("prod.kubeconfig", exact)
@@ -339,9 +390,12 @@ class K3sStandardPathTests(IsolatedKube):
         (root / "cache").mkdir(parents=True)
         cached = root / "cache/kept"
         cached.write_text("discovery")
+        stale = root / "stale"
+        stale.symlink_to(cached)
         kubeconfigs.sync(settings, "ws", k3s_config=source)
         self.assertEqual((root / "config").read_text(), STATIC)
         self.assertEqual((root / "k3s.yaml").read_bytes(), source.read_bytes())
+        self.assertFalse(stale.is_symlink())
         source.write_text(STATIC + "# renewed\n")
         inode = root.stat().st_ino
         kubeconfigs.sync(settings, "ws", k3s_config=source)
@@ -368,7 +422,6 @@ class K3sStandardPathTests(IsolatedKube):
 
     def test_reserved_names_fail_before_overwriting_host_copies(self):
         """Cache and sidecar names cannot silently hide a selected credential."""
-        from agent_box.errors import AgentBoxError
         for name in ("cache", "k3s.yaml"):
             self.write(name, STATIC)
             settings = kube_config([name])

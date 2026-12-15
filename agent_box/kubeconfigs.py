@@ -17,7 +17,10 @@ the copy, which stays exact.
 """
 from __future__ import annotations
 
+import errno
+import os
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -297,37 +300,59 @@ def sync(config, workspace_id: str, *, k3s_config: Path | None = None) -> list[s
         from .runtime import remove_credential_tree
         remove_credential_tree(directory)
         return []
-    mcode_bridge.check_credential_store(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    directory.chmod(0o700)
-    problems: list[str] = []
-    names = chosen.files if chosen.active else []
-    for name in names:
-        source = KUBECONFIG_DIR / name
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    with suppress(FileExistsError):
+        directory.mkdir(mode=0o700)
+    try:
+        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise AgentBoxError(f"Refusing kubeconfig runtime directory {directory}. Use a real directory.") from exc
+        raise
+    try:
+        mcode_bridge.check_credential_store(directory)
+        # The guard inspects the live path and skips links. Refuse a replacement before writing.
         try:
-            # A symlink is followed: the box gets its target's content as a plain file.
-            data = source.read_bytes()
-        except OSError as exc:
-            # A file gone from the host must not live on in the box as a stale copy.
-            (directory / name).unlink(missing_ok=True)
-            if not isinstance(exc, FileNotFoundError):
-                problems.append(f"Kubeconfig {source}: unreadable ({exc.__class__.__name__}); not forwarded")
-            elif source.is_symlink():
-                problems.append(f"Kubeconfig {name} is a symlink to the missing {source.readlink()}; not forwarded")
-            else:
-                problems.append(f"Kubeconfig {name} is not in {KUBECONFIG_DIR}; untick it in agent-box config")
-            continue
-        atomic_write_bytes(directory / name, data, 0o600)
-        summary = describe(data.decode("utf-8", "replace"))
-        problems += [f"Kubeconfig {name}: {warning}" for warning in
-                     [*summary.warnings, *_yc_warnings(config, summary), *_aws_warnings(config, summary)]]
-    kept = {*names, "cache"}
-    if config.box.k3s.enabled:
-        if k3s_config is None:
-            raise AgentBoxError("Built-in k3s kubeconfig source is missing")
-        atomic_write_bytes(directory / CONTAINER_K3S_KUBECONFIG.name, k3s_config.read_bytes(), 0o600)
-        kept.add(CONTAINER_K3S_KUBECONFIG.name)
-    for path in directory.iterdir():
-        if path.name not in kept:
-            path.unlink(missing_ok=True)
-    return problems
+            same = os.path.samestat(os.fstat(folder), directory.lstat())
+        except FileNotFoundError:
+            same = False
+        if not same:
+            raise AgentBoxError(f"Kubeconfig runtime directory {directory} changed during refresh. Retry the launch.")
+        os.fchmod(folder, 0o700)
+        # Keep atomic writes anchored to the opened directory even if its name changes.
+        rendered = Path(f"/proc/self/fd/{folder}")
+        problems: list[str] = []
+        names = chosen.files if chosen.active else []
+        for name in names:
+            source = KUBECONFIG_DIR / name
+            try:
+                # A symlink is followed: the box gets its target's content as a plain file.
+                data = source.read_bytes()
+            except OSError as exc:
+                # A file gone from the host must not live on in the box as a stale copy.
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=folder)
+                if not isinstance(exc, FileNotFoundError):
+                    problems.append(f"Kubeconfig {source}: unreadable ({exc.__class__.__name__}); not forwarded")
+                elif source.is_symlink():
+                    problems.append(f"Kubeconfig {name} is a symlink to the missing {source.readlink()}; not forwarded")
+                else:
+                    problems.append(f"Kubeconfig {name} is not in {KUBECONFIG_DIR}; untick it in agent-box config")
+                continue
+            atomic_write_bytes(rendered / name, data, 0o600)
+            summary = describe(data.decode("utf-8", "replace"))
+            problems += [f"Kubeconfig {name}: {warning}" for warning in
+                         [*summary.warnings, *_yc_warnings(config, summary), *_aws_warnings(config, summary)]]
+        kept = {*names, "cache"}
+        if config.box.k3s.enabled:
+            if k3s_config is None:
+                raise AgentBoxError("Built-in k3s kubeconfig source is missing")
+            atomic_write_bytes(rendered / CONTAINER_K3S_KUBECONFIG.name, k3s_config.read_bytes(), 0o600)
+            kept.add(CONTAINER_K3S_KUBECONFIG.name)
+        for name in os.listdir(folder):
+            if name not in kept:
+                with suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=folder)
+        return problems
+    finally:
+        os.close(folder)

@@ -259,8 +259,15 @@ def _config_fields(raw, *, keys_only=False):
 
     lines = [line for line in raw.decode("utf-8-sig").splitlines()
              if line.strip() and not line.lstrip().startswith("#")]
-    if lines and lines[0].split("#", 1)[0].strip() == "---":
-        lines.pop(0)
+    first = 0
+    while first < len(lines) and lines[first].startswith("%"):
+        first += 1
+    start = lines[first].lstrip() if first < len(lines) else ""
+    if re.match(r"---(?=[ \t#]|$)", start):
+        content = start[3:].lstrip()
+        lines = ([content] if content and not content.startswith("#") else []) + lines[first + 1:]
+    elif first:
+        raise ValueError
     if lines and lines[-1].split("#", 1)[0].strip() == "...":
         lines.pop()
     if not lines:

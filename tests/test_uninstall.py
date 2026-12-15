@@ -597,7 +597,7 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 self.assertFalse(config.exists())
 
     def test_staged_minimax_settings_survive_refresh_and_uninstall_before_first_use(self):
-        """A staged API profile can share YC's filename before MiniMax creates its state directories."""
+        """Staged settings may be the only account evidence in a rendered credential directory."""
         self._installed_state()
         yc = self.root / "yc"
         yc.mkdir()
@@ -606,13 +606,23 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         enabled = Config()
         enabled.credentials.cloud.enabled = True
         enabled.credentials.cloud.yc = ["work"]
+        enabled.credentials.kubernetes.enabled = True
+        enabled.credentials.kubernetes.files = ["config.yaml"]
+        kube = self.root / "kube"
+        kube.mkdir()
+        (kube / "config.yaml").write_text("kind: Config\n")
+        self.enterContext(mock.patch.object(kubeconfigs, "KUBECONFIG_DIR", kube))
         cases = (
             (cloud.runtime_dir("ws"), "minimaxModelSource: minimax_api_key\nminimax_api: {apiKey: fixture-only}\n"),
             (cloud.runtime_dir("ws") / "credentials/stale", '{"defaultModel":"local","custom_provider":{}}'),
             (kubeconfigs.runtime_dir("ws"), '\ufeff---\n# staged\n"minimaxModelSource": token_plan\n'),
+            (cloud.runtime_dir("ws"), "%YAML 1.2\n--- # staged\nminimaxModelSource: token_plan\n...\n"),
+            (kubeconfigs.runtime_dir("ws"),
+             "--- {minimaxModelSource: minimax_api_key, minimax_api: {apiKey: fixture-only}}\n"),
+            (kubeconfigs.runtime_dir("ws"), "--- minimaxModelSource: token_plan\n"),
         )
         for index, (directory, data) in enumerate(cases):
-            with self.subTest(directory=directory):
+            with self.subTest(case=index):
                 directory.mkdir(parents=True, exist_ok=True)
                 target = directory / "config.yaml"
                 target.write_text(data)
@@ -635,7 +645,10 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         (cloud.runtime_dir("ws") / "config.yaml").symlink_to(target)
         (cloud.runtime_dir("ws") / "credentials/config.yaml").write_bytes(b"\xff")
         (kubeconfigs.runtime_dir("ws") / "config.yaml").write_text(
-            "# minimaxModelSource: token_plan\nkind: Config\nmetadata:\n  minimax_api: fixture\n")
+            "%YAML 1.2\n---\n# minimaxModelSource: token_plan\nkind: Config\nmetadata:\n  minimax_api: fixture\n")
+        invalid = kubeconfigs.runtime_dir("invalid") / "config.yaml"
+        invalid.parent.mkdir()
+        invalid.write_text("%YAML 1.2\nminimaxModelSource: token_plan\n")
         self.assertEqual(self._uninstall(), 0)
         self.assertEqual(target.read_text(), "minimaxModelSource: token_plan\n")
         self.assertFalse(self.cloud_copies.exists())

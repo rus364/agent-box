@@ -792,6 +792,43 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(result.config.workflow.scout.models[0]["speed"], speed)
                 self.assertEqual(config.workflow.scout.models[0]["speed"], "fast")
 
+    def test_restricted_candidates_offer_only_inherit_with_the_reason(self):
+        """The speed editor must hide choices that built-in MiniMax and external APIs reject."""
+        import curses
+        opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                  *select("models", ("workflow", "scout")), "\n", "\n", curses.KEY_DOWN, curses.KEY_DOWN, "\n"]
+        for provider, model, api, reason in (
+            ("mcode", "minimax/MiniMax-M4", "", "MiniMax Code has no service tier switch"),
+            ("codex", "gpt-6-astra", "lab", "Explicit speed is not supported for external API candidates"),
+        ):
+            with self.subTest(provider=provider):
+                config = Config()
+                config.workflow.scout.models = [dict(provider=provider, model=model, api_provider=api,
+                                                     effort="default", speed="inherit")]
+                _, screen = self.edit(config, [*opened, *["\x1b"] * 5])
+                speed_frame = next(frame for frame in screen.frames if "/ speed" in frame.splitlines()[0])
+                rows = {line.partition("|")[0].strip() for line in speed_frame.splitlines()}
+                self.assertEqual(rows & set(config_menu.SPEED_HELP), {"inherit"})
+                details = " ".join(line.partition("|")[2].strip() for line in speed_frame.splitlines())
+                self.assertIn(reason, details)
+
+    def test_switching_to_minimax_resets_explicit_speed(self):
+        """A switch of model and CLI must leave a draft that can be saved immediately."""
+        import curses
+        opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                  *select("models", ("workflow", "scout")), "\n", "\n", "\n"]
+        save = ["\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n", "\x1b"]
+        for speed in ("standard", "fast"):
+            with self.subTest(speed=speed):
+                config = Config()
+                config.workflow.scout.models = [dict(provider="codex", model="gpt-6-astra", api_provider="",
+                                                     effort="default", speed=speed)]
+                model = "minimax/MiniMax-M4"
+                result, _ = self.edit(config, [*opened, *model, "\n", *save])
+                self.assertIsNotNone(result)
+                self.assertEqual(result.config.workflow.scout.models[0],
+                                 dict(provider="mcode", model=model, api_provider="", effort="default", speed="inherit"))
+
     def test_picker_offers_all_clis_keeps_an_unknown_current_model_and_refreshes_catalogs_once(self):
         """Any CLI's model may serve any role, so a Codex list offers Claude models too."""
         import curses
