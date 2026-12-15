@@ -930,7 +930,7 @@ PATCH_VIEWS = ("full.diff",)
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
-              with_source=False, patch_receipt=None):
+              with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
@@ -1078,7 +1078,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             raw = os.read(src, NAV_PAGE_MAX_BYTES + 1)
             if (len(raw) != info.st_size or not raw.startswith(NAV_HEADER_PREFIX)
                     or not raw.endswith(b"\n") or not nav_page_fits(raw)
-                    or not verify_nav_page_digest(base_fd, fd, leaf, raw)
+                    or not verify_nav_page_digest(base_fd, fd, leaf, raw, binding=nav_binding, cache=nav_cache)
                     or os.fstat(src).st_ctime_ns != info.st_ctime_ns):
                 raise NavigationEvidenceError
             page_text = raw.decode("utf-8")
@@ -1090,15 +1090,17 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 text, source = page_text, True
             if not with_source:
                 return text
+            rows = text
+            if recovery is not None and recovery[2] and text.startswith(f"{recovery[0]}\t"):
+                # A partial physical line can expose text that looks like a row label.
+                rows = text.partition("\n")[2]
             if NAV_PATCH_PAGE_PATTERN.fullmatch(leaf):
                 if not source or patch_receipt is not None and patch_receipt.exists():
                     return text, False
-                # A recovery offset can expose text that looks like a row label.
-                rows = text.partition("\n")[2] if args.get("offset") else text
                 selected = nav_patch_line_numbers(rows)
                 return text, bool(selected) and patch_delivery(base_fd, selected)
             if NAV_INDEX_PAGE_PATTERN.fullmatch(leaf):
-                return text, source and nav_inventory_delivered(text)
+                return text, source and nav_inventory_delivered(rows)
             return text, False
 
         patch = with_source and leaf in PATCH_VIEWS
@@ -1210,10 +1212,15 @@ def _read_slice(lines, start, count, offset, *, selected=None):
         if i >= start + count or size == 65536 and i != previous:
             result.append(f"[more at line {i}]")
             return "".join(result), True, source
+        skip = max(0, offset - cursor) if i == start else 0
+        if i == start and skip >= len(line):
+            cursor += len(line)
+            continue
         if i != previous:
             result.append(f"{i}\t")
-            previous, cursor = i, 0
-        skip = min(len(line), max(0, offset - cursor)) if i == start else 0
+            previous = i
+            if i != start:
+                cursor = 0
         shown = line[skip:skip + 65536 - size]
         if shown.strip():
             source = True
@@ -1262,6 +1269,11 @@ def serve(config, work_fds=()):
     role = config["role"]
     root = Path(config["root"])
     catalog = tools(role)
+    reading = config["assignment"].get("required_reads")
+    nav_binding = None
+    if reading is not None and reading.keys() >= {"nav_checksums_sha256", "nav_scope"}:
+        nav_binding = (reading["nav_checksums_sha256"], reading["nav_scope"])
+    nav_cache = {}
     # Decode complete JSON frames from bytes, independently of stdio's locale.
     for line in getattr(sys.stdin, "buffer", sys.stdin):
         delivered = None
@@ -1310,14 +1322,14 @@ def serve(config, work_fds=()):
                         target = root / args["entry"]
                         # A summary scout has only the page directory as its
                         # root. A reviewer receives it alongside the checkout.
-                        reading = config["assignment"].get("required_reads")
                         track = (name == "inspect_path" and reading is not None and (
                             role == "reviewer" and evidence and target.parent in (paths[0], paths[0] / NAV_DIR)
                             or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
                         private = Path(config["failed"]).parent
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
-                                           with_source=track, patch_receipt=private / "read-patch")
+                                           with_source=track, patch_receipt=private / "read-patch",
+                                           nav_binding=nav_binding, nav_cache=nav_cache)
                         text, source = output if track else (output, False)
                         if source:
                             entry_name = target.relative_to(paths[0]).as_posix() if role == "reviewer" and evidence else target.name

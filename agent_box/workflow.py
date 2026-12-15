@@ -592,12 +592,16 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     try:
                         read_delegation_input(root, descriptor)
                     except (AgentBoxError, OSError):
-                        record.update(status="invalid_input", changes=["canonical_input"],
-                                      reason="Canonical input changed after dispatch; result retained without acceptance")
+                        # A native INCONCLUSIVE can explain the missing or damaged input.
+                        if value.get("backend") != "native" or output["report"]["verdict"] != "INCONCLUSIVE":
+                            record.update(
+                                status="invalid_input", changes=["canonical_input"],
+                                reason="Canonical input changed after dispatch; result retained without acceptance")
+                            save_review_state(root, binding, task, state)
+                            return review_result_summary(task, config, state, record, value, path, root)
+                    else:
+                        record["input_checked"] = True
                         save_review_state(root, binding, task, state)
-                        return review_result_summary(task, config, state, record, value, path, root)
-                    record["input_checked"] = True
-                    save_review_state(root, binding, task, state)
                 cleanup_delegation_input(root, descriptor)
                 if state.get("pending") != record["round"]:
                     record.update(status="superseded", changes=["round"],
@@ -1664,6 +1668,8 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
                 from . import text_delivery
                 changed = value["artifacts"]["full.diff"]["sha256"] != hashlib.sha256(b"").hexdigest()
                 required_reads.update(text_delivery.required_reads(pages, changes=changed))
+                required_reads["nav_checksums_sha256"] = value["navigation"]["checksums_sha256"]
+                required_reads["nav_scope"] = f"{boundaries['base_commit']}...{boundaries['head_commit']}"
         return raw.decode("utf-8")
     except (OSError, UnicodeError, AgentBoxError) as exc:
         raise AgentBoxError(f"Delegation input is missing or changed: {exc}") from exc
@@ -2893,6 +2899,11 @@ def native_result(args, root, binding, adapter, config, task):
         descriptor = json.loads((review_evidence_path(root, task.id, round_id) / "descriptor.json").read_text())
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read the native round: {exc}") from exc
+    if (not isinstance(descriptor, dict) or descriptor.get("task") != task.id
+            or descriptor.get("delegation") != round_id or descriptor.get("repository") != repository_key(root)
+            or descriptor.get("binding") != [binding.provider, server_identity(binding.server),
+                                             binding.project, binding.recursive]):
+        raise AgentBoxError("Native review descriptor differs from the pending round")
     review = config.workflow.review
     if args.round is None and (descriptor.get("final_reviewer") or review.final_review and review.policy != "off"):
         raise AgentBoxError("Staged native answers require --round=ROUND from that launch's result_command")
@@ -2900,8 +2911,6 @@ def native_result(args, root, binding, adapter, config, task):
         text = Path(args.result).read_text(encoding="utf-8")
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read the native answer: {exc}") from exc
-    # A damaged input means the reviewer may have read something else; nothing is spent on it.
-    read_delegation_input(root, descriptor)
     if expected := descriptor.get("native"):
         if expected["profile"] == PROJECT_REVIEWER_PROFILE and not args.effort:
             raise AgentBoxError(f"Round {round_id} requires --effort to name the project reviewer's actual reasoning effort")
@@ -2911,9 +2920,16 @@ def native_result(args, root, binding, adapter, config, task):
                 f"Round {round_id} expects profile {expected['profile']} on {expected['provider']} {expected['model']} "
                 f"effort {expected['effort']}; an answer from another model is not recorded. Rerun the reviewer on "
                 f"that profile and submit its answer to this round, or run {expected['managed']}")
+    input_error = None
+    try:
+        read_delegation_input(root, descriptor)
+    except AgentBoxError as exc:
+        input_error = exc
     try:
         report = {**review_report(text), "text": text}
     except ProviderFailure as exc:
+        if input_error is not None:
+            raise input_error from None
         # Like a managed answer without a verdict: the round ends as a failure and a rerun opens a new one.
         with lock(root, "review-budget"):
             state = read_review_state(root, binding, task)
@@ -2926,6 +2942,8 @@ def native_result(args, root, binding, adapter, config, task):
         raise AgentBoxError(f"{exc}; the round ended as failure {state.get('failures', 0)} of "
                             f"{REVIEW_FAILURE_LIMIT} in a row without spending an attempt. Rerun the reviewer "
                             f"via agent-box workflow inspect {task.id}") from None
+    if input_error is not None and report["verdict"] != "INCONCLUSIVE":
+        raise input_error
     effort = args.effort or (expected["effort"] if expected else None)
     route = {"provider": args.provider, "model": args.model, **({"effort": effort} if effort else {}),
              "backend": "native"}

@@ -307,6 +307,11 @@ The synthetic 23-file fixture reached the final file's hunk in two reads
 (`index-000001.txt` then `f0023-p000001.txt`). Both 32 MiB fixtures
 reconstructed the patch byte for byte.
 
+On the 32 MiB single-line fixture, the managed scope reader followed all
+4,875 patch pages consecutively in 1.38 s total (0.283 ms per page). It
+loaded the dispatch-bound checksum ledger once and used O(1) lookups for
+each page without rereading the ledger.
+
 Before bounded navigation, both local entry points packaged a four-file
 fixture in 10–15 ms (13,873-byte handoff, 77-byte required page, 32,612-byte
 patch). Managed Codex review #113 (round 13) saved a 17,081-byte handoff and

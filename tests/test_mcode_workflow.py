@@ -2075,6 +2075,105 @@ open('consumed', 'w').close()
                 self.assertTrue(unreadable.exists())
                 self.assertFalse(failed.exists())
 
+    def test_dispatch_binding_rejects_coordinated_navigation_replacement(self):
+        """A matching page, ledger and manifest cannot change the dispatched evidence."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            checksums = index.with_name(nav.NAV_CHECKSUMS)
+            manifest_path = package / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            binding = (manifest["navigation"]["checksums_sha256"], "base...head")
+            reading = dict(pages=[], changes=True, nav_checksums_sha256=binding[0], nav_scope=binding[1])
+            route = {"assignment": {"required_reads": reading}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+
+            original = page.read_bytes()
+            fake_page = original.replace(b"+new\n", b"+bad\n")
+            fake_checksums = checksums.read_bytes().replace(
+                hashlib.sha256(original).hexdigest().encode(), hashlib.sha256(fake_page).hexdigest().encode()
+            )
+            manifest["navigation"]["checksums_sha256"] = hashlib.sha256(fake_checksums).hexdigest()
+            self.assertNotEqual(manifest["navigation"]["checksums_sha256"], binding[0])
+            for path, data in ((page, fake_page), (checksums, fake_checksums),
+                               (manifest_path, json.dumps(manifest).encode())):
+                replacement = private / path.name
+                replacement.write_bytes(data)
+                replacement.chmod(path.stat().st_mode & 0o777)
+                replacement.replace(path)
+            nav.verify_review_navigation(package, manifest, package)
+
+            with self.assertRaises(role_tools.NavigationEvidenceError):
+                role_tools.file_tool(self.root, [package], "inspect_path", dict(path=page),
+                                     nav_binding=binding, nav_cache={})
+            reply = self.inspect_reply(server, page)
+            self.assertNotIn("isError", reply)
+            self.assertEqual(reply["content"][0]["text"],
+                             "Review navigation evidence is missing, changed, or invalid. "
+                             "Explain the limitation and report INCONCLUSIVE.")
+            self.assertTrue((private / "unreadable-source").exists())
+            self.assertFalse((private / "read-patch").exists())
+            self.assertFalse(failed.exists())
+
+    def test_navigation_reuses_the_dispatched_ledger_across_pages(self):
+        """A verified ledger makes further page reads independent of the ledger size."""
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "evidence"
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            checksums = index.with_name(nav.NAV_CHECKSUMS).read_bytes()
+            binding = (hashlib.sha256(checksums).hexdigest(), "base...head")
+            cache = {}
+
+            with patch.object(nav, "_open_regular", wraps=nav._open_regular) as opened:
+                for entry in (index, page, index):
+                    with self.subTest(page=entry.name):
+                        result = role_tools.file_tool(self.root, [package], "inspect_path", dict(path=entry),
+                                                      nav_binding=binding, nav_cache=cache)
+                        self.assertEqual(result.encode(), entry.read_bytes())
+                        self.assertEqual(len(cache), 1)
+                        self.assertEqual(sum(call.args[1] == nav.NAV_CHECKSUMS for call in opened.call_args_list), 1)
+
+    def test_navigation_recovery_skips_an_exhausted_max_width_row(self):
+        """A recovery cursor at a row's end must still deliver and credit the next change."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            # Fill the last fragment of a long context line immediately before the deletion.
+            diff = b"diff --git a/x b/x\n@@ -1,2 +1,2 @@\n " + b"x" * 4939 + b"\n-old\n+new\n"
+            index = self.build_single_file_review(package, diff)
+            page = index.with_name("f0001-p000001.txt")
+            rows = page.read_text().splitlines()
+            changed_line = rows.index("4\t-old") + 1
+            row_line = changed_line - 1
+            row_text = rows[row_line - 1]
+            self.assertTrue(row_text.startswith("3:"))
+            self.assertEqual(len(row_text.encode()) + 1, nav.NAV_LINE_MAX_BYTES - 4)
+            route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+            receipt = private / "read-patch"
+
+            for offset in (len(row_text), len(row_text) + 1):
+                with self.subTest(offset=offset):
+                    receipt.unlink(missing_ok=True)
+                    options = dict(start=row_line, limit=2, offset=offset)
+                    text, credited = role_tools.file_tool(self.root, [package], "inspect_path",
+                                                          dict(path=page, **options), with_source=True)
+                    self.assertTrue(nav.nav_page_fits(text.encode()))
+                    expected = f"{changed_line}\t4\t-old\n[more at line {changed_line + 1}]"
+                    if offset == len(row_text):
+                        expected = f"{row_line}\t\n{expected}"
+                    self.assertEqual(text, expected)
+                    self.assertTrue(credited)
+
+                    reply = self.inspect_reply(server, page, **options)
+                    self.assertNotIn("isError", reply)
+                    self.assertEqual(reply["content"][0]["text"], text)
+                    self.assertTrue(receipt.exists())
+            self.assertFalse(failed.exists())
+
     def test_patch_credit_follows_changed_lines_across_all_display_views(self):
         """Patch receipts require real changed lines even when an offset exposes a forged row label."""
         header = (b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n"

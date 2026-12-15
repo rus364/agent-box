@@ -49,6 +49,7 @@ _NO_LF = b"trailing_newline: no"
 _LIMITS = {"max_page_bytes": NAV_PAGE_MAX_BYTES, "max_page_lines": NAV_PAGE_MAX_LINES,
            "max_line_bytes": NAV_LINE_MAX_BYTES}
 _CHECKSUM_ROW_BYTES = 64 + 2 + 255 + 1
+_CHECKSUM_RECORD = re.compile(rb"([0-9a-f]{64})  ([a-z0-9.-]+)\n")
 
 
 def unescape_bytes(data: bytes) -> bytes:
@@ -543,7 +544,7 @@ def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directo
             with _open_regular(fd, NAV_CHECKSUMS) as (checksums, _):
                 while record := checksums.readline(_CHECKSUM_ROW_BYTES + 1):
                     count += 1
-                    match = re.fullmatch(rb"([0-9a-f]{64})  ([a-z0-9.-]+)\n", record)
+                    match = _CHECKSUM_RECORD.fullmatch(record)
                     if not match or count > nav["pages"]:
                         raise AgentBoxError("Invalid review navigation checksum entry")
                     name = match[2].decode("ascii")
@@ -566,32 +567,61 @@ def verify_review_navigation(package_dir: Path, manifest: dict, recorded_directo
         raise AgentBoxError("Cannot verify review navigation") from exc
 
 
-def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes) -> bool:
-    """Bind already-read page bytes to the manifest through the pinned round directories."""
-    if not NAV_PAGE_PATTERN.fullmatch(name):
-        return False
+def load_nav_digests(base_fd: int, nav_fd: int, *, expected_checksums_sha256: str | None = None,
+                     expected_scope: str | None = None) -> tuple[bytes, dict[str, str]] | None:
+    """Load a ledger pinned to the managed launch, or to the manifest for direct reads."""
     try:
-        with _open_regular(base_fd, "manifest.json", mode=None) as (stream, _):
-            manifest = json.load(stream)
-        expected = manifest["navigation"]["checksums_sha256"]
-        boundaries = manifest["boundaries"]
-        scope = f"scope: {boundaries['base_commit']}...{boundaries['head_commit']}".encode()
-        _, page_scope, _ = raw.split(b"\n", 2)
-        if page_scope != scope:
-            return False
-
-        entry = f"{hashlib.sha256(raw).hexdigest()}  {name}\n".encode()
+        if expected_checksums_sha256 is None:
+            with _open_regular(base_fd, "manifest.json", mode=None) as (stream, _):
+                manifest = json.load(stream)
+            expected_checksums_sha256 = manifest["navigation"]["checksums_sha256"]
+            boundaries = manifest["boundaries"]
+            expected_scope = f"{boundaries['base_commit']}...{boundaries['head_commit']}"
+        if expected_scope is None:
+            return None
         digest = hashlib.sha256()
-        found = False
+        digests = {}
         with _open_regular(nav_fd, NAV_CHECKSUMS, mode=None) as (checksums, _):
             while record := checksums.readline(_CHECKSUM_ROW_BYTES + 1):
-                if len(record) > _CHECKSUM_ROW_BYTES:
-                    return False
+                if len(record) > _CHECKSUM_ROW_BYTES or not (match := _CHECKSUM_RECORD.fullmatch(record)):
+                    return None
+                name = match[2].decode("ascii")
+                if not NAV_PAGE_PATTERN.fullmatch(name) or name in digests:
+                    return None
+                digests[name] = match[1].decode("ascii")
                 digest.update(record)
-                found |= record == entry
-        return found and digest.hexdigest() == expected
+        if digest.hexdigest() != expected_checksums_sha256:
+            return None
+        return f"scope: {expected_scope}".encode(), digests
     except (AgentBoxError, OSError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def verify_nav_page_digest(base_fd: int, nav_fd: int, name: str, raw: bytes, *,
+                           binding: tuple[str, str] | None = None, cache: dict | None = None) -> bool:
+    """Verify the bytes of every page against the round's authenticated ledger."""
+    if not NAV_PAGE_PATTERN.fullmatch(name):
         return False
+    key = ledger = None
+    if cache is not None:
+        try:
+            info = os.fstat(nav_fd)
+        except OSError:
+            return False
+        key = (info.st_dev, info.st_ino, binding)
+        ledger = cache.get(key)
+    if ledger is None:
+        checksums_sha256, scope = binding if binding is not None else (None, None)
+        ledger = load_nav_digests(base_fd, nav_fd, expected_checksums_sha256=checksums_sha256, expected_scope=scope)
+        if ledger is None:
+            return False
+        if cache is not None:
+            cache[key] = ledger
+    expected_scope_line, digests = ledger
+    expected = digests.get(name)
+    lines = raw.split(b"\n", 2)
+    return (expected is not None and hashlib.sha256(raw).hexdigest() == expected
+            and len(lines) == 3 and lines[1] == expected_scope_line)
 
 
 def nav_inventory_delivered(text: str) -> bool:

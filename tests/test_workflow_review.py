@@ -1128,6 +1128,39 @@ class ReviewWorkflowTests(WorkflowCase):
                     if damage == "symlink":
                         self.assertEqual(target.read_bytes(), original)
 
+    def test_missing_native_patch_page_allows_only_inconclusive(self):
+        """A missing patch page permits an INCONCLUSIVE receipt and blocks conclusive verdicts."""
+        (self.root / "change.py").write_text("value = 1 / 0\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "Add reviewed change")
+        opened = self.native_round()
+        handoff = self.delegation_input(opened)
+        entry = Path(payload_of(handoff.read_text())["navigation"]["entry"])
+        page = entry.with_name("f0001-p000001.txt")
+        page.unlink()
+
+        reports = {
+            "PASS": "Verdict: PASS\n\nReviewed.\n",
+            "NEEDS_WORK": ("Verdict: NEEDS_WORK\n\n"
+                           "- [HIGH] change.py:1 — Importing this module raises ZeroDivisionError.\n"),
+        }
+        input_error = "Delegation input is missing or changed: Cannot verify review navigation"
+        for verdict, report in reports.items():
+            with self.subTest(verdict=verdict):
+                self.assertEqual(provider_runner.review_report(report)["verdict"], verdict)
+                with self.assertRaisesRegex(AgentBoxError, input_error):
+                    self.native_result(report, round_id=opened["round"])
+                self.assertEqual(self.budget()["used"], 0)
+                self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
+
+        result = self.native_result(
+            f"Verdict: INCONCLUSIVE\n\nUnable to inspect the change because `nav/{page.name}` is missing.\n",
+            round_id=opened["round"],
+        )
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        self.assertEqual(workflow.read_evidence(self.root, self.task)["review"]["verdict"], "INCONCLUSIVE")
+        self.assertFalse(handoff.parent.exists())
+
     def test_managed_reviews_use_exact_bytes_and_clean_only_owned_packages(self):
         """A changed input after dispatch keeps the verdict private; a failure retires its input unspent."""
         for outcome in ("success", "failure", "symlink", "replaced-package", "unknown-file"):
