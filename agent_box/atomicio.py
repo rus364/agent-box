@@ -239,11 +239,13 @@ def _restore_claim(claimed, path):
         _rename_shared_file(claimed, path, exchange=False)
 
 
-def _retire_shared_entry(path, matches, *, retain=None, replacement=None):
+def _retire_shared_entry(path, matches, *, retain=None, replacement=None, profile=False):
     """Only unlink the verified entry in a private directory. Never overwrite a later save."""
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=path.parent))
     claimed = directory / (path.name if retain is None else path.name + ".saved")
     try:
+        if profile:
+            _require_exclusive_creation(directory, path)
         try:
             os.rename(path, claimed)
         except FileNotFoundError:
@@ -286,7 +288,7 @@ def retire_shared_file(path, original, original_stat, *, recoveries=None):
                 retain = recoveries
     matches = _can_discard_profile if retain is None else _matches_exchanged_file
     if not _retire_shared_entry(path, lambda claimed: matches(
-            claimed, original_stat, original, attributes), retain=retain):
+            claimed, original_stat, original, attributes), retain=retain, profile=True):
         raise SharedFileConflict(conflict)
 
 

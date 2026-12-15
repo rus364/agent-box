@@ -4972,7 +4972,13 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
     done.extend(hooks)
     done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
-    profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
+    purge_roots = ()
+    if purge:
+        from .paths import host_private_state, launch_state
+        private = host_private_state()
+        transient = launch_state()
+        purge_roots = tuple(root.resolve() for root in (CONFIG_ROOT, STATE_ROOT, private, transient))
+    profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done, purge_roots=purge_roots))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -5001,9 +5007,6 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         print("Keeping agent-box configuration and state until profile cleanup succeeds.")
         purge = False
     if purge:
-        from .paths import host_private_state, launch_state
-        private = host_private_state()
-        transient = launch_state()
         if not assume_yes:
             print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT}, {private} and {transient}, including any stored tokens.")
             try:

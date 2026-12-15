@@ -234,6 +234,71 @@ class UninstallTests(UninstallTestCase):
         self.assertEqual(json.loads((original / "mcp.json").read_bytes())["mcpServers"], {})
         self.assertFalse(list(original.glob(".agent-box-*.pending")))
 
+    def test_uninstall_preserves_edited_scout_and_recovery_outside_purge_roots_without_failure(self):
+        """A deliberately preserved user file in another home cannot require endless retries."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        account = self.root / "account"
+        account.mkdir()
+        (account / bridge.LOCK).touch()
+        (self.root / ".minimax-custom").symlink_to(account)
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        runtime.apply_config(None, mcode_session=(account, (), (), True, None, False, models))
+        profile = account / "agents/ab-scout/agent.md"
+        profile.write_text("edited")
+        saved = profile.parent / ".agent-box-retire-12345678" / profile.name
+        saved.parent.mkdir()
+        saved.write_text("first")
+        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "other")),
+              mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", self.root)):
+            for args in ((), ("--purge", "--yes")):
+                with self.subTest(args=args), mock.patch("sys.stdout", new_callable=io.StringIO) as report:
+                    self.assertEqual(self._uninstall(*args), 0)
+                    self.assertIn(str(profile), report.getvalue())
+                    self.assertIn(str(saved.parent), report.getvalue())
+                    self.assertEqual((profile.read_text(), saved.read_text()), ("edited", "first"))
+                    self.assertEqual(self.state.exists(), not args)
+
+    def test_active_custom_account_under_state_defers_purge_even_through_an_alias(self):
+        """A busy lock hides any pending scout edits from the idle cleanup pass."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        account = self.state / "custom"
+        alias = self.root / "selected"
+        alias.symlink_to(account)
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(alias)):
+            with bridge.registrations(account, (), scout=models):
+                self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+                self.assertTrue((account / "agents/ab-scout/agent.md").exists())
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+            self.assertFalse(self.state.exists())
+
+    def test_purge_refuses_to_destroy_edited_workspace_scout_or_its_recovery_files(self):
+        """An informational preservation becomes a blocker when purge would erase that directory."""
+        self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        account = bridge.paths.mcode_state_root(self.state, "1" * 16) / "work"
+        account.mkdir(parents=True)
+        (account / bridge.LOCK).touch()
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        runtime.apply_config(None, mcode_session=(account, (), (), True, None, False, models))
+        profile = account / "agents/ab-scout/agent.md"
+        profile.write_text("edited")
+        self.assertEqual(self._uninstall(podman="/bin/true"), 0)
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+        self.assertEqual(profile.read_text(), "edited")
+        saved = profile.parent / ".agent-box-edit-12345678" / profile.name
+        saved.parent.mkdir()
+        profile.rename(saved)
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+        self.assertEqual(saved.read_text(), "edited")
+        saved.rename(self.root / "rescued")
+        saved.parent.rmdir()
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+        self.assertFalse(self.state.exists())
+
     def test_linked_scout_cleanup_is_independent_of_shared_file_markers(self):
         """An idle scout-only launch leaves no pending hooks, and an edited role belongs to the user."""
         bridge = runtime.mcode_bridge

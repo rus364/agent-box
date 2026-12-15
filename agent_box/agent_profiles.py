@@ -227,7 +227,7 @@ def mcode_scout(models):
     return spec if spec["model"] else None
 
 
-def sync_mcode(home, models, *, check=False):
+def sync_mcode(home, models, *, check=False, preserved=None):
     """Pin both nested directories. Writers hold the account lock."""
     from .workflow_state import open_directory
     spec = None if check else mcode_scout(models)
@@ -263,6 +263,11 @@ def sync_mcode(home, models, *, check=False):
         except AgentBoxError as exc:
             # Keep recovery paths usable after both pinned directory descriptors close.
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
+        else:
+            # Successful retirement can still report an intentional preservation.
+            if preserved is not None and not check and not content:
+                preserved.extend(line.replace(str(directory), location) for line in messages)
+                return []
         return [line.replace(str(directory), location) for line in messages]
 
 

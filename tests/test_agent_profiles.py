@@ -135,6 +135,23 @@ class AgentProfileTests(unittest.TestCase):
                 agent_profiles.reconcile_file(profile, "new", [])
             self.assertEqual({p: p.read_bytes() if p.is_file() else None for p in profile.parent.iterdir()}, before)
 
+    def test_retirement_without_safe_rollback_keeps_an_editors_live_name(self):
+        """Even a failed uninstall must keep delayed edits reachable at their original paths."""
+        for target_name in ("agent.md", "agent.md.agent-box"):
+            with self.subTest(name=target_name), tempfile.TemporaryDirectory() as directory:
+                profile = Path(directory) / "agent.md"
+                agent_profiles.reconcile_file(profile, "original", [])
+                target = profile.with_name(target_name)
+                with (mock.patch.object(atomicio, "_rename_shared_file", side_effect=PermissionError("flags denied")),
+                      mock.patch.object(os, "link", side_effect=PermissionError("links denied")),
+                      target.open("r+b") as editor):
+                    with self.assertRaises(SharedFileConflict):
+                        agent_profiles.reconcile_file(profile, None, [])
+                    editor.write(b"late edit")
+                    editor.truncate()
+                self.assertEqual(target.read_bytes(), b"late edit")
+                self.assertFalse(list(profile.parent.glob(".agent-box-retire-*")))
+
     def test_profile_fallback_does_not_overwrite_a_save_in_the_claim_window(self):
         """The live name may be filled by an editor just before exclusive publication."""
         with tempfile.TemporaryDirectory() as directory:

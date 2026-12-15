@@ -177,7 +177,7 @@ def update_registry(path, doc, data, info, *, publishing, check, compact=False):
         atomicio.write_shared_json(path, doc, data, info, compact=compact)
 
 
-def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, *, check=False):
+def reconcile(directory, names, events=(), retiring=False, skills=None, only_pending=False, scout=None, preserved=None, *, check=False):
     report = []
     if names or events:
         # This launcher already runs the client imports with -I -S. Verify that
@@ -225,7 +225,7 @@ def reconcile(directory, names, events=(), retiring=False, skills=None, only_pen
     if retiring:
         from .agent_profiles import sync_mcode
         try:
-            report.extend(sync_mcode(directory, scout, check=check))
+            report.extend(sync_mcode(directory, scout, check=check, preserved=preserved))
         except (OSError, ValueError) as exc:
             report.append(f"MiniMax: cannot reconcile ab-scout in {directory}: {exc}")
     return report
@@ -513,26 +513,48 @@ def check_profile():
                                 retiring=True, skills=shared_skills(), check=True)
 
 
-def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False, scout=None):
+def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=None, *, only_pending=False, scout=None,
+                  preserved=None):
     """An account can be renamed while we hold its lock. Never edit the replacement."""
     from . import runtime
     pinned = Path(f"/proc/self/fd/{folder}")
     try:
-        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills, only_pending, scout))
+        notices = [] if preserved is not None else None
+        report = runtime.apply_config(None, mcode_session=(pinned, names, events, retiring, skills, only_pending, scout, notices))
     except SharedFileConflict as exc:
         raise SharedFileConflict(str(exc).replace(str(pinned), os.readlink(pinned))) from None
+    if preserved is not None:
+        preserved.extend(line.replace(str(pinned), str(directory)) for line in notices)
     return [notice.replace(str(pinned), str(directory)) for notice in report]
 
 
-def cleanup_profile(directory, *, only_pending=False):
+def cleanup_profile(directory, *, only_pending=False, preserved=None, purge_roots=()):
     """A stopped box can leave a registration. Never create state during maintenance."""
+    def purging(path):
+        if not purge_roots:
+            return False
+        account = path.resolve(strict=True)
+        return any(account.is_relative_to(root) for root in purge_roots)
+
+    busy = f"MiniMax: finish the active session in {directory} before purge"
     try:
         # Opening without O_CREAT distinguishes an absent lock from an
         # inaccessible one even where Path.exists() suppresses both errors.
         with profile_lock(directory, create=False) as (folder, lock):
-            return apply_profile(directory, folder, only_pending=only_pending) if idle(lock) else []
-    except (FileNotFoundError, BlockingIOError):
+            # Resolve the pinned account before deciding whether purge would
+            # also delete the edits or recovery copies we deliberately keep.
+            affected = purging(Path(f"/proc/self/fd/{folder}"))
+            if not idle(lock):
+                return [busy] if affected else []
+            notices = [] if affected else preserved
+            errors = apply_profile(directory, folder, only_pending=only_pending, preserved=notices)
+            if affected and notices:
+                errors.extend(f"{notice}. Move preserved files outside agent-box state before purge" for notice in notices)
+            return errors
+    except FileNotFoundError:
         return []
+    except BlockingIOError:
+        return [busy] if purging(directory) else []
     except SharedFileConflict:
         raise
     except (OSError, ValueError) as exc:
@@ -558,15 +580,19 @@ def _workspace_directories(parent, report):
                     yield entry
 
 
-def cleanup_profiles(state_root, config=None):
+def cleanup_profiles(state_root, config=None, *, preserved=None, purge_roots=()):
     """Include named native profiles even if the interrupted launch used --profile."""
     report = []
+
+    def cleanup(directory, *, only_pending=False):
+        report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved, purge_roots=purge_roots))
+
     try:
         selected = selected_directory(environment=mcode_account.configured_environment(config))
     except AgentBoxError:
         selected = None
     if selected is not None:
-        report.extend(cleanup_profile(selected))
+        cleanup(selected)
     try:
         for profile in mcode.native_profile_paths():
             # An unselected native alias may point outside the profile tree.
@@ -578,7 +604,7 @@ def cleanup_profiles(state_root, config=None):
                 if linked:
                     profile = Path(os.path.realpath(profile, strict=True))
                 if profile != selected:
-                    report.extend(cleanup_profile(profile, only_pending=linked))
+                    cleanup(profile, only_pending=linked)
     except SharedFileConflict:
         raise
     except OSError as exc:
@@ -588,7 +614,7 @@ def cleanup_profiles(state_root, config=None):
         for workspace in _workspace_directories(root, report):
             if re.fullmatch("[0-9a-f]{16}", workspace.name):
                 for profile in _workspace_directories(workspace, report):
-                    report.extend(cleanup_profile(profile))
+                    cleanup(profile)
     except SharedFileConflict:
         raise
     except (OSError, AgentBoxError) as exc:
