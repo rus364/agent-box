@@ -1153,19 +1153,16 @@ if fixture["pause"]:
         self.assertFalse(list(base.glob("agent-box-api-*")))
         self.assertFalse((base / "operations").exists())
 
-    def test_handled_signal_keeps_final_report_after_capture_cleanup(self):
-        """A report written before SIGTERM must survive the managed capture's removal."""
+    def _interrupt_claude_sync(self, report, **environment):
         from agent_box import config
 
-        report = "Task 1 requires no edits. Verified 東京 🦊.\nSync: UNCHANGED\n"
         captures = []
-
         real_popen = subprocess.Popen
 
         def launch(argv, *, stdout=None, **kwargs):
             if Path(argv[0]).name != "claude":
                 return real_popen(argv, stdout=stdout, **kwargs)
-            captures.append(Path(stdout.name))
+            captures.append(stdout.name)
 
             def communicate(*args, **kwargs):
                 stdout.write(json.dumps({"type": "result", "subtype": "success", "result": report}))
@@ -1174,16 +1171,34 @@ if fixture["pause"]:
             return Mock(pid=None, returncode=None, communicate=communicate)
 
         self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
-        with (patch.dict(os.environ, clear=True),
+        with (patch.dict(os.environ, environment, clear=True),
               patch.object(config, "effective_config", return_value=self.config),
               patch.object(provider_runner.subprocess, "Popen", side_effect=launch)):
             with self.assertRaisesRegex(AgentBoxError, "interrupted by a signal"):
                 self.run_workflow("sync", "1", "--managed")
 
         capture, = captures
+        return capture
+
+    def test_handled_signal_keeps_final_report_after_capture_cleanup(self):
+        """A report written before SIGTERM must survive the managed capture's removal."""
+        report = "Task 1 requires no edits. Verified 東京 🦊.\nSync: UNCHANGED\n"
+        capture = Path(self._interrupt_claude_sync(report))
         self.assertFalse(capture.parent.exists())
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["status"], saved["report"]), ("ERROR", report))
+        self.assertNotIn("recovery", saved)
+
+    def test_handled_signal_keeps_redacted_report_from_anonymous_capture(self):
+        """A credential-bearing Claude route must keep safe recovery evidence after SIGTERM."""
+        secret = "synthetic-sigterm-secret"
+        report = f"Task 1 requires no edits. Verified 東京 🦊 with {secret}.\nSync: UNCHANGED\n"
+        capture = self._interrupt_claude_sync(report, ANTHROPIC_API_KEY=secret)
+        self.assertIsInstance(capture, int)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual(saved["status"], "ERROR")
+        self.assertEqual(saved["report"], report.replace(secret, "<redacted credential>"))
+        self.assertNotIn(secret, json.dumps(saved))
         self.assertNotIn("recovery", saved)
 
     def test_lost_sync_launcher_keeps_active_writer_diagnostics_and_report(self):

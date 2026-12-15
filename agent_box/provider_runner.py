@@ -648,6 +648,22 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
     return output
 
 
+def _extract_sync_report(provider, output):
+    if len(output) > RESPONSE_LIMIT:
+        return {}
+    report = {}
+
+    def retain(text):
+        if text.strip() and len(text.encode("utf-8")) <= RESPONSE_LIMIT:
+            report["report"] = text
+
+    with contextlib.suppress(ValueError, ProviderFailure):
+        # A denied Claude turn can still have a final answer. Its outcome
+        # remains evidence only, even if it claims success.
+        retain(parse_result(provider, 0, output.decode("utf-8"), "", on_denied_report=retain))
+    return report
+
+
 def recovered_sync_report(recovery):
     """Recover a final capture after the managed provider has stopped."""
     from .role_tools import open_private_file
@@ -660,19 +676,9 @@ def recovered_sync_report(recovery):
     expected = "stdout" if provider == "claude" else "result.json"
     if path.name != expected or not recovery_path(str(path.parent), "agent-box-run-"):
         return {}
-    report = {}
-
-    def retain(text):
-        if text.strip() and len(text.encode("utf-8")) <= RESPONSE_LIMIT:
-            report["report"] = text
-
-    with contextlib.suppress(OSError, ValueError, ProviderFailure), open_private_file(path) as stream:
-        output = stream.read(RESPONSE_LIMIT + 1)
-        if len(output) <= RESPONSE_LIMIT:
-            # A denied Claude turn can still have a final answer. Its outcome
-            # remains evidence only, even if it claims success.
-            retain(parse_result(provider, 0, output.decode("utf-8"), "", on_denied_report=retain))
-    return report
+    with contextlib.suppress(OSError, ValueError), open_private_file(path) as stream:
+        return _extract_sync_report(provider, stream.read(RESPONSE_LIMIT + 1))
+    return {}
 
 
 def failure_metadata(route, role):
@@ -1471,10 +1477,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
-                if checkpoint_report and recovery and not anonymous and not report_saved:
+                if checkpoint_report and not report_saved:
                     # Keep any final answer available for reconciliation after capture cleanup.
                     with contextlib.suppress(AgentBoxError, OSError):
-                        recovered = recovered_sync_report(recovery)
+                        if route["provider"] == "claude":
+                            stdout.buffer.seek(0)
+                            recovered = _extract_sync_report("claude", stdout.buffer.read(RESPONSE_LIMIT + 1))
+                        elif route["provider"] == "codex" and json_reply:
+                            recovered = _extract_sync_report("codex", codex_final_message(stdout.buffer))
+                        elif recovery and not anonymous:
+                            recovered = recovered_sync_report(recovery)
+                        else:
+                            recovered = {}
                         if "report" in recovered:
                             checkpoint_report(recovered["report"])
                 record(exc, stdout, stderr)
