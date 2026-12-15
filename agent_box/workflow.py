@@ -66,27 +66,42 @@ REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "tas
                          *INSTRUCTION_FILES)
 
 
-def review_input_names(dir_fd, written=()):
+def review_input_names(path, written=(), *, manifest_sha256=None, dir_fd=None):
     """A parent round's subtask files vary, so the round's own manifest names them.
 
     `written` covers a failed write that never reached the manifest.
     """
     names = {*REVIEW_EVIDENCE_FILES, *written}
+    filename = Path(path) / "manifest.json" if dir_fd is None else "manifest.json"
+    changed = "Review evidence manifest changed; leaving package untouched"
     try:
-        fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
+                if manifest_sha256 is not None:
+                    raise AgentBoxError(changed)
                 return names
-            with os.fdopen(fd, encoding="utf-8", closefd=False) as manifest:
-                data = json.load(manifest)
+            with os.fdopen(fd, "rb", closefd=False) as manifest:
+                raw = manifest.read()
         finally:
             os.close(fd)
+    except FileNotFoundError:
+        return names
+    except OSError as exc:
+        if manifest_sha256 is not None:
+            raise AgentBoxError(changed) from exc
+        return names
+    if manifest_sha256 is not None and hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise AgentBoxError(changed)
+
+    try:
+        data = json.loads(raw.decode("utf-8"))
         names.update(Path(item["path"]).name for item in data["artifacts"].values())
         names.update(Path(item["artifact_path"]).name for item in data.get("repository_instructions", []))
         from .text_delivery import page_name
         names.update(page_name(index) for index in range(1, data.get("required_reading", {}).get("pages", 0) + 1))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass  # An unreadable manifest cannot identify additional files for cleanup.
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
     return names
 
 
@@ -1564,7 +1579,7 @@ def checked_input_directory(path, identity, written, *, manifest_sha256=None):
             raise AgentBoxError(f"Delegation input directory is not a directory: {path}") from exc
         if identity is not None and file_identity(os.fstat(pkg_fd)) != identity:
             raise AgentBoxError("Delegation input package was replaced; leaving it untouched")
-        names = review_input_names(pkg_fd, written)
+        names = review_input_names(path, written, manifest_sha256=manifest_sha256, dir_fd=pkg_fd)
         files, directories = set(), []
         with os.scandir(pkg_fd) as entries:
             for entry in entries:
@@ -2909,6 +2924,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     agent_proxy_environment(config, os.environ)
     selected, preflight_failures = managed_review_route(selected)
     output = None
+    descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
     repository = repository_key(root)
 
     def completed(value):
@@ -2928,7 +2944,6 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                       text_settings=config.workflow, text_config=config)
             assignment = {"review_head": saved["head"], "required_reads": {}}
             managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
-            descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True)
             delivered = read_delegation_input(root, descriptor, required_reads=assignment["required_reads"])
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
@@ -2947,7 +2962,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                     [diagnostic_path(item) for item in exc.failures]) from None
     finally:
         if output is None:
-            cleanup_review_evidence(review_evidence_path(root, task.id, round_id))
+            if "input" in descriptor:
+                cleanup_delegation_input(root, descriptor)
+            else:
+                cleanup_review_evidence(review_evidence_path(root, task.id, round_id))
     return review_result(root, binding, adapter, task, config, round_id, reconcile=True)
 
 

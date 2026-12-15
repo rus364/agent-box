@@ -1250,12 +1250,8 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertNotIn("cleanup_pending", record)
         self.assertFalse(package_dir.exists())
 
-    def test_cleanup_delegation_input_rejects_foreign_manifest_and_navigation(self):
-        """Cleanup must preserve foreign pages even when the replacement metadata authenticates them."""
-        opened = self.native_round()
-        package_dir = self.delegation_input(opened).parent
-        descriptor = json.loads((package_dir / "descriptor.json").read_text())
-
+    def replace_review_metadata_and_navigation(self, package_dir, original_descriptor):
+        """Use a genuine foreign round so its replacement metadata can authenticate its pages."""
         (self.root / "foreign.py").write_text("value = 2\n")
         gw.git(self.root, "add", "foreign.py")
         gw.git(self.root, "commit", "-m", "Create foreign review evidence")
@@ -1269,7 +1265,7 @@ class ReviewWorkflowTests(WorkflowCase):
         )
         workflow.bind_delegation_input(self.root, foreign, prompt, local_evidence=True)
         foreign_dir = workflow.delegation_input_path(self.root, foreign)
-        self.assertNotEqual(foreign["input"]["manifest_sha256"], descriptor["input"]["manifest_sha256"])
+        self.assertNotEqual(foreign["input"]["manifest_sha256"], original_descriptor["input"]["manifest_sha256"])
 
         for name in ("descriptor.json", "manifest.json"):
             target = package_dir / name
@@ -1280,10 +1276,57 @@ class ReviewWorkflowTests(WorkflowCase):
         shutil.copytree(foreign_dir / "nav", nav)
         expected = {page.name: page.read_bytes() for page in (foreign_dir / "nav").iterdir()}
         self.assertIn("f0001-p000001.txt", expected)
+        return expected
+
+    def test_cleanup_delegation_input_rejects_foreign_manifest_and_navigation(self):
+        """Cleanup must preserve foreign pages even when the replacement metadata authenticates them."""
+        opened = self.native_round()
+        package_dir = self.delegation_input(opened).parent
+        descriptor = json.loads((package_dir / "descriptor.json").read_text())
+        expected = self.replace_review_metadata_and_navigation(package_dir, descriptor)
 
         with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
             workflow.cleanup_delegation_input(self.root, descriptor)
+        self.assertEqual({page.name: page.read_bytes() for page in (package_dir / "nav").iterdir()}, expected)
+
+    def test_managed_timeout_cleanup_uses_bound_descriptor(self):
+        """A managed timeout must preserve foreign pages authenticated by a substituted descriptor."""
+        expected = {}
+
+        def provider(route, role, root, prompt, *, read_paths, **kwargs):
+            package_dir = Path(read_paths[0])
+            descriptor = json.loads((package_dir / "descriptor.json").read_text())
+            expected.update(self.replace_review_metadata_and_navigation(package_dir, descriptor))
+            raise provider_runner.ProviderFailure("Provider timed out", "timeout")
+
+        with patch.object(workflow, "run", side_effect=managed_runner(provider)) as runner:
+            with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
+                self.run_workflow("review", "1", "--managed")
+
+        runner.assert_called_once()
+        nav = Path(runner.call_args.kwargs["read_paths"][0]) / "nav"
         self.assertEqual({page.name: page.read_bytes() for page in nav.iterdir()}, expected)
+
+    def test_cleanup_retry_rejects_changed_manifest_after_navigation_removal(self):
+        """A retry still authenticates the manifest before using it to identify owned files."""
+        opened = self.native_round()
+        package_dir = self.delegation_input(opened).parent
+        descriptor = json.loads((package_dir / "descriptor.json").read_text())
+        shutil.rmtree(package_dir / "nav")
+
+        extra = package_dir / "extra.txt"
+        content = b"Unrelated file to preserve.\n"
+        extra.write_bytes(content)
+        manifest_path = package_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["artifacts"][extra.name] = {"path": str(extra), "sha256": hashlib.sha256(content).hexdigest()}
+        manifest_path.chmod(0o600)
+        manifest_path.write_text(json.dumps(manifest))
+        manifest_path.chmod(0o400)
+
+        with self.assertRaisesRegex(AgentBoxError, "Review evidence manifest changed"):
+            workflow.cleanup_delegation_input(self.root, descriptor)
+        self.assertEqual(extra.read_bytes(), content)
 
     def test_native_inconclusive_does_not_clean_up_files_added_to_navigation_checksums(self):
         """A valid-looking ledger entry must not let cleanup delete a foreign file."""

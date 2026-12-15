@@ -1098,6 +1098,10 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     raise InvalidSliceError(
                         "Invalid navigation slice arguments: start >= 1, 1 <= limit <= 2000, offset >= 0"
                     ) from exc
+                if text == "":
+                    total_lines = page_text.count("\n")
+                    text = f"End of navigation page ({leaf}): requested start/offset is past line {total_lines}."
+                    source = False
             else:
                 text = "".join(f"{i}\t{line}" for i, line in enumerate(lines, 1))
                 source = True

@@ -2097,6 +2097,34 @@ open('consumed', 'w').close()
             self.assertFalse(failed.exists())
             self.assertFalse(unreadable.exists())
 
+    def test_navigation_recovery_past_page_end_allows_corrected_read(self):
+        """A cursor past the page end must leave the reviewer able to earn patch credit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+            unreadable = private / "unreadable-source"
+            receipt = private / "read-patch"
+
+            reply = self.inspect_reply(server, page, start=151)
+            self.assertNotIn("isError", reply)
+            text = reply["content"][0]["text"]
+            self.assertTrue(text.startswith("End of navigation page (f0001-p000001.txt):"), text)
+            self.assertTrue(nav.nav_page_fits(text.encode()))
+            self.assertFalse(failed.exists())
+            self.assertFalse(unreadable.exists())
+            self.assertFalse(receipt.exists())
+
+            reply = self.inspect_reply(server, page)
+            self.assertNotIn("isError", reply)
+            self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
+            self.assertTrue(receipt.exists())
+            self.assertFalse(failed.exists())
+            self.assertFalse(unreadable.exists())
+
     def test_missing_or_changed_navigation_evidence_allows_inconclusive(self):
         """Even a previously delivered page must match the round on each read."""
         diff = b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n"
