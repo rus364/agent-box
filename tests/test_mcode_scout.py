@@ -236,6 +236,31 @@ class NativeScoutTests(WorkflowCase):
         saved = str(error.exception).partition("archived at ")[2].partition(". Cannot deliver")[0]
         self.assertEqual(Path(saved).read_text(), self.text)
 
+    def test_research_waits_for_the_last_assignment_result_even_with_parallel_tools(self):
+        """A correct read transcript cannot authorize research that started before delivery."""
+        launch = self.launch("--native")
+        rows = self.child(launch)
+
+        def record(items):
+            self.log.write_text("".join(json.dumps(row) + "\n" for row in items))
+            return self.run_workflow("delegate-result", "--mcode-scout", launch["input"]["id"])
+
+        for tool in ("glob", "grep", "read"):
+            call, result = copy.deepcopy(rows[1:3])
+            call["message"]["content"][-1].update(name=tool, id="extra")
+            result["message"].update(toolName=tool, toolCallId="extra")
+            valid = [*rows[:-1], call, result, rows[-1]]
+            self.assertEqual(delivered_bytes(record(valid)["response_text"]), self.text.encode())
+            concurrent = copy.deepcopy(rows)
+            concurrent[-3]["message"]["content"].append(call["message"]["content"][-1])
+            concurrent.insert(-1, result)
+            with self.subTest(tool=tool, position="batched"), self.assertRaisesRegex(AgentBoxError, "Discard"):
+                record(concurrent)
+            if tool != "read":
+                for pos in {1, len(rows)-3}:
+                    with self.subTest(tool=tool, position=pos), self.assertRaisesRegex(AgentBoxError, "Discard"):
+                        record([*rows[:pos], call, result, *rows[pos:]])
+
     def test_foreground_result_uses_final_text_and_proves_page_reads(self):
         """An outer success or a plausible summary cannot hide a failed or partial child turn."""
         launch = self.launch("--native")

@@ -325,7 +325,7 @@ class UninstallTests(UninstallTestCase):
 
             def save(source, destination):
                 rename(source, destination)
-                if source == profile:
+                if source.resolve() == profile:
                     profile.write_text("editor save")
 
             with mock.patch.object(os, "rename", save):
@@ -469,6 +469,28 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         self.assertEqual(self._uninstall("--purge", "--yes"), 1)
         self.assertEqual(target.read_text(), "personal")
         target.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
+    def test_preserved_account_does_not_leave_other_workspaces_credentials_in_the_same_store(self):
+        """Failure in the first workspace must not leave rendered copies in later workspaces."""
+        self._installed_state()
+        workspaces = self.cloud_copies / "workspaces"
+        (workspaces / "another").mkdir()
+        first, second = workspaces.iterdir()
+        account = first / "custom"
+        profile = account / "agents/ab-scout/agent.md"
+        profile.parent.mkdir(parents=True)
+        (account / runtime.mcode_bridge.LOCK).touch()
+        profile.write_text("edited")
+        for location in (first, second):
+            (location / "copy").write_text("rendered")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertEqual(profile.read_text(), "edited")
+        self.assertTrue((account / runtime.mcode_bridge.LOCK).is_file())
+        self.assertFalse((first / "copy").exists())
+        self.assertFalse(second.exists())
+        self.assertTrue(self.config_root.exists())
+        profile.rename(self.root / "rescued")
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
     def test_credential_cleanup_protects_nested_roles_and_never_walks_foreign_links(self):

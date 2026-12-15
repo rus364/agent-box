@@ -191,6 +191,10 @@ def answer(rows, owner, child, turn, model, artifact, pages):
                     require(call["name"] in TOOLS and call["id"] not in pending)
                     pending[call["id"]] = call["name"]
             require(pending)
+            # A parallel call starts before the model receives this page,
+            # regardless of the order in which tool results were logged.
+            if page < len(pages):
+                require(list(pending.values()) == ["read"])
         else:
             require(msg["stopReason"] == "stop" and all(part["type"] in ("thinking", "text") for part in parts))
             reply, = (part["text"] for part in parts if part["type"] == "text")

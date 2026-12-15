@@ -147,8 +147,10 @@ without stdin in the same session and working directory. The assignment
 is bound to its checkout, coordinator process, account directory, parent
 session and scout selection, including in a shared text store. Follow all
 `response_text` pages. The command matches the foreground task to its active
-parent and checks the child's request, role and read-only tools. For every
-page it compares both the file bytes and the numbered text shown to the
+parent and checks the child's request, role and read-only tools. Read one
+assignment page at a time. The verifier rejects any research call made
+before the last page returns, including a call in the same batch. For each
+page it checks both the file bytes and the numbered text shown to the
 model before archiving the terminal answer. An outer success can conceal
 a denied read. A summary can include progress, and a 65,536-byte reply
 can be replaced by a reference. Discard unverified results. Use `--managed`

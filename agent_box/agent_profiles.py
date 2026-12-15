@@ -299,33 +299,38 @@ def sync_mcode(home, models, *, check=False, preserved=None):
         return [line.replace(str(directory), str(location)) for line in messages]
 
 
-def guard_removal(directory, names, *, provider_home):
+def guard_removal(directory, name, *, is_directory, provider_home):
     """Profiles can belong to a custom account no longer selected by any environment variable."""
     scout = profile_name("scout")
-    for name, is_directory in names.items():
-        base = name.removesuffix(".agent-box")
-        protected = (is_directory and RECOVERY_DIRECTORY.fullmatch(name)
-                     or provider_home and name == "agents" and not is_directory)
-        if directory.name == "agents":
-            protected = (protected or (name == scout and not is_directory)
-                         or (base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))))
-        elif directory.parts[-2:] == ("agents", scout):
-            protected = protected or base == "agent.md"
-        if protected:
-            raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
+    base = name.removesuffix(".agent-box")
+    protected = (is_directory and RECOVERY_DIRECTORY.fullmatch(name)
+                 or provider_home and name == "agents" and not is_directory)
+    if directory.name == "agents":
+        protected = (protected or (name == scout and not is_directory)
+                     or (base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))))
+    elif directory.parts[-2:] == ("agents", scout):
+        protected = protected or base == "agent.md"
+    if protected:
+        raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
 
 
 def _sync_directory(directory, suffix, profiles, messages, conflicts):
     from .workflow_state import open_directory
 
-    if any(profiles.values()):
-        directory.mkdir(parents=True, exist_ok=True)
-    else:
+    create = any(profiles.values())
+    if create:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
         try:
-            directory.lstat()
+            home = stack.enter_context(open_directory(directory.parent))
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(directory.name, dir_fd=home)
+            folder = stack.enter_context(open_directory(directory.name, home))
         except FileNotFoundError:
+            if create:
+                raise
             return
-    with open_directory(directory) as folder:
         # The host package lock is absent in a workspace. Both writers
         # share this inode and must serialize discovery through final digest.
         try:
@@ -335,11 +340,17 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts):
         for name in sorted(os.listdir(folder)):
             if name.startswith("ab-") and name.endswith(suffix + ".agent-box"):
                 profiles.setdefault(name.removesuffix(".agent-box"), None)
+        pinned = Path(f"/proc/self/fd/{folder}")
+        report = []
         for name, content in profiles.items():
             try:
-                reconcile_file(directory / name, content, messages)
+                reconcile_file(pinned / name, content, report)
             except (AgentBoxError, OSError) as exc:
-                conflicts.append(str(exc))
+                conflicts.append(str(exc).replace(str(pinned), str(directory)))
+        messages.extend(line.replace(str(pinned), str(directory)) for line in report)
+        if (not os.path.samestat(os.fstat(home), directory.parent.lstat())
+                or not os.path.samestat(os.fstat(folder), directory.lstat())):
+            raise ProfileRefreshError(f"Profile directory changed: {directory}. Retry agent-box config apply.")
 
 
 def sync(config, codex_home, claude_home):

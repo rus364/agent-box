@@ -91,7 +91,7 @@ class AutomaticUpgradeTests(unittest.TestCase):
         rename = atomicio._rename_shared_file
 
         def restricted(source, path, *, exchange):
-            if path == profile:
+            if path.resolve() == profile:
                 raise PermissionError("exclusive rename unavailable")
             return rename(source, path, exchange=exchange)
 
@@ -150,7 +150,7 @@ class AutomaticUpgradeTests(unittest.TestCase):
             (self.package / "__init__.py").write_text(repr(name))
 
             def remove(path):
-                if path == profile:
+                if path.resolve() == profile:
                     profile.unlink()
                 return attributes(path)
 

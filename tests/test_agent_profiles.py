@@ -222,6 +222,34 @@ class AgentProfileTests(unittest.TestCase):
                     path.unlink()
                     target.rename(path)
 
+    def test_replaced_profile_directory_cannot_redirect_an_apply_away_from_its_lock(self):
+        """A link installed after discovery must not receive a profile or ownership marker."""
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                agents = root / provider / "agents"
+                agents.mkdir(parents=True)
+                other = root / "other"
+                other.mkdir()
+                config = Config()
+                config.workflow.enabled = True
+                config.workflow.scout.models = [entry(provider, "sample", "high")]
+                reconcile = agent_profiles.reconcile_file
+
+                def replace(path, *args, **kwargs):
+                    if path.name == "ab-scout" + agent_profiles.PROFILE_SUFFIXES[provider] and not agents.is_symlink():
+                        agents.rename(root / "moved")
+                        agents.symlink_to(other)
+                    return reconcile(path, *args, **kwargs)
+
+                with mock.patch.object(agent_profiles, "reconcile_file", replace):
+                    with self.assertRaises(ProfileRefreshError):
+                        sync(config, root / "codex", root / "claude")
+                self.assertFalse(list(other.iterdir()))
+                agents.unlink()
+                (root / "moved").rename(agents)
+                self.assertEqual(sync(config, root / "codex", root / "claude"), [])
+
     def test_competing_applies_cannot_orphan_a_generated_profile_between_marker_writes(self):
         """Host and workspace applies share the profile directory but not the package lock."""
         for provider, suffix in (("codex", ".toml"), ("claude", ".md")):

@@ -4899,11 +4899,15 @@ def uninstall_main(args: list[str]) -> int:
         return 1
 
 
-def _uninstall_tree(root, *, remove):
+def _uninstall_tree(root, *, remove, credentials=False):
     """Inspect the names we actually remove. An editor can save after preflight."""
     from . import agent_profiles
 
-    def visit(folder, directory):
+    failures = (AgentBoxError, OSError, ValueError, RecursionError)
+    errors = []
+
+    def visit(folder, directory, independent):
+        start = len(errors)
         with os.scandir(folder) as entries:
             names = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
         # Both credential stores preserve arbitrary host filenames, even a
@@ -4916,21 +4920,34 @@ def _uninstall_tree(root, *, remove):
                 kubeconfigs.runtime_dir(directory.name),
                 cloud.runtime_dir(directory.parent.parent.name) / "credentials",
             )
-        agent_profiles.guard_removal(directory, names, provider_home=provider_home)
+        if provider_home:
+            # Check the role tree before touching the rest of this account.
+            independent = False
+            if "agents" in names:
+                names = {"agents": names.pop("agents"), **names}
         guard = mcode_bridge.purge_guard(folder, directory) if has_lock else nullcontext()
         with guard:
             for name, is_directory in names.items():
-                if is_directory:
-                    with workflow_state.open_directory(name, folder) as child:
-                        visit(child, directory / name)
-                    if remove:
-                        # Never retry recursively on ENOTEMPTY. The new file
-                        # was outside the set we checked for preserved edits.
-                        os.rmdir(name, dir_fd=folder)
-                elif remove and name != mcode_bridge.LOCK:
-                    os.unlink(name, dir_fd=folder)
+                try:
+                    agent_profiles.guard_removal(directory, name, is_directory=is_directory, provider_home=provider_home)
+                    if is_directory:
+                        with workflow_state.open_directory(name, folder) as child:
+                            complete = visit(child, directory / name, independent)
+                        if remove and complete:
+                            # Never retry recursively on ENOTEMPTY. An editor
+                            # may have saved an entry outside our checked set.
+                            os.rmdir(name, dir_fd=folder)
+                    elif remove and name != mcode_bridge.LOCK:
+                        os.unlink(name, dir_fd=folder)
+                except failures as exc:
+                    if not independent:
+                        raise
+                    errors.append(f"could not remove {directory / name} ({exc})")
+            if len(errors) != start:
+                return False
             if remove and has_lock:
                 os.unlink(mcode_bridge.LOCK, dir_fd=folder)
+            return True
 
     try:
         try:
@@ -4940,12 +4957,12 @@ def _uninstall_tree(root, *, remove):
         with workflow_state.open_directory(root) as folder:
             if not os.path.samestat(original, os.fstat(folder)):
                 raise AgentBoxError(f"{root} changed during uninstall")
-            visit(folder, root)
-        if remove:
+            complete = visit(folder, root, credentials)
+        if remove and complete:
             root.rmdir()
-    except (AgentBoxError, OSError, ValueError, RecursionError) as exc:
-        return [f"could not {'remove' if remove else 'check'} {root} ({exc})"]
-    return []
+    except failures as exc:
+        errors.append(f"could not {'remove' if remove else 'check'} {root} ({exc})")
+    return errors
 
 
 def _uninstall(purge: bool, assume_yes: bool) -> int:
@@ -5041,7 +5058,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     credential_errors = []
     for directory in (TRACKER_RUNTIME_DIR, POLICY_RUNTIME_DIR, registries.REGISTRY_RUNTIME_DIR,
                       kubeconfigs.KUBECONFIG_RUNTIME_DIR, cloud.CLOUD_RUNTIME_DIR):
-        credential_errors.extend(_uninstall_tree(directory, remove=True))
+        credential_errors.extend(_uninstall_tree(directory, remove=True, credentials=True))
     if not credential_errors:
         done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")
     profile_errors.extend(credential_errors)
