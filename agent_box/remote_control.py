@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from threading import Event, Thread
 from pathlib import Path
 
@@ -95,13 +96,18 @@ def reconcile_native_daemon(codex_home: Path) -> list[str]:
     if executable is None:
         return []
     try:
-        result = subprocess.run([executable, "app-server", "daemon", "disable-remote-control"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-                                env={**host_k3s.probe_environment(), "CODEX_HOME": str(codex_home)})
+        process = subprocess.Popen([executable, "app-server", "daemon", "disable-remote-control"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True,
+                                   env={**host_k3s.probe_environment(), "CODEX_HOME": str(codex_home)})
+        try:
+            returncode = process.wait(timeout=10)
+        finally:
+            stop(process, group=True)
     except (OSError, subprocess.TimeoutExpired):
         pass
     else:
-        if result.returncode == 0:
+        if returncode == 0:
             return ["disabled native Codex daemon Remote Control "
                     "(re-enable outside agent-box with: codex app-server daemon enable-remote-control)"]
     return ["warning: could not disable native Codex daemon Remote Control. "
@@ -198,8 +204,8 @@ def stop(process: subprocess.Popen, *, group: bool = False) -> None:
         if not group:
             process.kill()
     finally:
-        # npm's launcher can die before its Rust child. Only servers we start
-        # in a private session may be cleaned up as a group, never the TUI.
+        # npm's launcher can die before its Rust child. Group cleanup requires
+        # a private session so signals stay away from the TUI and other daemons.
         if group:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
@@ -481,7 +487,8 @@ def pairing_notice(rpc: Rpc, status: dict, *, deadline: float | None = None) -> 
 
 
 def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endpoint: Path,
-                               deadline: float, *, checkout_grants: bool) -> int:
+                               deadline: float, *, checkout_grants: bool,
+                               on_client_start: Callable[[], None]) -> int:
     """Keep the private server under the live TUI while phone access catches up."""
     stop_event = Event()
     timeout_notice = ("Codex Remote Control connection could not be confirmed within the retry window. "
@@ -525,14 +532,18 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
                 if not stop_event.is_set():
                     notice_after_exit = "Could not check Codex Remote Control. Phone access is unconfirmed."
 
-        print("agent-box: Codex Remote Control setup is still in progress. Starting Codex now "
-              f"(an already paired device will attach if it connects; to pair a new device, {PAIRING_HELP})",
-              file=sys.stderr)
-        if checkout_grants:
-            print(f"agent-box: {HANDOFF_HELP}", file=sys.stderr)
         monitor = Thread(target=monitor_connection, daemon=True)
         try:
-            monitor.start()
+            try:
+                monitor.start()
+            except RuntimeError:
+                raise Unavailable("could not start Codex Remote Control monitor") from None
+            print("agent-box: Codex Remote Control setup is still in progress. Starting Codex now "
+                  f"(an already paired device will attach if it connects; to pair a new device, {PAIRING_HELP})",
+                  file=sys.stderr)
+            if checkout_grants:
+                print(f"agent-box: {HANDOFF_HELP}", file=sys.stderr)
+            on_client_start()
             result = wait_for_client(client, server)
         finally:
             stop_event.set()
@@ -548,6 +559,11 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
 
 def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wait_for_connection: bool = False) -> int:
     client_started = False
+
+    def mark_client_started() -> None:
+        nonlocal client_started
+        client_started = True
+
     try:
         server, client, cwd = codex_commands(command)
         with codex_slot() as lock, tempfile.TemporaryDirectory(prefix="ab-rc-", dir=SESSION_TEMP_ROOT) as temp:
@@ -580,11 +596,11 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wa
                     pairing_checked = status is not None and pairing_notice(rpc, status, deadline=probe_deadline)
                 if not pairing_checked:
                     # A timed-out RPC may have left a partial frame on the probe socket.
-                    client_started = True
                     return wait_for_connecting_client(client, process, endpoint, deadline,
-                                                      checkout_grants=bool(fallback_roots))
+                                                      checkout_grants=bool(fallback_roots),
+                                                      on_client_start=mark_client_started)
                 print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
-                client_started = True
+                mark_client_started()
                 return wait_for_client(client, process)
             finally:
                 stop(process, group=True)

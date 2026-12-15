@@ -329,54 +329,114 @@ class NativeCodexDaemonTests(unittest.TestCase):
                                                               rc.host_k3s.CHILD_ENV: 'owner'}, clear=True))
             executable = '/test/bin/codex'
             which = stack.enter_context(mock.patch.object(rc.shutil, 'which', return_value=executable))
-            run = stack.enter_context(mock.patch.object(rc.subprocess, 'run',
-                                                       return_value=subprocess.CompletedProcess([], 0)))
+            popen = stack.enter_context(mock.patch.object(rc.subprocess, 'Popen'))
+            process = popen.return_value
+            process.wait.return_value = 0
+            stop = stack.enter_context(mock.patch.object(rc, 'stop'))
 
             config.agents.codex.remote_control = True
             report = runtime.apply_config(config)
             which.assert_called_once_with('codex')
-            run.assert_called_once_with([executable, 'app-server', 'daemon', 'disable-remote-control'],
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
-                                        env={'CODEX_HOME': str(home)})
+            popen.assert_called_once_with([executable, 'app-server', 'daemon', 'disable-remote-control'],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          start_new_session=True, env={'CODEX_HOME': str(home)})
+            process.wait.assert_called_once_with(timeout=10)
+            stop.assert_called_once_with(process, group=True)
             self.assertIn('disabled native Codex daemon Remote Control', '\n'.join(report))
 
-            which.reset_mock()
-            run.reset_mock()
-            run.side_effect = subprocess.TimeoutExpired(executable, 10, stderr=b'private diagnostic')
+            stop.reset_mock()
+            process.wait.side_effect = subprocess.TimeoutExpired(executable, 10, stderr=b'private diagnostic')
             warning = '\n'.join(runtime.apply_config(config))
+            stop.assert_called_once_with(process, group=True)
             self.assertIn('warning: could not disable native Codex daemon Remote Control', warning)
             self.assertNotIn('private diagnostic', warning)
 
             which.reset_mock()
-            run.reset_mock()
+            popen.reset_mock()
             runtime.apply_config(config, session=True)
             config.agents.codex.remote_control = False
             runtime.apply_config(config)
             which.assert_not_called()
-            run.assert_not_called()
+            popen.assert_not_called()
 
     def test_missing_codex_skips_reconciliation(self):
         """A box-only Codex installation needs no host daemon change."""
         with mock.patch.object(rc.shutil, 'which', return_value=None), \
-             mock.patch.object(rc.subprocess, 'run') as run:
+             mock.patch.object(rc.subprocess, 'Popen') as popen:
             self.assertEqual(rc.reconcile_native_daemon(Path('/test/codex')), [])
-            run.assert_not_called()
+            popen.assert_not_called()
 
     def test_daemon_failure_produces_a_static_warning(self):
         """CLI failures must leave apply usable without exposing raw diagnostics."""
-        command = ['/test/codex']
-        for result in (subprocess.CompletedProcess(command, 1, stderr=b'private diagnostic'),
-                       subprocess.TimeoutExpired(command, 10, stderr=b'private diagnostic'),
-                       OSError('private diagnostic')):
-            with self.subTest(result=type(result).__name__), \
-                 mock.patch.object(rc.shutil, 'which', return_value=command[0]), \
-                 mock.patch.object(rc.subprocess, 'run', **(
-                     {'side_effect': result} if isinstance(result, Exception) else {'return_value': result})):
+        executable = '/test/codex'
+        for failure in (1, OSError('private diagnostic')):
+            with self.subTest(failure=failure), \
+                 mock.patch.object(rc.shutil, 'which', return_value=executable), \
+                 mock.patch.object(rc.subprocess, 'Popen') as popen, \
+                 mock.patch.object(rc, 'stop'):
+                if isinstance(failure, OSError):
+                    popen.side_effect = failure
+                else:
+                    popen.return_value.wait.return_value = failure
                 report = rc.reconcile_native_daemon(Path('/test/codex'))
                 self.assertEqual(len(report), 1)
                 self.assertIn('warning:', report[0])
                 self.assertIn('codex app-server daemon disable-remote-control', report[0])
                 self.assertNotIn('private diagnostic', report[0])
+
+    def test_daemon_timeout_stops_launcher_and_child_in_their_own_session(self):
+        """A hung npm-style launcher must leave a separately managed daemon alive."""
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            executable = home / 'codex'
+            pids = home / 'pids'
+            executable.write_text('#!' + sys.executable + '\n' + """
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = os.fork()
+if child == 0:
+    time.sleep(60)
+else:
+    signal.signal(signal.SIGTERM, previous)
+    Path(os.environ['CODEX_HOME'], 'pids').write_text(f'{os.getpid()} {child}\\n')
+    print('private diagnostic', file=sys.stderr, flush=True)
+    os.waitpid(child, 0)
+""")
+            executable.chmod(0o700)
+            other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+
+            try:
+                with mock.patch.object(rc.shutil, 'which', return_value=str(executable)):
+                    report = rc.reconcile_native_daemon(home)
+                self.assertEqual(report, ["warning: could not disable native Codex daemon Remote Control. "
+                                          "If Remote Control conflicts, run codex app-server daemon disable-remote-control"])
+                parent, child = map(int, pids.read_text().split())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(parent, 0)
+                stat_path = Path(f'/proc/{child}/stat')
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    try:
+                        if stat_path.read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                            break
+                    except FileNotFoundError:
+                        break
+                    time.sleep(.02)
+                else:
+                    self.fail('Daemon command child remained running after timeout')
+                self.assertIsNone(other.poll())
+            finally:
+                with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+                    _, child = map(int, pids.read_text().split())
+                    if os.fsencode(executable) in Path(f'/proc/{child}/cmdline').read_bytes().split(b'\0'):
+                        os.kill(child, signal.SIGKILL)
 
     def test_config_help_explains_the_native_daemon_tradeoff(self):
         """Users need the restoration command before turning on agent-box Remote Control."""
@@ -938,6 +998,34 @@ class CodexLifecycleTests(unittest.TestCase):
                 self.assertIn(b'--no-remote-control', output)
                 self.assertIn(b'codex app-server daemon disable-remote-control', output)
                 self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()[after:]))
+
+    def test_monitor_start_failure_falls_back_with_desktop_and_checkout_grants(self):
+        """Failure before the TUI opens must preserve the ordinary checkout launch."""
+        roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
+        environment = dict(self.environment, RC_TEST_STATUSES='connecting')
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.multiple(rc, CODEX_REMOTE_LOCK=self.home / 'remote-control.lock',
+                                  SESSION_TEMP_ROOT=self.home),
+              mock.patch.object(rc.Thread, 'start', side_effect=RuntimeError('private diagnostic')) as start,
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            status = rc.run_codex([str(self.fake), 'fixture input'], roots, herdr_fallback=True)
+
+        self.assertEqual(status, 23)
+        start.assert_called_once()
+        client, = [event for event in self.events() if event['kind'] == 'client']
+        self.assertFalse(client['remote'])
+        self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',
+                                          'fixture input'])
+        self.assertEqual(client['handoff_dir'], roots[0])
+        self.assertEqual(client['workflow_state'], str(self.home))
+        server = self.wait_event('server')
+        self.assert_gone(server['pid'])
+        self.assertFalse(Path(server['path']).parent.exists())
+        output = stderr.getvalue()
+        self.assertIn('could not start Codex Remote Control monitor', output)
+        self.assertIn('ordinary launch', output)
+        self.assertNotIn('setup is still in progress', output)
+        self.assertNotIn('private diagnostic', output)
 
     def test_ineligible_transport_falls_back_with_desktop_and_checkout_grants(self):
         """An ineligible status must respect the selected local launch path on its first poll."""
