@@ -134,8 +134,10 @@ Readers can stay open. New permanent profiles use exclusive creation.
 If the mount lacks atomic exchange, an update can briefly leave a role
 unavailable. An editor saving during that interval keeps the live name.
 Temporary MiniMax profiles also need lease support for automatic cleanup.
-If a file changed or a writer is still open, finish editing and retry
-`agent-box config apply`. An automatic refresh warns about blocked roles
+The host and workspace share each Claude and Codex profile directory.
+If another apply is using it, a file changed or a writer is still open,
+let the writer finish and retry `agent-box config apply`.
+An automatic refresh warns about blocked roles
 and retries at the next launch. Managed roles remain available.
 If native profile cleanup fails during uninstall, agent-box reports the
 profile, removes independent rendered credentials and defers any requested

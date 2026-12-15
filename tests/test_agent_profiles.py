@@ -222,6 +222,48 @@ class AgentProfileTests(unittest.TestCase):
                     path.unlink()
                     target.rename(path)
 
+    def test_competing_applies_cannot_orphan_a_generated_profile_between_marker_writes(self):
+        """Host and workspace applies share the profile directory but not the package lock."""
+        for provider, suffix in (("codex", ".toml"), ("claude", ".md")):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                codex, claude = Path(directory) / "codex", Path(directory) / "claude"
+                name = "ab-scout" + suffix
+
+                def apply(model):
+                    config = Config()
+                    config.workflow.enabled = True
+                    config.workflow.scout.models = [entry(provider, model, "high")]
+                    return sync(config, codex, claude)
+
+                apply("original")
+                write = agent_profiles.write_shared_text
+                attempts = []
+
+                def compete(path, *args, **kwargs):
+                    if path.name == name:
+                        with mock.patch.object(agent_profiles, "write_shared_text", write):
+                            with self.assertRaisesRegex(ProfileRefreshError, "busy"):
+                                apply("second")
+                            with self.assertRaisesRegex(ProfileRefreshError, "busy"):
+                                sync(Config(), codex, claude)
+                        attempts.append(name)
+                    return write(path, *args, **kwargs)
+
+                with mock.patch.object(agent_profiles, "write_shared_text", compete):
+                    self.assertEqual(apply("first"), [])
+                self.assertEqual(attempts, [name])
+                profile = Path(directory) / provider / "agents" / name
+                def matches(model):
+                    spec = entry(provider, model, "high")
+                    return agent_profiles.installed_profile_matches(
+                        profile.parent.parent, provider, "scout", None, spec, [spec])
+
+                self.assertTrue(matches("first"))
+                self.assertEqual(apply("retry"), [])
+                self.assertTrue(matches("retry"))
+                self.assertEqual(sync(Config(), codex, claude), [])
+                self.assertFalse(profile.exists())
+
     def test_interrupted_profile_creation_or_upgrade_retries_with_ownership_intact(self):
         """Every write boundary must preserve ownership through retry and later removal."""
         for existing in (False, True):

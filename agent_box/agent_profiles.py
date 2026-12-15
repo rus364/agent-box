@@ -1,6 +1,7 @@
 """Owned native-agent definitions; provider CLIs remain the portable fallback."""
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -314,6 +315,33 @@ def guard_removal(directory, names, *, provider_home):
             raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
 
 
+def _sync_directory(directory, suffix, profiles, messages, conflicts):
+    from .workflow_state import open_directory
+
+    if any(profiles.values()):
+        directory.mkdir(parents=True, exist_ok=True)
+    else:
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            return
+    with open_directory(directory) as folder:
+        # The host package lock is absent in a workspace. Both writers
+        # share this inode and must serialize discovery through final digest.
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ProfileRefreshError(f"Profile directory busy: {directory}. Retry agent-box config apply.") from None
+        for name in sorted(os.listdir(folder)):
+            if name.startswith("ab-") and name.endswith(suffix + ".agent-box"):
+                profiles.setdefault(name.removesuffix(".agent-box"), None)
+        for name, content in profiles.items():
+            try:
+                reconcile_file(directory / name, content, messages)
+            except (AgentBoxError, OSError) as exc:
+                conflicts.append(str(exc))
+
+
 def sync(config, codex_home, claude_home):
     messages = []
     conflicts = []
@@ -328,23 +356,20 @@ def sync(config, codex_home, claude_home):
         if provider == "codex":
             # Codex applies role pins after spawn overrides. Leave both fields unset for project picks.
             desired[PROJECT_REVIEWER_PROFILE + suffix] = ("reviewer", PROJECT_REVIEWER_TIER, None)
-        # A profile agent-box no longer defines is removed like a disabled one, and only while intact.
-        owned = {marker.name.removesuffix(".agent-box") for marker in directory.glob(f"ab-*{suffix}.agent-box")}
-        for name in [*desired, *sorted(owned - desired.keys())]:
-            role, tier, models = desired.get(name, (None, None, []))
+        profiles = {}
+        for name, (role, tier, models) in desired.items():
             spec = profile_candidate(models, provider, role) if models is not None else None
-            path = directory / name
             enabled = config.workflow.enabled and (spec is None or bool(spec["model"]))
             if enabled and spec is not None:
                 limitation = configuration_error(provider, spec) or native_limitation(provider, spec.get("speed", "inherit"))
                 if limitation:
-                    messages.append(f"{path.name}: {limitation}; native profile disabled")
+                    messages.append(f"{name}: {limitation}; native profile disabled")
                     enabled = False
-            content = content_for(provider, role, tier, spec, models) if enabled else None
-            try:
-                reconcile_file(path, content, messages)
-            except (AgentBoxError, OSError) as exc:
-                conflicts.append(str(exc))
+            profiles[name] = content_for(provider, role, tier, spec, models) if enabled else None
+        try:
+            _sync_directory(directory, suffix, profiles, messages, conflicts)
+        except (AgentBoxError, OSError) as exc:
+            conflicts.append(str(exc))
     if conflicts:
         raise ProfileRefreshError("\n".join(messages + conflicts))
     return messages
