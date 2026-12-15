@@ -1148,6 +1148,39 @@ if fixture["pause"]:
         self.assertFalse(list(base.glob("agent-box-api-*")))
         self.assertFalse((base / "operations").exists())
 
+    def test_handled_signal_keeps_final_report_after_capture_cleanup(self):
+        """A report written before SIGTERM must survive the managed capture's removal."""
+        from agent_box import config
+
+        report = "Task 1 requires no edits. Verified 東京 🦊.\nSync: UNCHANGED\n"
+        captures = []
+
+        real_popen = subprocess.Popen
+
+        def launch(argv, *, stdout=None, **kwargs):
+            if Path(argv[0]).name != "claude":
+                return real_popen(argv, stdout=stdout, **kwargs)
+            captures.append(Path(stdout.name))
+
+            def communicate(*args, **kwargs):
+                stdout.write(json.dumps({"type": "result", "subtype": "success", "result": report}))
+                signal.raise_signal(signal.SIGTERM)
+
+            return Mock(pid=None, returncode=None, communicate=communicate)
+
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        with (patch.dict(os.environ, clear=True),
+              patch.object(config, "effective_config", return_value=self.config),
+              patch.object(provider_runner.subprocess, "Popen", side_effect=launch)):
+            with self.assertRaisesRegex(AgentBoxError, "interrupted by a signal"):
+                self.run_workflow("sync", "1", "--managed")
+
+        capture, = captures
+        self.assertFalse(capture.parent.exists())
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual((saved["status"], saved["report"]), ("ERROR", report))
+        self.assertNotIn("recovery", saved)
+
     def test_lost_sync_launcher_keeps_active_writer_diagnostics_and_report(self):
         """A killed launcher leaves one writer and recovery preserves the original refusal evidence."""
         body = "Saved once 🦊"
@@ -1371,8 +1404,10 @@ if fixture["pause"]:
         self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
 
     def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
-        """Recovery must cover journaled tasks even without a provider transcript or final answer."""
+        """Recovery keeps opaque journal IDs and unfinished updates without a final answer."""
         from agent_box import config, role_tools
+
+        padded_comment = "IC_kwDOT5cVg88AAAABzXyEHg=="
 
         def launch(argv, **kwargs):
             server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
@@ -1382,7 +1417,7 @@ if fixture["pause"]:
                 role_tools.tracker(self.root, scope, dict(action=action, task=task, **fields))
 
             replies = [dict(id="1")]
-            for comment in ("first", 72):
+            for comment in (padded_comment, 72):
                 replies.extend([dict(id="1"), dict(id="1", description="private text"), dict(id=comment)])
             replies.append(dict(id="2"))
             with patch.object(role_tools.subprocess, "run",
@@ -1407,7 +1442,8 @@ if fixture["pause"]:
             runner.Popen.assert_called_once()
         result = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(result["status"], "ERROR")
-        self.assertCountEqual(result["confirmed_updates"], [{"task": "1", "comment": key} for key in ("first", "72")])
+        self.assertCountEqual(result["confirmed_updates"],
+                              [{"task": "1", "comment": key} for key in (padded_comment, "72")])
         self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
         self.assertNotIn("private text", str(result))
         self.assertNotIn("private comment", str(result))

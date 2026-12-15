@@ -755,8 +755,10 @@ def sync_evidence(private, clean):
     for path in sorted(private.glob("confirmed-*")):
         with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
             record = _read_receipt(path)
-            if _safe_task(record["task"]) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", record["comment"]):
-                confirmed.append({key: clean(record[key]) for key in ("task", "comment")})
+            comment = record["comment"]
+            if (_safe_task(record["task"]) and isinstance(comment, str)
+                    and re.fullmatch(r"[\x21-\x7e]{1,256}", comment)):
+                confirmed.append({"task": clean(record["task"]), "comment": clean(comment)})
     if confirmed:
         evidence["confirmed_updates"] = confirmed
     with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):

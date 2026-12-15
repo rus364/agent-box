@@ -649,7 +649,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
 
 
 def recovered_sync_report(recovery):
-    """Read a lost launcher's final capture once its work lock is free."""
+    """Recover a final capture after the managed provider has stopped."""
     from .role_tools import open_private_file
 
     provider = recovery.get("provider")
@@ -1192,9 +1192,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     secrets.add(parts[1].strip())
             return redact_report(report, authenticated_urls | proxy_credentials(env), secrets, custom)
 
+        report_saved = False
+
         def save_sync_report(text):
             # Only the private, tracker-bound checkpoint may carry report
             # text. Provider diagnostics also appear in errors and stdout.
+            nonlocal report_saved
             if not text.strip():
                 return
             try:
@@ -1205,6 +1208,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 invalid("response", "response exceeds 4 MiB limit")
             cleaned = clean_report(text) if confidential else text
             on_sync_checkpoint({"report": cleaned})
+            report_saved = True
             return cleaned
 
         checkpoint_report = save_sync_report if role == "sync" and on_sync_checkpoint else None
@@ -1326,6 +1330,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 raise ProviderFailure("Cannot prepare managed output storage", "unavailable",
                                       stage="preflight") from None
 
+        recovery = None
         with capture("stdout") as stdout, capture("stderr") as stderr:
             try:
                 # The CLI runs in its own session, so a signal to this process
@@ -1466,6 +1471,12 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
+                if checkpoint_report and recovery and not anonymous and not report_saved:
+                    # Keep any final answer available for reconciliation after capture cleanup.
+                    with contextlib.suppress(AgentBoxError, OSError):
+                        recovered = recovered_sync_report(recovery)
+                        if "report" in recovered:
+                            checkpoint_report(recovered["report"])
                 record(exc, stdout, stderr)
                 raise
             finally:
