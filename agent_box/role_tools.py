@@ -378,7 +378,7 @@ DIAGNOSTIC_BYTES = DIAGNOSTIC_COUNT * 512
 TASK_ID = re.compile(r"(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+#|[a-zA-Z][a-zA-Z0-9_]*-)?[0-9]+")
 
 
-class ScopeRejection(Exception):
+class ScopeRejection(ValueError):
     def __init__(self, code: str):
         self.code, self.message = code, DIAGNOSTIC_MESSAGES[code]
         super().__init__(self.message)
