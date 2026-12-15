@@ -925,7 +925,8 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_minimax_can_reconcile_a_saved_native_receipt_but_cannot_supply_its_verdict(self):
         """A switch can recover a completed review, but matching labels cannot establish its origin."""
-        opened = self.native_round()
+        with patch.object(workflow.secrets, "token_urlsafe", return_value="-" + "a" * 23):
+            opened = self.native_round()
         self.run_as("mcode")
         with self.assertRaisesRegex(AgentBoxError, "MiniMax.*review-result"):
             self.native_result(round_id=opened["round"])
@@ -936,7 +937,7 @@ class ReviewWorkflowTests(WorkflowCase):
             self.native_result(round_id=opened["round"])
         self.run_as("mcode")
         self.report.write_text("Verdict: NEEDS_WORK\n")
-        result = self.run_workflow("review-result", "1", "--round", opened["round"], "--reconcile")
+        result = self.run_workflow("review-result", "1", "--round=" + opened["round"], "--reconcile")
         self.assertEqual(result["reconciliation"]["status"], "applied")
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(result["route"]["provider"], "claude")
