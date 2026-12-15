@@ -252,7 +252,7 @@ def user_settings(directory, filename):
     return doc
 
 
-def _config_fields(raw):
+def _config_fields(raw, *, keys_only=False):
     """Use the same top-level settings for account detection and billing selection."""
     from .atomicio import parse_shared_json
     from .yaml_mapping import fields
@@ -266,7 +266,11 @@ def _config_fields(raw):
     if not lines:
         return None, {}
     if lines[0].lstrip().startswith("{"):
-        doc = parse_shared_json("\n".join(lines))
+        from .yaml_mapping import flow_keys
+        text = "\n".join(lines)
+        if keys_only:
+            return None, dict.fromkeys(flow_keys(text))
+        doc = parse_shared_json(text)
         if not isinstance(doc, dict) or "<<" in doc:
             raise ValueError
         return None, doc
@@ -284,7 +288,7 @@ def staged_config(folder):
     if not raw:
         return False
     try:
-        _, settings = _config_fields(raw)
+        _, settings = _config_fields(raw, keys_only=True)
     except (ValueError, RecursionError):
         return False
     return ("minimaxModelSource" in settings or "minimax_api" in settings

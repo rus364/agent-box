@@ -541,6 +541,61 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             launch.assert_not_called()
             self.assertFalse(directory.exists())
 
+    def test_git_snapshots_refuse_accounts_and_reseed_only_after_recovery(self):
+        """Writable Git, gh and glab mounts lose all local edits when a new box takes over."""
+        self._installed_state()
+        keeper = self.root / "keeper"
+        keeper.touch()
+        home = self.root / "home"
+        workspace = runtime.workspace_state_root("ws")
+        with (mock.patch.object(runtime, "KEEPER_PATH", keeper), mock.patch.object(runtime, "HOST_HOME", home)):
+            for name, client in (("git", "git"), ("gh", "gh"), ("glab", "glab-cli")):
+                source = home / ".config" / client
+                source.mkdir(parents=True)
+                (source / "config").write_text("copy")
+                runtime.mcode_bridge.check_account_location(source / "host-account")
+                with mock.patch.object(runtime, "inside_box", return_value=True), self.assertRaisesRegex(
+                        AgentBoxError, "credential store"):
+                    runtime.mcode_bridge.check_account_location(source / "account")
+                for base in (workspace, self.state):
+                    target = base / name
+                    with self.subTest(target=target):
+                        account = target / "nested/account"
+                        with self.assertRaisesRegex(AgentBoxError, "credential store"):
+                            runtime.mcode_bridge.check_account_location(account)
+                        login = account / "auth/prod/login"
+                        login.parent.mkdir(parents=True)
+                        login.write_text("personal")
+                        with self.assertRaisesRegex(AgentBoxError, "MiniMax"):
+                            runtime.seed_state_dir(target, source)
+                        self.assertEqual(login.read_text(), "personal")
+                        account.rename(self.root / (base.name + "-" + name))
+                        runtime.seed_state_dir(target, source)
+                        self.assertEqual((target / "config").read_text(), "copy")
+            runtime.mcode_bridge.check_account_location(workspace / "personal")
+
+    def test_flow_yaml_protects_real_top_level_keys_only(self):
+        """MiniMax accepts YAML flow mappings beyond JSON and ignores names embedded in values."""
+        root = cloud.runtime_dir("ws")
+        config = root / "config.yaml"
+        for data in ("{minimaxModelSource: token_plan}",
+                     "{misc: [one, two], minimaxModelSource: minimax_api_key, minimax_api: {apiKey: fixture}}",
+                     "{'minimaxModelSource': token_plan}", "---\n{label: 'x,y', # example\n minimax_api: {apiKey: fixture}}",
+                     "{defaultModel: local, custom_provider: {local: {}}}"):
+            with self.subTest(data=data):
+                root.mkdir(parents=True, exist_ok=True)
+                config.write_text(data)
+                with self.assertRaisesRegex(AgentBoxError, "MiniMax"):
+                    cloud._sync_yc(Config(), "ws")
+                self.assertEqual(config.read_text(), data)
+        for data in ("{extra: {minimax_api: {apiKey: fixture}}}", "{label: 'a, minimax_api: x'}",
+                     "{list: [a, {minimaxModelSource: token_plan}]}", "{name: x # minimax_api: y\n}"):
+            with self.subTest(data=data):
+                root.mkdir(parents=True, exist_ok=True)
+                config.write_text(data)
+                self.assertEqual(cloud._sync_yc(Config(), "ws"), [])
+                self.assertFalse(config.exists())
+
     def test_staged_minimax_settings_survive_refresh_and_uninstall_before_first_use(self):
         """A staged API profile can share YC's filename before MiniMax creates its state directories."""
         self._installed_state()

@@ -53,12 +53,13 @@ need to resolve in each environment where you use the profile.
 
 Choose an account outside agent-box's rendered credential stores.
 Login and session launches reject those locations before creating account
-files. Ordinary uninstall removes the stores even when forwarding is off.
+files. This includes writable Git, GitHub CLI and GitLab CLI snapshots
+on the host and their mount destinations in the workspace. Ordinary uninstall removes the stores even when forwarding is off.
 Uninstall and refresh check the directories they remove, including
 stale subdirectories and directories replaced by credential files.
 Before first use, a standalone `config.yaml` identifies a MiniMax account
 by the top-level setting `minimaxModelSource`, `minimax_api`, or the pair
-`defaultModel` and `custom_provider` in block YAML or JSON. A matching
+`defaultModel` and `custom_provider` in block or flow YAML or JSON. A matching
 filename or nested key alone does not establish ownership. Keep other
 personal files outside disposable stores.
 If a client is active or account data survives there, close the client

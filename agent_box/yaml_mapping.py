@@ -58,6 +58,37 @@ def _scalar(text: str, line: int) -> str:
     return text
 
 
+def flow_keys(text: str) -> set[str]:
+    """Collect outer flow keys only. A quoted comma or nested mapping cannot start an entry."""
+    tokens = re.finditer(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|\#[^\n]*|[{}\[\],:]|[^\s{}\[\],:]+""", text)
+    stack, names = [], set()
+    key = None
+    for token in tokens:
+        value = token[0]
+        if value.startswith("#"):
+            continue
+        if value in ("{", "["):
+            stack.append("}" if value == "{" else "]")
+            if len(stack) == 1:
+                key = ""
+        elif value in ("}", "]"):
+            if not stack or stack.pop() != value:
+                raise ValueError
+            if not stack:
+                return names
+        elif len(stack) == 1:
+            if value == ",":
+                key = ""
+            elif value == ":" and key:
+                names.add(_scalar(key, 0))
+                key = None
+            elif key == "":
+                key = value
+            else:
+                key = None
+    raise ValueError
+
+
 def fields(lines: list[str], start: int, end: int, indent: int) -> list[Field]:
     """Index one block mapping; opaque unselected values keep their original lines.
 

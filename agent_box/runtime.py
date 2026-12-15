@@ -835,7 +835,7 @@ def seed_state_dir(target: Path, *sources: Path, exclude: tuple[Path, ...] = ())
                     ignored.append(path.name)
         return ignored
 
-    shutil.rmtree(target, ignore_errors=True)
+    remove_credential_tree(target)
     target.mkdir(parents=True, exist_ok=True)
     os.chmod(target, 0o700)
     for source in sources:
@@ -986,6 +986,15 @@ def legacy_runtime_state(workspace: Workspace | None = None) -> WorkspaceRuntime
         gh=STATE_ROOT / "gh",
         glab=STATE_ROOT / "glab",
     )
+
+
+def git_snapshot_mounts(runtime_state):
+    """All three writable snapshots are reseeded on box creation, even with forwarding disabled."""
+    return [
+        (runtime_state.git, HOST_HOME / ".config/git", False),
+        (runtime_state.gh, HOST_HOME / ".config/gh", False),
+        (runtime_state.glab, HOST_HOME / ".config/glab-cli", False),
+    ]
 
 
 def prepare_container_lifetime_state(
@@ -1686,12 +1695,7 @@ def workspace_binds(
     # These directories are always mounted so Git and its CLIs work inside the
     # container. Their source contents are prepared separately at box
     # creation, never while merely calculating an attach spec.
-    pairs += [
-        (runtime_state.git, HOST_HOME / ".config/git", False),
-        (runtime_state.gh, HOST_HOME / ".config/gh", False),
-        (runtime_state.glab, HOST_HOME / ".config/glab-cli", False),
-    ]
-
+    pairs += git_snapshot_mounts(runtime_state)
     pairs += agent_tree_mounts()
     pairs += tracker_mounts(config, runtime_state)
     pairs += registry_pairs

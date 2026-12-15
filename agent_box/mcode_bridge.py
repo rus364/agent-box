@@ -30,12 +30,19 @@ HOOK_BYTES = 256 * 1024
 def check_account_location(directory):
     """Reject disposable storage before even a login or an observer can create a file."""
     from . import runtime
-    roots = runtime.rendered_credential_roots()
+    target = directory.resolve()
+    snapshots = runtime.git_snapshot_mounts(runtime.legacy_runtime_state())
+    roots = runtime.rendered_credential_roots() + tuple(source for source, _, _ in snapshots)
+    # Resolve the candidate's own workspace without enumerating unrelated boxes.
+    workspaces = runtime.workspace_state_root("").resolve()
+    if target != workspaces and target.is_relative_to(workspaces):
+        workspace = workspaces / target.relative_to(workspaces).parts[0]
+        roots += tuple(workspace / source.name for source, _, _ in snapshots)
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
+        roots += tuple(destination for _, destination, _ in snapshots)
         roots += (paths.YC_CONFIG_DIR, paths.KUBECONFIG_DIR, paths.CONTAINER_TRACKER_RUNTIME_DIR,
                   paths.CONTAINER_POLICY_RUNTIME_DIR, paths.AWS_CONFIG_DIR,
                   paths.CONTAINER_HELM_CONFIG_DIR, paths.CONTAINER_CONTAINERS_CONFIG_DIR)
-    target = directory.resolve()
     if any(target.is_relative_to(root.resolve()) for root in roots):
         raise AgentBoxError(f"Choose a MiniMax account outside the rendered credential store: {directory}")
 
