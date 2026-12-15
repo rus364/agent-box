@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Bundled host and workspace tmux sessions now retain up to 1,000,000 lines of
+  scrollback per pane (up from 20,000). Existing tmux servers and panes keep
+  their startup limit; end sessions with `agent-box --host stop` or
+  `agent-box stop` and relaunch to adopt the new limit. See
+  [detach and reattach](docs/usage.md#detach-and-reattach).
+
 - Host and workspace launches now refuse to turn retained k3s data into
   disposable storage. Existing volumes without proof of disposable creation
   are protected too. Keep `box.k3s.persistent_data` enabled to reuse them.
