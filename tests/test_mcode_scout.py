@@ -52,6 +52,16 @@ class NativeScoutTests(WorkflowCase):
     def launch(self, *flags):
         return self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), *flags)
 
+    def test_managed_only_opener_does_not_hide_a_native_scout_selected_at_launch(self):
+        """Keep the managed preference while rendering the first eligible native fallback."""
+        self.models.insert(0, candidate("mcode", "minimax/MiniMax-M3", "default"))
+        agent_profiles.sync_mcode(self.home, self.models)
+        with routing_session("mcode"):
+            self.assertIsNone(workflow.launch_native_route(self.config, "scout", None, "1", self.models[0]))
+            self.assertEqual(self.launch("--model", "mcode:minimax/MiniMax-M4#thinking:low")["launch"], "native")
+            self.assertEqual(workflow.launch_native_route(self.config, "scout", None, "1", self.spec)["native"],
+                             {"mcode": "ab-scout"})
+
     def test_only_live_scout_with_exact_role_and_model_can_use_native_task(self):
         """Role names, a matching fallback or another process's conversation cannot authorize a launch."""
         self.assertIn('model: "minimax/MiniMax-M4"\n', self.profile.read_text())

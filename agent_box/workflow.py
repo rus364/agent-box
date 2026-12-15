@@ -2308,7 +2308,7 @@ def native_profile(config, role, tier, candidate, project_reviewer=installed_pro
         models = saved.models
     else:
         models = saved.tiers.get(str(profile_tier), []) if isinstance(saved.tiers, dict) else []
-    profile = profile_candidate(models, provider)
+    profile = profile_candidate(models, provider, role)
     fields = (("model", ""), ("effort", "default"), ("speed", "inherit"))
     home = runtime.CODEX_HOME if provider == "codex" else runtime.CLAUDE_HOME
     if (profile["model"] and all(candidate.get(key, default) == profile.get(key, default) for key, default in fields)

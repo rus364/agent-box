@@ -636,6 +636,23 @@ input()
                 self.assertEqual(bridge.check_profile(), (shell, []))
         self.assertFalse(shell.exists())
 
+    def test_check_reports_idle_owned_scout_or_marker_only_after_the_observer_exits(self):
+        """A writer can block retirement without leaving a recovery directory or a terminal warning."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        profile = self.root / "agents/ab-scout/agent.md"
+        for target in (profile, profile.with_name("agent.md.agent-box")):
+            with self.subTest(target=target), mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)):
+                with contextlib.ExitStack() as editor:
+                    with bridge.registrations(self.root, (), scout=models):
+                        self.assertNotIn("ab-scout", str(bridge.check_profile()[1]))
+                        editor.enter_context(target.open("r+b"))
+                    self.assertTrue(target.is_file())
+                    self.assertIn("ab-scout", str(bridge.check_profile()[1]))
+                    self.assertTrue(target.is_file())
+                self.assertEqual(bridge.cleanup_profile(self.root), [])
+                self.assertFalse(target.exists())
+                self.assertNotIn("ab-scout", str(bridge.check_profile()[1]))
+
     def test_detached_observer_recovery_is_visible_after_it_exits(self):
         """The launch acknowledgement precedes cleanup, so a later check must find displaced edits."""
         models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]

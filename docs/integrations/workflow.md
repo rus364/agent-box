@@ -124,10 +124,15 @@ reconciled with the original commit before validation.
 
 The delegated roles use matching native profile names: `ab-worker`, `ab-scout`,
 `ab-sync` and `ab-reviewer`.
+Each profile uses the first eligible saved candidate for that CLI and role.
+A managed-only entry can still run first. A later model selected at launch
+can run natively only when it matches the installed profile.
 
 Before replacing or retiring native profile files and their ownership
 markers, agent-box checks for open writers with a Linux read lease.
 Readers can stay open. New permanent profiles use exclusive creation.
+If the mount lacks atomic exchange, an update can briefly leave a role
+unavailable. An editor saving during that interval keeps the live name.
 Temporary MiniMax profiles also need lease support for automatic cleanup.
 If a file changed or a writer is still open, finish editing and retry
 `agent-box config apply`. An automatic refresh warns about blocked roles

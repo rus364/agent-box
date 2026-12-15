@@ -123,6 +123,9 @@ managed before dispatch. Run
 
 Agent-box publishes `agents/ab-scout/agent.md` in the selected data directory
 during the session. The last observer retires the owned file and marker.
+If an editor prevents retirement, `agent-box config check mcode` reports
+the idle account's pending cleanup. Close the editor and run
+`agent-box config apply` on the same account.
 A conflicting profile, ambiguous active turn, different model, default
 effort, external connection or unsupported tool mode keeps the run managed.
 An overlapping session cannot replace a live profile. If only the scout

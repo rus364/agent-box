@@ -231,7 +231,15 @@ def _report_retained_profile(path, messages):
     messages.append(f"File leases unavailable. Check for late editor writes before deleting {path}")
 
 
-def _retire_shared_entry(path, matches, *, retain=None):
+def _restore_claim(claimed, path):
+    if stat.S_ISREG(claimed.lstat().st_mode):
+        _publish_new_file(claimed, path)
+        claimed.unlink(missing_ok=True)
+    else:
+        _rename_shared_file(claimed, path, exchange=False)
+
+
+def _retire_shared_entry(path, matches, *, retain=None, replacement=None):
     """Only unlink the verified entry in a private directory. Never overwrite a later save."""
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=path.parent))
     claimed = directory / (path.name if retain is None else path.name + ".saved")
@@ -242,12 +250,20 @@ def _retire_shared_entry(path, matches, *, retain=None):
             return False
         try:
             if matches(claimed):
+                if replacement is not None:
+                    # Without exchange the public name is briefly vacant.
+                    # A racing editor keeps it, even on publication failure.
+                    try:
+                        _publish_new_file(replacement, path)
+                    except (OSError, AgentBoxError):
+                        _restore_claim(claimed, path)
+                        return False
                 if retain is None:
                     claimed.unlink()
                 else:
                     _report_retained_profile(claimed, retain)
                 return True
-            _rename_shared_file(claimed, path, exchange=False)
+            _restore_claim(claimed, path)
             return False
         except (OSError, AgentBoxError) as exc:
             raise SharedFileConflict(f"Check {path} and recover the entry at {claimed}: {exc}") from None
@@ -287,6 +303,20 @@ def _publish_new_file(staged, path):
     except OSError:
         # Some mounts deny hard links but still support exclusive rename.
         _rename_shared_file(staged, path, exchange=False)
+
+
+def _require_exclusive_creation(directory, path):
+    # Losing exchange may also mean losing exclusive rename. Prove the
+    # replacement can take a vacant name before moving the current profile.
+    with tempfile.TemporaryDirectory(dir=path.parent) as root:
+        source = Path(root) / "probe"
+        source.touch(mode=0o600)
+        target = directory / "probe"
+        try:
+            _publish_new_file(source, target)
+        except (OSError, AgentBoxError) as exc:
+            raise SharedFileConflict(f"Cannot safely replace {path}. Exclusive creation failed: {exc}") from None
+        target.unlink()
 
 
 def _shared_attributes(path):
@@ -434,6 +464,7 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
             _require_shared_snapshot(path, original_stat, conflict)
         # An interrupt after publication must leave displaced files available.
         # On a rejected operation, repeated launches need not keep unused copies.
+        exchanged = original is not None
         disposable = False
         try:
             if original is None:
@@ -444,8 +475,19 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
             disposable = _matches_exchanged_file(staged, candidate, proposed, candidate_attributes)
             if original is None and isinstance(exc, FileExistsError):
                 raise SharedFileConflict(conflict) from None
-            raise
-        if original is None:
+            if not (disposable and exchanged and protect_writers):
+                raise
+            # Only native role files tolerate a temporary absence. A missing
+            # role falls back to managed execution. Settings must stay atomic.
+            _require_exclusive_creation(directory, path)
+            _require_shared_snapshot(path, original_stat, conflict)
+            matches = _matches_exchanged_file if retain else can_discard
+            if not _retire_shared_entry(path, lambda claimed: matches(
+                    claimed, original_stat, original, attributes),
+                    retain=recoveries if retain else None, replacement=staged):
+                raise SharedFileConflict(conflict) from None
+            exchanged = False
+        if not exchanged:
             disposable = not os.path.lexists(staged)
             if not _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
                 saved = "" if disposable else f"; concurrent file preserved at {staged}"

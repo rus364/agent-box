@@ -475,6 +475,17 @@ def idle(lock):
         return False
 
 
+def profile_idle(directory):
+    """A read-only check must never create a lock or wait behind a launch."""
+    try:
+        with profile_lock(directory, create=False) as (_, lock):
+            return idle(lock)
+    except FileNotFoundError:
+        return True
+    except BlockingIOError:
+        return False
+
+
 def selected_directory(args=(), *, environment=None):
     """Accept account aliases outside private workspace profile storage."""
     from . import runtime

@@ -117,15 +117,25 @@ def profile_lists(config):
     return lists
 
 
-def profile_candidate(models, provider):
-    """The first candidate a native agent of ``provider`` could run, or an empty one.
-
-    A profile serves the provider's own session, so candidates of the other CLI
-    and API candidates (which native agents cannot reach) are passed over.
-    """
-    return next((spec for spec in (models if isinstance(models, list) else [])
-                 if spec["provider"] == provider and not spec.get("api_provider")),
-                {"provider": provider, "model": "", "effort": "medium", "speed": "inherit", "api_provider": ""})
+def profile_candidate(models, provider, role):
+    """A managed-only opener must not occupy a later native pick's profile."""
+    from . import mcode
+    first = None
+    for spec in models if isinstance(models, list) else ():
+        if spec["provider"] != provider or spec.get("api_provider"):
+            continue
+        if provider != "mcode" and first is None:
+            # Keep standalone default-effort profiles and apply diagnostics
+            # when no candidate can be dispatched natively by workflow.
+            first = spec
+        if configuration_error(provider, spec) or spec.get("speed", "inherit") != "inherit":
+            continue
+        if (provider == "mcode" or role in ("reviewer", "sync")) and spec["effort"] == "default":
+            continue
+        if provider == "mcode" and mcode.model_error(spec["model"], spec["effort"]):
+            continue
+        return spec
+    return first or {"provider": provider, "model": "", "effort": "medium", "speed": "inherit", "api_provider": ""}
 
 
 def ownership_digests(raw):
@@ -165,7 +175,7 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
     return current == expected and hashlib.sha256(current).hexdigest() in digests
 
 
-def reconcile_file(path, content, messages, *, temporary=False):
+def reconcile_file(path, content, messages, *, temporary=False, check=False):
     """All providers share two-phase ownership, including MiniMax's nested profile."""
     marker = path.with_name(path.name + ".agent-box")
     saved, stamp = read_shared_file(marker, preserve_special=True)
@@ -176,6 +186,11 @@ def reconcile_file(path, content, messages, *, temporary=False):
     current = hashlib.sha256(original).hexdigest() if original is not None else None
     # A marker without its file is an interrupted creation/removal.
     intact = bool(digests) and (current in digests or info is None)
+    if check:
+        if intact:
+            messages.append(f"MiniMax: idle ab-scout cleanup pending at {path}. "
+                            "Close editors and retry agent-box config apply.")
+        return
     if (info is not None or stamp is not None) and not intact:
         messages.append(f"Preserved user-owned or edited agent profile: {path}")
         return
@@ -208,12 +223,8 @@ def reconcile_file(path, content, messages, *, temporary=False):
 
 
 def mcode_scout(models):
-    from . import mcode
-    spec = profile_candidate(models, "mcode")
-    if (not mcode.model_error(spec["model"], spec["effort"]) and spec["effort"] != "default"
-            and not configuration_error("mcode", spec)):
-        return spec
-    return None
+    spec = profile_candidate(models, "mcode", "scout")
+    return spec if spec["model"] else None
 
 
 def sync_mcode(home, models, *, check=False):
@@ -245,10 +256,10 @@ def sync_mcode(home, models, *, check=False):
                 if (re.fullmatch(r"\.agent-box-(?:edit|retire)-[a-z0-9_]{8}", entry.name)
                         and entry.is_dir(follow_symlinks=False)):
                     messages.append(f"MiniMax: inspect preserved scout files in {location}/{entry.name}")
-        if check:
-            return messages
         try:
-            reconcile_file(directory / "agent.md", content, messages, temporary=True)
+            from .mcode_bridge import profile_idle
+            if not check or profile_idle(home):
+                reconcile_file(directory / "agent.md", content, messages, temporary=True, check=check)
         except AgentBoxError as exc:
             # Keep recovery paths usable after both pinned directory descriptors close.
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
@@ -273,7 +284,7 @@ def sync(config, codex_home, claude_home):
         owned = {marker.name.removesuffix(".agent-box") for marker in directory.glob(f"ab-*{suffix}.agent-box")}
         for name in [*desired, *sorted(owned - desired.keys())]:
             role, tier, models = desired.get(name, (None, None, []))
-            spec = profile_candidate(models, provider) if models is not None else None
+            spec = profile_candidate(models, provider, role) if models is not None else None
             path = directory / name
             enabled = config.workflow.enabled and (spec is None or bool(spec["model"]))
             if enabled and spec is not None:

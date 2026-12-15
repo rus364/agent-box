@@ -10,7 +10,7 @@ from pathlib import Path
 import tomllib
 from agent_box.agent_profiles import body, sync
 from agent_box import agent_profiles, atomicio
-from agent_box.errors import AgentBoxError, ProfileRefreshError, SharedFileConflict
+from agent_box.errors import ProfileRefreshError, SharedFileConflict
 from agent_box.config import Config
 
 
@@ -107,16 +107,49 @@ class AgentProfileTests(unittest.TestCase):
             self.assertEqual(profile.read_text(), "mine")
             self.assertFalse(list(profile.parent.glob(".agent-box-edit-*")))
 
-    def test_unsupported_exchange_keeps_the_original_pair_without_leaking_staging_copies(self):
-        """A mount can allow creation while rejecting every automatic update."""
+    def test_unsupported_exchange_updates_profiles_with_ordinary_rename_and_hard_links(self):
+        """Updating must work on a mount without rename flags, including a late editor flush."""
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "agent.md"
+            with mock.patch.object(atomicio, "_rename_shared_file", side_effect=PermissionError("flags denied")):
+                agent_profiles.reconcile_file(profile, "original", [])
+                with profile.open("r+b") as editor:
+                    with self.assertRaises(SharedFileConflict):
+                        agent_profiles.reconcile_file(profile, "deferred", [])
+                    editor.write(b"original")
+                self.assertEqual(profile.read_text(), "original")
+                agent_profiles.reconcile_file(profile, "new", [])
+                self.assertEqual(profile.read_text(), "new")
+                agent_profiles.reconcile_file(profile, None, [])
+                self.assertFalse(list(profile.parent.iterdir()))
+
+    def test_no_exclusive_publication_keeps_the_existing_pair_at_their_live_names(self):
+        """Ordinary rename alone cannot safely restore a claim if another process saves."""
         with tempfile.TemporaryDirectory() as directory:
             profile = Path(directory) / "agent.md"
             agent_profiles.reconcile_file(profile, "original", [])
-            before = {path: path.read_bytes() for path in profile.parent.iterdir()}
-            with mock.patch.object(atomicio, "_exchange_files", side_effect=PermissionError("exchange denied")):
-                with self.assertRaisesRegex(AgentBoxError, "exchange denied"):
+            before = {p: p.read_bytes() for p in profile.parent.iterdir()}
+            with (mock.patch.object(atomicio, "_rename_shared_file", side_effect=PermissionError("flags denied")),
+                  mock.patch.object(os, "link", side_effect=PermissionError("links denied")),
+                  self.assertRaises(SharedFileConflict)):
+                agent_profiles.reconcile_file(profile, "new", [])
+            self.assertEqual({p: p.read_bytes() if p.is_file() else None for p in profile.parent.iterdir()}, before)
+
+    def test_profile_fallback_does_not_overwrite_a_save_in_the_claim_window(self):
+        """The live name may be filled by an editor just before exclusive publication."""
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "agent.md"
+            agent_profiles.reconcile_file(profile, "original", [])
+            rename = os.rename
+            def save(source, target):
+                rename(source, target)
+                if source == profile:
+                    profile.write_text("mine")
+            with (mock.patch.object(atomicio, "_exchange_files", side_effect=PermissionError("exchange denied")),
+                  mock.patch.object(os, "rename", save)):
+                with self.assertRaises(SharedFileConflict):
                     agent_profiles.reconcile_file(profile, "new", [])
-            self.assertEqual({path: path.read_bytes() for path in profile.parent.iterdir()}, before)
+                self.assertEqual(profile.read_text(), "mine")
 
     def test_editor_save_at_publication_or_retirement_keeps_the_users_file(self):
         """The editor does not participate in the account lock, even during automatic cleanup."""
@@ -332,6 +365,22 @@ class AgentProfileTests(unittest.TestCase):
             self.assertFalse((codex / "agents/ab-worker-1.toml.agent-box").exists())
             self.assertTrue(edited.exists())
             self.assertIn(f"Preserved user-owned or edited agent profile: {edited}", messages)
+
+    def test_managed_only_speed_and_effort_do_not_mask_native_fallback_profiles(self):
+        """A managed opener can leave a later exact model as the only usable native pick."""
+        with tempfile.TemporaryDirectory() as directory:
+            codex, claude = Path(directory) / "codex", Path(directory) / "claude"
+            config = Config()
+            config.workflow.enabled = True
+            for role in ("scout", "reviewer", "sync"):
+                models = []
+                for provider in ("codex", "claude"):
+                    models.extend([entry(provider, "managed", "high", speed="standard") if role == "scout"
+                                   else entry(provider, "managed", "default"), entry(provider, "native", "low")])
+                config.workflow.role(role).models = models
+                sync(config, codex, claude)
+                self.assertEqual(tomllib.loads((codex / f"agents/ab-{role}.toml").read_text())["model"], "native")
+                self.assertIn('model: "native"', (claude / f"agents/ab-{role}.md").read_text())
 
     def test_each_provider_profile_takes_that_providers_first_native_candidate(self):
         """A mixed list installs a profile per CLI: the other CLI's and API candidates are not native to it."""
