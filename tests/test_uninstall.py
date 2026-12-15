@@ -122,6 +122,27 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_open_native_profile_defers_purge_but_allows_independent_credential_cleanup(self):
+        """A live editor needs a retry without keeping rendered credentials usable until then."""
+        from agent_box import agent_profiles
+        profile = runtime.CODEX_HOME / "agents/ab-scout.toml"
+        for args in ((), ("--purge", "--yes")):
+            with self.subTest(args=args):
+                self._installed_state()
+                agent_profiles.reconcile_file(profile, "owned", [])
+                with profile.open("r+b"), mock.patch("sys.stdout", new_callable=io.StringIO) as report:
+                    self.assertEqual(self._uninstall(*args), 1)
+                    self.assertIn(str(profile), report.getvalue())
+                    self.assertEqual(profile.read_text(), "owned")
+                    self.assertTrue((self.config_root / "config.json").exists())
+                    self.assertTrue(self.state.is_dir())
+                    for path in (self.notify_credentials, self.credentials, self.registry_copies,
+                                 self.kubeconfig_copies, self.cloud_copies):
+                        self.assertFalse(path.exists(), path)
+                self.assertEqual(self._uninstall(*args), 0)
+                self.assertFalse(profile.exists())
+                self.assertEqual(self.config_root.exists(), not args)
+
     def test_uninstall_cleans_only_idle_owned_minimax_commands(self):
         """Cleanup after a box crash cannot touch active sessions, linked profiles or edited hooks."""
         self._installed_state()

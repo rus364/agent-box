@@ -46,7 +46,7 @@ from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, ProfileRefreshError, SharedFileConflict, WorkspaceAppeared
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -4973,7 +4973,6 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     done.extend(hooks)
     done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
     profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT))
-    cleanup_errors.extend(profile_errors)
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -4983,7 +4982,11 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     sync_managed_skills(disabled)
     from . import agent_profiles
-    done.extend(agent_profiles.sync(disabled, CODEX_HOME, CLAUDE_HOME))
+    try:
+        done.extend(agent_profiles.sync(disabled, CODEX_HOME, CLAUDE_HOME))
+    except ProfileRefreshError as exc:
+        profile_errors.append(str(exc))
+    cleanup_errors.extend(profile_errors)
     done.append(f"removed the skills agent-box installed in {AGENT_SKILLS_DIR}")
 
     NOTIFY_CREDENTIALS.unlink(missing_ok=True)

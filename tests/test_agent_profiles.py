@@ -10,7 +10,7 @@ from pathlib import Path
 import tomllib
 from agent_box.agent_profiles import body, sync
 from agent_box import agent_profiles, atomicio
-from agent_box.errors import SharedFileConflict
+from agent_box.errors import AgentBoxError, ProfileRefreshError, SharedFileConflict
 from agent_box.config import Config
 
 
@@ -80,6 +80,30 @@ class AgentProfileTests(unittest.TestCase):
                 self.assertFalse(list((root / "agents/ab-scout").iterdir()))
             self.assertTrue((root / "codex/agents/ab-scout.toml").is_file())
             self.assertTrue((root / "claude/agents/ab-scout.md").is_file())
+
+    def test_exclusive_rename_after_link_refusal_preserves_a_new_editor_save(self):
+        """Retrying publication on a different filesystem primitive cannot clobber a new name."""
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "agent.md"
+            def denied(source, destination):
+                if destination == profile:
+                    profile.write_text("mine")
+                raise PermissionError("links unavailable")
+            with mock.patch.object(os, "link", denied), self.assertRaises(SharedFileConflict):
+                agent_profiles.reconcile_file(profile, "ours", [])
+            self.assertEqual(profile.read_text(), "mine")
+            self.assertFalse(list(profile.parent.glob(".agent-box-edit-*")))
+
+    def test_unsupported_exchange_keeps_the_original_pair_without_leaking_staging_copies(self):
+        """A mount can allow creation while rejecting every automatic update."""
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "agent.md"
+            agent_profiles.reconcile_file(profile, "original", [])
+            before = {path: path.read_bytes() for path in profile.parent.iterdir()}
+            with mock.patch.object(atomicio, "_exchange_files", side_effect=PermissionError("exchange denied")):
+                with self.assertRaisesRegex(AgentBoxError, "exchange denied"):
+                    agent_profiles.reconcile_file(profile, "new", [])
+            self.assertEqual({path: path.read_bytes() for path in profile.parent.iterdir()}, before)
 
     def test_editor_save_at_publication_or_retirement_keeps_the_users_file(self):
         """The editor does not participate in the account lock, even during automatic cleanup."""
@@ -156,7 +180,7 @@ class AgentProfileTests(unittest.TestCase):
                             raise OSError("interrupted profile publication")
                         return write(*args, **kwargs)
                     with mock.patch.object(agent_profiles, "write_shared_text", side_effect=interrupted):
-                        with self.assertRaises(OSError):
+                        with self.assertRaisesRegex(ProfileRefreshError, "interrupted profile publication"):
                             sync(config, codex, claude)
                     self.assertEqual(sync(config, codex, claude), [])
                     profile = codex / "agents/ab-scout.toml"
@@ -181,7 +205,7 @@ class AgentProfileTests(unittest.TestCase):
                     raise OSError("interrupted")
                 return write(path, *args, **kwargs)
             with mock.patch.object(agent_profiles, "write_shared_text", side_effect=interrupted):
-                with self.assertRaises(OSError):
+                with self.assertRaisesRegex(ProfileRefreshError, "interrupted"):
                     sync(config, codex, claude)
             profile = codex / "agents/ab-scout.toml"
             profile.write_text("# user's replacement\n")

@@ -262,6 +262,16 @@ def _exchange_files(staged, path):
     _rename_shared_file(staged, path, exchange=True)
 
 
+def _publish_new_file(staged, path):
+    try:
+        os.link(staged, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Some mounts deny hard links but still support exclusive rename.
+        _rename_shared_file(staged, path, exchange=False)
+
+
 def _shared_attributes(path):
     options = {} if isinstance(path, int) else {"follow_symlinks": False}
     return {name: os.getxattr(path, name, **options)
@@ -404,20 +414,26 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
             raise SharedFileConflict(f"Cannot check for open writers on {path}; preserved the original")
         if original_stat is not None:
             _require_shared_snapshot(path, original_stat, conflict)
-        # Once publication may have happened, an interrupt must leave both
-        # names available until the file behind the staging name is verified.
+        # An interrupt after publication must leave displaced files available.
+        # On a rejected operation, repeated launches need not keep unused copies.
         disposable = False
-        if original is None:
-            try:
-                os.link(staged, path)
-            except FileExistsError:
-                disposable = True
+        try:
+            if original is None:
+                _publish_new_file(staged, path)
+            else:
+                _exchange_files(staged, path)
+        except (OSError, AgentBoxError) as exc:
+            disposable = _matches_exchanged_file(staged, candidate, proposed, candidate_attributes)
+            if original is None and isinstance(exc, FileExistsError):
                 raise SharedFileConflict(conflict) from None
+            raise
+        if original is None:
+            disposable = not os.path.lexists(staged)
             if not _matches_exchanged_file(path, candidate, proposed, candidate_attributes):
-                raise SharedFileConflict(f"{conflict}; concurrent file preserved at {staged}")
+                saved = "" if disposable else f"; concurrent file preserved at {staged}"
+                raise SharedFileConflict(conflict + saved)
             disposable = True
             return
-        _exchange_files(staged, path)
         # Inspect exactly the file displaced by the exchange, even if the
         # editor saved after our staging write had already been flushed.
         if _matches_exchanged_file(staged, original_stat, original, attributes):

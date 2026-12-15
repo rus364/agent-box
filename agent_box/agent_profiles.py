@@ -282,7 +282,7 @@ def sync(config, codex_home, claude_home):
             content = content_for(provider, role, tier, spec, models) if enabled else None
             try:
                 reconcile_file(path, content, messages)
-            except SharedFileConflict as exc:
+            except (AgentBoxError, OSError) as exc:
                 conflicts.append(str(exc))
     if conflicts:
         raise ProfileRefreshError("\n".join(messages + conflicts))

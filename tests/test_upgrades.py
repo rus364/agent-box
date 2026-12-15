@@ -79,6 +79,36 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertTrue(upgrades.reconcile())
         self.assertNotEqual(self.marker.read_bytes(), original)
 
+    def test_profiles_without_hard_links_use_exclusive_rename_or_defer_only_the_failed_role(self):
+        """A host launch must survive optional storage limits without claiming a complete apply."""
+        self.apply.side_effect = lambda settings: agent_profiles.sync(settings, runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+        settings = config.Config()
+        settings.workflow.enabled = True
+        settings.workflow.scout.models = [config.model_entry(dict(provider=p, model="sample", effort="high"))
+                                           for p in ("codex", "claude")]
+        config.save_config(settings)
+        profile = runtime.CODEX_HOME / "agents/ab-scout.toml"
+        rename = atomicio._rename_shared_file
+
+        def restricted(source, path, *, exchange):
+            if path == profile:
+                raise PermissionError("exclusive rename unavailable")
+            return rename(source, path, exchange=exchange)
+
+        with patch.object(os, "link", side_effect=PermissionError("no hard links")):
+            with patch.object(atomicio, "_rename_shared_file", restricted), contextlib.redirect_stderr(io.StringIO()) as err:
+                upgrades.before_launch()
+                self.assertIn(str(profile), err.getvalue())
+                self.assertFalse(profile.exists())
+                self.assertFalse(self.marker.exists())
+                self.assertIn("sample", (runtime.CLAUDE_HOME / "agents/ab-scout.md").read_text())
+                self.assertFalse(list(profile.parent.glob(".agent-box-edit-*")))
+                with self.assertRaises(AgentBoxError):
+                    upgrades.reconcile(force=True)
+            self.assertTrue(upgrades.reconcile())
+            self.assertIn("sample", profile.read_text())
+            self.assertEqual(upgrades.reconcile(), [])
+
     def test_open_profile_defers_refresh_without_blocking_launch_or_other_providers(self):
         """Only the automatic path can continue while an editor holds a stale role."""
         def configure(model):

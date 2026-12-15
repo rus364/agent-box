@@ -132,6 +132,9 @@ Temporary MiniMax profiles also need lease support for automatic cleanup.
 If a file changed or a writer is still open, finish editing and retry
 `agent-box config apply`. An automatic refresh warns about blocked roles
 and retries at the next launch. Managed roles remain available.
+If native profile cleanup fails during uninstall, agent-box reports the
+profile, removes independent rendered credentials and defers any requested
+purge. Resolve the conflict and repeat the uninstall command.
 If the filesystem refuses leases, keep the original files and use a profile
 directory on a filesystem that supports them. A second concurrent save
 can leave a recovery copy in the reported `.agent-box-retire-*` or
