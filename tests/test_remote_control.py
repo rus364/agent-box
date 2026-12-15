@@ -1027,6 +1027,44 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertNotIn('setup is still in progress', output)
         self.assertNotIn('private diagnostic', output)
 
+    def test_server_exit_after_connecting_reply_falls_back_with_checkout_grants(self):
+        """A dead private server must leave the first input and checkout grants to the local CLI."""
+        roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
+        environment = dict(self.environment, RC_TEST_STATUSES='connecting')
+        popen = rc.host_k3s.popen
+        servers = []
+
+        def capture_server(command, **kwargs):
+            process = popen(command, **kwargs)
+            if '--remote-control' in command:
+                servers.append(process)
+            return process
+
+        def finish_initial_probe(rpc, **_):
+            self.assertEqual(rpc.call('remoteControl/status/read', {})['status'], 'connecting')
+            server, = servers
+            server.terminate()
+            server.wait(timeout=8)
+            return None
+
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.multiple(rc, CODEX_REMOTE_LOCK=self.home / 'remote-control.lock',
+                                  SESSION_TEMP_ROOT=self.home),
+              mock.patch.object(rc.host_k3s, 'popen', side_effect=capture_server),
+              mock.patch.object(rc, 'connected_status', side_effect=finish_initial_probe),
+              contextlib.redirect_stderr(io.StringIO()) as stderr):
+            status = rc.run_codex([str(self.fake), 'fixture input'], roots, herdr_fallback=True)
+
+        self.assertEqual(status, 23)
+        client, = [event for event in self.events() if event['kind'] == 'client']
+        self.assertFalse(client['remote'])
+        self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',
+                                          'fixture input'])
+        self.assertEqual(client['handoff_dir'], roots[0])
+        self.assertEqual(client['workflow_state'], str(self.home))
+        self.assertFalse(Path(self.wait_event('server')['path']).parent.exists())
+        self.assertIn('Codex Remote Control server exited before the terminal started', stderr.getvalue())
+
     def test_ineligible_transport_falls_back_with_desktop_and_checkout_grants(self):
         """An ineligible status must respect the selected local launch path on its first poll."""
         roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]

@@ -534,6 +534,8 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
 
         monitor = Thread(target=monitor_connection, daemon=True)
         try:
+            if server.poll() is not None:
+                raise Unavailable("Codex Remote Control server exited before the terminal started")
             try:
                 monitor.start()
             except RuntimeError:
@@ -599,6 +601,8 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wa
                     return wait_for_connecting_client(client, process, endpoint, deadline,
                                                       checkout_grants=bool(fallback_roots),
                                                       on_client_start=mark_client_started)
+                if process.poll() is not None:
+                    raise Unavailable("Codex Remote Control server exited before the terminal started")
                 print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
                 mark_client_started()
                 return wait_for_client(client, process)
