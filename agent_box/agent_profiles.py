@@ -179,11 +179,13 @@ def reconcile_file(path, content, messages, *, temporary=False):
     if (info is not None or stamp is not None) and not intact:
         messages.append(f"Preserved user-owned or edited agent profile: {path}")
         return
+    # An unattended temporary role must be removable without leaving a backup.
+    recoveries = None if temporary else messages
     if content is None:
         if intact:
             if info is not None:
-                retire_shared_file(path, original, info)
-            retire_shared_file(marker, saved, stamp)
+                retire_shared_file(path, original, info, recoveries=recoveries)
+            retire_shared_file(marker, saved, stamp, recoveries=recoveries)
         return
     if not has_toml_spelling(content):
         # Any configured field can carry a lone surrogate, which
@@ -197,12 +199,12 @@ def reconcile_file(path, content, messages, *, temporary=False):
     # Prepare ownership first: interruption at either later write
     # leaves both the old and the new complete file recognizable.
     prepared = (current + "\n" if current and current != digest else "") + digest + "\n"
-    write_shared_text(marker, prepared, saved, stamp, 0o644, temporary=temporary)
+    write_shared_text(marker, prepared, saved, stamp, 0o644, temporary=temporary, recoveries=recoveries)
     saved, stamp = read_shared_file(marker, preserve_special=True)
     if saved != prepared.encode():
         raise SharedFileConflict(f"{marker} changed during apply; retry")
-    write_shared_text(path, content, original, info, 0o644, temporary=temporary)
-    write_shared_text(marker, digest + "\n", saved, stamp, 0o644)
+    write_shared_text(path, content, original, info, 0o644, temporary=temporary, recoveries=recoveries)
+    write_shared_text(marker, digest + "\n", saved, stamp, 0o644, temporary=temporary, recoveries=recoveries)
 
 
 def mcode_scout(models):

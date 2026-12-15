@@ -223,6 +223,10 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
     if call.data_dir:
         return {DATA_ENV: str((cwd or Path.cwd()) / call.data_dir)}
     inherited = environment.get(PROFILE_DIR_ENV)
+    if not inherited and selects_native_profile(environment, call):
+        # Custom mounts have no workspace profile marker. Bash still restores
+        # them as inherited, so only a fresh directory override beats --profile.
+        inherited = environment.get(DATA_ENV) or environment.get("MAVIS_DATA_DIR")
     explicit = explicit or {}
     selected = account_environment(environment, cwd or Path.cwd(), explicit, inherited=inherited)
     if selected:

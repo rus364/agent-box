@@ -17,6 +17,9 @@ file, reading login credentials or launching a browser. In an existing
 Agent-box leaves a disabled file disabled, including when this key is absent.
 Review your other commands before enabling them. For a named profile set
 `MINIMAX_PROFILE`. An explicit `MINIMAX_DATA_DIR` takes precedence.
+In a nested Bash launch, `--profile child` overrides a restored parent
+directory. Pass a directory explicitly on the new launch to keep that
+override. A named workspace profile requires mounted MiniMax state.
 Both the check and `usage mcode` apply saved `box.env.set` assignments.
 Use `AGENT_BOX_ENV_MINIMAX_DATA_DIR` to override a saved directory for one check.
 For a workspace profile, run the check inside the corresponding box shell.

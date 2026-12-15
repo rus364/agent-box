@@ -594,6 +594,36 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertNotIn("MAVIS_DATA_DIR", env)
                 self.assertEqual(env.get(mcode.PROFILE_DIR_ENV), expected if not extra else None)
 
+    def test_bundled_child_profile_replaces_only_a_restored_custom_account(self):
+        """A nested provider command and its observer must agree after Bash strips a custom root."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=True))
+        self.enterContext(mock.patch.object(mcode, "check_image"))
+        mounts = self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
+        child = runtime.CONTAINER_MCODE_ROOT / "child"
+        args = ["--profile", "child", "provider", "list"]
+        source = {mcode.SAVED_DATA: "/mounted/custom", mcode.BROKER: "local", mcode.SAVED_REGION: "cn"}
+        with mock.patch.dict(os.environ, source, clear=True), mock.patch.object(runtime.subprocess, "call", return_value=0) as call:
+            mcode.restore_account(os.environ)
+            for command, extra, expected in (
+                    (args, {}, child), (args[2:], {}, Path("/mounted/custom")),
+                    (args, {mcode.DATA_ENV: "/mounted/custom"}, Path("/mounted/custom")),
+                    (args, {"MAVIS_DATA_DIR": "/explicit"}, Path("/explicit"))):
+                with self.subTest(command=command, extra=extra):
+                    self.config.box.env.set = extra
+                    runtime.host_main("mcode", command, runtime.LaunchOptions(env=list(extra.items())))
+                    env = call.call_args.kwargs["env"]
+                    self.assertEqual(env.get(mcode.PROFILE_DIR_ENV), str(child) if expected == child else None)
+                    self.assertEqual(env["MAVIS_REGION"], "cn")
+                    self.assertNotIn("__MAVIS_RUNTIME_MANAGED", env)
+                    for lookup in (command, []):
+                        self.assertEqual(runtime.mcode_bridge.mcode_account.profile_directory(env, lookup), expected)
+            self.config.box.env.set = {}
+            mounts.return_value = False
+            with self.assertRaisesRegex(AgentBoxError, "no MiniMax profiles"):
+                runtime.host_main("mcode", args)
+            with self.assertRaisesRegex(AgentBoxError, "Invalid MiniMax"):
+                runtime.host_main("mcode", ["--profile=../outside", "provider", "list"])
+
     def test_explicit_nested_profile_variable_overrides_only_a_generated_root(self):
         """MINIMAX_PROFILE must be able to select an account from the parent pane."""
         self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))

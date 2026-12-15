@@ -135,8 +135,10 @@ and retries at the next launch. Managed roles remain available.
 If native profile cleanup fails during uninstall, agent-box reports the
 profile, removes independent rendered credentials and defers any requested
 purge. Resolve the conflict and repeat the uninstall command.
-If the filesystem refuses leases, keep the original files and use a profile
-directory on a filesystem that supports them. A second concurrent save
+Where leases are unavailable, updates and removal of Claude and Codex
+profiles keep displaced files under the reported private `.saved` names.
+Close editors and inspect those files before deleting them. MiniMax uses
+managed scouts on such mounts. A second concurrent save
 can leave a recovery copy in the reported `.agent-box-retire-*` or
 `.agent-box-edit-*` directory. Inspect both copies before retrying.
 After a MiniMax observer exits, select the same account and run

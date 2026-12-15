@@ -122,6 +122,31 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_purge_on_a_lease_free_mount_reports_inactive_copies_and_removes_live_profiles(self):
+        """A late editor write can survive purge in the provider home outside launcher state."""
+        import fcntl
+        from agent_box import agent_profiles
+        self._installed_state()
+        profile = self.claude / "agents/ab-worker.md"
+        agent_profiles.reconcile_file(profile, "owned", [])
+        control = fcntl.fcntl
+
+        def unavailable(file, cmd, *args):
+            if cmd == fcntl.F_SETLEASE:
+                raise PermissionError("unsupported")
+            return control(file, cmd, *args)
+
+        with (profile.open("r+b") as editor, mock.patch.object(fcntl, "fcntl", unavailable),
+              mock.patch("sys.stdout", new_callable=io.StringIO) as report):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+            editor.write(b"finished")
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.config_root.exists())
+        self.assertFalse(profile.exists())
+        saved, = profile.parent.glob("*/ab-worker.md.saved")
+        self.assertIn(str(saved), report.getvalue())
+        self.assertEqual(saved.read_bytes(), b"finished")
+
     def test_open_native_profile_defers_purge_but_allows_independent_credential_cleanup(self):
         """A live editor needs a retry without keeping rendered credentials usable until then."""
         from agent_box import agent_profiles

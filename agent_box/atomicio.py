@@ -227,10 +227,14 @@ def retire_shared_symlink(path, owned):
         os.close(fd)
 
 
-def _retire_shared_entry(path, matches):
+def _report_retained_profile(path, messages):
+    messages.append(f"File leases unavailable. Check for late editor writes before deleting {path}")
+
+
+def _retire_shared_entry(path, matches, *, retain=None):
     """Only unlink the verified entry in a private directory. Never overwrite a later save."""
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-retire-", dir=path.parent))
-    claimed = directory / path.name
+    claimed = directory / (path.name if retain is None else path.name + ".saved")
     try:
         try:
             os.rename(path, claimed)
@@ -238,7 +242,10 @@ def _retire_shared_entry(path, matches):
             return False
         try:
             if matches(claimed):
-                claimed.unlink()
+                if retain is None:
+                    claimed.unlink()
+                else:
+                    _report_retained_profile(claimed, retain)
                 return True
             _rename_shared_file(claimed, path, exchange=False)
             return False
@@ -249,11 +256,21 @@ def _retire_shared_entry(path, matches):
             directory.rmdir()
 
 
-def retire_shared_file(path, original, original_stat):
+def retire_shared_file(path, original, original_stat, *, recoveries=None):
     conflict = f"{path} changed or could still be open for writing; close editors and retry removal"
     attributes = _snapshot_attributes(path, original_stat, conflict)
-    if not _retire_shared_entry(path, lambda claimed: _can_discard_profile(
-            claimed, original_stat, original, attributes)):
+    # A disabled lease facility can return the same error as an active
+    # writer. Probe an inode with no other openers on this mount.
+    retain = None
+    if recoveries is not None:
+        with tempfile.TemporaryDirectory(dir=path.parent) as root:
+            probe = Path(root) / "probe"
+            probe.touch(mode=0o600)
+            if not _can_discard_profile(probe, probe.stat(), b"", _shared_attributes(probe)):
+                retain = recoveries
+    matches = _can_discard_profile if retain is None else _matches_exchanged_file
+    if not _retire_shared_entry(path, lambda claimed: matches(
+            claimed, original_stat, original, attributes), retain=retain):
         raise SharedFileConflict(conflict)
 
 
@@ -379,20 +396,20 @@ def write_shared_json(path, data, original, original_stat, *, compact=False):
     _write_shared_file(path, original, original_stat, stage)
 
 
-def write_shared_text(path, text, original, original_stat, mode=0o600, *, temporary=False):
+def write_shared_text(path, text, original, original_stat, mode=0o600, *, temporary=False, recoveries=None):
     if original == text.encode():
         _require_shared_snapshot(path, original_stat, f"{path} changed during apply; retry")
         return
     # Exclusive creation displaces nothing. Temporary profiles must also
     # support unattended retirement when the last observer exits.
     _write_shared_file(path, original, original_stat, lambda staged: atomic_write_text(staged, text, mode),
-                       protect_writers=temporary or original_stat is not None)
+                       protect_writers=temporary or original_stat is not None, recoveries=recoveries)
 
 
-def _write_shared_file(path, original, original_stat, stage, *, protect_writers=False):
+def _write_shared_file(path, original, original_stat, stage, *, protect_writers=False, recoveries=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=".agent-box-edit-", dir=path.parent))
-    staged = directory / path.name
+    staged = directory / (path.name if recoveries is None else path.name + ".saved")
     disposable = True
     conflict = f"{path} changed during apply; retry"
     can_discard = _can_discard_profile if protect_writers else _matches_exchanged_file
@@ -410,7 +427,8 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
         candidate = staged.stat()
         candidate_attributes = _shared_attributes(staged)
         proposed = staged.read_bytes()
-        if protect_writers and not can_discard(staged, candidate, proposed, candidate_attributes):
+        retain = protect_writers and not can_discard(staged, candidate, proposed, candidate_attributes)
+        if retain and recoveries is None:
             raise SharedFileConflict(f"Cannot check for open writers on {path}; preserved the original")
         if original_stat is not None:
             _require_shared_snapshot(path, original_stat, conflict)
@@ -438,6 +456,11 @@ def _write_shared_file(path, original, original_stat, stage, *, protect_writers=
         # editor saved after our staging write had already been flushed.
         if _matches_exchanged_file(staged, original_stat, original, attributes):
             installed = _matches_exchanged_file(path, candidate, proposed, candidate_attributes)
+            if retain:
+                _report_retained_profile(staged, recoveries)
+                if not installed:
+                    raise SharedFileConflict(conflict)
+                return
             if can_discard(staged, original_stat, original, attributes):
                 disposable = True
                 if not installed:

@@ -46,24 +46,37 @@ class AgentProfileTests(unittest.TestCase):
                     self.assertFalse(profile.exists())
                     self.assertEqual((first.read(), second.read()), ("initial", "replacement"))
 
-    def test_unavailable_writer_check_preserves_the_original_profile_and_marker(self):
-        """Failure to establish a lease must leave the live pair available for retry."""
-        with tempfile.TemporaryDirectory() as directory:
-            profile = Path(directory) / "agent.md"
-            agent_profiles.reconcile_file(profile, "initial", [])
-            before = {path: path.read_bytes() for path in profile.parent.iterdir()}
-            control = fcntl.fcntl
+    def test_unavailable_leases_keep_late_saves_outside_the_active_profile_names(self):
+        """A lease-free mount needs usable roles and recoverable editor writes through removal."""
+        control = fcntl.fcntl
 
-            def unavailable(file, cmd, *args):
-                if cmd == fcntl.F_SETLEASE:
-                    raise PermissionError("leases unavailable")
-                return control(file, cmd, *args)
+        def unavailable(file, cmd, *args):
+            if cmd == fcntl.F_SETLEASE:
+                raise BlockingIOError("leases disabled")
+            return control(file, cmd, *args)
 
-            with mock.patch.object(fcntl, "fcntl", unavailable):
-                for content in ("replacement", None):
-                    with self.subTest(content=content), self.assertRaises(SharedFileConflict):
-                        agent_profiles.reconcile_file(profile, content, [])
-                    self.assertEqual({path: path.read_bytes() for path in profile.parent.iterdir()}, before)
+        for name in ("ab-scout.toml", "ab-scout.md"):
+            for content in ("replacement", None):
+                with self.subTest(name=name, content=content), tempfile.TemporaryDirectory() as directory:
+                    profile = Path(directory) / name
+                    marker = profile.with_name(name + ".agent-box")
+                    agent_profiles.reconcile_file(profile, "initial", [])
+                    messages = []
+                    with (profile.open("r+b") as editor, marker.open("r+b") as owner,
+                          mock.patch.object(fcntl, "fcntl", unavailable)):
+                        agent_profiles.reconcile_file(profile, content, messages)
+                        for stream, value in ((editor, b"late profile"), (owner, b"late marker")):
+                            stream.write(value)
+                            stream.truncate()
+                    self.assertEqual(profile.read_text() if profile.exists() else None, content)
+                    self.assertEqual(marker.exists(), content is not None)
+                    copies = {p.read_bytes(): p for p in profile.parent.glob("*/*") if p.is_file()}
+                    for value in (b"late profile", b"late marker"):
+                        self.assertIn(str(copies[value]), "\n".join(messages))
+                        self.assertNotIn(copies[value].suffix, {".toml", ".md", ".agent-box"})
+                    if content:
+                        agent_profiles.reconcile_file(profile, None, [])
+                        self.assertFalse(profile.exists())
 
     def test_first_install_and_unchanged_apply_do_not_require_leases(self):
         """An exclusive new name displaces no inode even when the host disables leases."""
