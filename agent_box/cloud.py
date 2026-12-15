@@ -210,6 +210,8 @@ def _sync_yc(config, workspace_id: str) -> list[str]:
     and never follows a link the box could have planted.
     """
     cloud, directory = config.credentials.cloud, runtime_dir(workspace_id)
+    from . import mcode_bridge
+    mcode_bridge.check_credential_store(directory, child="credentials")
     if not cloud.active or not cloud.yc:
         shutil.rmtree(directory, ignore_errors=True)
         return []

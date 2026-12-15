@@ -938,6 +938,41 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertNotIn(mcode.SAVED_DATA, values)
             self.assertNotIn(mcode.SAVED_REGION, values)
 
+    def test_api_baseline_restores_an_inherited_directory_for_host_and_box_children(self):
+        """A named API launch replaces the account before Bash strips the directory aliases."""
+        from agent_box import external_launch
+        from test_mcode_workflow import connection
+
+        self.config.agents.external_apis = connection()
+        for alias in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
+            with tempfile.TemporaryDirectory() as tmp:
+                original = {alias: "/parent", "MAVIS_REGION": "cn", "HOME": str(paths.HOST_HOME)}
+                _, env = external_launch.prepare(["mcode", "exec"], "fixture", "mcode", self.config, tmp, original)
+                env[mcode.BROKER] = "local"
+                for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR", "MAVIS_REGION", "__MAVIS_RUNTIME_MANAGED"):
+                    env.pop(key, None)
+                explicit = external_launch.builtin_environment(env | {alias: "/fresh"})
+                self.assertEqual(runtime.mcode_bridge.mcode_account.profile_directory(explicit, ["--profile=child"]),
+                                 Path("/fresh"))
+                self.assertNotIn(external_launch.API_ENV, explicit)
+                for box in (False, True):
+                    child = runtime.CONTAINER_MCODE_ROOT / "child" if box else paths.mcode_profile_home("child")
+                    for args, overlay, expected in (([], {}, Path("/parent")), (["--profile=child"], {}, child),
+                                                     (["--profile=child"], {alias: "/explicit"}, Path("/explicit"))):
+                        with (self.subTest(alias=alias, box=box, args=args, overlay=overlay),
+                              mock.patch.object(runtime, "inside_box", return_value=box),
+                              mock.patch.object(mcode, "check_image"), mock.patch.object(mcode, "profiles_mounted", return_value=True),
+                              mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
+                              mock.patch.dict(os.environ, env, clear=True),
+                              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                            self.config.box.env.set = overlay
+                            mcode.restore_account(os.environ)
+                            runtime.host_main("mcode", [*args, "provider", "list"])
+                            result = call.call_args.kwargs["env"]
+                            self.assertEqual(runtime.mcode_bridge.mcode_account.profile_directory(result, args), expected)
+                            self.assertEqual(result["MAVIS_REGION"], "cn")
+                            self.assertNotIn(external_launch.API_ENV, result)
+
     def test_managed_host_child_honors_an_explicit_directory_with_profile(self):
         """The managed-child marker makes MiniMax ignore directory overrides with --profile."""
         with (mock.patch.object(runtime, "inside_box", return_value=False),

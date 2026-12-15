@@ -157,7 +157,10 @@ managed scouts on such mounts. A second concurrent save
 can leave a recovery copy in the reported `.agent-box-retire-*` or
 `.agent-box-edit-*` directory. Inspect both copies before retrying.
 After a MiniMax observer exits, select the same account and run
-`agent-box config check mcode` to locate surviving recovery directories.
+`agent-box config check mcode` to locate surviving recovery directories
+and moved-scout notes under `.agent-box-scout-recovery`. Inspect the
+reported path manually, restore or move the surviving files, remove the
+note, and run `agent-box config apply` on the same account.
 
 A brief is a compact English file outside the working tree: the goal, scope
 and relevant paths, decisions and limitations. Every assignment gets a fresh

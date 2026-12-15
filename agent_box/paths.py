@@ -408,6 +408,7 @@ def private_mcode_paths():
 
 
 MCODE_LOCK = ".agent-box-mcode.lock"
+MCODE_SCOUT_RECOVERY = ".agent-box-scout-recovery"
 
 
 def mcode_private_files(home):
@@ -415,7 +416,8 @@ def mcode_private_files(home):
     # still contains project settings, not the profile's runtime state.
     yield home
     for filename in (
-        MCODE_LOCK, "auth", "config.yaml", "codex-auth.json", "account-identity.json", "preferences",
+        MCODE_LOCK, MCODE_SCOUT_RECOVERY, "auth", "config.yaml", "codex-auth.json",
+        "account-identity.json", "preferences",
         "hooks.json", "permission.json", "mcp.json", "mcp-runtime-names.json", "model-access",
         "sessions", "v2", "sqlite.db", "sqlite.db-shm", "sqlite.db-wal", "sqlite.db-journal",
         "local-runtime", "tui", "tui-settings.json", "logs", "cache", "tmp", "internal",

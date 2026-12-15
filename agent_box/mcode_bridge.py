@@ -27,6 +27,50 @@ HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
 HOOK_BYTES = 256 * 1024
 
 
+def check_account_location(directory):
+    """Reject disposable storage before even a login or an observer can create a file."""
+    from . import runtime
+    roots = runtime.rendered_credential_roots()
+    if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
+        roots += (paths.YC_CONFIG_DIR, paths.KUBECONFIG_DIR, paths.CONTAINER_TRACKER_RUNTIME_DIR,
+                  paths.CONTAINER_POLICY_RUNTIME_DIR, paths.AWS_CONFIG_DIR)
+    target = directory.resolve()
+    if any(target.is_relative_to(root.resolve()) for root in roots):
+        raise AgentBoxError(f"Choose a MiniMax account outside the rendered credential store: {directory}")
+
+
+def refuse_account_store(names, directory):
+    # Rendered files can have any basename. Only directories with account
+    # state distinguish a mixed store from ordinary credential copies.
+    if any(names.get(key) for key in ("auth", "v2", "sessions", "preferences", paths.MCODE_SCOUT_RECOVERY)):
+        raise AgentBoxError(
+            f"MiniMax account at {directory} shares a disposable credential store. "
+            "Move the account out of that store before continuing.")
+
+
+def check_credential_store(directory, *, child=None):
+    """Protect existing accounts on refresh, including the nested YC credentials directory."""
+    from .workflow_state import open_directory
+    with contextlib.ExitStack() as stack:
+        parent = None
+        for name in (directory, child):
+            if name is None:
+                break
+            try:
+                folder = stack.enter_context(open_directory(name, parent))
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return
+                raise
+            location = directory if parent is None else directory / name
+            with os.scandir(folder) as entries:
+                names = {e.name: e.is_dir(follow_symlinks=False) for e in entries}
+            refuse_account_store(names, location)
+            if LOCK in names and stat.S_ISREG(os.stat(LOCK, dir_fd=folder, follow_symlinks=False).st_mode):
+                stack.enter_context(purge_guard(folder, location, named_credentials=True))
+            parent = folder
+
+
 def shared_skills():
     source = paths.AGENT_SKILLS_DIR
     if source.parent != paths.DEFAULT_AGENTS_DIR and source.is_dir():
@@ -877,6 +921,7 @@ def start(options, argv):
     from .runtime import warn
     try:
         directory = selected_directory(argv[1:])
+        check_account_location(directory)
         settings = json.loads(options)
         if "agents_dir" in settings:
             if settings["agents_dir"] is None:

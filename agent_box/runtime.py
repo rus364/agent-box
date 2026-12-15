@@ -4899,6 +4899,12 @@ def uninstall_main(args: list[str]) -> int:
         return 1
 
 
+def rendered_credential_roots():
+    """An ordinary uninstall owns these trees even when the corresponding service is off."""
+    return (TRACKER_RUNTIME_DIR, POLICY_RUNTIME_DIR, registries.REGISTRY_RUNTIME_DIR,
+            kubeconfigs.KUBECONFIG_RUNTIME_DIR, cloud.CLOUD_RUNTIME_DIR)
+
+
 def _uninstall_tree(root, *, remove, credentials=False):
     """Inspect the names we actually remove. An editor can save after preflight."""
     from . import agent_profiles
@@ -4930,6 +4936,8 @@ def _uninstall_tree(root, *, remove, credentials=False):
         guard = (mcode_bridge.purge_guard(folder, directory, named_credentials=named_credentials)
                  if has_lock else nullcontext())
         with guard:
+            if credentials and (has_lock or named_credentials or directory == cloud.runtime_dir(directory.parent.name)):
+                mcode_bridge.refuse_account_store(names, directory)
             for name, is_directory in names.items():
                 try:
                     agent_profiles.guard_removal(directory, name, is_directory, provider_home=provider_home,
@@ -5060,8 +5068,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     NOTIFY_CREDENTIALS.unlink(missing_ok=True)
     credential_errors = []
-    for directory in (TRACKER_RUNTIME_DIR, POLICY_RUNTIME_DIR, registries.REGISTRY_RUNTIME_DIR,
-                      kubeconfigs.KUBECONFIG_RUNTIME_DIR, cloud.CLOUD_RUNTIME_DIR):
+    for directory in rendered_credential_roots():
         credential_errors.extend(_uninstall_tree(directory, remove=True, credentials=True))
     if not credential_errors:
         done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")

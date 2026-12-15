@@ -292,7 +292,9 @@ def mounts(config, workspace_id: str) -> list[tuple[Path, Path, bool]]:
 
 def sync(config, workspace_id: str, *, k3s_config: Path | None = None) -> list[str]:
     """Copy the chosen kubeconfigs for one workspace, or remove them; return what may not work."""
+    from . import mcode_bridge
     chosen, directory = config.credentials.kubernetes, runtime_dir(workspace_id)
+    mcode_bridge.check_credential_store(directory)
     if not mounts(config, workspace_id):
         shutil.rmtree(directory, ignore_errors=True)
         return []

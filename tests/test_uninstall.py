@@ -514,12 +514,47 @@ with registrations(Path(sys.argv[1]), (), launch={}):
         lock = account / runtime.mcode_bridge.LOCK
         with self._plain_minimax_session(account):
             lock.chmod(0o400)
+            with self.assertRaisesRegex(AgentBoxError, "active session"):
+                kubeconfigs.sync(Config(), "ws")
             self.assertEqual(self._uninstall("--purge", "--yes"), 1)
             self.assertTrue(lock.is_file())
             self.assertTrue((account / "config").exists())
             self.assertFalse(self.cloud_copies.exists())
         self.assertEqual(self._uninstall("--purge", "--yes"), 0)
         self.assertFalse(account.exists())
+
+    def test_new_accounts_are_refused_before_writing_into_disposable_stores(self):
+        """Even an empty credential store can disappear on refresh or ordinary uninstall."""
+        self._installed_state()
+        alias = self.root / "alias"
+        alias.symlink_to(self.cloud_copies)
+        for directory in (kubeconfigs.runtime_dir("new"), alias / "workspaces/ws/yc/credentials/new"):
+            with (self.subTest(directory=directory), mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(directory)),
+                  mock.patch.object(os, "execvp") as launch, self.assertRaisesRegex(SystemExit, "credential store")):
+                runtime.mcode_bridge.start('{"browsers": {}, "notifications": false}', ["mcode", "login"])
+            launch.assert_not_called()
+            self.assertFalse(directory.exists())
+
+    def test_an_idle_account_cannot_be_deleted_as_a_set_of_rendered_credentials(self):
+        """A plain uninstall and a later credential refresh both own the copies but not a mixed account."""
+        self._installed_state()
+        for name, account, refresh in (("kube", kubeconfigs.runtime_dir("ws"), kubeconfigs.sync),
+                                      ("yc", cloud.runtime_dir("ws") / "credentials", cloud._sync_yc)):
+            with self.subTest(name=name):
+                account.mkdir(parents=True, exist_ok=True)
+                with self._plain_minimax_session(account):
+                    for filename in ("agents", "auth/prod/login", "v2/sessions/history"):
+                        entry = account / filename
+                        entry.parent.mkdir(parents=True, exist_ok=True)
+                        entry.write_text("personal")
+                self.assertEqual(self._uninstall(), 1)
+                self.assertFalse(self.registry_copies.exists())
+                with self.assertRaisesRegex(AgentBoxError, "MiniMax"):
+                    refresh(Config(), "ws")
+                for filename in ("agents", "auth/prod/login", "v2/sessions/history"):
+                    self.assertEqual((account / filename).read_text(), "personal")
+                account.rename(self.root / name)
+        self.assertEqual(self._uninstall(), 0)
 
     def test_named_credential_lock_lookalikes_do_not_redirect_cleanup(self):
         """The writable YC store can contain a replacement link or directory instead of a file."""

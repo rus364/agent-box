@@ -9,7 +9,8 @@ import re
 import stat
 from pathlib import Path
 
-from .atomicio import read_shared_file, retire_shared_file, write_shared_text
+from . import paths
+from .atomicio import json_bytes, read_shared_file, retire_shared_file, write_shared_text
 from .config import TIERED_ROLES, TIERS
 from .delegation import profile_instructions
 from .errors import AgentBoxError, ProfileRefreshError, SharedFileConflict
@@ -306,11 +307,43 @@ class ScoutDirectory:
     def detached(self, folder):
         # Even a provider whose observer died still has the account lock.
         # Only retire early when its current profile cannot be affected.
-        if self.fd is not None:
-            with contextlib.ExitStack() as stack, contextlib.suppress(OSError):
-                nested = _open_scout(Path(f"/proc/self/fd/{folder}"), stack, create=False, notices=[])
-                return not nested or not os.path.samestat(os.fstat(self.fd), os.fstat(nested[-1][1]))
-        return False
+        return self.fd is not None and _scout_detached(Path(f"/proc/self/fd/{folder}"), self.fd)
+
+
+def _scout_detached(home, fd):
+    with contextlib.ExitStack() as stack, contextlib.suppress(OSError):
+        nested = _open_scout(home, stack, create=False, notices=[])
+        return not nested or not os.path.samestat(os.fstat(fd), os.fstat(nested[-1][1]))
+    return False
+
+
+def _scout_recovery(home, messages, location=None):
+    """A detached observer has no terminal. Leave only a hint for manual inspection."""
+    from .workflow_state import open_directory
+
+    notes = home / paths.MCODE_SCOUT_RECOVERY
+    try:
+        if location is not None:
+            with contextlib.suppress(FileExistsError):
+                notes.mkdir(mode=0o700)
+        with open_directory(notes) as folder:
+            if location is not None:
+                info = os.fstat(folder)
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    messages.append(f"MiniMax: expected a private recovery directory at {notes}")
+                    return
+                name = hashlib.sha256(os.fsencode(location)).hexdigest() + ".json"
+                with contextlib.suppress(FileExistsError):
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(json_bytes(str(location)))
+            if os.listdir(folder):
+                messages.append(f"MiniMax: inspect preserved scout recovery notes in {notes}")
+    except FileNotFoundError:
+        if location is not None:
+            messages.append(f"MiniMax: missing recovery directory for {location}")
+    except OSError as exc:
+        messages.append(f"MiniMax: cannot access scout recovery notes in {notes}: {exc}")
 
 
 def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
@@ -318,6 +351,7 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
     spec = None if check else mcode_scout(models)
     content = content_for("mcode", "scout", None, spec, models) if spec else None
     messages = []
+    _scout_recovery(home, messages)
     with contextlib.ExitStack() as stack:
         if content is not None or active_scout is None or active_scout.fd is None:
             nested = _open_scout(home, stack, create=content is not None, notices=messages)
@@ -353,6 +387,9 @@ def sync_mcode(home, models, *, check=False, preserved=None, active_scout=None):
                         reconcile_file(path, None, messages, temporary=True)
         except (AgentBoxError, OSError) as exc:
             messages.append(f"MiniMax: cannot reconcile ab-scout: {exc}")
+            if not check and _scout_detached(home, fd):
+                location = Path(os.readlink(directory))
+                _scout_recovery(home, messages, location)
         else:
             if preserved is not None and not check and not content:
                 preserved.extend(line.replace(str(directory), str(location)) for line in messages)
@@ -368,6 +405,7 @@ def guard_removal(directory, name, is_directory, *, provider_home, named_credent
                  or provider_home and name == "agents" and not is_directory
                  or not named_credentials and (
                      role or base == "agent.md"
+                     or is_directory and name == paths.MCODE_SCOUT_RECOVERY
                      or directory.name == "agents" and name == profile_name("scout") and not is_directory))
     if protected:
         raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")

@@ -89,6 +89,19 @@ def builtin_environment(environment):
             raise AgentBoxError('Cannot restore the parent API environment; restart through agent-box ext') from None
         env = {k: v for k, v in env.items() if not auth_name(k) and k not in original}
         env.update({k: v for k, v in original.items() if v is not None})
+        # Bash drops the inherited-directory marker. Restore it alongside
+        # the account so a nested --profile can select a different one.
+        from . import mcode
+        if env.get(mcode.BROKER) and mcode.DATA_ENV in original:
+            aliases = (mcode.DATA_ENV, "MAVIS_DATA_DIR")
+            override = next((environment[key] for key in aliases if environment.get(key)), None)
+            if override and override != str(Path(baseline).parent / "profile"):
+                env[mcode.DATA_ENV] = override
+                env.pop("MAVIS_DATA_DIR", None)
+                env.pop(mcode.PROFILE_DIR_ENV, None)
+                env.pop("__MAVIS_RUNTIME_MANAGED", None)
+            elif any(env.get(key) for key in aliases):
+                env["__MAVIS_RUNTIME_MANAGED"] = "1"
     return env
 
 

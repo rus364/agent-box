@@ -41,15 +41,24 @@ private workspace profiles. For a linked native profile, cleanup checks
 pending links and command ownership at the target. Workspace profile
 links are skipped. To clean a custom directory, select it in the shell
 when running `agent-box config apply`. Concurrent sessions, edited entries
-and user settings are preserved. Uninstall reports edited scouts and
-recovery directories. Purge also checks for these files in custom
-accounts under agent-box state, even in a new shell. Move the reported
-files outside that state before retrying. Close sessions using
-accounts under that state first. Each environment registers the standalone
+and user settings are preserved. Uninstall reports edited scouts,
+recovery directories and moved-scout recovery notes. Purge also checks
+for these files in custom accounts under agent-box state, even in a new
+shell. Move the reported files outside that state before retrying. Close
+sessions using accounts under that state first. Each environment registers the standalone
 client with its running Python interpreter. A digest identifies unchanged
 commands even after the package changes. Each browser grant and hook
 event belongs to the launching process. Your own server commands still
 need to resolve in each environment where you use the profile.
+
+Choose an account outside agent-box's rendered credential stores.
+Login and session launches reject those locations before creating account
+files. Ordinary uninstall removes the stores even when forwarding is off.
+If an existing account shares a kubeconfig or YC credential directory,
+uninstall and refresh stop on account directories such as `auth`, `v2`
+or `preferences`. Close the client and move the account to a separate
+directory before retrying. A copied file named `agents` or
+`.agent-box-mcode.lock` alone is still a disposable credential.
 
 Use different data directories for simultaneous host and box sessions.
 With the same database, starting a second raw MiniMax 0.8.8 process in
@@ -138,7 +147,14 @@ If `agents` or `agents/ab-scout` is a link or a regular file, agent-box
 leaves it untouched and uses managed scouting. Cleanup skips link targets.
 If an editor prevents retirement, `agent-box config check mcode` reports
 the idle account's pending cleanup. Close the editor and run
-`agent-box config apply` on the same account.
+`agent-box config apply` on the same account. If the role directory had
+moved, the observer keeps a private JSON note with its path in the
+account's `.agent-box-scout-recovery` directory. Agent-box never follows
+that stored path automatically. `agent-box config check mcode` and
+cleanup report the note directory even when `agents/ab-scout` is absent.
+Inspect the named directory and any edits, move it back to
+`agents/ab-scout` (or move surviving files outside agent-box state),
+remove the note and its empty directory, and run `agent-box config apply` on the same account.
 A conflicting profile, ambiguous active turn, different model, default
 effort, external connection or unsupported tool mode keeps the run managed.
 An overlapping session cannot replace a live profile. If only the scout

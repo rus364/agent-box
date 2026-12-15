@@ -702,6 +702,47 @@ input()
                       bridge.registrations(root, (), scout=models, launch=launch, observer=observe)):
                     self.assertEqual((source / "agent.md").read_text(), "personal")
 
+    def test_an_open_writer_in_a_moved_role_leaves_a_location_for_manual_recovery(self):
+        """After exit the observer is the only process that knows where the editor is saving."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        source = self.root / "agents/ab-scout"
+        moved = self.root / "renamed"
+        with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)):
+            with contextlib.ExitStack() as editor:
+                with bridge.registrations(self.root, (), scout=models):
+                    source.rename(moved)
+                    editor.enter_context((moved / "agent.md").open("r+b"))
+            notes = self.root / ".agent-box-scout-recovery"
+            self.assertIn(str(notes), str(bridge.check_profile()[1]))
+            note, = notes.iterdir()
+            self.assertEqual(json.loads(note.read_text()), str(moved))
+            self.assertIn(str(notes), str(bridge.cleanup_profile(self.root)))
+            self.assertTrue((moved / "agent.md").exists())
+            moved.rename(source)
+            note.unlink()
+            notes.rmdir()
+            self.assertEqual(bridge.cleanup_profile(self.root), [])
+            self.assertFalse(list(source.iterdir()))
+
+    def test_recovery_never_follows_a_link_or_replaces_a_user_note(self):
+        """Recovery is advisory even if the account owner supplied a different location."""
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        notes, other = self.root / ".agent-box-scout-recovery", self.root / "other"
+        other.mkdir()
+        notes.symlink_to(other)
+        for linked in (True, False):
+            with self.subTest(linked=linked), contextlib.ExitStack() as editor:
+                with bridge.registrations(self.root, (), scout=models):
+                    moved = (self.root / "agents/ab-scout").rename(self.root / str(linked))
+                    editor.enter_context((moved / "agent.md").open("r+b"))
+            self.assertFalse(list(other.iterdir()))
+            if linked:
+                notes.unlink()
+                notes.mkdir(mode=0o700)
+                (notes / "user").write_text("mine")
+        self.assertEqual((notes / "user").read_text(), "mine")
+        self.assertEqual([json.loads(p.read_text()) for p in notes.glob("*.json")], [str(moved)])
+
     def test_detached_observer_recovery_is_visible_after_it_exits(self):
         """The launch acknowledgement precedes cleanup, so a later check must find displaced edits."""
         models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
