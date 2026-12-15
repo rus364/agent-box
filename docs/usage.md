@@ -209,9 +209,18 @@ to get its output directly, as for any one launch. A wrapped session that fails 
 exit status, because its pane is destroyed with it; rerun with `--no-tmux` to
 read the output.
 
-The mouse wheel scrolls tmux history when the agent does not handle mouse
-events itself; press `q` to leave scroll mode. agent-box uses its own tmux
-configuration and server, never yours.
+The mouse wheel scrolls history when tmux handles mouse input. Press `q` to
+leave copy mode. Full-screen apps such as Codex can switch to the alternate screen,
+handle mouse events and manage their own transcript. In inline mode, Codex's
+replay limit controls how much earlier output reaches tmux.
+
+agent-box's private servers use the bundled configuration, independently of your
+personal tmux configuration and Codex preferences. It caps scrollback at
+1,000,000 lines per pane. Memory use grows as each pane accumulates history.
+tmux reads the configuration at server startup and sets each pane's limit at
+creation.
+A running box uses the runtime bundle from its initial launch. To pick up an
+updated limit, end its sessions with `agent-box stop`, then launch again.
 
 ## Extra mounts
 
@@ -317,9 +326,12 @@ and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr
 Host clipboard input stays native to each CLI; the automatic image bridge
 serves interactive agent terminals in the box.
 
-Interactive host sessions run under your installed `tmux` and `bash`, with
-agent-box's own configuration and one private tmux server per project. They
-survive a closed terminal; detach with `Ctrl-\ d` and return with
+Interactive host sessions run under your installed `tmux` and `bash` on private
+tmux servers for each project. They use the same bundled limit of 1,000,000
+lines per pane as box sessions. To adopt an updated limit, end the project's
+host sessions with `agent-box --host stop` and relaunch to start a new server.
+
+Host sessions survive a closed terminal. Detach with `Ctrl-\ d` and return with
 `agent-box --host attach [SESSION]`. Without tmux the CLI starts directly with
 a short notice; agent-box never installs tmux. `--no-tmux`, pipes, redirects
 and non-interactive commands such as `claude -p` also start directly.

@@ -1,10 +1,15 @@
 import contextlib
 import io
 import os
+import pty
+import shutil
 import socket
 import stat
 import subprocess
 import tempfile
+import termios
+import threading
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -763,6 +768,149 @@ class TmuxConfigTests(unittest.TestCase):
         # itself or sit on the escape sequences the agent reads.
         self.assertIn("status off", config)
         self.assertIn("escape-time 0", config)
+        self.assertIn("set -g history-limit 1000000", config.splitlines())
+        self.assertIn("set -g mouse on", config.splitlines())
+
+    def test_launch_modes_select_their_bundled_configuration(self):
+        """Host and box launches select the packaged settings for their private servers."""
+        package = Path(__file__).resolve().parents[1] / "agent_box"
+        host = sessions.tmux_argv("new-session", host_root=package)
+        box = sessions.tmux_argv("new-session")
+        self.assertEqual(host[:3], ["tmux", "-f", str(package / "tmux.conf")])
+        self.assertEqual(box[:3], ["tmux", "-f", str(paths.CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf")])
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class TmuxScrollbackTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def _server(self, *, host=False):
+        with tempfile.TemporaryDirectory(prefix="ab-tmux-") as directory:
+            root = Path(directory)
+            program, config_flag, config, *_ = sessions.tmux_argv(host_root=root if host else None)
+            if not host:
+                # Resolve the mounted bundle path against the checkout for the local server.
+                config = Path(__file__).resolve().parents[1] / Path(config).relative_to(paths.CONTAINER_LAUNCHER_ROOT)
+            isolated = [program, "-S", str(root / "sock")]
+            try:
+                yield [*isolated, config_flag, str(config)]
+            finally:
+                self._tmux(isolated, "kill-server", check=False)
+
+    def _tmux(self, tmux, *args, check=True):
+        result = subprocess.run([*tmux, *args], capture_output=True, text=True,
+                                env=sessions.host_tmux_env(), timeout=15)
+        if check:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def _wait_for(self, tmux, expected, *args):
+        deadline = time.monotonic() + 15
+        while True:
+            output = self._tmux(tmux, *args)
+            if expected in output.splitlines():
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"Expected {expected!r} from {args}, got {output!r}")
+            time.sleep(0.01)
+
+    @staticmethod
+    def _pane_command(count, app=""):
+        return ["/bin/sh", "-c", f"seq 1 {count}\n{app}\nprintf 'READY\\n'\nread -r hold"]
+
+    def _start(self, tmux, count, *, app=""):
+        self._tmux(tmux, "new-session", "-d", "-s", "scrollback", "-n", "original",
+                   "-x", "80", "-y", "24", "--", *self._pane_command(count, app))
+
+    def _retained_range(self, tmux, target="scrollback"):
+        # Wait for tmux to process the output before capturing history.
+        capture = ("capture-pane", "-p", "-t", target)
+        self._wait_for(tmux, "READY", *capture)
+        lines = self._tmux(tmux, *capture, "-S", "-").splitlines()
+        return int(lines[0]), int(lines[lines.index("READY") - 1])
+
+    @contextlib.contextmanager
+    def _attached(self, tmux):
+        with contextlib.ExitStack() as cleanup:
+            master, slave = pty.openpty()
+            cleanup.callback(os.close, master)
+            try:
+                termios.tcsetwinsize(slave, (24, 80))
+                client = subprocess.Popen([*tmux, "attach-session", "-d", "-t", "scrollback"],
+                                          stdin=slave, stdout=slave, stderr=slave,
+                                          env={**sessions.host_tmux_env(), "TERM": "xterm"})
+            finally:
+                os.close(slave)
+
+            def drain_output():
+                with contextlib.suppress(OSError):
+                    while os.read(master, 4096):
+                        pass
+
+            with client:
+                try:
+                    # A full PTY can stall tmux during attach or detach.
+                    drain = threading.Thread(target=drain_output, daemon=True)
+                    drain.start()
+                    cleanup.callback(drain.join)
+                    self._wait_for(tmux, "1", "display-message", "-p", "-t", "scrollback", "#{session_attached}")
+                    yield
+                    self._tmux(tmux, "detach-client", "-s", "scrollback")
+                    self.assertEqual(client.wait(timeout=5), 0)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+
+    def test_long_history_survives_reattachment(self):
+        """A terminal disconnect leaves long pane history accessible to the next client."""
+        for host in (True, False):
+            with self.subTest(host=host), self._server(host=host) as tmux:
+                self._start(tmux, 25000)
+                with self._attached(tmux):
+                    self.assertEqual(self._retained_range(tmux), (1, 25000))
+                with self._attached(tmux):
+                    self.assertEqual(self._retained_range(tmux), (1, 25000))
+
+    def test_history_limit_retains_output_until_it_overflows(self):
+        """The oldest lines are evicted on overflow while the newest output stays accessible."""
+        for count in (1000000, 1000050):
+            with self.subTest(count=count), self._server() as tmux:
+                self._start(tmux, count)
+                first, last = self._retained_range(tmux)
+                self.assertEqual(last, count)
+                if count == 1000000:
+                    self.assertEqual(first, 1)
+                else:
+                    self.assertGreater(first, 1)
+
+    def test_running_server_keeps_its_original_limit_for_new_panes(self):
+        """Passing a new config to a live server leaves its startup limit in effect."""
+        with self._server() as tmux:
+            old_config = Path(tmux[2]).with_name("old.conf")
+            old_config.write_text("set -g history-limit 20000\n")
+            self._start([*tmux[:-1], str(old_config)], 25000)
+            self._tmux(tmux, "new-window", "-t", "scrollback:", "-n", "new", "--", *self._pane_command(25000))
+            for window in ("original", "new"):
+                with self.subTest(window=window):
+                    first, last = self._retained_range(tmux, f"scrollback:{window}")
+                    self.assertGreater(first, 1)
+                    self.assertEqual(last, 25000)
+
+    def test_mouse_aware_alternate_screen_preserves_normal_history(self):
+        """A full-screen app can take mouse input and return to the same normal history."""
+        app = (
+            "printf '\\033[?1049h\\033[?1000hFULLSCREEN\\n'\n"
+            "read -r resume\n"
+            "printf '\\033[?1000l\\033[?1049l'\n"
+        )
+        with self._server() as tmux:
+            self._start(tmux, 25000, app=app)
+            self._wait_for(tmux, "FULLSCREEN", "capture-pane", "-p", "-t", "scrollback")
+            flags = ("display-message", "-p", "-t", "scrollback", "#{alternate_on} #{mouse_standard_flag}")
+            self.assertEqual(self._tmux(tmux, *flags).strip(), "1 1")
+            self.assertEqual(self._tmux(tmux, "show-options", "-gv", "mouse").strip(), "on")
+            self._tmux(tmux, "send-keys", "-t", "scrollback", "Enter")
+            self.assertEqual(self._retained_range(tmux), (1, 25000))
+            self.assertEqual(self._tmux(tmux, *flags).strip(), "0 0")
 
 
 class WorkspaceTransitionTests(unittest.TestCase):
