@@ -491,7 +491,7 @@ def help_for(path):
     """Return complete help for every static and generated menu entry."""
     dotted = ".".join(path)
     if path[0] == "workflow" and path[-1] == "speed":
-        return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher usage or cost. "
+        return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher provider usage/cost. "
                 "Explicit speed uses managed CLI and is independent of effort.")
     if dotted in HELP:
         return HELP[dotted]
