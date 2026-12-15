@@ -42,8 +42,9 @@ pending links and command ownership at the target. Workspace profile
 links are skipped. To clean a custom directory, select it in the shell
 when running `agent-box config apply`. Concurrent sessions, edited entries
 and user settings are preserved. Uninstall reports edited scouts and
-recovery directories. If purge would remove them, move the reported
-files outside agent-box state before retrying. Close sessions using
+recovery directories. Purge also checks for these files in custom
+accounts under agent-box state, even in a new shell. Move the reported
+files outside that state before retrying. Close sessions using
 accounts under that state first. Each environment registers the standalone
 client with its running Python interpreter. A digest identifies unchanged
 commands even after the package changes. Each browser grant and hook

@@ -4899,6 +4899,45 @@ def uninstall_main(args: list[str]) -> int:
         return 1
 
 
+def _uninstall_tree(root, *, remove):
+    """Inspect the names we actually remove. An editor can save after preflight."""
+    from . import agent_profiles
+
+    def visit(folder, directory):
+        with os.scandir(folder) as entries:
+            names = {entry.name: entry.is_dir(follow_symlinks=False) for entry in entries}
+        agent_profiles.guard_removal(directory, names)
+        guard = mcode_bridge.purge_guard(folder, directory) if mcode_bridge.LOCK in names else nullcontext()
+        with guard:
+            for name, is_directory in names.items():
+                if is_directory:
+                    with workflow_state.open_directory(name, folder) as child:
+                        visit(child, directory / name)
+                    if remove:
+                        # Never retry recursively on ENOTEMPTY. The new file
+                        # was outside the set we checked for preserved edits.
+                        os.rmdir(name, dir_fd=folder)
+                elif remove and name != mcode_bridge.LOCK:
+                    os.unlink(name, dir_fd=folder)
+            if remove and mcode_bridge.LOCK in names:
+                os.unlink(mcode_bridge.LOCK, dir_fd=folder)
+
+    try:
+        try:
+            original = root.lstat()
+        except FileNotFoundError:
+            return []
+        with workflow_state.open_directory(root) as folder:
+            if not os.path.samestat(original, os.fstat(folder)):
+                raise AgentBoxError(f"{root} changed during uninstall")
+            visit(folder, root)
+        if remove:
+            root.rmdir()
+    except (AgentBoxError, OSError, ValueError, RecursionError) as exc:
+        return [f"could not {'remove' if remove else 'check'} {root} ({exc})"]
+    return []
+
+
 def _uninstall(purge: bool, assume_yes: bool) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
@@ -4972,13 +5011,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
     done.extend(hooks)
     done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
-    purge_roots = ()
-    if purge:
-        from .paths import host_private_state, launch_state
-        private = host_private_state()
-        transient = launch_state()
-        purge_roots = tuple(root.resolve() for root in (CONFIG_ROOT, STATE_ROOT, private, transient))
-    profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done, purge_roots=purge_roots))
+    profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -4992,21 +5025,26 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         done.extend(agent_profiles.sync(disabled, CODEX_HOME, CLAUDE_HOME))
     except ProfileRefreshError as exc:
         profile_errors.append(str(exc))
-    cleanup_errors.extend(profile_errors)
     done.append(f"removed the skills agent-box installed in {AGENT_SKILLS_DIR}")
 
     NOTIFY_CREDENTIALS.unlink(missing_ok=True)
-    shutil.rmtree(TRACKER_RUNTIME_DIR, ignore_errors=True)
-    shutil.rmtree(POLICY_RUNTIME_DIR, ignore_errors=True)
-    shutil.rmtree(registries.REGISTRY_RUNTIME_DIR, ignore_errors=True)
-    shutil.rmtree(kubeconfigs.KUBECONFIG_RUNTIME_DIR, ignore_errors=True)
-    shutil.rmtree(cloud.CLOUD_RUNTIME_DIR, ignore_errors=True)
-    done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")
+    credential_errors = []
+    for directory in (TRACKER_RUNTIME_DIR, POLICY_RUNTIME_DIR, registries.REGISTRY_RUNTIME_DIR,
+                      kubeconfigs.KUBECONFIG_RUNTIME_DIR, cloud.CLOUD_RUNTIME_DIR):
+        credential_errors.extend(_uninstall_tree(directory, remove=True))
+    if not credential_errors:
+        done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")
+    profile_errors.extend(credential_errors)
+    cleanup_errors.extend(profile_errors)
 
     if purge and profile_errors:
         print("Keeping agent-box configuration and state until profile cleanup succeeds.")
         purge = False
     if purge:
+        from .paths import host_private_state, launch_state
+        private = host_private_state()
+        transient = launch_state()
+        purge_roots = (transient, private, STATE_ROOT, CONFIG_ROOT)
         if not assume_yes:
             print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT}, {private} and {transient}, including any stored tokens.")
             try:
@@ -5017,8 +5055,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                 print("Keeping configuration and state.")
                 purge = False
         if purge:
-            survivors = mcode_bridge.cleanup_profiles(STATE_ROOT, purge_roots=purge_roots, verify_only=True)
-            survivors.extend(agent_profiles.purge_warnings(CODEX_HOME, CLAUDE_HOME, purge_roots))
+            survivors = [error for root in purge_roots for error in _uninstall_tree(root, remove=False)]
             if survivors:
                 cleanup_errors.extend(survivors)
                 print("Keeping agent-box configuration and state. Resolve the reported profile changes before purge.")
@@ -5036,20 +5073,15 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
             else:
                 if podman_data:
                     done.append(f"deleted the nested Podman data of {len(podman_data)} workspace(s)")
-            shutil.rmtree(CONFIG_ROOT, ignore_errors=True)
-            with suppress(FileNotFoundError):
-                shutil.rmtree(transient)
-            try:
-                with suppress(FileNotFoundError):
-                    shutil.rmtree(private)
-                with suppress(OSError):
-                    private.parent.rmdir()
-            except OSError as exc:
-                cleanup_errors.append(f"could not remove {private} ({exc})")
-            else:
-                done.append(f"deleted private state at {private}")
-            shutil.rmtree(STATE_ROOT, ignore_errors=True)
-            done.append(f"deleted {CONFIG_ROOT} and {STATE_ROOT}")
+            for root in purge_roots:
+                errors = _uninstall_tree(root, remove=True)
+                if errors:
+                    cleanup_errors.extend(errors)
+                    break
+                done.append(f"deleted {root}")
+                if root == private:
+                    with suppress(OSError):
+                        private.parent.rmdir()
     for line in done:
         print(f"agent-box: {line}")
     for line in cleanup_errors:

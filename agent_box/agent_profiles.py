@@ -298,30 +298,19 @@ def sync_mcode(home, models, *, check=False, preserved=None):
         return [line.replace(str(directory), str(location)) for line in messages]
 
 
-def purge_warnings(codex_home, claude_home, roots):
-    """Relocated provider homes can put unowned edits inside the trees about to be removed."""
-    warnings = []
-    for provider, home in (("codex", codex_home), ("claude", claude_home)):
-        directory = Path(home) / "agents"
-        try:
-            # Leave shared directory links alone just as sync does. Purge
-            # unlinks a nested link without walking its external target.
-            target = Path(home).resolve(strict=True) / "agents"
-            if not any(target.is_relative_to(root) for root in roots):
-                continue
-            if stat.S_ISLNK(target.lstat().st_mode):
-                warnings.append(f"Move the user-owned profile link outside agent-box state before purge: {target}")
-                continue
-            suffix = PROFILE_SUFFIXES[provider]
-            for entry in target.iterdir():
-                if (entry.match(f"ab-*{suffix}") or entry.match(f"ab-*{suffix}.agent-box")
-                        or RECOVERY_DIRECTORY.fullmatch(entry.name)):
-                    warnings.append(f"Move preserved profile files outside agent-box state before purge: {entry}")
-        except FileNotFoundError:
-            continue
-        except (OSError, RuntimeError) as exc:
-            warnings.append(f"Cannot verify profile cleanup in {directory}: {exc}")
-    return warnings
+def guard_removal(directory, names):
+    """Profiles can belong to a custom account no longer selected by any environment variable."""
+    scout = profile_name("scout")
+    for name, is_directory in names.items():
+        base = name.removesuffix(".agent-box")
+        protected = RECOVERY_DIRECTORY.fullmatch(name) or (name == "agents" and not is_directory)
+        if directory.name == "agents":
+            protected = (protected or (name == scout and not is_directory)
+                         or (base.startswith("ab-") and base.endswith(tuple(PROFILE_SUFFIXES.values()))))
+        elif directory.parts[-2:] == ("agents", scout):
+            protected = protected or base == "agent.md"
+        if protected:
+            raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
 
 
 def sync(config, codex_home, claude_home):

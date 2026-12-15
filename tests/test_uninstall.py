@@ -340,6 +340,111 @@ class UninstallTests(UninstallTestCase):
             saved.parent.rmdir()
             self.assertEqual(self._uninstall("--purge", "--yes"), 0)
 
+    def test_purge_finds_prior_custom_accounts_and_displaced_edits_without_shell_selection(self):
+        """A previous --env override is absent from the shell that later uninstalls."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        account = self.state / "previous" / "custom"
+        profile = account / "agents/ab-scout/agent.md"
+        models = [dict(provider="mcode", model="minimax/MiniMax-M4", effort="low")]
+        with mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root / "unrelated")):
+            with bridge.registrations(account, (), scout=models):
+                profile.write_text("saved")
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertEqual(profile.read_text(), "saved")
+            self.assertTrue(self.config_root.exists())
+            saved = profile.parent / ".agent-box-retire-12345678/agent.md"
+            saved.parent.mkdir()
+            profile.rename(saved)
+            (account / bridge.LOCK).unlink()
+            profile.with_name("agent.md.agent-box").unlink()
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+            self.assertEqual(saved.read_text(), "saved")
+            saved.rename(self.root / "rescued")
+            saved.parent.rmdir()
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
+    def test_editor_save_during_volume_removal_survives_purge_and_retry(self):
+        """The account can change between preflight and recursive removal of the private tree."""
+        self._installed_state()
+        bridge = runtime.mcode_bridge
+        account = bridge.paths.mcode_state_root(self.state, "1" * 16) / "custom"
+        profile = account / "agents/ab-scout/agent.md"
+        profile.parent.mkdir(parents=True)
+        (account / bridge.LOCK).touch()
+        self.enterContext(mock.patch.object(runtime, "managed_container_names", return_value=[]))
+        runtime.nested_podman_workspaces.return_value = ["1" * 16]
+        runtime.remove_nested_podman_volume.side_effect = lambda _: profile.write_text("late")
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+        runtime.remove_nested_podman_volume.assert_called_once()
+        runtime.nested_podman_workspaces.return_value = []
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+        self.assertEqual(profile.read_text(), "late")
+        profile.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+
+    def test_new_scout_after_listing_stops_directory_removal_without_a_recursive_retry(self):
+        """A last-moment save must make rmdir fail even after the last inspection succeeded."""
+        self._installed_state()
+        profile = self.state / "account/agents/ab-scout/agent.md"
+        profile.parent.mkdir(parents=True)
+        rmdir = os.rmdir
+
+        def save(name, **kwargs):
+            if name == "ab-scout":
+                profile.write_text("new")
+            return rmdir(name, **kwargs)
+
+        with mock.patch.object(os, "rmdir", save):
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertEqual(profile.read_text(), "new")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        profile.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
+    def test_purge_waits_for_a_plain_minimax_session_in_an_unselected_account(self):
+        """A launch without an observer holds only its admission byte lock through exec."""
+        self._installed_state()
+        account = self.state / "previous"
+        account.mkdir()
+        code = """
+import sys
+from pathlib import Path
+from agent_box.mcode_bridge import registrations
+with registrations(Path(sys.argv[1]), (), launch={}):
+    print('ready', flush=True)
+    sys.stdin.readline()
+"""
+        with subprocess.Popen([sys.executable, "-c", code, str(account)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as session:
+            try:
+                self.assertEqual(session.stdout.readline(), "ready\n")
+                self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+                self.assertTrue((account / runtime.mcode_bridge.LOCK).is_file())
+            finally:
+                session.communicate(input="done\n", timeout=10)
+        self.assertEqual(session.returncode, 0)
+        self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+
+    def test_credential_cleanup_protects_nested_roles_and_never_walks_foreign_links(self):
+        """A custom account collision must not block cleanup of independent credential trees."""
+        self._installed_state()
+        profile = self.credentials / "account/agents/ab-scout/agent.md"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("kept")
+        other = self.root / "personal"
+        other.mkdir()
+        (other / "keep").write_text("outside")
+        (self.registry_copies / "link").symlink_to(other)
+        self.assertEqual(self._uninstall(), 1)
+        self.assertEqual(profile.read_text(), "kept")
+        self.assertFalse(self.registry_copies.exists())
+        self.assertFalse(self.cloud_copies.exists())
+        self.assertEqual((other / "keep").read_text(), "outside")
+        profile.rename(self.root / "rescued")
+        self.assertEqual(self._uninstall(), 0)
+        self.assertFalse(self.credentials.exists())
+
     def test_purge_protects_a_new_scout_or_marker_after_the_original_was_claimed(self):
         """An editor can recreate a live name after the last ownership check, including during confirmation."""
         self._installed_state()
@@ -801,7 +906,7 @@ with mock.patch.object(host_k3s, 'box_policy', return_value=None):
 Path(sys.argv[4]).write_text(str(root))
 """
         child = None
-        real_rmtree = runtime.shutil.rmtree
+        uninstall_tree = runtime._uninstall_tree
 
         def launch_after_preflight():
             nonlocal child
@@ -819,7 +924,7 @@ Path(sys.argv[4]).write_text(str(root))
         def guarded_purge(path, **kwargs):
             if path == self.state:
                 self.assertFalse(admitted.exists())
-            result = real_rmtree(path, **kwargs)
+            result = uninstall_tree(path, **kwargs)
             if path == self.state:
                 from agent_box.paths import host_admission_lock
                 self.assertEqual(str(host_admission_lock().stat().st_ino), waiting.read_text())
@@ -830,7 +935,7 @@ Path(sys.argv[4]).write_text(str(root))
                  mock.patch.object(runtime, "managed_container_names", return_value=[]), \
                  mock.patch.object(runtime.k3s, "all_workspaces", return_value=["test-workspace"]), \
                  mock.patch.object(runtime.k3s, "remove", side_effect=guarded_remove) as remove, \
-                 mock.patch.object(runtime.shutil, "rmtree", side_effect=guarded_purge):
+                 mock.patch.object(runtime, "_uninstall_tree", side_effect=guarded_purge):
                 self.assertEqual(self._uninstall("--purge", "--yes", podman="/usr/bin/podman"), 0)
             _, stderr = child.communicate(timeout=10)
             self.assertEqual(child.returncode, 0, stderr)

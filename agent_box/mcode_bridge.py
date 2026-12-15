@@ -407,17 +407,35 @@ def reconcile_servers(directory, names, retiring, check, *, added=None, scope=No
     return report
 
 
+def _session_lock(stack, folder, flags):
+    lock = os.open(LOCK, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=folder)
+    stack.callback(os.close, lock)
+    info = os.fstat(lock)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        raise ValueError("invalid MiniMax session lock")
+    return lock
+
+
+@contextlib.contextmanager
+def purge_guard(folder, directory):
+    """Observer-free launches hold only the admission byte locks through exec."""
+    with contextlib.ExitStack() as stack:
+        lock = _session_lock(stack, folder, os.O_RDWR)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AgentBoxError(f"MiniMax: finish the active session in {directory} before purge") from None
+        yield
+
+
 @contextlib.contextmanager
 def profile_lock(directory, *, create):
     with contextlib.ExitStack() as stack:
         folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, folder)
-        lock = os.open(LOCK, (os.O_CREAT | os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK,
-                       0o600, dir_fd=folder)
-        stack.callback(os.close, lock)
-        info = os.fstat(lock)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-            raise ValueError("invalid MiniMax session lock")
+        lock = _session_lock(stack, folder, os.O_CREAT | os.O_RDWR if create else os.O_RDONLY)
         fcntl.flock(folder, fcntl.LOCK_EX | (0 if create else fcntl.LOCK_NB))
         verify_profile(directory, profile_identity(folder, lock))
         yield folder, lock
@@ -528,43 +546,15 @@ def apply_profile(directory, folder, names=(), events=(), retiring=True, skills=
     return [notice.replace(str(pinned), str(directory)) for notice in report]
 
 
-def cleanup_profile(directory, *, only_pending=False, preserved=None, purge_roots=(), verify_only=False):
+def cleanup_profile(directory, *, only_pending=False, preserved=None):
     """A stopped box can leave a registration. Never create state during maintenance."""
-    def purging(path):
-        if not purge_roots:
-            return False
-        account = path.resolve(strict=True)
-        return any(account.is_relative_to(root) for root in purge_roots)
-
-    busy = f"MiniMax: finish the active session in {directory} before purge"
     try:
-        if verify_only:
-            # An editor can save during confirmation, even after the ownership
-            # marker or session lock has disappeared. Never reapply here.
-            from .agent_profiles import sync_mcode
-            if not purging(directory):
-                return []
-            notices = sync_mcode(directory, None, check=True)
-            if not profile_idle(directory):
-                notices.append(busy)
-            return notices
         # Opening without O_CREAT distinguishes an absent lock from an
         # inaccessible one even where Path.exists() suppresses both errors.
         with profile_lock(directory, create=False) as (folder, lock):
-            # Resolve the pinned account before deciding whether purge would
-            # also delete the edits or recovery copies we deliberately keep.
-            affected = purging(Path(f"/proc/self/fd/{folder}"))
-            if not idle(lock):
-                return [busy] if affected else []
-            notices = [] if affected else preserved
-            errors = apply_profile(directory, folder, only_pending=only_pending, preserved=notices)
-            if affected and notices:
-                errors.extend(f"{notice}. Move preserved files outside agent-box state before purge" for notice in notices)
-            return errors
-    except FileNotFoundError:
+            return apply_profile(directory, folder, only_pending=only_pending, preserved=preserved) if idle(lock) else []
+    except (FileNotFoundError, BlockingIOError):
         return []
-    except BlockingIOError:
-        return [busy] if purging(directory) else []
     except SharedFileConflict:
         raise
     except (OSError, ValueError) as exc:
@@ -590,13 +580,12 @@ def _workspace_directories(parent, report):
                     yield entry
 
 
-def cleanup_profiles(state_root, config=None, *, preserved=None, purge_roots=(), verify_only=False):
+def cleanup_profiles(state_root, config=None, *, preserved=None):
     """Include named native profiles even if the interrupted launch used --profile."""
     report = []
 
     def cleanup(directory, *, only_pending=False):
-        report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved,
-                                      purge_roots=purge_roots, verify_only=verify_only))
+        report.extend(cleanup_profile(directory, only_pending=only_pending, preserved=preserved))
 
     try:
         selected = selected_directory(environment=mcode_account.configured_environment(config))
