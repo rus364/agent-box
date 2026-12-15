@@ -376,6 +376,7 @@ DIAGNOSTIC_FILE = "tool-diagnostics.jsonl"
 DIAGNOSTIC_COUNT = 50
 DIAGNOSTIC_BYTES = DIAGNOSTIC_COUNT * 512
 TASK_ID = re.compile(r"(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+#|[a-zA-Z][a-zA-Z0-9_]*-)?[0-9]+")
+DISPLAY_COMMENT_ID = re.compile(r"[\x21-\x7e]{1,256}")
 
 
 class ScopeRejection(ValueError):
@@ -721,7 +722,10 @@ def tracker(root, config, args, work_fds=()):
             # The provider can time out after any confirmed write. Preserve
             # each receipt even if this task is edited again in the same run.
             key = hashlib.sha256(json.dumps([task, comment]).encode()).hexdigest()
-            atomic_write_json(failed.with_name("confirmed-" + key), {"task": task, "comment": comment}, 0o600)
+            # Bound the receipt even when the tracker returns a large opaque ID.
+            # The marker's spaces keep it distinct from IDs eligible for display.
+            receipt_id = comment if DISPLAY_COMMENT_ID.fullmatch(comment) else "(opaque comment ID)"
+            atomic_write_json(failed.with_name("confirmed-" + key), {"task": task, "comment": receipt_id}, 0o600)
             journal.unlink(missing_ok=True)
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
@@ -748,17 +752,20 @@ def outstanding_updates(private, clean):
 
 
 def sync_evidence(private, clean):
+    from agent_box.tracker.core import TrackerError, confirmed_comment
+
     evidence = {}
     if updates := outstanding_updates(private, clean):
         evidence["outstanding_updates"] = updates
     confirmed = []
     for path in sorted(private.glob("confirmed-*")):
-        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError, TrackerError):
             record = _read_receipt(path)
             comment = record["comment"]
-            if (_safe_task(record["task"]) and isinstance(comment, str)
-                    and re.fullmatch(r"[\x21-\x7e]{1,256}", comment)):
-                confirmed.append({"task": clean(record["task"]), "comment": clean(comment)})
+            if _safe_task(record["task"]) and isinstance(comment, str):
+                confirmed_comment({"id": comment})
+                display = clean(comment) if DISPLAY_COMMENT_ID.fullmatch(comment) else "(opaque)"
+                confirmed.append({"task": clean(record["task"]), "comment": display})
     if confirmed:
         evidence["confirmed_updates"] = confirmed
     with contextlib.suppress(OSError, ValueError, TypeError, KeyError, RecursionError):

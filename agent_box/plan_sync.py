@@ -16,13 +16,39 @@ from .workflow_state import lock
 CLI_DELIVERY = "by direct heredoc, without pipes or temporary files"
 TOOL_DELIVERY = "using the tracker tool with action update, task, revision and full text"
 
-RULES = """Use the tracker CLI; never invoke workflow or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: agent-box tracker get REF --no-comments. Inspect decisions, commits and references. Use tracker search by path/anchor/term substring; follow relations, including unreferenced tasks. Use --include-done for history. Read in-scope candidates with get --no-comments. Missing evidence? tracker comments ID. Never fetch task URLs directly.
+def rules_text(*, tool: bool = False) -> str:
+    if tool:
+        tracker = "tool"
+        read = "tracker get with task=REF and comments=false"
+        search = "with a path/anchor/term substring as task"
+        history = "include_done=true"
+        candidate_read = "get (comments=false)"
+        comments = "tracker comments with task=ID"
+        update = TOOL_DELIVERY
+        verify = "tracker get with task=ID and canonical_id=true"
+        journal = "tracker comment with task=ID and full text"
+        reread = "tracker get with task=REF and comments=true"
+    else:
+        tracker = "CLI"
+        read = "agent-box tracker get REF --no-comments"
+        search = "by path/anchor/term substring"
+        history = "--include-done"
+        candidate_read = "get --no-comments"
+        comments = "tracker comments ID"
+        update = f"to agent-box tracker update ID --revision REV --description-file - {CLI_DELIVERY}"
+        verify = "tracker get ID --canonical-id"
+        journal = "agent-box tracker comment ID --file -"
+        reread = "tracker get REF --comments"
+    return f"""Use the tracker {tracker}; never invoke workflow or ab-sync. Read AGENTS.md/CLAUDE.md and imports. Read source: {read}. Inspect decisions, commits and references. Use tracker search {search}; follow relations, including unreferenced tasks. Use {history} for history. Read in-scope candidates with {candidate_read}. Missing evidence? {comments}. Never fetch task URLs directly.
 Edit only in-scope open task descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership; otherwise report uncertainty without editing. Done is read-only history; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
 Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git or plan sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
 When enabled, repair missing/stale implementation references only in affected tasks. Keep its heading/location; add missing References under Context. Verify path#heading and purpose; avoid line numbers or invented decisions.
-Reread before editing. Send the full description to agent-box tracker update ID --revision REV --description-file - by direct heredoc, without pipes or temporary files. Verify via tracker get ID --canonical-id. Journal via agent-box tracker comment ID --file -. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run tracker get REF --comments with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. Verification failed? report the unknown outcome with Sync: ERROR and stop.
+Reread before editing. Send the full description {update}. Verify via {verify}. Journal via {journal}. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. Verification failed? report the unknown outcome with Sync: ERROR and stop.
 Report in English: IDs, saved/partial corrections, evidence, unresolved issues. Include exactly one standalone line: Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading/writing/verification failed.
 """
+
+
+RULES = rules_text(tool=False)
 
 PENDING = ("RUNNING", "NATIVE", "ERROR", "BLOCKED")
 SYNC_EVIDENCE = ("outstanding_updates", "confirmed_updates", "unconfirmed_write", "tool_diagnostics")
@@ -32,17 +58,7 @@ SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 
 def tool_prompt(prompt):
     """The managed tracker tool supplies stdin and never exposes a shell."""
-    rules = (RULES.replace("Use the tracker CLI", "Use the tracker tool")
-             .replace("agent-box tracker get REF --no-comments", "tracker get with task=REF")
-             .replace("tracker search by path/anchor/term substring", "tracker search with a path/anchor/term substring as task")
-             .replace("--include-done", "include_done=true")
-             .replace("get --no-comments", "get with comments=false")
-             .replace("tracker comments ID", "tracker comments with task=ID")
-             .replace(f"to agent-box tracker update ID --revision REV --description-file - {CLI_DELIVERY}", TOOL_DELIVERY)
-             .replace("tracker get ID --canonical-id", "tracker get with task=ID and canonical_id=true")
-             .replace("agent-box tracker comment ID --file -", "tracker comment with task=ID and full text")
-             .replace("tracker get REF --comments", "tracker get with task=REF and comments=true"))
-    prompt = prompt.replace(RULES, rules, 1)
+    prompt = prompt.replace(RULES, rules_text(tool=True), 1)
     prompt = re.sub(r"^Read: agent-box tracker get (\S+) --no-comments$",
                     r"Read: tracker get with task=\1 and comments=false", prompt, count=1, flags=re.M)
     return (prompt.rstrip("\n") + "\nWhen using the history tool, pass full 40- or 64-character lowercase "

@@ -540,8 +540,13 @@ class PlanSyncTests(WorkflowCase):
         with patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run:
             result = self.run_workflow("sync", "1")
         self.assertEqual((result["status"], result["backend"]), ("UNCHANGED", "managed"))
-        self.assertIn(plan_sync.TOOL_DELIVERY, run.call_args.args[3])
-        self.assertIn("full 40- or 64-character lowercase hex commit IDs", run.call_args.args[3])
+        prompt = run.call_args.args[3]
+        self.assertIn(plan_sync.TOOL_DELIVERY, prompt)
+        self.assertIn("tracker get with task=ID and canonical_id=true", prompt)
+        self.assertIn("tracker get with task=REF and comments=true", prompt)
+        self.assertIn("full 40- or 64-character lowercase hex commit IDs", prompt)
+        for flag in ("--canonical-id", "--no-comments", "--description-file"):
+            self.assertNotIn(flag, prompt)
 
     def test_reconciliation_never_credits_old_work_to_a_new_head(self):
         """A moved checkout can reconcile old writes but must still schedule new decisions."""
@@ -1404,10 +1409,13 @@ if fixture["pause"]:
         self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
 
     def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
-        """Recovery keeps opaque journal IDs and unfinished updates without a final answer."""
+        """Recovery keeps task confirmation for opaque journal IDs alongside unfinished updates."""
         from agent_box import config, role_tools
 
         padded_comment = "IC_kwDOT5cVg88AAAABzXyEHg=="
+        long_comment = "x" * 4097
+        unicode_comment = "東京 73"
+        comment_ids = (padded_comment, 72, long_comment, unicode_comment)
 
         def launch(argv, **kwargs):
             server = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["scope"]
@@ -1417,13 +1425,13 @@ if fixture["pause"]:
                 role_tools.tracker(self.root, scope, dict(action=action, task=task, **fields))
 
             replies = [dict(id="1")]
-            for comment in (padded_comment, 72):
+            for comment in comment_ids:
                 replies.extend([dict(id="1"), dict(id="1", description="private text"), dict(id=comment)])
             replies.append(dict(id="2"))
             with patch.object(role_tools.subprocess, "run",
                               side_effect=[Mock(returncode=0, stdout=json.dumps(item)) for item in replies]):
                 call("get", "1")
-                for _ in range(2):
+                for _ in comment_ids:
                     call("update", "1", revision="rev", text="private text")
                     call("get", "1", canonical_id=True)
                     call("comment", "1", text="private comment")
@@ -1442,9 +1450,12 @@ if fixture["pause"]:
             runner.Popen.assert_called_once()
         result = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(result["status"], "ERROR")
-        self.assertCountEqual(result["confirmed_updates"],
-                              [{"task": "1", "comment": key} for key in (padded_comment, "72")])
+        self.assertCountEqual(result["confirmed_updates"], [
+            {"task": "1", "comment": key} for key in (padded_comment, "72", "(opaque)", "(opaque)")
+        ])
         self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
+        self.assertNotIn(long_comment, str(result))
+        self.assertNotIn(unicode_comment, str(result))
         self.assertNotIn("private text", str(result))
         self.assertNotIn("private comment", str(result))
 
