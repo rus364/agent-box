@@ -458,15 +458,17 @@ def paired_client(rpc: Rpc, status: dict, *, deadline: float | None = None) -> b
 
 def pairing_notice(rpc: Rpc, status: dict, *, deadline: float | None = None) -> bool:
     try:
-        if paired_client(rpc, status, deadline=deadline) is True:
-            print("agent-box: Codex Remote Control has a paired device; open this conversation in the app", file=sys.stderr)
-            return True
-        timeout = reply_time_left(deadline) if deadline is not None else None
-        pairing = rpc.call("remoteControl/pairing/start", {"manualCode": True}, timeout=timeout)
+        paired = paired_client(rpc, status, deadline=deadline)
     except Unavailable as exc:
         if deadline is not None and str(exc) == RPC_TIMEOUT_MESSAGE:
+            # Keep the session available to a phone that may already be paired.
             return False
         raise
+    if paired is True:
+        print("agent-box: Codex Remote Control has a paired device; open this conversation in the app", file=sys.stderr)
+        return True
+    timeout = reply_time_left(deadline) if deadline is not None else None
+    pairing = rpc.call("remoteControl/pairing/start", {"manualCode": True}, timeout=timeout)
     code = pairing.get("manualPairingCode")
     if not isinstance(code, str) or not code or len(code) > 256 or not code.isprintable():
         raise Unavailable("Codex did not provide a manual pairing code")

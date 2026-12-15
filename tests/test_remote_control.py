@@ -747,43 +747,64 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(process.wait(timeout=8), 23)
         self.assertEqual(process.stderr.read(), b'')
 
-    def test_stalled_pairing_probe_keeps_the_remote_client_on_the_private_server(self):
-        """Either pairing RPC can stall without delaying the terminal or forcing a local launch."""
-        for method, kind, paired in (('client/list', 'client-list', True), ('pairing/start', 'pairing', False)):
-            with self.subTest(method=method):
-                after = len(self.events())
-                release = self.home / (kind + '-release')
-                quit_file = self.home / (kind + '-quit')
-                monitor_done = self.home / (kind + '-done')
-                process = self.launch(monitor_done=monitor_done, RC_TEST_PAIRED='1' if paired else '',
-                                      RC_TEST_PROBE_METHOD='remoteControl/' + method,
-                                      RC_TEST_PROBE_RELEASE_FILE=str(release), RC_TEST_WAIT_FILE=str(quit_file))
-                client = self.wait_event('client', after=after)
-                self.assertTrue(client['remote'])
-                self.wait_monitor(monitor_done)
-                events = self.events()[after:]
-                server, = [event for event in events if event['kind'] == 'server']
-                probe, = [event for event in events if event['kind'] == kind and event['connection_id'] == 1]
-                self.assertLess(events.index(probe), events.index(client))
-                self.assertIn('unix://' + server['path'], client['args'])
-                lookup = self.wait_event('client-list', after=after)
-                self.assertEqual(lookup['pid'], server['pid'])
-                self.assertNotEqual(lookup['connection_id'], probe['connection_id'])
-                self.assertFalse(release.exists())
-                self.assert_quiet_tui(process)
+    def test_stalled_client_list_keeps_the_remote_client_on_the_private_server(self):
+        """A stalled lookup must preserve an already paired phone's access to the session."""
+        release = self.home / 'client-list-release'
+        quit_file = self.home / 'quit'
+        monitor_done = self.home / 'monitor-done'
+        process = self.launch(monitor_done=monitor_done, RC_TEST_PAIRED='1',
+                              RC_TEST_PROBE_METHOD='remoteControl/client/list',
+                              RC_TEST_PROBE_RELEASE_FILE=str(release), RC_TEST_WAIT_FILE=str(quit_file))
+        client = self.wait_event('client')
+        self.assertTrue(client['remote'])
+        self.wait_monitor(monitor_done)
+        events = self.events()
+        server, = [event for event in events if event['kind'] == 'server']
+        probe, = [event for event in events if event['kind'] == 'client-list' and event['connection_id'] == 1]
+        self.assertLess(events.index(probe), events.index(client))
+        self.assertIn('unix://' + server['path'], client['args'])
+        lookup = self.wait_event('client-list')
+        self.assertEqual(lookup['pid'], server['pid'])
+        self.assertNotEqual(lookup['connection_id'], probe['connection_id'])
+        self.assertFalse(release.exists())
+        self.assert_quiet_tui(process)
 
-                release.touch()
-                quit_file.touch()
-                self.assertEqual(process.wait(timeout=8), 23)
-                self.assert_gone(server['pid'])
-                self.assertFalse(Path(server['path']).parent.exists())
-                output = process.stderr.read()
-                self.assertNotIn(b'Pairing code:', output)
-                if paired:
-                    self.assertEqual(output, b'')
-                    self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()[after:]))
-                else:
-                    self.assertIn(b'no paired device was registered', output)
+        release.touch()
+        quit_file.touch()
+        self.assertEqual(process.wait(timeout=8), 23)
+        self.assert_gone(server['pid'])
+        self.assertFalse(Path(server['path']).parent.exists())
+        self.assertEqual(process.stderr.read(), b'')
+        self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()))
+
+    def test_stalled_pairing_start_falls_back_with_checkout_grants(self):
+        """An unpaired user keeps local checkout grants when the code request stalls."""
+        release = self.home / 'pairing-release'
+        roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
+        process = self.launch('fixture input', session_options=['--herdr-fallback', '--local-handoffs', *roots],
+                              RC_TEST_PROBE_METHOD='remoteControl/pairing/start',
+                              RC_TEST_PROBE_RELEASE_FILE=str(release))
+        self.assertEqual(process.wait(timeout=8), 23)
+        events = self.events()
+        client, = [event for event in events if event['kind'] == 'client']
+        lookup, = [event for event in events if event['kind'] == 'client-list']
+        pairing, = [event for event in events if event['kind'] == 'pairing']
+        self.assertEqual(lookup['connection_id'], pairing['connection_id'])
+        self.assertLess(events.index(lookup), events.index(pairing))
+        self.assertLess(events.index(pairing), events.index(client))
+        self.assertFalse(release.exists())
+        self.assertFalse(client['remote'])
+        self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',
+                                          'fixture input'])
+        self.assertEqual(client['handoff_dir'], roots[0])
+        self.assertEqual(client['workflow_state'], str(self.home))
+        server = self.wait_event('server')
+        self.assert_gone(server['pid'])
+        self.assertFalse(Path(server['path']).parent.exists())
+        output = process.stderr.read()
+        self.assertIn(rc.RPC_TIMEOUT_MESSAGE.encode(), output)
+        self.assertIn(b'ordinary launch', output)
+        self.assertNotIn(b'Pairing code:', output)
 
     def test_explicit_remote_control_waits_for_a_pairing_code_before_the_client_starts(self):
         """On a slow link an explicit request can show pairing before the UI takes the terminal."""
