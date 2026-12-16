@@ -140,6 +140,39 @@ class AgyUsageTests(unittest.TestCase):
                 self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
         self.assertFalse(self.cache.exists())
 
+    def test_live_usage_probes_require_a_grant_for_inherited_provider_keys_in_boxes(self):
+        """Login and quota subprocesses observe the same credential grants as bundled launches."""
+        self.token.unlink()
+        key, token = "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"
+        inherited = {key: "parent-key", token: "parent-token"}
+        account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
+        for case, bundled, forward, rendered, saved, overrides, expected in (
+            ("isolated by default", True, [], (), {}, {}, {}),
+            ("saved forwarding", True, [key], (), {}, {}, {key: "parent-key"}),
+            ("rendered forwarding", True, [], (token,), {}, {}, {token: "parent-token"}),
+            ("explicit assignments", True, [], (), {key: "saved-key", token: "saved-token"},
+             {"AGENT_BOX_ENV_ANTHROPIC_AUTH_TOKEN": "override-token"}, {key: "saved-key", token: "override-token"}),
+            ("native host", False, [], (), {}, {}, inherited),
+        ):
+            config = Config()
+            config._agy_state_mounted = True
+            config._env_forward = rendered
+            config.box.env.forward = forward
+            config.box.env.set = saved
+            with (self.subTest(case=case),
+                  mock.patch.dict(os.environ, inherited | overrides),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=config),
+                  mock.patch.object(agy, "in_managed_workspace", return_value=bundled),
+                  mock.patch.object(agy, "state_mounted", return_value=True),
+                  mock.patch.object(usage.subprocess, "run", side_effect=[account, self.quota_result(), account]) as run):
+                self.assertEqual(usage.usage_snapshot("agy", no_cache=True)["source"], "live")
+                self.assertEqual([call.args[0][1:] for call in run.call_args_list],
+                                 [["login", "--status"], ["usage", "--json"], ["login", "--status"]])
+                for call in run.call_args_list:
+                    env = call.kwargs["env"]
+                    self.assertEqual({name: env[name] for name in inherited.keys() & env.keys()}, expected)
+                self.assertEqual({name: os.environ[name] for name in inherited}, inherited)
+
     def test_subscription_usage_rejects_api_key_billing_without_running_agy(self):
         """A usable Gemini key does not give access to an Antigravity subscription quota."""
         settings = paths.agy_settings_path()

@@ -2015,6 +2015,14 @@ PROVIDER_TRANSPORT_ENV = (
 )
 
 
+def strip_unforwarded_provider_credentials(config, environment):
+    """Credentials inherited from another agent in a workspace need an explicit grant."""
+    forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))
+    for key in PROVIDER_API_KEY_ENV:
+        if key not in forwarded:
+            environment.pop(key, None)
+
+
 def forwarded_user_values(config, environment):
     return {key: environment[key] for key in config.box.env.forward
             if key not in config.box.env.set and environment.get(key)}
@@ -5891,11 +5899,7 @@ def _host_main(
         proxy = agent_proxy_environment(config, inherited_proxy)
         notifications = session_notifications(config, agent, rest, host_env=env)
         if bundled_agy:
-            # Credentials inherited from another agent need an explicit grant.
-            forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))
-            for key in PROVIDER_API_KEY_ENV:
-                if key not in forwarded:
-                    env.pop(key, None)
+            strip_unforwarded_provider_credentials(config, env)
         env.update(config.box.env.set)
         if agent == "agy":
             env = agy.native_environment(env)

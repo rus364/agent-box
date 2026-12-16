@@ -499,7 +499,9 @@ def agy_usage_from_payload(obj):
 
 
 def _agy_snapshot(no_cache, allow_refresh):
-    from .runtime import agent_proxy_environment, runtime_config_base, separate_agent_proxy
+    from .runtime import (
+        agent_proxy_environment, runtime_config_base, separate_agent_proxy, strip_unforwarded_provider_credentials,
+    )
 
     cached_windows, observed = [], 0
     identity = None
@@ -508,8 +510,8 @@ def _agy_snapshot(no_cache, allow_refresh):
         config = runtime_config_base()
         if bundled and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
-        env = agy.native_environment(os.environ | config.box.env.overlay().set)
-        if agy.api_key_billing(env):
+        assignments = config.box.env.overlay().set
+        if agy.api_key_billing(agy.native_environment(os.environ | assignments)):
             raise AgentBoxError("API-key billing has no Antigravity subscription quota")
         identity = _agy_file_identity()
         cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else None
@@ -535,8 +537,10 @@ def _agy_snapshot(no_cache, allow_refresh):
         if not executable:
             raise AgentBoxError("'agy' not found on PATH")
         with separate_agent_proxy() as inherited:
-            env = agy.native_environment(os.environ | config.box.env.overlay().set
-                                         | agent_proxy_environment(config, inherited))
+            env = dict(os.environ)
+            if bundled:
+                strip_unforwarded_provider_credentials(config, env)
+            env = agy.native_environment(env | assignments | agent_proxy_environment(config, inherited))
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
         if identity is None and status is None:
             raise AgentBoxError("Sign in with agy login to check subscription quota")
