@@ -1870,14 +1870,33 @@ def box_workflow_storage(config, rest, spec, cwd, git_env):
                                   checkout=checkout[0] if checkout else None, writable=writable)
 
 
-def agy_workflow_git(config, cwd, environment, *, binds=None, container=None):
+def agy_workflow_git(config, cwd, environment, *, spec=None):
     from .repo_binding import BINDING_FILE, repository_root
 
+    admitted = None
+    mounts = {}
+
     def visible(path):
-        if binds is None:
+        nonlocal admitted, mounts
+        if spec is None:
             return True
-        covering = next((parent for parent in (path, *path.parents) if parent in binds), None)
-        return covering is not None and binds[covering] == (covering, False)
+        if admitted is None:
+            admitted = inspect_workspace_container(spec.admitted_id or spec.name)
+            if (not admitted or not re.fullmatch(r"[0-9a-f]{64}", admitted.get("Id", ""))
+                    or spec.admitted_id and admitted["Id"] != spec.admitted_id
+                    or not _container_belongs_to_workspace(admitted, spec.workspace_id)
+                    or admitted.get("State", {}).get("Status") != "running"):
+                return False
+            mounts = {Path(mount["Destination"]): mount for mount in admitted.get("Mounts", [])
+                      if mount.get("Destination")}
+        covering = next((parent for parent in (path, *path.parents) if parent in mounts), None)
+        if covering is None:
+            return False
+        mount = mounts[covering]
+        if mount.get("Type") != "bind" or mount.get("Source") != str(covering) or mount.get("RW") is not True:
+            return False
+        verify_mounted_object(admitted, path, path)
+        return True
 
     root = next((parent for parent in (cwd, *cwd.parents) if os.path.lexists(parent / ".git")), None)
     if root is None:
@@ -1889,11 +1908,11 @@ def agy_workflow_git(config, cwd, environment, *, binds=None, container=None):
             return None
         directory = agy.linked_git_directory(root / ".git", environment, visible=visible)
         if directory is not None:
-            if container:
-                checkout = running_box_checkout(container, cwd, environment)
+            if spec is not None:
+                checkout = running_box_checkout(admitted["Id"], cwd, environment)
                 verified = checkout is not None and checkout[0] == root and checkout[2] == directory
                 verified = verified and not any(
-                    target.is_relative_to(directory) and binds[target] != (target, False) for target in binds
+                    target.is_relative_to(directory) and not visible(target) for target in mounts
                 )
             else:
                 verified = repository_root(cwd, environ=environment, require_inside=True) == root
@@ -1901,7 +1920,7 @@ def agy_workflow_git(config, cwd, environment, *, binds=None, container=None):
                 raise AgentBoxError("Antigravity cannot verify linked-worktree Git metadata in the launch environment. "
                                     "Use an ordinary linked worktree with the common .git writable and visible.")
         return directory
-    except AgentBoxError as exc:
+    except (AgentBoxError, OSError, ValueError) as exc:
         warn(str(exc))
         return None
 
@@ -4609,8 +4628,7 @@ def _runtime_main(
 
         def box_invocation():
             roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
-            agy_dir = agy_workflow_git(config, workspace.cwd, box_git_environment(config), binds=spec.binds,
-                                       container=spec.admitted_id or spec.name) if agy_git else None
+            agy_dir = agy_workflow_git(config, workspace.cwd, box_git_environment(config), spec=spec) if agy_git else None
             return invocation_for(roots, agy_dir=agy_dir)
 
         bridge = not inside_box() and interactive_terminal(agent, rest)
@@ -5854,6 +5872,8 @@ def _host_main(
         executable = shutil.which(agent)
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
+    if agent == "agy" and not nested and agy.invocation(rest).conversation:
+        agy_settings.verify_host_workflow_permissions()
     prepare_repository_guidance(config, workspace, agent, rest)
     reservation = None
     # Only the Podman host can reserve a cluster. Managed boxes already own theirs.

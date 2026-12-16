@@ -214,24 +214,76 @@ def _write_marker(path, added, original, info):
         retire_shared_file(path, original, info)
 
 
-def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True):
+def _read_ownership(path, validate=_string_list, empty=None):
     marker, original, info = _read(path)
     if original is None:
-        return [] if empty is None else empty, original, info
+        return [] if empty is None else empty, None, original, info
     added = validate(marker.get("added"), path, "added")
-    if "pending" in marker:
-        pending = marker["pending"]
-        if not isinstance(pending, dict) or not {"before", "after", "added"} <= pending.keys():
-            raise AgentBoxError(f"Invalid pending ownership update in {path}")
-        current = _digest(contents)
-        if current == pending["after"]:
-            added = validate(pending["added"], path, "pending.added")
-        elif current != pending["before"]:
+    pending = marker.get("pending")
+    if "pending" in marker and (not isinstance(pending, dict) or not {"before", "after", "added"} <= pending.keys()):
+        raise AgentBoxError(f"Invalid pending ownership update in {path}")
+    return added, pending, original, info
+
+
+def _published_ownership(path, added, pending, contents, validate=_string_list):
+    if pending is None:
+        return added
+    current = _digest(contents)
+    if current == pending["after"]:
+        return validate(pending["added"], path, "pending.added")
+    if current == pending["before"]:
+        return added
+    return None
+
+
+def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True):
+    added, pending, original, info = _read_ownership(path, validate, empty)
+    if pending is not None:
+        added = _published_ownership(path, added, pending, contents, validate)
+        if added is None:
             raise AgentBoxError(f"Interrupted Antigravity update in {path}. Compare ownership with {primary} before retrying.")
         if settle:
             _write_marker(path, added, original, info)
             _, original, info = _read(path)
     return added, original, info
+
+
+def verify_host_workflow_permissions():
+    """Refuse stale grants using the shared profile and the saved host choice."""
+    from .config import load_config
+
+    root = paths.CONTAINER_AGY_ROOT
+    path = paths.agy_settings_path(root)
+    marker = paths.agy_permissions_marker_path(root)
+    try:
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return
+        with _locked(root, path, create=False) as locked:
+            if not locked:
+                return
+            added, pending, _, _ = _read_ownership(marker)
+            possible = set(added)
+            if pending is not None:
+                possible.update(_string_list(pending["added"], marker, "pending.added"))
+            if not possible - {_STATUSLINE_KEY}:
+                return
+            data, original, _ = _read(path)
+            published = _published_ownership(marker, added, pending, original)
+            # An edit can invalidate both digests without removing the grants.
+            # Inspect both candidates, leaving the ownership record for apply.
+            owned = possible if published is None else set(published)
+            active = (owned - {_STATUSLINE_KEY}).intersection(_permissions(data, path).get("allow", []))
+            if not active:
+                return
+            wanted = workflow_permission_rules() if load_config().agents.agy.workflow_permissions else ()
+            if active.difference(wanted):
+                raise AgentBoxError(f"Managed workflow permissions in {path} exceed the saved host policy")
+    except (AgentBoxError, OSError, RecursionError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot verify Antigravity workflow permissions. {str(exc).rstrip('.')}. "
+                            "Run agent-box config check agy and resolve any reported conflicts, "
+                            "then run agent-box config apply before retrying.") from exc
 
 
 def _publish(path, data, changed, original, info, marker_path=None, ownership=None, added=None, *,

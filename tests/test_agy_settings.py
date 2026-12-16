@@ -148,6 +148,27 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.read(profile), {"permissions": {"allow": ["command(custom)"]}})
         self.assertFalse(paths.agy_permissions_marker_path().exists())
 
+    def test_status_only_ownership_conflict_does_not_block_host_workflow_guard(self):
+        """A status line cannot grant workflow access, even while its ownership is unsettled."""
+        profile = paths.agy_settings_path()
+        marker = paths.agy_permissions_marker_path()
+        native_write = settings.write_shared_text
+
+        def interrupted(*args, **kwargs):
+            native_write(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(settings, "write_shared_text", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            settings.reconcile_settings(self.root, statusline=True)
+        payload = self.read(profile)
+        payload["theme"] = "dark"
+        self.write(profile, payload)
+        before = marker.read_bytes(), profile.read_bytes()
+        with mock.patch("agent_box.config.load_config") as load:
+            settings.verify_host_workflow_permissions()
+        load.assert_not_called()
+        self.assertEqual((marker.read_bytes(), profile.read_bytes()), before)
+
     def test_concurrent_apply_cannot_duplicate_grants_or_lose_the_owner(self):
         """Two consenting sessions share one settings file and remove the same owned entries."""
         self.workflow.mkdir()

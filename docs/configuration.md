@@ -67,8 +67,9 @@ a linked worktree’s common `.git` directory with a launch-scoped `--add-dir`.
 The directory must be a user-owned, ordinary Git directory, with a matching
 worktree backlink and writable access in the launch environment. Workspace
 boxes need an existing writable mount of that metadata, such as an explicit
-`--mount /path/to/main/.git`. Agent-box keeps the native permission rules and
-any existing `--add-dir` options. A session using `--settings` retains its
+`--mount /path/to/main/.git`. Replacing a mounted Git directory at the same
+path requires a box restart to restore the grant. Agent-box keeps the native
+permission rules and any existing `--add-dir` options. A session using `--settings` retains its
 own policy. If verification fails, the CLI keeps its existing sandbox access.
 The workflow directory must be dedicated to agent-box. Apply rejects broad paths,
 symlinks and path characters that can change the meaning of a permission rule.
@@ -77,6 +78,11 @@ With workflow permissions enabled, host Antigravity sessions use the launcher’
 another workflow directory or change the XDG or agent-box state directory.
 To select a different workflow directory, set `AGENT_BOX_WORKFLOW_STATE` in the
 host shell before running both `agent-box config apply` and the launcher.
+Before a new host conversation starts, agent-box checks active managed rules
+against the saved opt-in and current workflow directory. If those rules still
+grant access beyond the saved choice, agent-box refuses to start the
+conversation. Resolve any reported conflicts and run `agent-box config apply`.
+Information commands such as `agy conversations list` remain available.
 For workspace boxes, apply and ordinary launches verify an exact writable
 bind from the currently selected directory. Replacing the host directory at
 the same path makes a running bind stale. A missing, stale or overlapping

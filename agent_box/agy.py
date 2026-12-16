@@ -45,6 +45,10 @@ class Invocation(NamedTuple):
     def read_only(self):
         return self.info or self.listing
 
+    @property
+    def conversation(self):
+        return not self.info and (self.command is None or self.command == "acp" and not self.acp_login)
+
 
 def invocation(args):
     """Classify the launch without consuming the CLI's arguments."""
@@ -147,9 +151,7 @@ def state_mounted(mountinfo=Path("/proc/self/mountinfo")):
 
 def container_args(args, *, bypass_permissions=False):
     flags = args[:args.index("--")] if "--" in args else args
-    call = invocation(args)
-    session = call.command is None or (call.command == "acp" and not call.acp_login)
-    if (bypass_permissions and session and not call.info
+    if (bypass_permissions and invocation(args).conversation
             and not any(arg.partition("=")[0] == "--dangerously-skip-permissions" for arg in flags)):
         return ["--dangerously-skip-permissions", *args]
     return args

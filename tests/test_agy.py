@@ -1,8 +1,11 @@
 """Antigravity launch classification, image admission and workspace state."""
 
+import contextlib
+import io
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -10,7 +13,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase, mock
 
-from agent_box import agy, agy_settings, cli, config, launch_options, mcode, paths, project_config, runtime, upgrades
+from agent_box import (
+    agy, agy_settings, cli, config, launch_options, mcode, migrations, paths, project_config, runtime, upgrades,
+)
 from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -506,14 +511,131 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                                  ["_session", "agy", "/usr/sbin/agy", "--add-dir", str(common)])
                 self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"],
                                  str(runtime.WORKFLOW_STATE))
-            with mock.patch.object(runtime, "running_box_checkout", return_value=(linked, common / "worktrees/linked", common)):
-                binds = {linked: (linked, False), common: (common, False)}
-                self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, binds=binds, container="fixture"), common)
-                binds[common] = (common, True)
-                self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env, binds=binds, container="fixture"))
+            metadata = common / "worktrees/linked"
+            container = self.agy_container(self.root / "agents")
+            container["Mounts"] = [
+                {"Type": "bind", "Destination": str(path), "Source": str(path), "RW": True}
+                for path in (linked, common, metadata)
+            ]
+            spec = replace(self.plan_launch(["shell"]).args[0], admitted_id=container["Id"])
+            with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container) as inspect,
+                  mock.patch.object(runtime, "running_box_checkout", return_value=(linked, metadata, common)) as probe,
+                  mock.patch.object(runtime, "warn") as warn):
+                self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, spec=spec), common)
+                inspect.assert_called_once_with(container["Id"])
+                probe.assert_called_once_with(container["Id"], linked, env)
+                warn.assert_not_called()
+                container["Mounts"][1]["RW"] = False
+                self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env, spec=spec))
+                container["Mounts"][1]["RW"] = True
+
+                # Podman continues to see its original inode after replacement,
+                # even though inspection and Git still report the same paths.
+                samefile = os.path.samefile
+                for replaced in (common, metadata):
+                    with self.subTest(replaced=replaced):
+                        old = replaced.rename(replaced.with_name("pinned"))
+                        shutil.copytree(old, replaced)
+                        mounted = Path(f"/proc/{os.getpid()}/root") / replaced.relative_to("/")
+
+                        def pinned(source, target):
+                            return samefile(source, old / target.relative_to(mounted)
+                                            if target.is_relative_to(mounted) else target)
+
+                        warn.reset_mock()
+                        with mock.patch.object(os.path, "samefile", side_effect=pinned):
+                            self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env, spec=spec))
+                        self.assertIn("linked-worktree Git metadata", warn.call_args.args[0])
+                        shutil.rmtree(replaced)
+                        old.rename(replaced)
+                for invalid in (None, {**container, "State": {"Status": "running"}}):
+                    with self.subTest(inspection=invalid is not None):
+                        inspect.return_value = invalid
+                        self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env, spec=spec))
             backlink = common / "worktrees/linked/gitdir"
             backlink.write_text(str(primary / ".git") + "\n")
             self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env))
+
+    def test_current_package_refuses_stale_native_workflow_grants_after_interrupted_apply(self):
+        """A host conversation cannot inherit grants that a failed apply left behind."""
+        settings = self.config
+        settings.agents.agy.workflow_permissions = True
+        workflow = self.root / "workflow"
+        profile = paths.agy_settings_path()
+        marker = paths.agy_permissions_marker_path()
+        saved = self.root / "config.json"
+        applied = self.root / "applied.json"
+        profile.parent.mkdir(parents=True)
+        user = {"allow": ["command(git status)", "command(custom)"], "ask": ["command(git fetch)"]}
+        profile.write_text(json.dumps({"permissions": user}))
+        native_write = agy_settings.write_shared_text
+
+        def interrupted(*args, **kwargs):
+            native_write(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(paths, "WORKFLOW_STATE", workflow),
+              mock.patch.object(config, "CONFIG_FILE", saved),
+              mock.patch.multiple(upgrades, APPLIED_PACKAGE=applied, PACKAGE_APPLY_LOCK=self.root / "apply.lock"),
+              mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(runtime.host_k3s, "admission_lock", side_effect=contextlib.nullcontext),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.multiple(runtime, agy_box_apply_targets=mock.Mock(return_value={}),
+                                  apply_desktop_settings=mock.Mock(return_value=[]),
+                                  resolved_workspace=mock.Mock(return_value=self.workspace),
+                                  launch_config=self.real_launch_config, load_config=config.load_config,
+                                  prepare_repository_guidance=mock.Mock()),
+              mock.patch.object(runtime.mcode_bridge, "cleanup_profiles", return_value=[]),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(agy, "executable", return_value="/usr/sbin/agy"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as provider):
+            config.save_config(settings)
+            migrations.write(applied, {"package": runtime.runtime_bundle.identity(upgrades.PACKAGE_ROOT)},
+                             migrations.APPLIED_PACKAGE)
+            package = applied.read_bytes()
+            with (mock.patch.object(agy_settings, "write_shared_text", side_effect=interrupted),
+                  self.assertRaises(KeyboardInterrupt)):
+                agy_settings.reconcile_settings(self.target, workflow_permissions=True)
+            published = profile.read_bytes()
+            edited = json.loads(published)
+            edited["theme"] = "dark"
+            profile.write_text(json.dumps(edited))
+            ownership = marker.read_bytes()
+            snapshot = runtime.session_runtime(settings, container=False)
+            settings.agents.agy.workflow_permissions = False
+            config.save_config(settings)
+            with self.assertRaisesRegex(AgentBoxError, "Interrupted Antigravity update"):
+                upgrades.reconcile(force=True)
+            before = profile.read_bytes()
+            self.assertEqual(upgrades.reconcile(), [])
+            for args in ([], ["-p", "prompt"], ["acp"], ["--settings", '{"theme":"dark"}']):
+                with (self.subTest(args=args), mock.patch.dict(
+                        os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)} if args[:1] == ["acp"] else {}),
+                      mock.patch.object(cli.sys, "argv", ["agent-box", "--host", "--no-tmux", "agy", *args]),
+                      contextlib.redirect_stderr(io.StringIO()) as error):
+                    if args[:1] == ["acp"]:
+                        self.assertTrue(runtime.launch_config().agents.agy.workflow_permissions)
+                    with self.assertRaises(SystemExit) as result:
+                        cli.main()
+                self.assertEqual(result.exception.code, 1)
+                self.assertIn("Cannot verify Antigravity workflow permissions", error.getvalue())
+            provider.assert_not_called()
+            self.assertEqual(runtime.host_main("agy", ["conversations", "list"], LaunchOptions(tmux=False)), 0)
+            self.assertEqual(profile.read_bytes(), before)
+            self.assertEqual(marker.read_bytes(), ownership)
+            self.assertEqual(applied.read_bytes(), package)
+
+            # An ownership conflict can coexist with no active managed rules.
+            profile.write_text(json.dumps({"permissions": user, "theme": "dark"}))
+            self.assertEqual(runtime.host_main("agy", ["-p", "prompt"], LaunchOptions(tmux=False)), 0)
+            self.assertEqual(marker.read_bytes(), ownership)
+
+            profile.write_bytes(published)
+            upgrades.reconcile(force=True)
+            self.assertFalse(marker.exists())
+            self.assertEqual(json.loads(profile.read_text()), {"permissions": user})
+            self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
 
     def test_inherited_provider_credentials_and_integrations_are_not_granted(self):
         """Only the configured notification pair reaches an opted-in Antigravity launch."""
@@ -761,6 +883,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.config.box.env.set = saved
         with (mock.patch.object(runtime, "launch_config", side_effect=self.real_launch_config),
               mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(config, "load_config", return_value=self.config),
               mock.patch.object(project_config, "load", return_value={}),
               mock.patch.dict(os.environ, {workflow_var: str(runtime.WORKFLOW_STATE)}, clear=True),
               mock.patch.object(paths, "WORKFLOW_STATE", runtime.WORKFLOW_STATE),
@@ -780,6 +903,9 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             ):
                 with self.subTest(enabled=enabled, args=args, overrides=overrides):
                     self.config.agents.agy.workflow_permissions = enabled
+                    if not enabled:
+                        agy_settings.reconcile_settings(self.target, workflow_permissions=False)
+                        permissions = paths.agy_settings_path(self.target).read_bytes()
                     runtime.host_main("agy", args, LaunchOptions(tmux=False, env=list(overrides.items())))
                     env = call.call_args.kwargs["env"]
                     state = paths.state_roots(env)[2]
@@ -790,6 +916,16 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                         self.assertEqual(str(state), explicit[workflow_var])
                     self.assertEqual(env["XDG_DATA_HOME"], saved["XDG_DATA_HOME"])
                     self.assertEqual(paths.agy_settings_path(self.target).read_bytes(), permissions)
+
+            self.config.agents.agy.workflow_permissions = True
+            agy_settings.reconcile_settings(self.target, workflow_permissions=True)
+            permissions = paths.agy_settings_path(self.target).read_bytes()
+            call.reset_mock()
+            with (mock.patch.object(paths, "WORKFLOW_STATE", self.root / "new-workflow"),
+                  self.assertRaisesRegex(AgentBoxError, "exceed the saved host policy")):
+                runtime.host_main("agy", ["--print", "prompt"], LaunchOptions(tmux=False))
+            call.assert_not_called()
+            self.assertEqual(paths.agy_settings_path(self.target).read_bytes(), permissions)
 
     def test_box_route_uses_passwd_home_before_provider_preflight(self):
         """The observer must receive the same home as the image's Antigravity shim."""
