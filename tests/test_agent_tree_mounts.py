@@ -133,9 +133,11 @@ class AgentTreeMountTests(unittest.TestCase):
                              [(target.resolve(), target.resolve(), False)])
 
     def test_broken_symlink_warns_and_is_skipped(self):
+        """Dangling targets and loops should reach box admission without new mounts."""
         with tempfile.TemporaryDirectory() as tmp:
             home, agents = self._tree(tmp)
             (agents / "skills" / "gone").symlink_to(home / "external" / "missing")
+            (agents / "skills" / "loop").symlink_to("loop")
             warnings = []
             with mock.patch.object(runtime, "warn", warnings.append):
                 mounts = self._mounts(home)
@@ -143,8 +145,8 @@ class AgentTreeMountTests(unittest.TestCase):
                 (agents, agents, True),
                 (agents / "skills", agents / "skills", False),
             ])
-            self.assertEqual(len(warnings), 1)
-            self.assertIn("broken agent symlink", warnings[0])
+            self.assertEqual(warnings, [f"broken agent symlink: {agents / 'skills' / name}"
+                                        for name in ("gone", "loop")])
 
     def test_mount_order_is_deterministic(self):
         with tempfile.TemporaryDirectory() as tmp:
