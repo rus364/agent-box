@@ -4937,11 +4937,8 @@ def verify_agy_box_profile(container, root):
     return True
 
 
-def mounted_agy_skills(container, root):
+def mounted_agy_skills(container):
     """Use the shared tree selected by this container's lifetime environment."""
-    if not verify_agy_box_profile(container, root):
-        return None
-    agy.check_image_mounts(inspected_bind_mounts(container))
     values = [entry.partition("=")[2] for entry in container.get("Config", {}).get("Env", [])
               if entry.startswith("AGENT_BOX_AGENTS_DIR=")]
     skills = (Path(values[0]) if values else paths.DEFAULT_AGENTS_DIR) / "skills"
@@ -5009,6 +5006,25 @@ def mounted_agy_skills(container, root):
     return skills
 
 
+@dataclass(frozen=True)
+class AgyBoxProfile:
+    container: dict
+    skills: Path | None
+    skills_error: str | None = None
+
+
+def inspect_agy_box_profile(container, root):
+    if not verify_agy_box_profile(container, root):
+        return None
+    agy.check_image_mounts(inspected_bind_mounts(container))
+    try:
+        return AgyBoxProfile(container, mounted_agy_skills(container))
+    except AgentBoxError as exc:
+        # A stale skills bind cannot justify publishing a skills source,
+        # but it does not invalidate the private profile or workflow bind.
+        return AgyBoxProfile(container, None, f"{exc} (workspace profile {root})")
+
+
 def mark_agy_box_setup(root, container_id):
     marker = root / agy_settings.WORKSPACE_SETUP
     old, info = read_shared_file(marker)
@@ -5017,6 +5033,13 @@ def mark_agy_box_setup(root, container_id):
     wanted = f"{container_id}\n"
     if old != wanted.encode():
         write_shared_text(marker, wanted, old, info)
+
+
+def defer_agy_box_setup(root, errors):
+    try:
+        agy_settings.clear_workspace_setup(root)
+    except (AgentBoxError, OSError, ValueError) as exc:
+        errors.append(f"Could not defer Antigravity profile setup for {root} ({exc})")
 
 
 def prepare_agy_box_profile(spec, *, reconcile=True):
@@ -5038,19 +5061,29 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
             return []
         with upgrades.apply_lock():
-            skills = mounted_agy_skills(container, root)
-            if skills is None:
+            profile = inspect_agy_box_profile(container, root)
+            if profile is None:
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
-            receipt, _ = read_shared_file(root / agy_settings.WORKSPACE_SETUP)
-            ready = receipt == f"{identifier}\n".encode()
+            errors = []
+            ready = False
+            if profile.skills_error:
+                errors.append(profile.skills_error)
+                defer_agy_box_setup(root, errors)
+            else:
+                receipt, _ = read_shared_file(root / agy_settings.WORKSPACE_SETUP)
+                ready = receipt == f"{identifier}\n".encode()
             saved = load_config()
             if ready and not saved.agents.agy.workflow_permissions and not os.path.lexists(
                     paths.agy_permissions_marker_path(root)):
                 return []
             # The receipt identifies the box, but the configured bind source
             # can change while that same box is running.
-            report = apply_config(saved, agy_workspace=root, agy_skills_dir=skills,
+            report = apply_config(saved, agy_workspace=root, agy_skills_dir=profile.skills,
                                   agy_workflow_box=container, agy_workflow_only=ready)
+            if errors:
+                if spec.check_agy or spec.requires_agy_profile:
+                    raise AgentBoxError("; ".join(errors))
+                return [*errors, *report]
             if not ready:
                 mark_agy_box_setup(root, identifier)
             return report
@@ -5096,8 +5129,8 @@ def running_agy_box_profiles(profile_dir, errors):
             try:
                 if (status == "running" and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
                         and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
-                    if (skills := mounted_agy_skills(container, root)) is not None:
-                        profiles[root] = (identifier, skills, container)
+                    if (profile := inspect_agy_box_profile(container, root)) is not None:
+                        profiles[root] = profile
                 else:
                     verify_agy_box_profile(container, root)
             except (AgentBoxError, OSError, ValueError) as exc:
@@ -5114,17 +5147,16 @@ def agy_box_apply_targets(errors):
         errors.append(f"{exc}. Stop any boxes using the profile before retrying apply")
         return {}
     profiles, unverified = running_agy_box_profiles(directory, errors)
-    workspaces = dict.fromkeys(root for root in existing if root not in unverified)
-    for root in workspaces:
-        if root in profiles:
-            continue
+    workspaces = dict.fromkeys(root for root in existing if root not in unverified) | profiles
+    for root, profile in workspaces.items():
+        if profile is not None:
+            if not profile.skills_error:
+                continue
+            errors.append(profile.skills_error)
         # The next ordinary launch must read the saved choices even if it
         # joins a box that had already completed setup before this apply.
-        try:
-            agy_settings.clear_workspace_setup(root)
-        except (AgentBoxError, OSError, ValueError) as exc:
-            errors.append(f"Could not defer Antigravity profile setup for {root} ({exc})")
-    return workspaces | profiles
+        defer_agy_box_setup(root, errors)
+    return workspaces
 
 
 def _allow_agy_apply(saved_host=False):
@@ -5252,8 +5284,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
                 if profile is None:
                     reconcile_agy(root, container=True, skills_dir=None, revoke_only=True)
                 else:
-                    _, skills, box = profile
-                    reconcile_agy(root, container=True, skills_dir=skills, workflow_box=box)
+                    reconcile_agy(root, container=True, skills_dir=profile.skills, workflow_box=profile.container)
             report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             for root in profiles:
                 report.extend(agy_bridge.cleanup(root, report=report))
@@ -5264,7 +5295,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     check_agy_errors()
     for root, profile in profiles.items():
         if profile is not None:
-            mark_agy_box_setup(root, profile[0])
+            mark_agy_box_setup(root, profile.container["Id"])
     return report
 
 
@@ -5325,9 +5356,8 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                         report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
             if enabled:
-                if not agy_mount_errors:
-                    report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
-                                                             blocked_hooks, errors=errors))
+                report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
+                                                         blocked_hooks, errors=errors))
             else:
                 app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
                 report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=errors))

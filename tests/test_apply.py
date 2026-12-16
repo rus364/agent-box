@@ -261,6 +261,110 @@ class ApplyConfigTests(unittest.TestCase):
                 self.assertIn("command(agent-box tracker)", allowed)
                 self.assertTrue(any("Stop and relaunch" in line for line in report))
 
+    def test_stale_skills_bind_keeps_verified_profile_revocations_and_retry_available(self):
+        """Replacing the skills bind must not prolong revoked settings in a verified private profile."""
+        saved = self._fully_enabled()
+        saved.host.herdr_desktop = True
+        saved.agents.agy.workflow_permissions = saved.agents.agy.statusline = True
+        state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
+        profile = paths.agy_state_root(self.state, state.root.name)
+        marker = profile / agy_settings.WORKSPACE_SETUP
+        settings = paths.agy_settings_path(profile)
+        hooks = paths.agy_hooks_path(profile)
+        skills_config = paths.agy_skills_config_path(profile)
+        agents = self.root / "mounted-agents"
+        skills = agents / "skills"
+        workflow = self.state / "workflow"
+        changed_workflow = self.state / "other-workflow"
+        for directory in (settings.parent, hooks.parent, skills, workflow, changed_workflow):
+            directory.mkdir(parents=True)
+        user_settings = {"permissions": {"allow": ["command(custom)"]}}
+        user_hooks = {"mine": {"enabled": False}}
+        user_skills = {"entries": [{"path": str(self.root / "mine")}]}
+        settings.write_text(json.dumps(user_settings))
+        hooks.write_text(json.dumps(user_hooks))
+        skills_config.write_text(json.dumps(user_skills))
+        skills_mount = {"Type": "bind", "Destination": str(agents), "Source": str(agents), "RW": False}
+        moved = agents.with_name("old-agents")
+        mounted = Path(f"/proc/{os.getpid()}/root") / agents.relative_to("/")
+        diagnostic = "Cannot verify Antigravity's mounted skills.*different directory"
+        with (self.inspect_agy_box(profile, mounts=[skills_mount, self.workflow_bind(workflow)]) as container,
+              self.mounted_workflow(workflow),
+              mock.patch.object(paths, "WORKFLOW_STATE", workflow),
+              mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(upgrades, "in_session", return_value=False)):
+            samefile = os.path.samefile
+            container["Config"]["Env"] = [f"AGENT_BOX_AGENTS_DIR={agents}"]
+            spec = runtime.WorkspaceContainerSpec(
+                "fixture", state.root.name, "", "", False, [], saved, state,
+                admitted_id=container["Id"], requires_agy_profile=True,
+            )
+
+            def refresh_package():
+                upgrades.forget()
+                upgrades.reconcile()
+
+            for caller, apply in (
+                ("config apply", cli.config_apply),
+                ("package refresh", refresh_package),
+                ("ordinary admission", lambda: runtime.prepare_agy_box_profile(spec)),
+                ("another provider", lambda: runtime.prepare_agy_box_profile(replace(spec, requires_agy_profile=False))),
+            ):
+                with self.subTest(caller=caller):
+                    config_module.save_config(saved)
+                    upgrades.reconcile(force=True)
+                    runtime.herdr.reconcile_agy_hooks(True, profile)
+                    self.assertEqual(marker.read_text(), f'{container["Id"]}\n')
+                    self.assertIn("statusLine", json.loads(settings.read_text()))
+                    self.assertIn(f"write_file({paths.CONTAINER_WORKFLOW_STATE})", settings.read_text())
+                    self.assertIn(agy_settings.NOTIFY_KEY, hooks.read_text())
+                    self.assertIn(agy_settings.HERDR_KEY, hooks.read_text())
+                    self.assertIn({"path": str(skills)}, json.loads(skills_config.read_text())["entries"])
+                    skills_config.write_text(json.dumps(user_skills))
+
+                    revoked = Config()
+                    revoked.host.herdr_desktop = False
+                    agents.rename(moved)
+                    agents.mkdir()
+                    try:
+                        with (mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
+                                               samefile(source, moved if target == mounted else target)),
+                              mock.patch.object(paths, "WORKFLOW_STATE", changed_workflow)):
+                            for workflow_permissions in (True, False):
+                                revoked.agents.agy.workflow_permissions = workflow_permissions
+                                config_module.save_config(revoked)
+                                if caller == "another provider":
+                                    self.assertRegex("\n".join(apply()), diagnostic)
+                                else:
+                                    with self.assertRaisesRegex(AgentBoxError, diagnostic):
+                                        apply()
+                                native = json.loads(settings.read_text())
+                                if workflow_permissions:
+                                    self.assertNotIn("statusLine", native)
+                                    allowed = native["permissions"]["allow"]
+                                    self.assertIn("command(custom)", allowed)
+                                    self.assertIn("command(agent-box workflow)", allowed)
+                                    self.assertFalse(any(rule.startswith(("read_file(", "write_file("))
+                                                         for rule in allowed))
+                                else:
+                                    self.assertEqual(native, user_settings)
+                                self.assertEqual(json.loads(hooks.read_text()), user_hooks)
+                                self.assertEqual(json.loads(skills_config.read_text()), user_skills)
+                                self.assertFalse(marker.exists())
+                                if caller == "package refresh":
+                                    self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+                    finally:
+                        agents.rmdir()
+                        moved.rename(agents)
+
+                    runtime.prepare_agy_box_profile(spec)
+                    self.assertEqual(marker.read_text(), f'{container["Id"]}\n')
+                    self.assertEqual(json.loads(skills_config.read_text()),
+                                     {"entries": [*user_skills["entries"], {"path": str(skills)}]})
+                    self.assertEqual(json.loads(settings.read_text()), user_settings)
+                    self.assertEqual(json.loads(hooks.read_text()), user_hooks)
+
     def test_replaced_antigravity_profile_requires_relaunch_before_apply_or_launch(self):
         """A stale private bind cannot receive grants or revocations through its replacement path."""
         saved = self._fully_enabled()
@@ -314,11 +418,34 @@ class ApplyConfigTests(unittest.TestCase):
                         self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), applied)
                 with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
                     runtime.apply_config(revoked, desktop_only=True)
-                with (mock.patch.object(runtime.herdr, "remembered_registrations", return_value={self.root: ()}),
-                      mock.patch.object(runtime.herdr, "refresh_registrations") as register):
-                    with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
-                        runtime.apply_config(saved, desktop_only=True)
-                    register.assert_not_called()
+                app_dir = self.root / "herdr-app"
+                app_dir.mkdir()
+                programs_path = paths.herdr_programs(app_dir)
+                with (mock.patch.object(runtime, "CONFIG_ROOT", self.root / "config"),
+                      mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(app_dir)}),
+                      mock.patch.object(runtime, "interactive_terminal", return_value=True),
+                      mock.patch.object(runtime.herdr, "terminal", return_value=True),
+                      mock.patch.object(runtime.herdr, "terminal_created", return_value=123),
+                      mock.patch.object(runtime, "warn") as warning):
+                    config_module.save_config(saved)
+                    with runtime.herdr.publisher_environment():
+                        self.assertEqual(runtime.desktop_launch(saved, "codex", []), 123)
+                    self.assertIn("Stop and relaunch", warning.call_args.args[0])
+                    menu = json.loads(programs_path.read_text())
+                    codex_key = next(key for key in menu["programs"] if "codex" in key)
+                    registration = runtime.herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+                    self.assertTrue(runtime.herdr.profile_ready(registration, runtime.CODEX_HOME, runtime.CLAUDE_HOME))
+                    for refresh in (lambda: runtime.apply_config(saved, desktop_only=True), cli.config_apply,
+                                    upgrades.reconcile):
+                        with self.subTest(refresh=refresh):
+                            programs = json.loads(programs_path.read_text())
+                            del programs["programs"][codex_key]
+                            programs_path.write_text(json.dumps(programs))
+                            upgrades.forget()
+                            with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                                refresh()
+                            self.assertEqual(json.loads(programs_path.read_text()), menu)
+                            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
                 self.assertEqual(_tree(root), replacement)
                 self.assertEqual(_tree(old), before)
 

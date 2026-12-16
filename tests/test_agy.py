@@ -390,7 +390,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
     def test_mounted_agy_skills_checks_the_actual_link_and_target_binds(self):
         """A valid host target alone cannot justify registering a redirected or dangling box path."""
         container, skills = self.agy_container_fixture()
-        self.assertEqual(runtime.mounted_agy_skills(container, self.state), skills)
+        self.assertEqual(runtime.mounted_agy_skills(container), skills)
         container["Mounts"] = [mount for mount in container["Mounts"] if mount["Destination"] != str(skills)]
         skills.rmdir()
         target = self.root / "outside" / "dir"
@@ -408,26 +408,26 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 skills.symlink_to(symlink, target_is_directory=True)
                 box = dict(container, Mounts=[*container["Mounts"], *mounts])
                 if allowed:
-                    self.assertEqual(runtime.mounted_agy_skills(box, self.state), skills)
+                    self.assertEqual(runtime.mounted_agy_skills(box), skills)
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity's mounted skills"):
-                        runtime.mounted_agy_skills(box, self.state)
+                        runtime.mounted_agy_skills(box)
                 skills.unlink()
         intermediate = target.parent / "alias"
         intermediate.symlink_to(target, target_is_directory=True)
         skills.symlink_to(intermediate, target_is_directory=True)
         with self.assertRaisesRegex(AgentBoxError, "unverified symlink"):
-            runtime.mounted_agy_skills(dict(container, Mounts=[*container["Mounts"], target_mount]), self.state)
+            runtime.mounted_agy_skills(dict(container, Mounts=[*container["Mounts"], target_mount]))
         container["Config"].pop("Env")
         skills.unlink()
         skills.symlink_to(target, target_is_directory=True)
         with mock.patch.object(paths, "DEFAULT_AGENTS_DIR", skills.parent):
             box = dict(container, Mounts=[*container["Mounts"], target_mount])
-            self.assertEqual(runtime.mounted_agy_skills(box, self.state), skills)
+            self.assertEqual(runtime.mounted_agy_skills(box), skills)
             with self.assertRaisesRegex(AgentBoxError, "has no matching bind mount"):
-                runtime.mounted_agy_skills(container, self.state)
+                runtime.mounted_agy_skills(container)
         with mock.patch.object(paths, "DEFAULT_AGENTS_DIR", self.root / "missing-default-agents"):
-            self.assertEqual(runtime.mounted_agy_skills(container, self.state), paths.DEFAULT_AGENTS_DIR / "skills")
+            self.assertEqual(runtime.mounted_agy_skills(container), paths.DEFAULT_AGENTS_DIR / "skills")
 
     def test_mounted_agy_skills_accepts_a_bound_agents_alias(self):
         """Podman can mount the selected tree at its logical path using its canonical source."""
@@ -442,17 +442,17 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             for canonical in (False, True):
                 with self.subTest(agents=agents, canonical=canonical):
                     container = self.agy_container(agents, canonical_sources=canonical)
-                    self.assertEqual(runtime.mounted_agy_skills(container, self.state), agents / "skills")
+                    self.assertEqual(runtime.mounted_agy_skills(container), agents / "skills")
                     container["Mounts"][-1]["Source"] = str(actual.parent)
                     with self.assertRaisesRegex(AgentBoxError, "has no matching bind mount"):
-                        runtime.mounted_agy_skills(container, self.state)
+                        runtime.mounted_agy_skills(container)
         container = self.agy_container(alias)
         for target in (self.root / "missing", alias):
             with self.subTest(target=target):
                 alias.unlink()
                 alias.symlink_to(target, target_is_directory=True)
                 with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity's mounted skills"):
-                    runtime.mounted_agy_skills(container, self.state)
+                    runtime.mounted_agy_skills(container)
 
     def test_mounted_agy_skills_rejects_a_replaced_bind_source(self):
         """A symlink validated against the replacement tree may lead elsewhere in the running box."""
@@ -466,7 +466,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         with mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
                                samefile(source, original if target == mounted else target)):
             with self.assertRaisesRegex(AgentBoxError, "mounted skills.*different directory"):
-                runtime.mounted_agy_skills(container, self.state)
+                runtime.mounted_agy_skills(container)
 
     def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
         """Normal checkouts and unsafe or unselected paths leave the native argument list intact."""
