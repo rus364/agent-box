@@ -1,6 +1,6 @@
 """Recovery binds Antigravity Desktop panes to the original root conversation and account."""
 
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from agent_box import agy_bridge, agy_settings, herdr, herdr_pane, notify, paths, runtime
+from agent_box import agy_bridge, agy_settings, herdr, herdr_pane, host_k3s, notify, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import HerdrStateUnavailable
 from agent_box.launch_options import LaunchOptions
@@ -284,3 +284,96 @@ class AgyHerdrTests(unittest.TestCase):
         self.assertEqual(seen, ["permission"])
         reports.feed(herdr_pane.OPEN + b"state=working\x07" + herdr_pane.OPEN + b"state=blocked:kind=auth\x07", incoming)
         self.assertEqual(seen, ["permission", "auth"])
+
+    def test_tmux_without_passthrough_keeps_the_admitted_notification_watcher(self):
+        """Hosts and boxes can notify about blocked episodes when tmux cannot relay Desktop status."""
+        key = "a" * 32
+        grant = {notify.NOTIFY_TOKEN_ENV: "fixture", notify.NOTIFY_CHAT_ID_ENV: "42"}
+        marker = {herdr.RUN_ENV: f"agy/{key}"}
+        watcher_type = notify.AgyStatusWatcher
+        for boxed in (False, True):
+            seen = []
+            command = ["/tools/agy"]
+            env = {"TMUX_PANE": "%1", host_k3s.CHILD_ENV: "reservation"}
+            if boxed:
+                command = [key, "launcher", "_herdr-start", "agy", key, *command]
+                env[notify.NOTIFY_OFF_ENV] = "1"  # The shared tmux server has no grant for this pane.
+            else:
+                env.update(marker | grant | {herdr.HELPERS_ENV: "tmux"})
+
+            def tmux(argv, **kwargs):
+                return subprocess.CompletedProcess(argv, int("allow-passthrough" in argv))
+
+            with (self.subTest(boxed=boxed), mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(runtime, "inside_box", return_value=boxed),
+                  mock.patch("agent_box.herdr_identity.pane_environment", return_value=marker | grant),
+                  mock.patch.object(herdr_pane.subprocess, "run", side_effect=tmux) as tmux_run,
+                  mock.patch.object(herdr_pane, "TerminalProxy") as relay,
+                  mock.patch.object(herdr_pane.signal, "signal") as signal,
+                  mock.patch.object(herdr_pane.os, "execvpe") as execute,
+                  mock.patch.object(notify, "AgyStatusWatcher", side_effect=lambda: watcher_type(seen.append)) as watcher,
+                  redirect_stderr(io.StringIO())):
+                proxy = relay.return_value
+
+                def feed_events():
+                    feed = relay.call_args.kwargs["output_filter"]
+                    incoming = bytearray()
+                    working = herdr_pane.OPEN + b"state=working\x07"
+                    output = b""
+                    for kind in (b"permission", b"question", b"auth"):
+                        blocked = herdr_pane.OPEN + b"state=blocked:kind=" + kind + b"\x07"
+                        output += working + blocked * 2
+                    self.assertEqual(feed(herdr_pane.OPEN + b"?\x07" + output, incoming), output)
+                    self.assertEqual(incoming, herdr_pane.CAPABILITIES)
+                    return -15
+
+                proxy.wait.side_effect = feed_events
+                self.assertEqual(herdr_pane.run("agy", command), 143)
+                self.assertEqual(seen, ["permission", "question", "auth"])
+                watcher.assert_called_once_with()
+                execute.assert_not_called()
+                signal.assert_not_called()
+                self.assertNotIn("replay_output", relay.call_args.kwargs)
+                expected_actions = ["set-option"] if boxed else ["wait-for", "set-hook", "set-option"]
+                self.assertEqual([call.args[0][1] for call in tmux_run.call_args_list], expected_actions)
+                if not boxed:
+                    self.assertEqual(tmux_run.call_args_list[1].args[0][2], "-u")
+                proxy.start.assert_called_once()
+                proxy.close.assert_called_once()
+                launch = proxy.start.call_args.args[0]
+                self.assertEqual(launch[4:], ["_herdr-provider", *(command[1:] if boxed else command)])
+                launched_env = proxy.start.call_args.kwargs["env"]
+                self.assertEqual(launched_env[herdr.RUN_ENV], marker[herdr.RUN_ENV])
+                self.assertEqual(launched_env[host_k3s.CHILD_ENV], "reservation")
+                self.assertEqual(launched_env["TERM_PROGRAM"], "ghostty")
+                for name, value in grant.items():
+                    self.assertEqual(os.environ[name], value)
+                    self.assertEqual(launched_env[name], value)
+                self.assertNotIn(notify.NOTIFY_OFF_ENV, os.environ)
+
+    def test_tmux_without_passthrough_execs_without_an_agy_notification_grant(self):
+        """An opt-out, incomplete box grant or different provider keeps the ordinary exec path."""
+        grant = {notify.NOTIFY_TOKEN_ENV: "fixture", notify.NOTIFY_CHAT_ID_ENV: "42"}
+        key = "a" * 32
+        for agent, boxed, admitted in (
+            ("agy", False, grant | {notify.NOTIFY_OFF_ENV: "1"}),
+            ("agy", True, {notify.NOTIFY_TOKEN_ENV: "fixture"}),
+            ("codex", False, grant),
+        ):
+            parent = {"TMUX_PANE": "%1", host_k3s.CHILD_ENV: "reservation"}
+            parent.update(grant if boxed else admitted)
+            command = [key if boxed else "--status-only", agent]
+            with (self.subTest(agent=agent, boxed=boxed), mock.patch.dict(os.environ, parent, clear=True),
+                  mock.patch.object(runtime, "inside_box", return_value=boxed),
+                  mock.patch("agent_box.herdr_identity.pane_environment", return_value=admitted.copy()),
+                  mock.patch.object(herdr_pane.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)),
+                  mock.patch.object(herdr_pane, "TerminalProxy") as relay,
+                  mock.patch.object(notify, "AgyStatusWatcher") as watcher,
+                  mock.patch.object(herdr_pane.os, "execvpe", side_effect=SystemExit) as execute,
+                  redirect_stderr(io.StringIO()), self.assertRaises(SystemExit)):
+                herdr_pane.run(agent, command)
+            relay.assert_not_called()
+            watcher.assert_not_called()
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[1][4:], ["_herdr-provider", agent])
+            self.assertEqual(execute.call_args.args[2][host_k3s.CHILD_ENV], "reservation")

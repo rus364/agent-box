@@ -418,10 +418,22 @@ def claude_usage(*, allow_refresh=True) -> str:
     return format_snapshot(usage_snapshot("claude", allow_refresh=allow_refresh))
 
 
-def agy_usage_windows(data, observed_at):
-    """Keep both subscription pools and normalize relative reset times once."""
+def _agy_remaining_percent(fraction):
+    percent = fraction * 100
+    whole = round(percent)
+    boundary = whole / 100
+    # Compare in the source scale so the multiply cannot move a quota across a whole percent.
+    if fraction == boundary:
+        return whole
+    if percent == whole:
+        return math.nextafter(percent, math.inf if fraction > boundary else 0)
+    return percent
+
+
+def _agy_quota_observations(data, observed_at):
+    """Keep source fractions for the cache and normalize relative reset times once."""
     if not isinstance(data, dict):
-        return []
+        return
     candidates = []
     if isinstance(quota := data.get("quota"), dict):
         candidates = [(key, "", bucket) for key, bucket in quota.items()]
@@ -434,7 +446,6 @@ def agy_usage_windows(data, observed_at):
                 continue
             candidates.extend((bucket.get("id"), group.get("name"), bucket) for bucket in group["buckets"]
                               if isinstance(bucket, dict))
-    windows = []
     for name, group, bucket in candidates:
         if not isinstance(name, str) or not isinstance(bucket, dict):
             continue
@@ -444,6 +455,7 @@ def agy_usage_windows(data, observed_at):
         fraction = bucket.get("remaining_fraction")
         if not finite(fraction):
             continue
+        fraction = max(0, min(1, fraction))
         if name.startswith("3p-") or group == "Claude and GPT models":
             models = ["3p"]
         elif name.startswith("gemini-") or group == "Gemini Models":
@@ -458,11 +470,14 @@ def agy_usage_windows(data, observed_at):
         if reset is None and not unstarted:
             continue
         window = {"seconds": 18000 if label == "5h" else 604800,
-                  "remaining": max(0, min(100, fraction * 100)), "reset_at": reset, "models": models}
+                  "remaining": _agy_remaining_percent(fraction), "reset_at": reset, "models": models}
         if unstarted:
             window["unstarted"] = True
-        windows.append(window)
-    return windows
+        yield fraction, window
+
+
+def agy_usage_windows(data, observed_at):
+    return [window for _, window in _agy_quota_observations(data, observed_at)]
 
 
 def _agy_file_identity():
@@ -477,12 +492,12 @@ def _agy_file_identity():
     return hashlib.sha256(repr((info.st_dev, info.st_ino, tokens)).encode()).hexdigest()
 
 
-def _cache_agy_usage(cache, windows, observed):
+def _cache_agy_usage(cache, observations, observed):
     quota = {}
-    for window in windows:
+    for fraction, window in observations:
         pool = "3p" if window["models"] else "gemini"
         label = "weekly" if window["seconds"] > 86400 else "5h"
-        quota[f"{pool}-{label}"] = {"remaining_fraction": window["remaining"] / 100,
+        quota[f"{pool}-{label}"] = {"remaining_fraction": fraction,
                                     "reset_time": window["reset_at"]}
     try:
         atomic_write_json(cache, {"quota": quota, "observed_at": observed}, 0o600)
@@ -557,11 +572,12 @@ def _agy_snapshot(no_cache, allow_refresh):
             raise AgentBoxError("Antigravity login changed during usage lookup. Retry the command")
         data = json.loads(result.stdout)
         now = time.time()
-        windows = agy_usage_windows(data, now)
-        if not windows:
+        observations = list(_agy_quota_observations(data, now))
+        if not observations:
             raise AgentBoxError("No recognizable Antigravity usage windows")
         if cache is not None:
-            _cache_agy_usage(cache, windows, now)
+            _cache_agy_usage(cache, observations, now)
+        windows = [window for _, window in observations]
         return {"provider": "agy", "fresh": True, "source": "live", "observed_at": now, "windows": windows}
     except (AgentBoxError, OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
         if cached_windows:

@@ -237,10 +237,6 @@ def run(agent, command):
         env[host_k3s.CHILD_ENV] = reservation
     option = [tmux, "set-option", "-p", "-t", pane]
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
-    if passthrough.returncode:
-        print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
-              file=sys.stderr, flush=True)
-        os.execvpe(command[0], command, env)
     watcher = None
     if agent == "agy":
         from .notify import AgyStatusWatcher, BOT_KEYS, NOTIFY_OFF_ENV
@@ -249,14 +245,23 @@ def run(agent, command):
             os.environ.pop(NOTIFY_OFF_ENV, None)
             os.environ.update({key: env[key] for key in BOT_KEYS})
             watcher = AgyStatusWatcher()
-    reports = Reports(agent, watcher)
-    # Newly attached clients receive the current state from the same ordered PTY
-    # stream as native events, including events emitted while tmux was attaching.
-    signal.signal(signal.SIGUSR1, reports.request_replay)
-    hook = [tmux, "set-hook", "-t", pane, "client-attached", f"run-shell 'kill -USR1 {os.getpid()}'"]
-    subprocess.run(hook, check=True)
-    proxy = TerminalProxy("", output_filter=reports.feed, replay_output=reports.replay)
-    env = {k: v for k, v in env.items() if k not in ("TMUX", "TMUX_PANE")}
+    reports = None
+    if passthrough.returncode:
+        print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
+              file=sys.stderr, flush=True)
+        if watcher is None:
+            return os.execvpe(command[0], command, env)
+        # Herdr already owns the provider PID, so Remote Control will not add a watcher.
+        proxy = TerminalProxy("", output_filter=watcher.feed)
+    else:
+        reports = Reports(agent, watcher)
+        # Newly attached clients receive the current state from the same ordered PTY
+        # stream as native events, including events emitted while tmux was attaching.
+        signal.signal(signal.SIGUSR1, reports.request_replay)
+        hook = [tmux, "set-hook", "-t", pane, "client-attached", f"run-shell 'kill -USR1 {os.getpid()}'"]
+        subprocess.run(hook, check=True)
+        proxy = TerminalProxy("", output_filter=reports.feed, replay_output=reports.replay)
+        env = {k: v for k, v in env.items() if k not in ("TMUX", "TMUX_PANE")}
     env["TERM_PROGRAM"] = "ghostty"
     try:
         proxy.start(command, env=env)
@@ -264,7 +269,7 @@ def run(agent, command):
         return shell_status(rc)
     finally:
         proxy.close()
-        if reports.root or reports.children:
+        if reports and (reports.root or reports.children):
             from contextlib import suppress
             with suppress(OSError):
                 os.write(1, passthrough_frame(b"state=clear"))

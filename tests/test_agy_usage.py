@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -36,15 +37,17 @@ class AgyUsageTests(unittest.TestCase):
         }), "")
 
     def test_cli_quota_preserves_both_pools_and_untouched_windows(self):
-        """The plain command labels both pools and JSON preserves untouched windows."""
+        """The CLI and cache preserve both pools, exact percentages and partial quotas."""
+        third_party = math.nextafter(0.34, 0)
         data = {"status": "SUCCESS", "identity": "fixture@example.invalid", "command": {"name": "usage", "data": {"groups": [
             {"name": "Gemini Models", "buckets": [
-                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.91, "reset_time": "2026-12-16T18:06:47Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.29, "reset_time": "2026-12-16T18:06:47Z"},
                 {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1},
             ]},
             {"name": "Claude and GPT models", "buckets": [
                 {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
-                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-22T07:06:47Z"},
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": third_party,
+                 "reset_time": "2026-12-22T07:06:47Z"},
             ]},
         ]}}}
         now = usage.parse_epoch("2026-12-16T17:06:47Z")
@@ -55,18 +58,26 @@ class AgyUsageTests(unittest.TestCase):
             self.assertEqual(snapshot["source"], "live")
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 cli.usage_command(["agy"])
-            self.assertTrue(out.getvalue().startswith("Gemini 91/100 · 1h0m/— / Third-party 100/50 · —/"))
+            self.assertTrue(out.getvalue().startswith("Gemini 29/100 · 1h0m/— / Third-party 100/33 · —/"))
             self.assertEqual([w["models"] for w in snapshot["windows"]], [[], [], ["3p"], ["3p"]])
             self.assertEqual(snapshot["windows"][1], {
                 "seconds": 604800, "remaining": 100, "reset_at": None, "models": [], "unstarted": True,
             })
-            self.assertEqual(usage.usage_snapshot("agy")["source"], "cache")
+            self.assertEqual(snapshot["windows"][0]["remaining"], 29)
+            self.assertLess(snapshot["windows"][3]["remaining"], 34)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                cli.usage_command(["agy", "--json"])
+            cached = json.loads(out.getvalue())
+            self.assertEqual(cached["source"], "cache")
+            self.assertCountEqual(cached["windows"], snapshot["windows"])
         run.assert_called_once_with(["/test/agy", "usage", "--json"], input="",
                                     env={"NO_COLOR": "1", "HOME": str(paths.HOST_HOME)},
                                     text=True, capture_output=True, timeout=10)
         cache, = self.cache.iterdir()
         self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(set(json.loads(cache.read_text())), {"quota", "observed_at"})
+        stored = json.loads(cache.read_text())
+        self.assertEqual(set(stored), {"quota", "observed_at"})
+        self.assertEqual(stored["quota"]["3p-weekly"]["remaining_fraction"], third_party)
         self.assertNotIn(data["identity"], cache.read_text())
         self.assertNotIn(self.token.read_text(), cache.read_text())
 
@@ -75,19 +86,31 @@ class AgyUsageTests(unittest.TestCase):
         payload = {"product": "antigravity", "cwd": str(self.root), "email": "person@example.invalid",
                    "context_window": {"used_percentage": 20, "context_window_size": 100000,
                                       "total_input_tokens": 20000},
-                   "quota": {"gemini-5h": {"remaining_fraction": 0.8, "reset_in_seconds": 3600},
+                   "quota": {"gemini-5h": {"remaining_fraction": 0.29, "reset_in_seconds": 3600},
                              "gemini-weekly": {"remaining_fraction": 1, "reset_in_seconds": 0},
-                             "3p-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 3600}}}
+                             "3p-5h": {"remaining_fraction": math.nextafter(0.34, 0), "reset_in_seconds": 3600}}}
         self.token.write_text("different oauth token")
         with (mock.patch.object(statusline, "format_prompt", return_value="prompt"),
               mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(agy_usage=True)),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
             self.assertEqual(statusline.render(json.dumps(payload)),
-                             "prompt │ ctx 20% · 20k/100k │ Gemini 80/100 · 1h0m/— / Third-party 50/— · 1h0m/—")
+                             "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— / Third-party 33/— · 1h0m/—")
             cached = usage._agy_snapshot(no_cache=False, allow_refresh=False)
             self.assertEqual(cached["source"], "unavailable")
         self.assertFalse(self.cache.exists())
+
+    def test_quota_normalization_preserves_the_side_of_a_whole_percent(self):
+        """Scaling cannot promote a partial percentage or move an exact reserve threshold."""
+        cases = ((-0.1, 0), (0, 0), (0.005, 0.5), (0.2899, 28.99), (0.29, 29), (0.58, 58),
+                 (math.nextafter(0.34, 0), math.nextafter(34, 0)),
+                 (math.nextafter(0.35, 1), math.nextafter(35, math.inf)),
+                 (math.nextafter(1, 0), math.nextafter(100, 0)), (1, 100), (1.1, 100))
+        for fraction, expected in cases:
+            with self.subTest(fraction=fraction):
+                quota = {"gemini-5h": {"remaining_fraction": fraction, "reset_in_seconds": 600}}
+                window, = usage.agy_usage_windows({"quota": quota}, 1000)
+                self.assertEqual(window["remaining"], expected)
 
     def test_cache_only_after_expiry_and_on_demand_fallback(self):
         """Neither a cold status line nor an expired observation may invoke the provider."""
