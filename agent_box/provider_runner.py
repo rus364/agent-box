@@ -495,7 +495,8 @@ def redact_report(report, urls, secrets, custom):
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
             else:
-                yield bool(FINDING.match(line))
+                if FINDING.match(line):
+                    yield "finding"
                 yield from finding_markers(line)
 
     cleaned = "".join(clean_line(line) for line in report.splitlines(keepends=True))
