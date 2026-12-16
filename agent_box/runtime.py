@@ -2529,6 +2529,7 @@ class WorkspaceContainerSpec:
     check_agy: bool = False
     setup_agy: bool = False
     requires_agy_profile: bool = False
+    agy_conversation: bool = False
 
 
 def explicit_mounts_hash(mounts):
@@ -4508,7 +4509,8 @@ def _runtime_main(
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
         setup_agy = apply_integrations and has_agy_state and agent != "doctor" and not (agy_call and agy_call.read_only)
         if setup_agy or requested_agy:
-            spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy)
+            spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy,
+                           agy_conversation=bool(agy_call and agy_call.conversation))
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
@@ -5067,7 +5069,8 @@ def defer_agy_box_setup(root, errors):
 def prepare_agy_box_profile(spec, *, reconcile=True):
     from . import upgrades
 
-    reconcile = reconcile and not upgrades.in_session() and not inside_box()
+    nested = inside_box()
+    reconcile = reconcile and not upgrades.in_session() and not nested
     if not reconcile and not spec.requires_agy_profile:
         return []
     try:
@@ -5081,6 +5084,9 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
         if not reconcile:
             if not verify_agy_box_profile(container, root):
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
+            # A launcher inside a box has only a snapshot of the host choice.
+            if spec.agy_conversation and not nested:
+                agy_settings.verify_workflow_permissions(root, workflow_box=container)
             return []
         with upgrades.apply_lock():
             profile = inspect_agy_box_profile(container, root)
@@ -5873,7 +5879,7 @@ def _host_main(
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     if agent == "agy" and not nested and agy.invocation(rest).conversation:
-        agy_settings.verify_host_workflow_permissions()
+        agy_settings.verify_workflow_permissions(paths.CONTAINER_AGY_ROOT)
     prepare_repository_guidance(config, workspace, agent, rest)
     reservation = None
     # Only the Podman host can reserve a cluster. Managed boxes already own theirs.

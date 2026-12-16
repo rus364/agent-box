@@ -165,7 +165,7 @@ class AgySettingsTests(unittest.TestCase):
         self.write(profile, payload)
         before = marker.read_bytes(), profile.read_bytes()
         with mock.patch("agent_box.config.load_config") as load:
-            settings.verify_host_workflow_permissions()
+            settings.verify_workflow_permissions(self.root)
         load.assert_not_called()
         self.assertEqual((marker.read_bytes(), profile.read_bytes()), before)
 

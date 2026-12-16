@@ -187,13 +187,18 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         """Only box conversation processes use the saved bypass choice."""
         flag = "--dangerously-skip-permissions"
         self.config.agents.agy.bypass_permissions = True
-        for args in (["login"], ["logout"], ["mcp", "list"], ["models"], ["usage"], ["--help"], ["--version"]):
+        for args in (["login"], ["logout"], ["acp", "--login"], ["mcp", "list"], ["models"], ["usage"],
+                     ["--help"], ["--version"]):
             with self.subTest(args=args):
-                self.assertEqual(self.plan_launch(["agy", *args]).args[2], [agy.BINARY, *args])
-        for args in ([], ["-p", "prompt"], [flag], [flag + "=false"]):
+                spec, _, command, *_ = self.plan_launch(["agy", *args]).args
+                self.assertEqual(command, [agy.BINARY, *args])
+                self.assertFalse(spec.agy_conversation)
+        for args in ([], ["-p", "prompt"], ["acp"], ["--conversation", "fixture"],
+                     ["--settings", '{"theme":"dark"}'], [flag], [flag + "=false"]):
             with self.subTest(args=args):
-                command = self.plan_launch(["agy", *args]).args[2]
+                spec, _, command, *_ = self.plan_launch(["agy", *args]).args
                 self.assertEqual(sum(arg.partition("=")[0] == flag for arg in command), 1)
+                self.assertTrue(spec.agy_conversation)
 
     def test_login_link_bootstrap_is_scoped_to_login_and_a_live_broker(self):
         """The CLI sees the synthetic display only for brokered login without a real display."""
@@ -307,6 +312,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             runtime.runtime_main(["agy"], runtime.PACKAGE_ROOT, LaunchOptions(tmux=False), apply_integrations=False)
         initial = self.launch.call_args.args[0]
         self.assertFalse(initial.setup_agy)
+        self.assertTrue(initial.agy_conversation)
         self.assertTrue(self.plan_launch(["agy"]).args[0].setup_agy)
         container, skills = self.agy_container_fixture(target=self.root / "external-skills")
         running = replace(initial, admitted_id=container["Id"], creation_config=self.join_policy())

@@ -242,6 +242,57 @@ class ApplyConfigTests(unittest.TestCase):
                 prepare()
                 self.assertEqual(allowed(), [user_rule])
 
+    def test_nonwriting_box_conversations_verify_active_workflow_grants(self):
+        """Guided setup and rendered host launches refuse stale grants without editing the private profile."""
+        saved = Config()
+        saved.agents.agy.workflow_permissions = True
+        config_module.save_config(saved)
+        checkout = self.root / "checkout"
+        state = runtime.workspace_runtime_state(Workspace(checkout, checkout))
+        profile = paths.agy_state_root(self.state, state.root.name)
+        source, replacement = self.state / "workflow", self.state / "replacement"
+        settings = paths.agy_settings_path(profile)
+        for directory in (settings.parent, source, replacement):
+            directory.mkdir(parents=True)
+        user_rule = f"read_file({paths.CONTAINER_WORKFLOW_STATE})"
+        settings.write_text(json.dumps({"permissions": {"allow": [user_rule]}}))
+        with (self.inspect_agy_box(profile, mounts=[self.workflow_bind(source)]) as container,
+              self.mounted_workflow(source), mock.patch.object(paths, "WORKFLOW_STATE", source),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "apply_config") as apply):
+            spec = runtime.WorkspaceContainerSpec(
+                "fixture", state.root.name, "", "", False, [], saved, state, admitted_id=container["Id"],
+                setup_agy=True, requires_agy_profile=True, agy_conversation=True,
+            )
+            agy_settings.reconcile_settings(profile, workflow_permissions=True, statusline=True,
+                                            container=True, workflow_box=container)
+            before = _tree(profile)
+            self.assertEqual(runtime.prepare_agy_box_profile(spec, reconcile=False), [])
+            with self.mounted_workflow(replacement):
+                with self.assertRaisesRegex(AgentBoxError, "Cannot verify a writable Antigravity workflow bind"):
+                    runtime.prepare_agy_box_profile(spec, reconcile=False)
+
+            config_module.save_config(Config())
+            with self.assertRaisesRegex(AgentBoxError, "exceed the saved host policy"):
+                runtime.prepare_agy_box_profile(spec, reconcile=False)
+            with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(self.root / "snapshot.json")}):
+                with self.assertRaisesRegex(AgentBoxError, "exceed the saved host policy"):
+                    runtime.prepare_agy_box_profile(spec)
+                self.assertEqual(runtime.prepare_agy_box_profile(replace(spec, agy_conversation=False)), [])
+                self.assertEqual(runtime.prepare_agy_box_profile(replace(spec, requires_agy_profile=False)), [])
+                with mock.patch.object(runtime, "inside_box", return_value=True):
+                    self.assertEqual(runtime.prepare_agy_box_profile(spec), [])
+            self.assertEqual(_tree(profile), before)
+
+            agy_settings.reconcile_settings(profile, workflow_permissions=False, statusline=True)
+            self.assertEqual(json.loads(settings.read_text())["permissions"]["allow"], [user_rule])
+            before = _tree(profile)
+            with mock.patch.object(config_module, "load_config") as load:
+                self.assertEqual(runtime.prepare_agy_box_profile(spec, reconcile=False), [])
+                load.assert_not_called()
+            self.assertEqual(_tree(profile), before)
+            apply.assert_not_called()
+
     def test_workspace_workflow_permissions_require_one_exact_writable_bind(self):
         """An absent, read-only, redirected or obscured mount leaves command permissions available."""
         config = self._fully_enabled()

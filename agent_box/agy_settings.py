@@ -248,11 +248,10 @@ def _ownership(path, primary, contents, *, validate=_string_list, empty=None, se
     return added, original, info
 
 
-def verify_host_workflow_permissions():
-    """Refuse stale grants using the shared profile and the saved host choice."""
+def verify_workflow_permissions(root, *, workflow_box=None):
+    """Refuse active managed grants beyond the saved host choice without editing the profile."""
     from .config import load_config
 
-    root = paths.CONTAINER_AGY_ROOT
     path = paths.agy_settings_path(root)
     marker = paths.agy_permissions_marker_path(root)
     try:
@@ -277,9 +276,13 @@ def verify_host_workflow_permissions():
             active = (owned - {_STATUSLINE_KEY}).intersection(_permissions(data, path).get("allow", []))
             if not active:
                 return
-            wanted = workflow_permission_rules() if load_config().agents.agy.workflow_permissions else ()
+            report = []
+            wanted = (workflow_permission_rules(container=workflow_box is not None, workflow_box=workflow_box,
+                                                report=report)
+                      if load_config().agents.agy.workflow_permissions else ())
             if active.difference(wanted):
-                raise AgentBoxError(f"Managed workflow permissions in {path} exceed the saved host policy")
+                message = f"Managed workflow permissions in {path} exceed the saved host policy"
+                raise AgentBoxError(". ".join([message, *report]))
     except (AgentBoxError, OSError, RecursionError, ValueError) as exc:
         raise AgentBoxError(f"Cannot verify Antigravity workflow permissions. {str(exc).rstrip('.')}. "
                             "Run agent-box config check agy and resolve any reported conflicts, "

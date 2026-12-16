@@ -88,6 +88,12 @@ bind from the currently selected directory. Replacing the host directory at
 the same path makes a running bind stale. A missing, stale or overlapping
 mount removes agent-box’s workflow file rules. Command rules and user
 permissions stay in place. Stop and relaunch the box to change its mounts.
+When a host launch skips reconciliation, such as guided setup or a launch
+from a rendered host session, it checks the private profile against the
+saved host choice and the running box’s bind before starting an Antigravity
+conversation. If active managed grants exceed that policy, run
+`agent-box config apply` from a host terminal. Login and listing commands
+remain available.
 If you replace the box’s private Antigravity profile directory while the box
 runs, the box still uses the original directory. Agent-box defers profile
 updates until it can verify the mount. Stop and relaunch the box to apply
