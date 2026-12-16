@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 
 from . import claude_settings, paths
 from .atomicio import parse_shared_json, read_shared_file, retire_shared_file, write_shared_json, write_shared_text
@@ -16,13 +17,39 @@ NOTIFY_KEY = "agent-box-notify"
 HERDR_KEY = "agent-box-herdr"
 NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec agent-box notify agy"}]}
 _STATUSLINE = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
+_STATUSLINE_KEY = "statusLine"
+
+
+def _sandbox_state(container):
+    state = paths.CONTAINER_WORKFLOW_STATE if container else paths.WORKFLOW_STATE
+    personal = paths.agy_workflow_excluded_paths()
+    broad = (paths.HOST_HOME, paths.XDG_DATA_HOME, paths.XDG_CACHE_HOME, paths.XDG_STATE_HOME,
+             paths.STATE_ROOT, paths.CONTAINER_WORKFLOW_STATE.parent)
+    if (not re.fullmatch(r"/[\w./ -]+", str(state), flags=re.ASCII)
+            or len(state.parts) < 3 or state.resolve() != state or ".git" in state.parts
+            or any(state.is_relative_to(path) or path.is_relative_to(state) for path in personal)
+            or any(path.is_relative_to(state) for path in broad)
+            or state.parent == paths.HOST_HOME):
+        raise AgentBoxError(f"Unsafe Antigravity workflow directory {state!s}. Choose a dedicated, unlinked "
+                            "AGENT_BOX_WORKFLOW_STATE outside personal configuration")
+    if not container:
+        try:
+            info = state.stat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise AgentBoxError(f"Unsafe Antigravity workflow directory {state!s}. Use a directory "
+                                    "owned and writable only by you")
+    return state
 
 
 def workflow_permission_rules(*, container=False):
-    state = paths.CONTAINER_WORKFLOW_STATE if container else paths.WORKFLOW_STATE.absolute()
+    state = _sandbox_state(container)
+    # Global locks and atomic updates of balance.json need the workflow root.
     return (
         "command(agent-box tracker)", "command(agent-box workflow)",
-        f"read_file({state})", f"write_file({state / 'workspaces'})",
+        f"read_file({state})", f"write_file({state})",
         *(f"command(git {operation})" for operation in (
             "status", "diff", "log", "branch", "checkout", "switch", "add", "commit",
             "rev-parse", "show", "merge", "fetch",
@@ -50,8 +77,7 @@ def read_mcp_registry(path):
 def _locked(root, path, create):
     # Working directories are shared with running boxes. Lock their inode
     # without leaving a new lock file when there is nothing to reconcile.
-    if root.is_symlink() or path.parent.is_symlink():
-        raise AgentBoxError(f"Refusing redirected Antigravity configuration directory {path.parent}")
+    _check_directory(root, path)
     if create:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -67,6 +93,12 @@ def _locked(root, path, create):
         yield True
     finally:
         os.close(fd)
+
+
+def _check_directory(root, path):
+    for directory in (root, path.parent):
+        if directory.is_symlink():
+            raise AgentBoxError(f"Redirected Antigravity directory {directory}. Use a regular directory to apply settings")
 
 
 def _string_list(value, path, key):
@@ -193,41 +225,47 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
         return False
     path = paths.agy_settings_path(root)
     marker = paths.agy_permissions_marker_path(root)
+    wanted = workflow_permission_rules(container=container) if workflow_permissions else ()
     with _locked(root, path, workflow_permissions is True or statusline is True) as locked:
         if not locked:
             return False
         data, original, info = _read(path)
         changed = False
-        ownership = added = None
+        ownership = _ownership(marker, path, original)
+        added = list(ownership[0])
+        owned_rules = [value for value in added if value != _STATUSLINE_KEY]
         if workflow_permissions is not None:
-            ownership = _ownership(marker, path, original)
-        if workflow_permissions or (ownership and ownership[0]):
-            permissions = _permissions(data, path)
-            allowed = permissions.get("allow", [])
-            wanted = workflow_permission_rules(container=container) if workflow_permissions else ()
-            result, added = _replace_owned(allowed, ownership[0], wanted, str, str)
-            if result != allowed:
-                if result:
-                    permissions["allow"] = result
-                else:
-                    permissions.pop("allow", None)
-                if permissions:
-                    data["permissions"] = permissions
-                else:
-                    data.pop("permissions", None)
-                changed = True
-        elif ownership is not None:
-            added = []
+            if workflow_permissions or owned_rules:
+                permissions = _permissions(data, path)
+                allowed = permissions.get("allow", [])
+                result, owned_rules = _replace_owned(allowed, owned_rules, wanted, str, str)
+                if result != allowed:
+                    if result:
+                        permissions["allow"] = result
+                    else:
+                        permissions.pop("allow", None)
+                    if permissions:
+                        data["permissions"] = permissions
+                    else:
+                        data.pop("permissions", None)
+                    changed = True
+            added = owned_rules + ([_STATUSLINE_KEY] if _STATUSLINE_KEY in added else [])
         if statusline is not None:
-            current = data.get("statusLine")
+            current = data.get(_STATUSLINE_KEY)
+            owned = _STATUSLINE_KEY in added
             if statusline and current in (None, {}):
-                data["statusLine"] = _STATUSLINE.copy()
+                data[_STATUSLINE_KEY] = _STATUSLINE.copy()
+                if not owned:
+                    added.append(_STATUSLINE_KEY)
                 changed = True
-            elif not statusline and current == _STATUSLINE:
-                del data["statusLine"]
-                changed = True
-            elif report is not None and _custom_statusline(current, statusline):
-                report.append(f"preserved custom Antigravity statusLine in {path}")
+            else:
+                if owned and not (statusline and current == _STATUSLINE):
+                    added.remove(_STATUSLINE_KEY)
+                    if not statusline and current == _STATUSLINE:
+                        del data[_STATUSLINE_KEY]
+                        changed = True
+                if report is not None and _custom_statusline(current, statusline):
+                    report.append(f"preserved custom Antigravity statusLine in {path}")
         return _publish(path, data, changed, original, info, marker, ownership, added)
 
 
@@ -253,25 +291,35 @@ def reconcile_hooks(root, *, notify=None, herdr_desktop=None, report=None):
     if all(intent is None for _, _, intent in groups):
         return False
     path = paths.agy_hooks_path(root)
+    marker = paths.agy_hooks_marker_path(root)
     with _locked(root, path, notify is True or herdr_desktop is True) as locked:
         if not locked:
             return False
         data, original, info = _read(path)
+        ownership = _ownership(marker, path, original)
+        added = list(ownership[0])
         changed = False
         for key, expected, intent in groups:
             if intent is None:
                 continue
             if key in data:
                 if not owns_hook(data[key], expected):
+                    if key in added:
+                        added.remove(key)
                     if report is not None:
                         report.append(f"preserved custom Antigravity {key} hook in {path}")
-                elif not intent:
+                elif not intent and key in added:
+                    added.remove(key)
                     del data[key]
                     changed = True
             elif intent:
                 data[key] = expected
+                if key not in added:
+                    added.append(key)
                 changed = True
-        return _publish(path, data, changed, original, info)
+            elif key in added:
+                added.remove(key)
+        return _publish(path, data, changed, original, info, marker, ownership, added)
 
 
 def reconcile_skills(root, skills_dir=None, *, uninstall=False, report=None):
@@ -339,6 +387,7 @@ def check_profile(root=None):
     for name, path in (("settings", paths.agy_settings_path(root)), ("hooks", paths.agy_hooks_path(root)),
                        ("MCP", paths.agy_mcp_path(root)), ("skills", paths.agy_skills_config_path(root))):
         try:
+            _check_directory(root, path)
             content, _, _ = read_mcp_registry(path) if name == "MCP" else _read(path)
             if name == "settings":
                 _permissions(content, path)

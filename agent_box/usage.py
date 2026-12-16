@@ -465,19 +465,27 @@ def agy_usage_windows(data, observed_at):
     return windows
 
 
-def agy_usage_cache_path(email="default"):
-    directory = paths.AGY_USAGE_CACHE_DIR
-    if agy.managed_binary("agy") == agy.BINARY:
-        # Boxes can share a persistent tool cache, while their accounts are
-        # on separate state mounts. Key the cache directory to that mount.
-        info = paths.CONTAINER_AGY_ROOT.stat()
-        directory /= f"box-{info.st_dev:x}-{info.st_ino:x}"
-    return directory / (hashlib.sha256(email.encode()).hexdigest() + ".json")
+def _agy_file_identity():
+    root = paths.CONTAINER_AGY_ROOT
+    if root.is_symlink() or paths.agy_settings_path(root).parent.is_symlink():
+        return None
+    tokens = agy.oauth_file_fingerprints(root)
+    if not tokens:
+        return None
+    # The persistent cache can be shared by boxes with separate profile mounts.
+    info = root.stat()
+    return hashlib.sha256(repr((info.st_dev, info.st_ino, tokens)).encode()).hexdigest()
 
 
-def _cache_agy_usage(cache, data, observed):
+def _cache_agy_usage(cache, windows, observed):
+    quota = {}
+    for window in windows:
+        pool = "3p" if window["models"] else "gemini"
+        label = "weekly" if window["seconds"] > 86400 else "5h"
+        quota[f"{pool}-{label}"] = {"remaining_fraction": window["remaining"] / 100,
+                                    "reset_time": window["reset_at"]}
     try:
-        atomic_write_json(cache, {"data": data, "observed_at": observed}, 0o600)
+        atomic_write_json(cache, {"quota": quota, "observed_at": observed}, 0o600)
     except OSError:
         pass
 
@@ -485,59 +493,73 @@ def _cache_agy_usage(cache, data, observed):
 def agy_usage_from_payload(obj):
     if not isinstance(obj.get("quota"), dict):
         return ""
-    observed = time.time()
-    windows = agy_usage_windows(obj, observed)
-    if not windows:
-        return ""
-    try:
-        _cache_agy_usage(agy_usage_cache_path(), {"quota": obj["quota"]}, observed)
-    except (OSError, ValueError):
-        pass
-    return format_snapshot({"windows": windows})
+    # A running pane can still report its original account after a profile login changes.
+    windows = agy_usage_windows(obj, time.time())
+    return format_snapshot({"provider": "agy", "windows": windows}) if windows else ""
 
 
 def _agy_snapshot(no_cache, allow_refresh):
     from .runtime import runtime_config_base
 
     cached_windows, observed = [], 0
+    identity = None
     try:
         executable = agy.managed_binary("agy")
         config = runtime_config_base()
         if executable == agy.BINARY and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
         env = os.environ | config.box.env.overlay().set
+        env["HOME"] = str(paths.HOST_HOME)
         if agy.api_key_billing(env):
             raise AgentBoxError("API-key billing has no Antigravity subscription quota")
-        cache = agy_usage_cache_path()
-        try:
-            saved = read_json(cache)
-            if isinstance(saved, dict) and finite(saved.get("observed_at")):
-                observed = saved["observed_at"]
-                cached_windows = agy_usage_windows(saved.get("data"), observed)
-        except (OSError, ValueError, RecursionError):
-            pass
+        identity = _agy_file_identity()
+        cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else None
+        if cache is not None:
+            try:
+                saved = read_json(cache)
+                if isinstance(saved, dict) and finite(saved.get("observed_at")):
+                    observed = saved["observed_at"]
+                    cached_windows = agy_usage_windows(saved, observed)
+            except (OSError, ValueError, RecursionError):
+                pass
         now = time.time()
         ttl = int(os.environ.get("AGY_USAGE_CACHE_TTL", "60"))
         if (not no_cache and cached_windows and 0 <= now - observed < ttl
-                and all(current_window(window, now) for window in cached_windows)):
+                and all(current_window(window, now) for window in cached_windows)
+                and identity == _agy_file_identity()):
             return {"provider": "agy", "fresh": True, "source": "cache", "observed_at": observed,
                     "windows": cached_windows}
         if not allow_refresh:
+            cached_windows = []
             raise AgentBoxError("No fresh cached Antigravity usage")
+        status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
+        if identity is None and status is None:
+            raise AgentBoxError("Sign in with agy login to check subscription quota")
         result = subprocess.run([executable, "usage", "--json"], input="", env=env,
                                 text=True, capture_output=True, timeout=10)
         if result.returncode:
             if "sign in" in result.stderr.lower():
+                cached_windows = []
                 raise AgentBoxError("Sign in with agy login to check subscription quota")
             raise AgentBoxError("Antigravity usage command failed")
+        if (identity != _agy_file_identity() or
+                (status is not None and status != agy.oauth_status_fingerprint(executable, env))):
+            raise AgentBoxError("Antigravity login changed during usage lookup. Retry the command")
         data = json.loads(result.stdout)
         now = time.time()
         windows = agy_usage_windows(data, now)
         if not windows:
             raise AgentBoxError("No recognizable Antigravity usage windows")
-        _cache_agy_usage(cache, data, now)
+        if cache is not None:
+            _cache_agy_usage(cache, windows, now)
         return {"provider": "agy", "fresh": True, "source": "live", "observed_at": now, "windows": windows}
     except (AgentBoxError, OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+        if cached_windows:
+            try:
+                if identity != _agy_file_identity():
+                    cached_windows = []
+            except (AgentBoxError, OSError, ValueError):
+                cached_windows = []
         error = str(exc) if isinstance(exc, AgentBoxError) else "Cannot read Antigravity usage"
         return {"provider": "agy", "fresh": False, "source": "cache" if cached_windows else "unavailable",
                 "observed_at": observed if cached_windows else 0, "windows": cached_windows, "error": f"agy: {error}"}
@@ -729,7 +751,18 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
 
 def format_snapshot(snapshot):
     now = time.time()
-    windows = [w for w in snapshot["windows"] if not w["models"] and current_window(w, now)]
+    windows = snapshot["windows"]
+    if snapshot.get("provider") == "agy":
+        return " / ".join(f"{label} {_format_usage_windows(pool, now)}" for label, pool in (
+            ("Gemini", [w for w in windows if not w["models"]]),
+            ("Third-party", [w for w in windows if w["models"] == ["3p"]]),
+        ) if pool) or PLACEHOLDER_USAGE
+    return _format_usage_windows([w for w in windows if not w["models"]], now)
+
+
+def _format_usage_windows(windows, now):
+    windows = [w for w in windows if current_window(w, now)]
+
     def segment(weekly):
         window = next((w for w in windows if (w["seconds"] > 86400) == weekly), None)
         if window and window.get("unlimited"):

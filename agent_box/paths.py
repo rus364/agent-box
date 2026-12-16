@@ -361,6 +361,10 @@ def agy_hooks_path(root=None) -> Path:
     return agy_config_dir(root) / "hooks.json"
 
 
+def agy_hooks_marker_path(root=None) -> Path:
+    return agy_config_dir(root) / ".agent-box-hooks.json"
+
+
 def agy_mcp_path(root=None) -> Path:
     return agy_config_dir(root) / "mcp_config.json"
 
@@ -371,6 +375,12 @@ def agy_skills_config_path(root=None) -> Path:
 
 def agy_skills_marker_path(root=None) -> Path:
     return agy_config_dir(root) / ".agent-box-skills.json"
+
+
+def agy_workflow_excluded_paths() -> tuple[Path, ...]:
+    return (CONFIG_ROOT, XDG_CONFIG_HOME, HOST_HOME / ".config", HOST_HOME / ".ssh", HOST_HOME / ".gnupg",
+            CLAUDE_HOME, DEFAULT_CLAUDE_HOME, CODEX_HOME, DEFAULT_CODEX_HOME, CONTAINER_AGY_ROOT,
+            AGENTS_DIR, DEFAULT_AGENTS_DIR, HOST_PRIVATE_STATE_ROOT, HOST_RUNTIME_DIR)
 
 
 MCODE_PROFILES_HOME = HOST_HOME

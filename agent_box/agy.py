@@ -1,5 +1,6 @@
 """Launch conventions for the bundled Antigravity CLI."""
 
+import hashlib
 import os
 import re
 import shlex
@@ -148,6 +149,31 @@ def api_key_billing(environ=None):
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read Antigravity billing mode from {path}") from exc
     return isinstance(data, dict) and data.get("modelProvider") == "gemini"
+
+
+def oauth_file_fingerprints(root):
+    from .atomicio import read_shared_file
+
+    tokens = []
+    for path in paths.agy_oauth_paths(root):
+        contents, _ = read_shared_file(path)
+        if contents and contents.strip():
+            tokens.append([path.name, hashlib.sha256(contents).hexdigest()])
+    return tokens
+
+
+def oauth_status_fingerprint(executable, environment):
+    from .host_k3s import probe_environment
+
+    try:
+        result = subprocess.run([executable, "login", "--status"], env=probe_environment(environment),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        status = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
+            return hashlib.sha256(status).hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def login_environment(args, environ):

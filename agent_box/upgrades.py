@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, migrations, runtime_bundle
-from .errors import AgentBoxError, HerdrApplyError, ProfileRefreshError
+from .errors import AgentBoxError, AgyRefreshError, HerdrApplyError, ProfileRefreshError
 from .paths import APPLIED_PACKAGE, PACKAGE_APPLY_LOCK, PACKAGE_ROOT
 
 
@@ -72,7 +72,8 @@ def reconcile(*, force=False):
                 raise AgentBoxError(problem)
             if refresh_host:
                 report = runtime.apply_config(saved)
-                migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
+                if not in_session():
+                    migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
             else:
                 report = runtime.apply_config(saved, desktop_only=True)
             return (["applied updated agent-box package"] if not force else []) + report
@@ -94,6 +95,8 @@ def before_launch():
         return
     try:
         report = reconcile()
+    except AgyRefreshError as exc:
+        report = [f"Antigravity configuration refresh pending. {exc}"]
     except ProfileRefreshError as exc:
         report = [f"Native profile refresh pending. Use managed roles until the next successful apply. {exc}"]
     except HerdrApplyError as exc:

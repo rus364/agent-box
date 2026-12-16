@@ -46,7 +46,8 @@ from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, ProfileRefreshError, SharedFileConflict, WorkspaceAppeared
+from .errors import (AgentBoxError, AgyRefreshError, HerdrApplyError, HerdrStateUnavailable, ProfileRefreshError,
+                     SharedFileConflict, WorkspaceAppeared)
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -4872,15 +4873,16 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     on the first host launch after a package update, under the package-apply
     lock; unchanged launches and rendered sessions never reapply host settings.
 
-    ``session`` applies only what a rendered session snapshot describes --
-    the shipped skills, agent profiles and local Antigravity settings. Host
-    notification credentials, hooks and Claude integrations stay on the host.
+    ``session`` refreshes the shipped skills and agent profiles. Antigravity
+    settings and hooks are shared with the host even in a workspace box.
     The native Codex daemon is reconciled only when the saved opt-in is enabled.
 
     Returns the human-facing lines describing what happened, so every caller
     renders the same report instead of each narrating its own.
     """
     report: list[str] = []
+    agy_errors: list[str] = []
+    apply_agy = not session and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box()
     if mcode_session is not None:
         return mcode_bridge.reconcile(*mcode_session)
     if desktop_first_use or desktop_only:
@@ -4889,34 +4891,45 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     def reconcile_agy(root, *, container, skills=True):
         saved = getattr(config, "_project_base", config)
         selected = saved.agents.agy
-        try:
-            if agy_settings.reconcile_settings(root, workflow_permissions=selected.workflow_permissions,
-                                               statusline=selected.statusline, container=container, report=report):
-                report.append(f"reconciled Antigravity settings in {root}")
-        except (AgentBoxError, OSError) as exc:
-            if (isinstance(exc, SharedFileConflict) or selected.workflow_permissions or selected.statusline
-                    or os.path.lexists(paths.agy_permissions_marker_path(root))):
-                raise
-            report.append(f"preserved {paths.agy_settings_path(root)} ({exc})")
-        if not session:
-            notify = saved.host.notifications.usable
+
+        def reconcile(operation, path, needed, **options):
             try:
-                if agy_settings.reconcile_hooks(root, notify=notify, report=report):
-                    report.append(f"reconciled Antigravity notification hook in {root}")
-            except (AgentBoxError, OSError) as exc:
-                if notify or isinstance(exc, SharedFileConflict):
-                    raise
-                report.append(f"preserved {paths.agy_hooks_path(root)} ({exc})")
-        if skills and agy_settings.reconcile_skills(root, AGENT_SKILLS_DIR, report=report):
-            report.append(f"reconciled Antigravity skill sources in {root}")
+                if operation(root, report=report, **options):
+                    report.append(f"reconciled Antigravity configuration in {path}")
+            except (AgentBoxError, OSError, ValueError) as exc:
+                message = f"preserved {path} ({exc})"
+                if needed or isinstance(exc, SharedFileConflict):
+                    agy_errors.append(message)
+                else:
+                    report.append(message)
+
+        reconcile(agy_settings.reconcile_settings, paths.agy_settings_path(root),
+                  selected.workflow_permissions or selected.statusline
+                  or os.path.lexists(paths.agy_permissions_marker_path(root)),
+                  workflow_permissions=selected.workflow_permissions, statusline=selected.statusline, container=container)
+        notify = saved.host.notifications.usable
+        reconcile(agy_settings.reconcile_hooks, paths.agy_hooks_path(root),
+                  notify or os.path.lexists(paths.agy_hooks_marker_path(root)), notify=notify)
+        if skills:
+            reconcile(agy_settings.reconcile_skills, paths.agy_skills_config_path(root),
+                      AGENT_SKILLS_DIR != paths.DEFAULT_AGENTS_DIR / "skills"
+                      or os.path.lexists(paths.agy_skills_marker_path(root)), skills_dir=AGENT_SKILLS_DIR)
+
+    def check_agy_errors():
+        if agy_errors:
+            raise AgyRefreshError("; ".join(dict.fromkeys(agy_errors))
+                                  + ". Repair the Antigravity paths and run agent-box config apply")
 
     if agy_workspace is not None:
+        if not apply_agy:
+            return report
         reconcile_agy(agy_workspace, container=True)
         saved = getattr(config, "_project_base", config)
         if not saved.host.herdr_desktop or (getattr(config, "_agy_desktop", False)
                                             or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME)):
-            report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace))
+            report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace, cleanup_errors=agy_errors))
         report.extend(agy_bridge.cleanup(agy_workspace, report=report))
+        check_agy_errors()
         return report
 
     ensure_state_dirs()
@@ -4940,25 +4953,24 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
             f"shared skills linked into {CLAUDE_HOME / 'skills'}: "
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
-        report.extend(apply_desktop_settings(config))
+        report.extend(apply_desktop_settings(config, agy_errors=agy_errors))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
-        reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False)
-        for root in agy_settings.workspace_states(STATE_ROOT):
-            # Each box retains the skill tree mounted for its lifetime.
-            reconcile_agy(root, container=True, skills=False)
-        report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
-        report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
-    elif getattr(config, "_agy_state_mounted", False) is True and agy.state_mounted():
-        reconcile_agy(paths.CONTAINER_AGY_ROOT, container=True)
-        report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
+        if apply_agy:
+            reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False)
+            for root in agy_settings.workspace_states(STATE_ROOT):
+                # Each box retains the skill tree mounted for its lifetime.
+                reconcile_agy(root, container=True, skills=False)
+            report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
+            report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.
     # Shared agent homes always use the saved lists, never one project's overlay.
     from . import agent_profiles
     report.extend(agent_profiles.sync(getattr(config, "_project_base", config), CODEX_HOME, CLAUDE_HOME))
+    check_agy_errors()
     return report
 
 
-def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False):
+def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, agy_errors=None):
     from .paths import herdr_programs
 
     enabled = config.host.herdr_desktop
@@ -5004,8 +5016,9 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
-            for root in (paths.CONTAINER_AGY_ROOT, *agy_settings.workspace_states(STATE_ROOT)):
-                report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=errors))
+            if not os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
+                for root in (paths.CONTAINER_AGY_ROOT, *agy_settings.workspace_states(STATE_ROOT)):
+                    report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
             if enabled:
                 report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),

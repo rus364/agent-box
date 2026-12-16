@@ -58,15 +58,28 @@ on the next host launch; PATH and package updates belong to that installer.
 
 **Antigravity CLI.** Under **Agents → Antigravity CLI**, enable
 `agents.agy.workflow_permissions` to add the workflow and tracker commands,
-workflow state paths and routine Git commands to Antigravity’s native allow
-list. `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
+routine Git commands and the dedicated workflow state directory to Antigravity’s
+native allow list. The command rules govern approval. The absolute file rules
+let the CLI sandbox read and write workflow state, including locks, handoffs and
+review scratch files. The sandbox already grants the current workspace write
+access. Git operations that need files outside it, such as a linked worktree’s
+common Git directory, can still need native approval or a run from the host.
+The workflow directory must be dedicated to agent-box. Apply rejects broad paths,
+symlinks and path characters that can change the meaning of a permission rule.
+`agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
 to workspace sessions. `agents.agy.remote_control` requests native Remote
 Control for eligible sessions. `agents.agy.statusline` installs
 `agent-box statusline` in an available native slot. These settings start off.
 Use `agents.claude.statusline.agy_usage` to show Antigravity quota in the
-shared status line and `usage all`. Application preserves custom hooks, MCP
-servers, permission entries and status lines. Run `agent-box config check agy`
+shared status line and `usage all`. Apply these integrations from a host terminal
+outside a rendered session. The host also sets up new workspace profiles.
+Disable and uninstall remove unchanged entries that agent-box recorded adding.
+Existing entries stay in place, including hooks and status lines that match the
+agent-box defaults. Run `agent-box config check agy`
 in the target environment to see profile conflicts without launching Antigravity.
+If a profile uses a redirected directory or a conflicting settings file, repair
+the reported path and retry `agent-box config apply`. An automatic refresh that
+cannot finish leaves the package marker pending and allows unrelated launches.
 
 **Model lists.** Worker, scout, sync and reviewer models are ordered
 candidate lists: add, reorder, change effort or speed, or remove a candidate.

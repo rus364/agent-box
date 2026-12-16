@@ -520,11 +520,12 @@ def reconcile_agy_hooks(enabled, root, *, cleanup_errors=None):
     try:
         if agy_settings.reconcile_hooks(root, herdr_desktop=enabled, report=report):
             report.append(f"updated Herdr session identity hooks in {path}")
-    except SharedFileConflict:
-        raise
     except (AgentBoxError, OSError, ValueError) as exc:
         message = f"Herdr Desktop: preserved {path} ({exc})"
-        if cleanup_errors is not None:
+        if cleanup_errors is None and isinstance(exc, SharedFileConflict):
+            raise
+        if cleanup_errors is not None and (enabled or isinstance(exc, SharedFileConflict)
+                                           or os.path.lexists(paths.agy_hooks_marker_path(root))):
             cleanup_errors.append(message)
         else:
             report.append(message)
@@ -1533,23 +1534,11 @@ def agy_native_account(home, environment, settings):
     if settings.get("modelProvider") == "gemini":
         key = environment.get("GEMINI_API_KEY")
         return ["gemini", hashlib.sha256(key.encode()).hexdigest()] if key else None
-    tokens = []
-    for path in paths.agy_oauth_paths(home):
-        contents, _ = read_shared_file(path)
-        if contents and contents.strip():
-            tokens.append([path.name, hashlib.sha256(contents).hexdigest()])
+    tokens = agy.oauth_file_fingerprints(home)
     if tokens:
         return ["oauth-files", tokens]
-    try:
-        from .host_k3s import probe_environment
-        result = subprocess.run([agy.managed_binary("agy"), "login", "--status"], env=probe_environment(environment),
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
-        status = result.stdout.strip()
-        if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
-            return ["oauth-status", hashlib.sha256(status).hexdigest()]
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
+    status = agy.oauth_status_fingerprint(agy.managed_binary("agy"), environment)
+    return ["oauth-status", status] if status else None
 
 
 def agy_settings_policy(cwd, environment, *, confirmed):

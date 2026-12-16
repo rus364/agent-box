@@ -896,8 +896,10 @@ def config_apply() -> None:
     config = effective_config() if session else load_config()
     if session:
         print(f"agent-box: applying the rendered session configuration "
-              f"{effective_config_source()['path']}: skills, profiles and mounted Antigravity settings. "
+              f"{effective_config_source()['path']}: skills and profiles. "
               "Host-only integrations are untouched")
+    elif os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        print("agent-box: apply Antigravity settings from a host terminal outside the rendered session")
     for line in (runtime.apply_config(config, session=True) if session else upgrades.reconcile(force=True)):
         print(f"agent-box: {line}")
     from .external_config import model_warnings

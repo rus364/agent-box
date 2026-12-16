@@ -65,7 +65,7 @@ HELP = {
     "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
     "agents.agy.remote_control": "Request Remote Control for new interactive Antigravity sessions on the host or in a box. Requires Google sign-in. Resume, API-key billing and explicit settings keep their native launch behavior.",
     "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to Antigravity container sessions. Host launches keep native permissions.",
-    "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations, and to access workflow handoffs. Existing ask and deny rules take precedence.",
+    "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations. Grant its sandbox read/write access to the dedicated workflow state directory. Existing ask and deny rules take precedence.",
     "agents.agy.statusline": "Install agent-box statusline in Antigravity's empty statusLine slot. Existing custom commands stay in place.",
     "agents.claude.statusline.agy_usage": "Show Antigravity subscription limits in the status line and agent-box usage all. Status redraws use session data or cache. Explicit usage agy can query the CLI.",
     "agents.codex.remote_control": (

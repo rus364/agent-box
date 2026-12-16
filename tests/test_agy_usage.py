@@ -1,5 +1,7 @@
 """Antigravity quota keeps subscription pools distinct and never refreshes on redraw."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_box import agy, paths, runtime, statusline, usage
+from agent_box import agy, cli, paths, runtime, statusline, usage
 from agent_box.config import Config, StatuslineConfig
 
 
@@ -21,10 +23,19 @@ class AgyUsageTests(unittest.TestCase):
         self.enterContext(mock.patch.object(agy, "managed_binary", return_value="/test/agy"))
         self.enterContext(mock.patch.object(runtime, "runtime_config_base", return_value=Config()))
         self.enterContext(mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True))
+        self.token = paths.agy_oauth_paths()[0]
+        self.token.parent.mkdir(parents=True)
+        self.token.write_text("fixture oauth token")
+
+    @staticmethod
+    def quota_result():
+        return subprocess.CompletedProcess([], 0, json.dumps({
+            "quota": {"gemini-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 600}},
+        }), "")
 
     def test_cli_quota_preserves_both_pools_and_untouched_windows(self):
-        """The primary segment stays stable while structured usage includes third-party pools."""
-        data = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+        """The plain command labels both pools and JSON preserves untouched windows."""
+        data = {"status": "SUCCESS", "identity": "fixture@example.invalid", "command": {"name": "usage", "data": {"groups": [
             {"name": "Gemini Models", "buckets": [
                 {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.91, "reset_time": "2026-12-16T18:06:47Z"},
                 {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1},
@@ -40,40 +51,48 @@ class AgyUsageTests(unittest.TestCase):
               mock.patch.object(usage.subprocess, "run", return_value=result) as run):
             snapshot = usage.usage_snapshot("agy")
             self.assertEqual(snapshot["source"], "live")
-            self.assertEqual(usage.format_snapshot(snapshot), "91/100 · 1h0m/—")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                cli.usage_command(["agy"])
+            self.assertTrue(out.getvalue().startswith("Gemini 91/100 · 1h0m/— / Third-party 100/50 · —/"))
             self.assertEqual([w["models"] for w in snapshot["windows"]], [[], [], ["3p"], ["3p"]])
             self.assertEqual(snapshot["windows"][1], {
                 "seconds": 604800, "remaining": 100, "reset_at": None, "models": [], "unstarted": True,
             })
             self.assertEqual(usage.usage_snapshot("agy")["source"], "cache")
-        run.assert_called_once_with(["/test/agy", "usage", "--json"], input="", env={"NO_COLOR": "1"},
+        run.assert_called_once_with(["/test/agy", "usage", "--json"], input="",
+                                    env={"NO_COLOR": "1", "HOME": str(paths.HOST_HOME)},
                                     text=True, capture_output=True, timeout=10)
-        self.assertEqual(usage.agy_usage_cache_path().stat().st_mode & 0o777, 0o600)
+        cache, = self.cache.iterdir()
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(set(json.loads(cache.read_text())), {"quota", "observed_at"})
+        self.assertNotIn(data["identity"], cache.read_text())
+        self.assertNotIn(self.token.read_text(), cache.read_text())
 
-    def test_payload_quota_supplies_shared_cache_and_context_without_cli(self):
-        """A redraw can display current account data without a token-bearing request."""
+    def test_payload_quota_shows_both_pools_without_populating_the_current_cache(self):
+        """A pane can outlive an account switch and its payload is valid only for that pane."""
         payload = {"product": "antigravity", "cwd": str(self.root), "email": "person@example.invalid",
                    "context_window": {"used_percentage": 20, "context_window_size": 100000,
                                       "total_input_tokens": 20000},
                    "quota": {"gemini-5h": {"remaining_fraction": 0.8, "reset_in_seconds": 3600},
-                             "gemini-weekly": {"remaining_fraction": 1, "reset_in_seconds": 0}}}
+                             "gemini-weekly": {"remaining_fraction": 1, "reset_in_seconds": 0},
+                             "3p-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 3600}}}
+        self.token.write_text("different oauth token")
         with (mock.patch.object(statusline, "format_prompt", return_value="prompt"),
               mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(agy_usage=True)),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
-            self.assertEqual(statusline.render(json.dumps(payload)), "prompt │ ctx 20% · 20k/100k │ 80/100 · 1h0m/—")
+            self.assertEqual(statusline.render(json.dumps(payload)),
+                             "prompt │ ctx 20% · 20k/100k │ Gemini 80/100 · 1h0m/— / Third-party 50/— · 1h0m/—")
             cached = usage._agy_snapshot(no_cache=False, allow_refresh=False)
-            self.assertEqual(cached["source"], "cache")
-            self.assertEqual(usage.format_snapshot(cached), "80/100 · 1h0m/—")
-        self.assertNotIn(payload["email"], usage.agy_usage_cache_path().read_text())
+            self.assertEqual(cached["source"], "unavailable")
+        self.assertFalse(self.cache.exists())
 
     def test_cache_only_after_expiry_and_on_demand_fallback(self):
         """Neither a cold status line nor an expired observation may invoke the provider."""
+        with (mock.patch.object(usage.time, "time", return_value=1000),
+              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result())):
+            self.assertTrue(usage.usage_snapshot("agy")["fresh"])
         with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")):
-            self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["source"], "unavailable")
-            with mock.patch.object(usage.time, "time", return_value=1000):
-                usage.agy_usage_from_payload({"quota": {"gemini-5h": {"remaining_fraction": 0.5,
-                                                                       "reset_in_seconds": 600}}})
             with mock.patch.object(usage.time, "time", return_value=1030):
                 self.assertTrue(usage.usage_snapshot("agy", allow_refresh=False)["fresh"])
             with mock.patch.object(usage.time, "time", return_value=1061):
@@ -85,10 +104,44 @@ class AgyUsageTests(unittest.TestCase):
         self.assertFalse(snapshot["fresh"])
         self.assertEqual(snapshot["windows"][0]["reset_at"], 1600)
 
+    def test_account_change_and_logout_cannot_reuse_cache_or_racing_cli_results(self):
+        """Observation, lookup and publication use the same native login."""
+        with mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()):
+            self.assertTrue(usage.usage_snapshot("agy")["fresh"])
+        self.token.write_text("second account")
+        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+            self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
+
+        def logout(*args, **kwargs):
+            self.token.unlink()
+            return self.quota_result()
+
+        with mock.patch.object(usage.subprocess, "run", side_effect=logout):
+            snapshot = usage.usage_snapshot("agy")
+        self.assertFalse(snapshot["fresh"])
+        self.assertIn("login changed", snapshot["error"])
+        self.assertEqual(snapshot["windows"], [])
+        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+            self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
+        self.assertEqual(len(list(self.cache.iterdir())), 1)
+
+    def test_native_store_without_token_files_requires_live_identity_and_never_caches(self):
+        """Only the explicit request can verify a native store that redraw cannot inspect."""
+        self.token.unlink()
+        account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
+        with mock.patch.object(usage.subprocess, "run", side_effect=[account, self.quota_result(), account]) as run:
+            self.assertTrue(usage.usage_snapshot("agy")["fresh"])
+            self.assertEqual([call.args[0][1] for call in run.call_args_list], ["login", "usage", "login"])
+        logout = subprocess.CompletedProcess([], 1, b"Sign in first.", b"")
+        for results in ([logout], [account, self.quota_result(), logout]):
+            with mock.patch.object(usage.subprocess, "run", side_effect=results):
+                self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
+        self.assertFalse(self.cache.exists())
+
     def test_subscription_usage_rejects_api_key_billing_without_running_agy(self):
         """A usable Gemini key does not give access to an Antigravity subscription quota."""
         settings = paths.agy_settings_path()
-        settings.parent.mkdir(parents=True)
+        settings.parent.mkdir(parents=True, exist_ok=True)
         settings.write_text('{"modelProvider": "gemini"}')
         with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):

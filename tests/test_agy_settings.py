@@ -51,11 +51,25 @@ class AgySettingsTests(unittest.TestCase):
         with mock.patch.object(paths, "WORKFLOW_STATE", self.workflow / "moved"):
             self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=True))
             allowed = self.read(profile)["permissions"]["allow"]
-            self.assertIn(f"write_file({self.workflow / 'moved/workspaces'})", allowed)
-        self.assertNotIn(f"write_file({self.workflow / 'workspaces'})", allowed)
+            self.assertIn(f"write_file({self.workflow / 'moved'})", allowed)
+        self.assertNotIn(f"write_file({self.workflow})", allowed)
         self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=False))
         self.assertEqual(self.read(profile), original)
         self.assertFalse(marker.exists())
+
+    def test_unsafe_workflow_roots_cannot_grant_sandbox_access(self):
+        """Broad, redirected and globbed paths must leave the native settings untouched."""
+        linked = self.workflow.with_name("linked")
+        linked.symlink_to(self.workflow, target_is_directory=True)
+        broad = self.workflow.with_name("shared")
+        broad.mkdir(mode=0o700)
+        broad.chmod(0o777)
+        for state in (Path("/"), Path("/tmp"), paths.HOST_HOME, paths.XDG_CONFIG_HOME / "workflow",
+                      self.workflow.with_name("workflow*)"), linked, broad):
+            with (self.subTest(state=state), mock.patch.object(paths, "WORKFLOW_STATE", state),
+                  self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow directory")):
+                settings.reconcile_settings(self.root, workflow_permissions=True)
+            self.assertFalse(self.root.exists())
 
     def test_disabled_never_creates_files_and_malformed_settings_stay_intact(self):
         """A remove-only call has no directory side effects and invalid JSON stays available to repair."""
@@ -96,6 +110,7 @@ class AgySettingsTests(unittest.TestCase):
             self.assertCountEqual(executor.map(apply, range(2)), [True, False])
         wanted = list(settings.workflow_permission_rules(container=True))
         self.assertIn(f"read_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
+        self.assertIn(f"write_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
         self.assertEqual(self.read(paths.agy_permissions_marker_path()), {"added": wanted})
         self.assertEqual(self.read(paths.agy_settings_path()), {"permissions": {"allow": wanted}})
 
@@ -169,6 +184,45 @@ class AgySettingsTests(unittest.TestCase):
         self.assertFalse(settings.reconcile_hooks(self.root, notify=False, report=report))
         self.assertIn("preserved custom", report[0])
         self.assertEqual(self.read(path), custom)
+
+    def test_preexisting_exact_statusline_and_hooks_survive_refresh_and_cleanup(self):
+        """Matching defaults do not establish ownership in host or workspace profiles."""
+        for container in (False, True):
+            with self.subTest(container=container):
+                root = self.root / str(container)
+                native = self.write(paths.agy_settings_path(root), {"statusLine": settings._STATUSLINE})
+                hooks = self.write(paths.agy_hooks_path(root), {settings.NOTIFY_KEY: settings.NOTIFY_HOOK,
+                                                               settings.HERDR_KEY: settings.herdr_hook_entry()})
+                originals = native.read_bytes(), hooks.read_bytes()
+                settings.reconcile_settings(root, statusline=True, workflow_permissions=True, container=container)
+                settings.reconcile_hooks(root, notify=True, herdr_desktop=True)
+                settings.reconcile_settings(root, statusline=False, workflow_permissions=False, container=container)
+                self.assertEqual(settings.cleanup(root), [])
+                self.assertEqual((native.read_bytes(), hooks.read_bytes()), originals)
+                self.assertFalse(paths.agy_permissions_marker_path(root).exists())
+                self.assertFalse(paths.agy_hooks_marker_path(root).exists())
+
+    def test_interrupted_hook_publication_and_user_edits_keep_ownership_separate(self):
+        """After a partial write, only the unedited owned hook is retired."""
+        root = self.root / "workspace"
+        current_write = settings.write_shared_text
+
+        def interrupted(*args, **kwargs):
+            current_write(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(settings, "write_shared_text", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            settings.reconcile_hooks(root, notify=True)
+        marker = paths.agy_hooks_marker_path(root)
+        self.assertIn("pending", self.read(marker))
+        settings.reconcile_hooks(root, herdr_desktop=True)
+        path = paths.agy_hooks_path(root)
+        data = self.read(path)
+        data[settings.NOTIFY_KEY]["enabled"] = False
+        self.write(path, data)
+        self.assertEqual(settings.cleanup(root), [])
+        self.assertEqual(self.read(path), {settings.NOTIFY_KEY: data[settings.NOTIFY_KEY]})
+        self.assertFalse(marker.exists())
 
     def test_check_profile_reports_conflicts_without_rewriting_any_file(self):
         """Diagnostics expose integration conflicts and syntax errors without consuming credentials."""

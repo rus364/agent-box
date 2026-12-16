@@ -432,9 +432,14 @@ credentials are never renewed by agent-box.
 
 Antigravity usage reads the native Google OAuth subscription through
 `agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
-account. It reports Gemini and third-party pools when returned. Gemini API-key
-billing has no subscription quota. Antigravity can feed quota from its native
-status line into the same cache without polling.
+account. Plain and JSON output identify Gemini and third-party pools when
+returned. Gemini API-key billing has no subscription quota. A short-lived
+quota cache is tied to the current file-backed login. For other credential
+stores, explicit usage checks the native Google OAuth login before and after
+the request and keeps the result in memory. Status redraws display quota from
+the running process’s native payload or a fresh cache from the current
+file-backed login. They never launch Antigravity to retrieve quota. A pane’s
+payload stays local to that redraw because the pane can outlive a profile login.
 
 `agent-box statusline` renders the workspace, Git state, context usage and
 provider limits in one line for Claude Code. It is on by default, but
@@ -444,5 +449,6 @@ off. Since Claude sessions outside agent-box read the same file, the line
 appears there too. Antigravity can use the same renderer when
 `agents.agy.statusline` is enabled and its native slot is available.
 Status-line reads never renew credentials.
-`AGENT_BOX_STATUSLINE=0` leaves the file alone while applying, and
-`agent-box uninstall` removes the line.
+`AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.
+`agent-box uninstall` removes the agent-box line from Claude. In Antigravity,
+uninstall removes the line when it matches a recorded addition.

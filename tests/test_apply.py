@@ -14,7 +14,7 @@ from unittest import mock
 
 from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
-from agent_box.errors import AgentBoxError
+from agent_box.errors import AgentBoxError, SharedFileConflict
 from agent_box.workspace import Workspace
 
 
@@ -95,6 +95,7 @@ class ApplyConfigTests(unittest.TestCase):
                                   (workspace, paths.CONTAINER_WORKFLOW_STATE)):
             native = json.loads(paths.agy_settings_path(profile).read_text())
             self.assertIn(f"read_file({workflow})", native["permissions"]["allow"])
+            self.assertIn(f"write_file({workflow})", native["permissions"]["allow"])
             self.assertEqual(native["statusLine"]["command"], "agent-box statusline")
             self.assertIn(agy_settings.NOTIFY_KEY, json.loads(paths.agy_hooks_path(profile).read_text()))
 
@@ -147,7 +148,76 @@ class ApplyConfigTests(unittest.TestCase):
               mock.patch.object(agy, "state_mounted", return_value=True)):
             runtime.apply_config(snapshot, session=True)
         self.assertIn(agy_settings.NOTIFY_KEY, json.loads(hooks.read_text()))
-        self.assertIn("statusLine", json.loads(paths.agy_settings_path(root).read_text()))
+        self.assertFalse(paths.agy_settings_path(root).exists())
+
+    def test_stale_host_and_box_apply_cannot_restore_revoked_antigravity_permissions(self):
+        """Even when a stale host pane sees the saved file, it cannot write Antigravity settings."""
+        saved = self._fully_enabled()
+        saved.agents.agy.workflow_permissions = saved.agents.agy.statusline = True
+        saved._agy_state_mounted = True
+        host = paths.CONTAINER_AGY_ROOT
+        box = paths.agy_state_root(self.state, "0123456789abcdef")
+        box.mkdir(parents=True)
+        with mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"):
+            runtime.apply_config(saved)
+        for root in (host, box):
+            self.assertIn("statusLine", json.loads(paths.agy_settings_path(root).read_bytes()))
+        directory = self.root / "snapshot"
+        runtime.sync_tracker_runtime(saved, directory, policy=True)
+        config_module.save_config(Config())
+        cli.config_apply()
+        for root in (host, box):
+            self.assertEqual(json.loads(paths.agy_settings_path(root).read_bytes()), {})
+        for root, container in ((host, False), (box, True)):
+            before = _tree(root)
+            with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}),
+                  mock.patch.object(runtime, "inside_box", return_value=container),
+                  mock.patch.object(paths, "CONTAINER_AGY_ROOT", root),
+                  mock.patch.object(agy, "state_mounted", return_value=container),
+                  mock.patch.object(agy_settings, "reconcile_settings", side_effect=AssertionError("shared write"))):
+                cli.config_apply()
+            self.assertEqual(_tree(root), before)
+
+    def test_linked_antigravity_profile_defers_refresh_and_other_integrations_complete(self):
+        """Telegram plus a linked profile leaves package application retryable and unrelated launches available."""
+        saved = self._fully_enabled()
+        saved.agents.agy.statusline = True
+        config_module.save_config(saved)
+        target = self.root / "personal"
+        target.mkdir()
+        (target / "unrelated").write_text("user contents")
+        before = _tree(target)
+        profile = paths.CONTAINER_AGY_ROOT
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.symlink_to(target, target_is_directory=True)
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+            for name in ("settings.json", "hooks.json", "skills.json", "agent-box config apply"):
+                self.assertIn(name, log.getvalue())
+            self.assertIn("refresh pending", log.getvalue())
+            self.assertNotIn("applied updated agent-box package", log.getvalue())
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            self.assertEqual(_tree(target), before)
+            self.assertTrue(profile.is_symlink())
+            self.assertTrue((runtime.CODEX_HOME / "agents/ab-worker-1.toml").is_file())
+            self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
+            profile.unlink()
+            upgrades.before_launch()
+        self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+        self.assertIn(agy_settings.NOTIFY_KEY, paths.agy_hooks_path().read_text())
+        self.assertIn("statusLine", paths.agy_settings_path().read_text())
+
+    def test_antigravity_hook_conflict_still_allows_skill_reconciliation_and_retry(self):
+        """A concurrent shared-file save cannot advance the package marker."""
+        config_module.save_config(self._fully_enabled())
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(agy_settings, "reconcile_hooks", side_effect=SharedFileConflict("concurrent save")),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+        self.assertIn("concurrent save", log.getvalue())
+        self.assertTrue(paths.agy_skills_config_path().is_file())
+        self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
 
     def test_it_installs_the_skills_the_configuration_enables(self):
         runtime.apply_config(self._enabled())

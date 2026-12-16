@@ -10,6 +10,10 @@ class HerdrApplyError(AgentBoxError):
     """Only the optional Desktop integration still needs a successful apply."""
 
 
+class AgyRefreshError(AgentBoxError):
+    """The Antigravity profile needs repair before its integration refresh can finish."""
+
+
 class HerdrStateUnavailable(AgentBoxError):
     """A Desktop recovery record could not be stored before any provider starts."""
 
