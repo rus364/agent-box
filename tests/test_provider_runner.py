@@ -651,6 +651,13 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.review_report(quoted_path)["findings"],
             [{"severity": "MEDIUM", "location": "`notes/Meeting 13:10–12 — follow-up.md`:42"}],
         )
+        double_quoted = "Verdict: NEEDS_WORK\n- [MEDIUM] ``a`b 13:10–12 — follow-up.md``:42 — problem\n"
+        self.assertEqual(
+            runner.review_report(double_quoted)["findings"],
+            [{"severity": "MEDIUM", "location": "``a`b 13:10–12 — follow-up.md``:42"}],
+        )
+        fenced_nested = "Verdict: PASS\n```text\n    ```\nCoverage: 82%\n```\nCoverage: inspected all files.\n"
+        self.assertEqual(runner.coverage_lines(fenced_nested), ["Coverage: inspected all files."])
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report(
                 "Verdict: NEEDS_WORK\n- [HIGH] src/a.py:10–20 — first observed at src/b.py:45 — result discarded\n",

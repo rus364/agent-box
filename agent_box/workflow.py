@@ -796,8 +796,9 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
               "verdict": output["report"]["verdict"],
               "findings": {severity: count for severity in reversed(SEVERITIES)
                            if (count := sum(item["severity"] == severity for item in findings))},
-              "coverage": ({"reported": True, "count": len(cov)} if cov
-                           else {"reported": False, "warning": "Reviewer did not include a Coverage: disclosure"}),
+              **({"coverage": ({"reported": True, "count": len(cov)} if cov
+                               else {"reported": False, "warning": "Reviewer did not include a Coverage: disclosure"})}
+                 if cov or not descriptor.get("cloud") else {}),
               "result_path": str(path), "route": output["route"],
               **({"stream_path": str(streams)} if streams.is_dir() else {}),
               **({"raw_streams": "temporary"} if output.get("diagnostics", {}).get("raw_streams") == "temporary" else {}),

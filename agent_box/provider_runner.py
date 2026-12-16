@@ -130,7 +130,8 @@ _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
-    + r"[ \t]+(\x60[^\r\n\x60]+?" + _LINE_SPEC + r"\x60|\x60[^\r\n\x60]+?\x60" + _LINE_SPEC
+    + r"[ \t]+((?P<_q1>\x60+)[^\r\n]+?" + _LINE_SPEC + r"(?P=_q1)"
+    + r"|(?P<_q2>\x60+)[^\r\n]+?(?P=_q2)" + _LINE_SPEC
     + r"|\S[^\r\n]*?" + _LINE_SPEC + r")"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
 )
@@ -470,7 +471,7 @@ def redact_report(report, urls, secrets, custom):
                 continue
             marker = "<redacted>" if location else "<redacted credential>"
             if value not in secrets and value.isdecimal():
-                coordinates = re.search(_LINE_SPEC + r"\x60?\Z", text) if location else None
+                coordinates = re.search(_LINE_SPEC + r"\x60*\Z", text) if location else None
                 end = coordinates.start() if coordinates else len(text)
                 text = re.sub(r"(?<!\d)" + value + r"(?!\d)", marker, text[:end]) + text[end:]
             elif value not in secrets and len(value) < 4:
@@ -488,7 +489,7 @@ def redact_report(report, urls, secrets, custom):
                 return line
         if finding := FINDING.match(line):
             start, end = finding.span(2)
-            orig_coord = re.search(_LINE_SPEC + r"\x60?\Z", finding[2])
+            orig_coord = re.search(_LINE_SPEC + r"\x60*\Z", finding[2])
             cleaned_loc = clean(finding[2], location=True)
             if orig_coord and not cleaned_loc.endswith(orig_coord[0]):
                 invalid("response", "credential overlaps report control syntax")
@@ -552,8 +553,7 @@ def coverage_lines(text):
     in_comment = False
     for line in text.splitlines():
         if fence is not None:
-            stripped = line.lstrip(" \t")
-            if stripped.startswith(fence[0] * fence[1]) and not stripped.strip(fence[0] + " \t"):
+            if re.match(r"^ {0,3}" + re.escape(fence[0]) + "{" + str(fence[1]) + r",}[ \t]*$", line):
                 fence = None
             continue
         if in_comment:
