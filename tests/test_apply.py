@@ -664,12 +664,68 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertEqual(_tree(root), before)
 
     def test_host_only_antigravity_apply_needs_no_workspace_inventory(self):
-        """A host profile can finish applying on a machine that never mounted workspace state."""
+        """Unrelated private state cannot make a host-only apply require Podman."""
         config = Config()
         config.agents.agy.statusline = True
         with mock.patch.object(runtime.host_podman, "mount_inspector", side_effect=AssertionError("Podman lookup")):
             runtime.apply_config(config)
+            paths.mcode_state_root(self.state, "0123456789abcdef").mkdir(parents=True)
+            runtime.apply_config(config)
         self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
+
+    def test_missing_antigravity_profile_keeps_refresh_pending_until_inventory_is_clear(self):
+        """Moving a bound profile or its parent cannot make missed revocations look complete."""
+        saved = Config()
+        config_module.save_config(saved)
+        workspace_id = "0123456789abcdef"
+        root = paths.agy_state_root(self.state, workspace_id)
+        policy = runtime.box_policy_path(runtime.workspace_state_root(workspace_id))
+        policy.parent.mkdir(parents=True)
+        policy.touch()
+        with self.inspect_agy_box(root) as container:
+            container["Config"]["CreateCommand"] = [
+                "bash", str(runtime.KEEPER_PATH), str(policy.parent / runtime.WORKSPACE_LOCK_FILE),
+            ]
+            podman_response = runtime.subprocess.run.side_effect
+            for moved in (root, root.parent):
+                with self.subTest(moved=moved):
+                    agy_settings.reconcile_settings(root, workflow_permissions=True, container=True)
+                    before = _tree(root)
+                    self.assertIn("permissions", json.loads(paths.agy_settings_path(root).read_text()))
+                    upgrades.APPLIED_PACKAGE.write_text('{"package": "previous"}')
+                    previous = upgrades.APPLIED_PACKAGE.read_bytes()
+                    displaced = moved.rename(self.root / moved.name)
+                    old = displaced / root.relative_to(moved)
+                    self.assertEqual(list(agy_settings.workspace_states(self.state)), [])
+
+                    def failed_inspect(argv, **kwargs):
+                        if argv[2] == "container":
+                            return runtime.subprocess.CompletedProcess(argv, 125, "", "inspect failed")
+                        return podman_response(argv, **kwargs)
+
+                    with mock.patch.object(runtime.subprocess, "run", side_effect=failed_inspect):
+                        with self.assertRaisesRegex(AgyRefreshError, "could not inspect containers: inspect failed"):
+                            cli.config_apply()
+                        with contextlib.redirect_stderr(io.StringIO()) as log:
+                            upgrades.before_launch()
+                        self.assertIn("Antigravity configuration refresh pending", log.getvalue())
+                    self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), previous)
+
+                    with self.assertRaisesRegex(AgyRefreshError, "private profile directory is missing"):
+                        cli.config_apply()
+                    self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), previous)
+                    self.assertEqual(_tree(old), before)
+                    self.assertFalse(moved.exists())
+
+                    with (mock.patch.object(runtime.subprocess, "run", return_value=runtime.subprocess.CompletedProcess(
+                              [], 0, "", "")) as podman,
+                          contextlib.redirect_stderr(io.StringIO()) as log):
+                        upgrades.before_launch()
+                    podman.assert_called_once()
+                    self.assertEqual(podman.call_args.args[0][2], "ps")
+                    self.assertIn("applied updated agent-box package", log.getvalue())
+                    self.assertNotEqual(upgrades.APPLIED_PACKAGE.read_bytes(), previous)
+                    self.assertEqual(_tree(old), before)
 
     def test_antigravity_apply_ignores_foreign_boxes_in_a_mixed_inventory(self):
         """A foreign box must leave its profile alone and allow local setup and cleanup to finish."""

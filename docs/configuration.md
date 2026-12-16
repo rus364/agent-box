@@ -341,8 +341,11 @@ Antigravity help, version and listing commands leave that setup pending.
 Host `config apply`, package refresh and Herdr registration add integrations
 only to active boxes whose runtime and private profile mount can be verified.
 Agent-box can also revoke disabled integrations after confirming the box has
-stopped or been removed. If local Podman cannot verify the workspace inventory,
-agent-box preserves the workspace profiles and leaves the refresh pending.
+stopped or been removed. An Antigravity workspace profile directory or a
+retained workspace box policy triggers a local Podman inventory check. A live
+box can still use its original bind after the entire profile tree moves.
+If local Podman cannot verify the inventory, agent-box preserves the workspace
+profiles and leaves the refresh pending.
 Restore access to local Podman and retry `agent-box config apply`.
 If an active box uses an older runtime, finish its sessions, run
 `agent-box stop` in that workspace, and relaunch to apply your saved choices.

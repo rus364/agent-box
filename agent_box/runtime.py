@@ -5221,11 +5221,13 @@ def agy_box_apply_targets(errors):
         errors.append(f"{exc}. Stop any boxes using the profile before retrying apply")
         return {}
     try:
-        # A live bind can outlast the removal of its profile directory.
-        containers = agy_workspace_inventory() if directory.parent.is_dir() else []
+        # A box can keep its private bind after the entire agy tree moves.
+        # Retained box policy is independent of that tree and unrelated private state.
+        if not (existing or os.path.lexists(directory) or any(workspace_state_root("").glob("*/box-*.json"))):
+            return {}
+        containers = agy_workspace_inventory()
     except (AgentBoxError, OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as exc:
-        if existing:
-            errors.append(f"Cannot verify Antigravity workspace profiles ({exc}). Restore access to local Podman")
+        errors.append(f"Cannot verify Antigravity workspace profiles ({exc}). Restore access to local Podman")
         return {}
     profiles, unverified = running_agy_box_profiles(directory, containers, errors)
     workspaces = dict.fromkeys(existing) | profiles
