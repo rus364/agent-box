@@ -126,13 +126,12 @@ _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 _LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
 COVERAGE_LINE = re.compile(r"^ {0,3}[#*_`]*Coverage[*_`]*[ \t]*:", re.I)
-_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
+_SPAN_1 = r"(?P<_q1>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q1)(?!\x60))[^\r\n])+?" + _LINE_SPEC + r"(?P=_q1)(?!\x60)"
+_SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?P=_q2)(?!\x60)" + _LINE_SPEC
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
-    + r"[ \t]+((?P<_q1>\x60+)[^\r\n]+?" + _LINE_SPEC + r"(?P=_q1)"
-    + r"|(?P<_q2>\x60+)[^\r\n]+?(?P=_q2)" + _LINE_SPEC
-    + r"|\S[^\r\n]*?" + _LINE_SPEC + r")"
+    + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S[^\r\n]*?" + _LINE_SPEC + r")"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
@@ -547,37 +546,16 @@ def review_report(text):
 
 
 def coverage_lines(text):
-    """Extract standalone top-level Coverage: disclosures outside fences and HTML comments."""
+    """Extract standalone top-level Coverage: disclosures using the shared Markdown boundary parser."""
+    lines = text.splitlines()
+    candidates = [i for i, line in enumerate(lines) if COVERAGE_LINE.match(line)]
+    if not candidates:
+        return []
     result = []
-    fence = None
-    in_comment = False
-    for line in text.splitlines():
-        if fence is not None:
-            if re.match(r"^ {0,3}" + re.escape(fence[0]) + "{" + str(fence[1]) + r",}[ \t]*$", line):
-                fence = None
-            continue
-        if in_comment:
-            if "-->" in line:
-                line = line.split("-->", 1)[1]
-                in_comment = False
-            else:
-                continue
-        if match := _FENCE_OPEN.match(line):
-            marker = match[1]
-            if marker[0] == "~" or "`" not in line[match.end():]:
-                fence = (marker[0], len(marker))
-                continue
-        raw_line = line
-        while "<!--" in line:
-            before, after = line.split("<!--", 1)
-            if "-->" in after:
-                line = before + after.split("-->", 1)[1]
-            else:
-                line = before
-                in_comment = True
-                break
-        if COVERAGE_LINE.match(line):
-            result.append(raw_line)
+    for index in candidates:
+        probe = ["ok" if (i != index and i in candidates) else line for i, line in enumerate(lines)]
+        if standalone_controls("\n".join(probe), COVERAGE_LINE):
+            result.append(lines[index])
     return result
 
 
