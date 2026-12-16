@@ -170,6 +170,16 @@ esac
             self.assertFalse(runtime.remote_control_invocation("agy", ["login"]))
             self.assertFalse(runtime.remote_control_invocation("agy", ["-p", "prompt"]))
 
+    def test_agy_session_helper_preserves_normal_and_signalled_exit_status(self):
+        """With no PTY observer, the helper still reports signals in shell exit status form."""
+        for script, expected in (("raise SystemExit(7)", 7),
+                                 ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", 143)):
+            with self.subTest(expected=expected):
+                result = subprocess.run([sys.executable, "-m", "agent_box", "_session", "agy", "--notify-only",
+                                         sys.executable, "-c", script], stdin=subprocess.DEVNULL,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, expected, result.stderr.decode())
+
     def test_claude_prompt_integrations_and_separator_keep_their_arguments(self):
         """Optional RC names must not swallow the prompt or variadic MCP values."""
         command = ['claude', 'prompt', '--channels', 'plugin:telegram', '--mcp-config', 'one', 'two', '--', 'literal']

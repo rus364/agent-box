@@ -150,7 +150,7 @@ class AgySettingsTests(unittest.TestCase):
 
     def test_status_only_ownership_conflict_does_not_block_host_workflow_guard(self):
         """A status line cannot grant workflow access, even while its ownership is unsettled."""
-        profile = paths.agy_settings_path()
+        profile = self.write(paths.agy_settings_path(), {"statusLine": None})
         marker = paths.agy_permissions_marker_path()
         native_write = settings.write_shared_text
 
@@ -168,6 +168,44 @@ class AgySettingsTests(unittest.TestCase):
             settings.verify_workflow_permissions(self.root)
         load.assert_not_called()
         self.assertEqual((marker.read_bytes(), profile.read_bytes()), before)
+
+    def test_interrupted_apply_and_cleanup_keep_empty_slots_in_both_versions(self):
+        """A retry restores the recorded empty slots from either side of a shared-file exchange."""
+        cases = (
+            (paths.agy_settings_path(), paths.agy_permissions_marker_path(),
+             {"permissions": {"allow": []}, "statusLine": None},
+             lambda enabled: settings.reconcile_settings(self.root, workflow_permissions=enabled, statusline=enabled)),
+            (paths.agy_skills_config_path(), paths.agy_skills_marker_path(), {"entries": []},
+             lambda enabled: settings.reconcile_skills(self.root, self.root / "shared", uninstall=not enabled)),
+        )
+        current_write = settings.write_shared_text
+        self.enterContext(mock.patch("agent_box.config.effective_config", return_value=Config()))
+        self.enterContext(mock.patch("agent_box.config.load_config", return_value=Config()))
+        for profile, marker, initial, reconcile in cases:
+            for enabled in (True, False):
+                for published in (True, False):
+                    with self.subTest(profile=profile.name, enabled=enabled, published=published):
+                        self.write(profile, initial)
+                        if not enabled:
+                            reconcile(True)
+
+                        def interrupted(*args, **kwargs):
+                            if published:
+                                current_write(*args, **kwargs)
+                            raise KeyboardInterrupt
+
+                        with (mock.patch.object(settings, "write_shared_text", side_effect=interrupted),
+                              self.assertRaises(KeyboardInterrupt)):
+                            reconcile(enabled)
+                        before = profile.read_bytes(), marker.read_bytes()
+                        self.assertIn("pending", self.read(marker))
+                        # An explicit profile check resolves which version is on
+                        # disk without applying saved host policy or settling it.
+                        self.assertEqual(settings.check_profile(self.root)[2], [])
+                        self.assertEqual((profile.read_bytes(), marker.read_bytes()), before)
+                        reconcile(False)
+                        self.assertEqual(self.read(profile), initial)
+                        self.assertFalse(marker.exists())
 
     def test_concurrent_apply_cannot_duplicate_grants_or_lose_the_owner(self):
         """Two consenting sessions share one settings file and remove the same owned entries."""
@@ -187,6 +225,58 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.read(paths.agy_permissions_marker_path()), {"added": wanted})
         self.assertEqual(self.read(paths.agy_settings_path()), {"permissions": {"allow": wanted}})
 
+    def test_settings_restore_empty_slots_after_apply_and_cleanup(self):
+        """Refresh keeps the original permission and status slots for either cleanup entry point."""
+        for initial in ({}, {"permissions": {}, "statusLine": {}},
+                        {"permissions": {"allow": []}, "statusLine": None}):
+            for uninstall in (False, True):
+                with self.subTest(initial=initial, uninstall=uninstall):
+                    profile = self.write(paths.agy_settings_path(), {"theme": "dark", **initial})
+                    marker = paths.agy_permissions_marker_path()
+                    self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=True, statusline=True))
+                    before = profile.read_bytes(), marker.read_bytes()
+                    self.assertFalse(settings.reconcile_settings(self.root, workflow_permissions=True, statusline=True))
+                    self.assertEqual((profile.read_bytes(), marker.read_bytes()), before)
+                    if uninstall:
+                        self.assertEqual(settings.cleanup(self.root), [])
+                    else:
+                        self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=False,
+                                                                    statusline=False))
+                    self.assertEqual(self.read(profile), {"theme": "dark", **initial})
+                    self.assertFalse(marker.exists())
+
+    def test_statusline_user_edit_retires_ownership_without_losing_ready_box_permissions(self):
+        """Marker-only status cleanup leaves the permission slot and surviving rules owned."""
+        profile = self.write(paths.agy_settings_path(), {"permissions": {}, "statusLine": None})
+        settings.reconcile_settings(self.root, workflow_permissions=True, statusline=True)
+        current = self.read(profile)
+        current["statusLine"]["padding"] = 4
+        current["permissions"]["allow"].remove("command(git log)")
+        self.write(profile, current)
+        marker = paths.agy_permissions_marker_path()
+        before = profile.read_bytes(), marker.read_bytes()
+        self.assertFalse(settings.reconcile_settings(self.root, statusline=False))
+        self.assertEqual(profile.read_bytes(), before[0])
+        self.assertNotEqual(marker.read_bytes(), before[1])
+
+        settings.reconcile_settings(self.root, workflow_permissions=True, container=True, add_workflow_rules=False)
+        ready = self.read(profile)
+        self.assertEqual(ready["permissions"]["allow"], [rule for rule in current["permissions"]["allow"]
+                                                        if rule.startswith("command(")])
+        self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=False, add_workflow_rules=False))
+        self.assertEqual(self.read(profile), {"permissions": {}, "statusLine": current["statusLine"]})
+        self.assertFalse(marker.exists())
+
+    def test_apply_recaptures_empty_slots_after_user_removes_managed_settings(self):
+        """A fresh installation uses the updated empty shape even if an old record still exists."""
+        profile = self.write(paths.agy_settings_path(), {"permissions": {}, "statusLine": None})
+        settings.reconcile_settings(self.root, workflow_permissions=True, statusline=True)
+        latest = {"permissions": {"allow": []}}
+        self.write(profile, latest)
+        settings.reconcile_settings(self.root, workflow_permissions=True, statusline=True)
+        self.assertEqual(settings.cleanup(self.root), [])
+        self.assertEqual(self.read(profile), latest)
+
     def workflow_box(self, destination, *, source=None):
         return {"State": {"Pid": os.getpid()}, "Mounts": [
             {"Type": "bind", "Source": str(self.workflow if source is None else source),
@@ -202,13 +292,13 @@ class AgySettingsTests(unittest.TestCase):
         self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
         self.assertEqual(self.read(profile)["statusLine"], {"type": "command", "command": "agent-box statusline"})
         self.assertTrue(settings.reconcile_settings(self.root, statusline=False))
-        self.assertEqual(self.read(profile), {})
+        self.assertEqual(self.read(profile), {"statusLine": {}})
         self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
         with mock.patch.dict(os.environ, {"AGENT_BOX_STATUSLINE": "0"}):
             self.assertFalse(settings.reconcile_settings(self.root, statusline=False))
             self.assertIn("statusLine", self.read(profile))
             self.assertTrue(settings.reconcile_settings(self.root, uninstall=True))
-        self.assertEqual(self.read(profile), {})
+        self.assertEqual(self.read(profile), {"statusLine": {}})
 
     def test_customized_agent_box_status_line_survives_disable_and_uninstall(self):
         """Keeping the command does not give agent-box ownership of the user's presentation settings."""
@@ -246,6 +336,36 @@ class AgySettingsTests(unittest.TestCase):
         self.assertIn({"path": str(owned_path)}, self.read(config)["entries"])
         self.assertTrue(settings.reconcile_skills(self.root, default))
         self.assertEqual(self.read(config), original)
+        self.assertFalse(paths.agy_skills_marker_path().exists())
+
+    def test_skill_refresh_and_cleanup_preserve_presence_of_empty_entries(self):
+        """Default discovery and uninstall remove only the custom source registration."""
+        default = paths.DEFAULT_AGENTS_DIR / "skills"
+        for initial in ({}, {"entries": []}):
+            for uninstall in (False, True):
+                with self.subTest(initial=initial, uninstall=uninstall):
+                    profile = self.write(paths.agy_skills_config_path(), initial)
+                    marker = paths.agy_skills_marker_path()
+                    self.assertTrue(settings.reconcile_skills(self.root, self.root / "shared"))
+                    self.assertFalse(settings.reconcile_skills(self.root, self.root / "shared"))
+                    self.assertTrue(settings.reconcile_skills(self.root, self.root / "moved"))
+                    if uninstall:
+                        self.assertEqual(settings.cleanup(self.root), [])
+                    else:
+                        self.assertTrue(settings.reconcile_skills(self.root, default))
+                    self.assertEqual(self.read(profile), initial)
+                    self.assertFalse(marker.exists())
+
+    def test_user_edited_skill_entry_retires_only_ownership(self):
+        """Editing an installed entry makes it survive cleanup with its new attributes."""
+        profile = self.write(paths.agy_skills_config_path(), {"entries": []})
+        settings.reconcile_skills(self.root, self.root / "shared")
+        current = self.read(profile)
+        current["entries"][0]["enabled"] = False
+        self.write(profile, current)
+        before = profile.read_bytes()
+        self.assertFalse(settings.reconcile_skills(self.root, uninstall=True))
+        self.assertEqual(profile.read_bytes(), before)
         self.assertFalse(paths.agy_skills_marker_path().exists())
 
     def test_hooks_preserve_customized_owned_name_and_other_groups(self):

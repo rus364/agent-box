@@ -19,6 +19,16 @@ HERDR_KEY = "agent-box-herdr"
 NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec agent-box notify agy"}]}
 _STATUSLINE = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
 _STATUSLINE_KEY = "statusLine"
+# Keep only the original empty shape in the two-phase record. These labels
+# are distinct from generated permission rules and absolute skill paths.
+_EMPTY_PERMISSIONS = "permissions:{}"
+_EMPTY_ALLOW = "permissions.allow:[]"
+_EMPTY_STATUSLINE = "statusLine:{}"
+_NULL_STATUSLINE = "statusLine:null"
+_EMPTY_ENTRIES = "entries:[]"
+_PERMISSION_SLOTS = (_EMPTY_PERMISSIONS, _EMPTY_ALLOW)
+_STATUSLINE_SLOTS = (_STATUSLINE_KEY, _EMPTY_STATUSLINE, _NULL_STATUSLINE)
+_SETTINGS_SLOTS = {*_PERMISSION_SLOTS, *_STATUSLINE_SLOTS}
 WORKSPACE_SETUP = ".agent-box-workspace-setup"
 _WORKFLOW_FILE_RULES = ("read_file(", "write_file(")
 
@@ -268,14 +278,15 @@ def verify_workflow_permissions(root, *, workflow_box=None):
             possible = set(added)
             if pending is not None:
                 possible.update(_string_list(pending["added"], marker, "pending.added"))
-            if not possible - {_STATUSLINE_KEY}:
+            possible.difference_update(_SETTINGS_SLOTS)
+            if not possible:
                 return
             data, original, _ = _read(path)
             published = _published_ownership(marker, added, pending, original)
             # An edit can invalidate both digests without removing the grants.
             # Inspect both candidates, leaving the ownership record for apply.
-            owned = possible if published is None else set(published)
-            active = (owned - {_STATUSLINE_KEY}).intersection(_permissions(data, path).get("allow", []))
+            owned = possible if published is None else set(published) - _SETTINGS_SLOTS
+            active = owned.intersection(_permissions(data, path).get("allow", []))
             if not active:
                 return
             report = []
@@ -341,8 +352,10 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
         data, original, info = _read(path)
         changed = False
         ownership = _ownership(marker, path, original)
-        added = list(ownership[0])
-        owned_rules = [value for value in added if value != _STATUSLINE_KEY]
+        owned = ownership[0]
+        owned_rules = [value for value in owned if value not in _SETTINGS_SLOTS]
+        permission_slot = next((slot for slot in _PERMISSION_SLOTS if slot in owned), None)
+        statusline_slot = next((slot for slot in _STATUSLINE_SLOTS if slot in owned), None)
         if workflow_permissions is not None or revoke_workflow_files:
             if workflow_permissions or owned_rules:
                 permissions = _permissions(data, path)
@@ -354,35 +367,51 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
                                                   for rule in owned_rules):
                         report.append(f"Antigravity workflow file permissions omitted in {path}: cannot verify "
                                       "the running workspace box. Stop and relaunch it to apply the workflow bind")
-                result, owned_rules = _replace_owned(allowed, owned_rules, wanted, str, str,
-                                                     add_missing=add_workflow_rules)
+                result, retained_rules = _replace_owned(allowed, owned_rules, wanted, str, str,
+                                                        add_missing=add_workflow_rules)
                 if result != allowed:
-                    if result:
+                    # If the user removed all our rules, capture the slot as
+                    # it stands before adding any again.
+                    if not any(rule in allowed for rule in owned_rules):
+                        permission_slot = None
+                        if "allow" in permissions and not allowed:
+                            permission_slot = _EMPTY_ALLOW
+                        elif "permissions" in data and not permissions:
+                            permission_slot = _EMPTY_PERMISSIONS
+                    if result or permission_slot == _EMPTY_ALLOW:
                         permissions["allow"] = result
                     else:
                         permissions.pop("allow", None)
-                    if permissions:
+                    if permissions or permission_slot == _EMPTY_PERMISSIONS:
                         data["permissions"] = permissions
                     else:
                         data.pop("permissions", None)
                     changed = True
-            added = owned_rules + ([_STATUSLINE_KEY] if _STATUSLINE_KEY in added else [])
+                owned_rules = retained_rules
         if statusline is not None:
             current = data.get(_STATUSLINE_KEY)
-            owned = _STATUSLINE_KEY in added
             if statusline and current in (None, {}):
+                if _STATUSLINE_KEY not in data:
+                    statusline_slot = _STATUSLINE_KEY
+                else:
+                    statusline_slot = _NULL_STATUSLINE if current is None else _EMPTY_STATUSLINE
                 data[_STATUSLINE_KEY] = _STATUSLINE.copy()
-                if not owned:
-                    added.append(_STATUSLINE_KEY)
                 changed = True
-            else:
-                if owned and not (statusline and current == _STATUSLINE):
-                    added.remove(_STATUSLINE_KEY)
-                    if not statusline and current == _STATUSLINE:
+            elif not (statusline and current == _STATUSLINE):
+                if statusline_slot and current == _STATUSLINE:
+                    if statusline_slot == _STATUSLINE_KEY:
                         del data[_STATUSLINE_KEY]
-                        changed = True
-                if report is not None and _custom_statusline(current, statusline):
-                    report.append(f"preserved custom Antigravity statusLine in {path}")
+                    else:
+                        data[_STATUSLINE_KEY] = None if statusline_slot == _NULL_STATUSLINE else {}
+                    changed = True
+                statusline_slot = None
+            if report is not None and _custom_statusline(current, statusline):
+                report.append(f"preserved custom Antigravity statusLine in {path}")
+        added = list(owned_rules)
+        if owned_rules and permission_slot:
+            added.append(permission_slot)
+        if statusline_slot:
+            added.append(statusline_slot)
         return _publish(path, data, changed, original, info, marker, ownership, added)
 
 
@@ -452,17 +481,23 @@ def reconcile_skills(root, skills_dir=None, *, uninstall=False, report=None):
         data, original, info = _read(path)
         entries = _skill_entries(data, path)
         ownership = _ownership(marker, path, original)
+        owned = [value for value in ownership[0] if value != _EMPTY_ENTRIES]
+        keep_empty = _EMPTY_ENTRIES in ownership[0]
         if report is not None:
             for entry in entries:
-                if entry["path"] in ownership[0] and entry != {"path": entry["path"]}:
+                if entry["path"] in owned and entry != {"path": entry["path"]}:
                     report.append(f"preserved customized Antigravity skill source {entry['path']} in {path}")
-        result, added = _replace_owned(entries, ownership[0], wanted,
+        result, added = _replace_owned(entries, owned, wanted,
                                        lambda value: {"path": value}, lambda item: item["path"])
         if result != entries:
-            if result:
+            if not any({"path": value} in entries for value in owned):
+                keep_empty = "entries" in data and not entries
+            if result or keep_empty:
                 data["entries"] = result
             else:
                 data.pop("entries", None)
+        if added and keep_empty:
+            added.append(_EMPTY_ENTRIES)
         return _publish(path, data, result != entries, original, info, marker, ownership, added)
 
 

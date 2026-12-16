@@ -136,7 +136,7 @@ def _run_agy(command, *, automatic_remote):
         os.execvp(command[0], command)
     granted = not os.environ.get(NOTIFY_OFF_ENV) and all(os.environ.get(key) for key in BOT_KEYS)
     if not (granted and sys.stdin.isatty() and sys.stdout.isatty()):
-        return wait_for_client(command)
+        return shell_status(wait_for_client(command))
 
     if host_k3s.CHILD_ENV in os.environ:
         # The actual PTY child must retain any host cluster reservation.
