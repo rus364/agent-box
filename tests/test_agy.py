@@ -36,10 +36,13 @@ class InvocationTests(TestCase):
             (["hello", "--json"], (None, False, False, True, False)),
             (["--print", "--output-format=json", "--", "update"], (None, False, True, True, False)),
             (["--prompt", "--output-format", "stream-json", "models"], (None, False, True, True, False)),
-            (["conversations", "--json"], ("conversations", False, False, True, False)),
+            (["conversations", "--json"], ("conversations", False, False, True, False, True)),
             (["update", "--settings", "--help"], ("update", False, False, False, False)),
             (["login", "--no-browser"], ("login", False, False, False, False)),
-            (["mcp", "list", "--help"], ("mcp", True, False, False, False)),
+            (["login", "--status"], ("login", False, False, False, False, True)),
+            (["mcp", "list", "--help"], ("mcp", True, False, False, False, True)),
+            (["mcp", "list"], ("mcp", False, False, False, False, True)),
+            (["mcp", "add", "list"], ("mcp", False, False, False, False)),
             (["acp", "extra", "--login"], ("acp", False, False, False, False)),
             (["acp", "--dir", "--login"], ("acp", False, False, False, False)),
             (["acp", "--login"], ("acp", False, False, False, True)),
@@ -49,7 +52,7 @@ class InvocationTests(TestCase):
             (["-V"], (None, False, False, False, False)),
         ):
             with self.subTest(args=args):
-                self.assertEqual(agy.invocation(args), expected)
+                self.assertEqual(agy.invocation(args), agy.Invocation(*expected))
         for flag in ("-p", "--print", "--prompt"):
             with self.subTest(flag=flag):
                 self.assertTrue(agy.invocation(["hello", flag]).batch)
@@ -99,6 +102,29 @@ class InvocationTests(TestCase):
             cli.main()
         self.assertEqual(result.exception.code, 19)
         self.assertEqual(launch.call_args.args[:2], ("agy", ["login", "--no-browser"]))
+
+    def test_read_only_launches_skip_the_package_refresh(self):
+        """A pending package update leaves profiles alone when Antigravity only displays information."""
+        with (mock.patch.object(cli, "effective_config", return_value=Config.from_dict({"agents": {"default": "agy"}})),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(upgrades, "before_launch") as refresh,
+              mock.patch.object(runtime, "runtime_main") as boxed,
+              mock.patch.object(runtime, "host_main", return_value=0) as hosted):
+            for args in (["agy", "login", "--help"], ["agy", "--version"], ["agy", "models"],
+                         ["agy", "mcp", "list"], ["--version"]):
+                for flags in ([], ["--host"]):
+                    with self.subTest(args=flags + args), mock.patch.object(cli.sys, "argv", ["agent-box", *flags, *args]):
+                        if flags:
+                            with self.assertRaises(SystemExit):
+                                cli.main()
+                        else:
+                            cli.main()
+            self.assertEqual(boxed.call_count, 5)
+            self.assertEqual(hosted.call_count, 5)
+            refresh.assert_not_called()
+            with mock.patch.object(cli.sys, "argv", ["agent-box", "agy", "login"]):
+                cli.main()
+            refresh.assert_called_once()
 
 
 class WorkspaceLaunchTests(IsolatedRuntimeTest):
@@ -283,6 +309,15 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "load_config", return_value=saved),
               mock.patch.object(runtime, "apply_config", wraps=runtime.apply_config) as apply):
             self.assertFalse(paths.agy_skills_config_path(self.state).exists())
+            self.config.box.links.enabled = True
+            for args in (["--help"], ["--version"], ["login", "--help"], ["login", "--status"],
+                         ["models"], ["conversations", "--json"], ["mcp", "list"]):
+                with self.subTest(args=args):
+                    spec, _, command, *_ = self.plan_launch(["agy", *args]).args
+                    self.assertFalse(spec.setup_agy)
+                    self.assertEqual(command, [agy.BINARY, *args])
+            apply.assert_not_called()
+            self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
             spec = self.plan_launch(["shell"]).args[0]
             self.assertTrue(spec.setup_agy)
             with mock.patch.object(upgrades, "in_session", return_value=True):
@@ -296,6 +331,8 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             apply.assert_called_once_with(saved, agy_workspace=self.state, agy_skills_dir=skills)
             container["Mounts"].pop()
             self.assertIn("Cannot verify Antigravity's mounted skills", runtime.prepare_agy_box_profile(spec)[0])
+            with mock.patch.object(runtime, "inspect_workspace_container", return_value=None):
+                self.assertIn("Cannot verify the workspace box", runtime.prepare_agy_box_profile(spec)[0])
         self.assertEqual(agy_settings.cleanup_workspace_states(runtime.STATE_ROOT), [])
         self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
 
@@ -314,7 +351,8 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         container = {"Id": "a" * 64, "State": {"Status": "running"}, "Config": {
             "Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
                        runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.state.name,
-                       runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA},
+                       runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
+                       runtime.WORKSPACE_RUNTIME_LABEL: runtime.runtime_bundle.identity(runtime.PACKAGE_ROOT)},
             "Env": [f"AGENT_BOX_AGENTS_DIR={agents}"],
         }, "Mounts": [
             {"Type": "bind", "Destination": str(self.target), "Source": str(self.state), "RW": True},

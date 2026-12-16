@@ -4299,9 +4299,10 @@ def _runtime_main(
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
     config._mcode_state = requested_profiles
-    if agent == "agy":
+    agy_call = agy.invocation(rest) if agent == "agy" else None
+    if agy_call:
         agy.check_bundled_command(rest)
-    requested_agy = options.agy_state or (agent == "agy" and not agy.invocation(rest).info)
+    requested_agy = options.agy_state or bool(agy_call and not agy_call.info)
     config._agy_state = requested_agy
     if existing is not None:
         has_agy_state = (
@@ -4478,7 +4479,7 @@ def _runtime_main(
                                             cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
         else:
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
-        if apply_integrations and has_agy_state and agent != "doctor":
+        if apply_integrations and has_agy_state and agent != "doctor" and not (agy_call and agy_call.read_only):
             spec = replace(spec, setup_agy=True)
         if herdr_terminal:
             herdr.validate_shape(spec)
@@ -4497,7 +4498,7 @@ def _runtime_main(
                 browsers = {name: browser.box_client(directory) for name, directory in
                             ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
                 command = agy_bridge.command(command, browsers, container=True)
-                if config.box.links.enabled and agy.invocation(rest).command == "login":
+                if config.box.links.enabled and agy_call.command == "login" and not agy_call.read_only:
                     command = [*BOX_HELPER, "_session", "agy", "--login-links", *command]
             prefix = []
             if api_provider:
@@ -4986,15 +4987,15 @@ def prepare_agy_box_profile(spec):
 
     if upgrades.in_session() or inside_box():
         return []
-    root = agy_state_root(STATE_ROOT, spec.workspace_id)
-    container = inspect_workspace_container(spec.admitted_id or spec.name)
-    identifier = (container or {}).get("Id", "")
-    if (not container or not _container_belongs_to_workspace(container, spec.workspace_id)
-            or container.get("State", {}).get("Status") != "running"
-            or not re.fullmatch(r"[0-9a-f]{64}", identifier)):
-        raise AgentBoxError("Cannot verify the workspace box before preparing Antigravity integrations")
-    with upgrades.apply_lock():
-        try:
+    try:
+        root = agy_state_root(STATE_ROOT, spec.workspace_id)
+        container = inspect_workspace_container(spec.admitted_id or spec.name)
+        identifier = (container or {}).get("Id", "")
+        if (not container or not _container_belongs_to_workspace(container, spec.workspace_id)
+                or container.get("State", {}).get("Status") != "running"
+                or not re.fullmatch(r"[0-9a-f]{64}", identifier)):
+            raise AgentBoxError("Cannot verify the workspace box before preparing Antigravity integrations")
+        with upgrades.apply_lock():
             skills = mounted_agy_skills(container, root)
             if skills is None:
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
@@ -5004,14 +5005,14 @@ def prepare_agy_box_profile(spec):
             report = apply_config(load_config(), agy_workspace=root, agy_skills_dir=skills)
             mark_agy_box_setup(root, identifier)
             return report
-        except (AgentBoxError, OSError, ValueError) as exc:
-            if spec.check_agy:
-                raise AgentBoxError(str(exc)) from exc
-            return [str(exc)]
+    except (AgentBoxError, OSError, ValueError) as exc:
+        if spec.check_agy:
+            raise AgentBoxError(str(exc)) from exc
+        return [str(exc)]
 
 
 def running_agy_box_profiles(workspaces, errors):
-    """Resolve optional workspace skills only from verified local container mounts."""
+    """Find workspace profiles that can receive the current runtime's integrations."""
     executable = host_podman.mount_inspector() if workspaces else None
     if not executable:
         return {}
@@ -5026,20 +5027,44 @@ def running_agy_box_profiles(workspaces, errors):
         containers = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {}
+    if not isinstance(containers, list):
+        return {}
     profiles = {}
+    identity = runtime_bundle.identity(PACKAGE_ROOT)
     for container in containers:
-        workspace_id = container.get("Config", {}).get("Labels", {}).get(WORKSPACE_CONTAINER_WORKSPACE_LABEL)
-        root = workspaces.get(workspace_id)
-        identifier = container.get("Id", "")
+        try:
+            labels = container["Config"]["Labels"]
+            workspace_id = labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL)
+            root = workspaces.get(workspace_id)
+            identifier = container["Id"]
+            status = container["State"]["Status"]
+        except (AttributeError, KeyError, TypeError):
+            continue
         if (root is not None and _container_belongs_to_workspace(container, workspace_id)
-                and container.get("State", {}).get("Status") == "running"
-                and re.fullmatch(r"[0-9a-f]{64}", identifier)):
+                and status == "running"
+                and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
+                and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
             try:
                 if (skills := mounted_agy_skills(container, root)) is not None:
                     profiles[root] = (identifier, skills)
             except (AgentBoxError, OSError, ValueError) as exc:
                 errors.append(str(exc))
     return profiles
+
+
+def agy_box_apply_targets(errors):
+    workspaces = {root.name: root for root in agy_settings.workspace_states(STATE_ROOT)}
+    profiles = running_agy_box_profiles(workspaces, errors)
+    for root in workspaces.values():
+        if root in profiles:
+            continue
+        # The next ordinary launch must read the saved choices even if it
+        # joins a box that had already completed setup before this apply.
+        try:
+            agy_settings.clear_workspace_setup(root)
+        except (AgentBoxError, OSError, ValueError) as exc:
+            errors.append(f"Could not defer Antigravity profile setup for {root} ({exc})")
+    return dict.fromkeys(workspaces.values()) | profiles
 
 
 def _allow_agy_apply(saved_host=False):
@@ -5077,9 +5102,16 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
-    def reconcile_agy(root, *, container, skills_dir):
+    def reconcile_agy(root, *, container, skills_dir, revoke_only=False):
         saved = getattr(config, "_project_base", config)
         selected = saved.agents.agy
+        workflow_permissions = selected.workflow_permissions
+        statusline = selected.statusline
+        notify = saved.host.notifications.usable
+        if revoke_only:
+            workflow_permissions = None if workflow_permissions else False
+            statusline = None if statusline else False
+            notify = None if notify else False
 
         def reconcile(operation, path, needed, **options):
             try:
@@ -5093,10 +5125,8 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
                     report.append(message)
 
         reconcile(agy_settings.reconcile_settings, paths.agy_settings_path(root),
-                  selected.workflow_permissions or selected.statusline
-                  or os.path.lexists(paths.agy_permissions_marker_path(root)),
-                  workflow_permissions=selected.workflow_permissions, statusline=selected.statusline, container=container)
-        notify = saved.host.notifications.usable
+                  workflow_permissions or statusline or os.path.lexists(paths.agy_permissions_marker_path(root)),
+                  workflow_permissions=workflow_permissions, statusline=statusline, container=container)
         reconcile(agy_settings.reconcile_hooks, paths.agy_hooks_path(root),
                   notify or os.path.lexists(paths.agy_hooks_marker_path(root)), notify=notify)
         if skills_dir is not None:
@@ -5142,15 +5172,14 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             f"shared skills linked into {CLAUDE_HOME / 'skills'}: "
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
-        report.extend(apply_desktop_settings(config, saved_host=saved_host, agy_errors=agy_errors))
+        if apply_agy:
+            profiles = agy_box_apply_targets(agy_errors)
+        report.extend(apply_desktop_settings(config, saved_host=saved_host, agy_errors=agy_errors, agy_profiles=profiles))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
         if apply_agy:
             reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False, skills_dir=AGENT_SKILLS_DIR)
-            workspaces = {root.name: root for root in agy_settings.workspace_states(STATE_ROOT)}
-            profiles = running_agy_box_profiles(workspaces, agy_errors)
-            for root in workspaces.values():
-                _, skills = profiles.get(root, (None, None))
-                reconcile_agy(root, container=True, skills_dir=skills)
+            for root, profile in profiles.items():
+                reconcile_agy(root, container=True, skills_dir=profile[1] if profile else None, revoke_only=profile is None)
             report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.
@@ -5158,12 +5187,14 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     from . import agent_profiles
     report.extend(agent_profiles.sync(getattr(config, "_project_base", config), CODEX_HOME, CLAUDE_HOME))
     check_agy_errors()
-    for root, (identifier, _) in profiles.items():
-        mark_agy_box_setup(root, identifier)
+    for root, profile in profiles.items():
+        if profile is not None:
+            mark_agy_box_setup(root, profile[0])
     return report
 
 
-def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, saved_host=False, agy_errors=None):
+def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, saved_host=False, agy_errors=None,
+                           agy_profiles=None):
     from .paths import herdr_programs
 
     enabled = config.host.herdr_desktop
@@ -5210,8 +5241,12 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
             if _allow_agy_apply(saved_host):
-                for root in (paths.CONTAINER_AGY_ROOT, *agy_settings.workspace_states(STATE_ROOT)):
-                    report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
+                if agy_profiles is None:
+                    agy_profiles = agy_box_apply_targets(errors)
+                report.extend(herdr.reconcile_agy_hooks(enabled, paths.CONTAINER_AGY_ROOT, cleanup_errors=agy_errors))
+                for root, profile in agy_profiles.items():
+                    if not enabled or profile is not None:
+                        report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
             if enabled:
                 report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),

@@ -310,7 +310,12 @@ It skips temporary skill links, browser registration and event hooks.
 You can reattach to a running pane. After process loss, restart guided setup.
 If Antigravity guided setup creates a box, the next regular host launch into
 that box initializes its private profile using the skills tree already mounted.
-Host `config apply` can also initialize the mounted profile.
+Antigravity help, version and listing commands leave that setup pending.
+Host `config apply`, package refresh and Herdr registration add integrations
+only to active boxes whose runtime and private profile mount can be verified.
+Disabled integrations can still be removed from their private profiles.
+If an active box uses an older runtime, finish its sessions, run
+`agent-box stop` in that workspace, and relaunch to apply your saved choices.
 
 The agent changes settings only through checked commands, after showing you
 the change:

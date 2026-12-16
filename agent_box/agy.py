@@ -37,12 +37,18 @@ class Invocation(NamedTuple):
     batch: bool
     json: bool
     acp_login: bool
+    listing: bool = False
+
+    @property
+    def read_only(self):
+        return self.info or self.listing
 
 
 def invocation(args):
     """Classify the launch without consuming the CLI's arguments."""
-    command = output_format = None
+    command = subcommand = output_format = None
     info = batch = json_output = acp_login = positional = False
+    login_status = False
     options = iter(args)
     for arg in options:
         if arg == "--":
@@ -56,6 +62,8 @@ def invocation(args):
             elif command == "acp":
                 # ACP has no positional input; leave further tokens to the CLI.
                 break
+            elif subcommand is None:
+                subcommand = arg
             continue
         option, equals, value = arg.partition("=")
         name = option.removeprefix("--") if option.startswith("--") else option[1:]
@@ -69,8 +77,14 @@ def invocation(args):
             batch |= name in {"p", "print", "prompt"}
             json_output |= name == "json"
             acp_login |= command == "acp" and name == "login"
+            login_status |= command == "login" and name == "status"
+    listing = (
+        login_status
+        or (command in {"models", "conversations", "agents", "changelog", "usage"} and subcommand in (None, "list"))
+        or (command in {"mcp", "plugin", "plugins", "agent"} and subcommand == "list")
+    )
     return Invocation(command, info or command == "help", batch,
-                      json_output or output_format in {"json", "stream-json"}, acp_login)
+                      json_output or output_format in {"json", "stream-json"}, acp_login, listing)
 
 
 def interactive(args, *, batch=False):
@@ -278,7 +292,7 @@ def login_environment(args, environ):
 
     call = invocation(args)
     socket = environ.get(SOCKET_ENV)
-    if (call.command == "login" and not call.info and "--status" not in args and socket and Path(socket).is_socket()
+    if (call.command == "login" and not call.read_only and socket and Path(socket).is_socket()
             and not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))):
         # agy requires a graphical display even when BROWSER uses the link broker.
         return {**environ, "DISPLAY": ":0"}

@@ -26,13 +26,18 @@ def _sandbox_state(container):
     personal = paths.agy_workflow_excluded_paths()
     broad = (paths.HOST_HOME, paths.XDG_DATA_HOME, paths.XDG_CACHE_HOME, paths.XDG_STATE_HOME,
              paths.STATE_ROOT, paths.CONTAINER_WORKFLOW_STATE.parent)
+    invalid = (f"Unsafe Antigravity workflow directory {state!s}. Choose a dedicated, unlinked "
+               "AGENT_BOX_WORKFLOW_STATE outside personal configuration")
+    try:
+        resolved = state.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise AgentBoxError(f"{invalid} ({exc})") from exc
     if (not re.fullmatch(r"/[\w./ -]+", str(state), flags=re.ASCII)
-            or len(state.parts) < 3 or state.resolve() != state or ".git" in state.parts
+            or len(state.parts) < 3 or resolved != state or ".git" in state.parts
             or any(state.is_relative_to(path) or path.is_relative_to(state) for path in personal)
             or any(path.is_relative_to(state) for path in broad)
             or state.parent == paths.HOST_HOME):
-        raise AgentBoxError(f"Unsafe Antigravity workflow directory {state!s}. Choose a dedicated, unlinked "
-                            "AGENT_BOX_WORKFLOW_STATE outside personal configuration")
+        raise AgentBoxError(invalid)
     if not container:
         try:
             info = state.stat()
@@ -379,13 +384,18 @@ def cleanup_workspace_states(state_root, *, report=None):
     for root in workspace_states(state_root):
         errors.extend(cleanup(root, report=report))
         try:
-            marker = root / WORKSPACE_SETUP
-            original, info = read_shared_file(marker)
-            if original is not None and re.fullmatch(rb"[0-9a-f]{64}\n", original):
-                retire_shared_file(marker, original, info)
+            clear_workspace_setup(root)
         except (AgentBoxError, OSError, ValueError) as exc:
             errors.append(str(exc))
     return errors
+
+
+def clear_workspace_setup(root):
+    marker = root / WORKSPACE_SETUP
+    _check_directory(root, marker)
+    original, info = read_shared_file(marker)
+    if original is not None and re.fullmatch(rb"[0-9a-f]{64}\n", original):
+        retire_shared_file(marker, original, info)
 
 
 def check_profile(root=None):

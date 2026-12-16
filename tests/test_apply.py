@@ -42,6 +42,7 @@ class ApplyConfigTests(unittest.TestCase):
         self.state = self.root / "state"
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "home/.gemini"))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "host-private"))
+        self.enterContext(mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None))
         self.shared.mkdir(parents=True)
         (self.shipped / "ab-tracker/scripts").mkdir(parents=True)
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja\n")
@@ -83,14 +84,34 @@ class ApplyConfigTests(unittest.TestCase):
         config.workflow.worker.tiers["1"] = [{"provider": "codex", "model": "chosen-model", "effort": "medium", "speed": "inherit", "api_provider": ""}]
         return config
 
-    def test_apply_updates_host_and_existing_workspace_antigravity_policy(self):
-        """A package refresh reconciles settings using each environment's workflow state path."""
+    @contextlib.contextmanager
+    def inspect_agy_box(self, workspace, *, running=True, current=True, available=True):
+        container = {
+            "Id": "a" * 64, "State": {"Status": "running" if running else "exited"},
+            "Config": {"Labels": {
+                runtime.WORKSPACE_CONTAINER_LABEL: "true",
+                runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: workspace.name,
+                runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
+                runtime.WORKSPACE_RUNTIME_LABEL: runtime.runtime_bundle.identity(runtime.PACKAGE_ROOT) if current else "old",
+            }},
+            "Mounts": [{"Type": "bind", "Destination": str(paths.CONTAINER_AGY_ROOT),
+                        "Source": str(workspace), "RW": True}],
+        }
+        with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman" if available else None),
+              mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
+              mock.patch.object(runtime.subprocess, "run", return_value=runtime.subprocess.CompletedProcess(
+                  [], 0, json.dumps([container]).encode(), b""))):
+            yield container
+
+    def test_apply_updates_host_and_current_workspace_antigravity_policy(self):
+        """A package refresh reconciles settings using each verified environment's workflow state path."""
         config = self._fully_enabled()
         config.agents.agy.workflow_permissions = True
         config.agents.agy.statusline = True
         workspace = paths.agy_state_root(self.state, "0123456789abcdef")
         workspace.mkdir(parents=True)
-        with mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"):
+        with (mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"),
+              self.inspect_agy_box(workspace)):
             runtime.apply_config(config)
         for profile, workflow in ((paths.CONTAINER_AGY_ROOT, self.state / "workflow"),
                                   (workspace, paths.CONTAINER_WORKFLOW_STATE)):
@@ -99,6 +120,53 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertIn(f"write_file({workflow})", native["permissions"]["allow"])
             self.assertEqual(native["statusLine"]["command"], "agent-box statusline")
             self.assertIn(agy_settings.NOTIFY_KEY, json.loads(paths.agy_hooks_path(profile).read_text()))
+
+    def test_apply_defers_new_workspace_settings_and_hooks_until_current_admission(self):
+        """A stale, stopped or uninspectable box can revoke owned grants without acquiring new ones."""
+        config = self._fully_enabled()
+        config.agents.agy.statusline = True
+        config_module.save_config(config)
+        settings = {"permissions": {"allow": ["command(custom)"]}}
+        hooks = {"mine": {"enabled": False}}
+        for index, inspection in enumerate(({"current": False}, {"running": False}, {"available": False})):
+            with self.subTest(inspection=inspection):
+                checkout = self.root / str(index)
+                state = runtime.workspace_runtime_state(Workspace(checkout, checkout))
+                workspace_id = state.root.name
+                root = paths.agy_state_root(self.state, workspace_id)
+                for path, data in ((paths.agy_settings_path(root), settings), (paths.agy_hooks_path(root), hooks)):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps(data))
+                agy_settings.reconcile_settings(root, workflow_permissions=True, container=True)
+                marker = root / agy_settings.WORKSPACE_SETUP
+                runtime.mark_agy_box_setup(root, "a" * 64)
+                with (self.inspect_agy_box(root, **inspection),
+                      mock.patch.object(runtime.herdr, "remembered_registrations", return_value={self.root: ()}),
+                      mock.patch.object(runtime.herdr, "refresh_registrations", return_value=[])):
+                    runtime.apply_config(config, desktop_only=True)
+                    self.assertEqual(json.loads(paths.agy_hooks_path(root).read_text()), hooks)
+                    runtime.mark_agy_box_setup(root, "a" * 64)
+                    upgrades.reconcile(force=True)
+                self.assertEqual(json.loads(paths.agy_hooks_path(root).read_text()), hooks)
+                self.assertEqual(json.loads(paths.agy_settings_path(root).read_text()), settings)
+                self.assertFalse(marker.exists())
+
+                with (self.inspect_agy_box(root) as container,
+                      mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                      mock.patch.object(upgrades, "in_session", return_value=False),
+                      mock.patch.object(runtime.herdr, "remembered_registrations", return_value={self.root: ()})):
+                    spec = runtime.WorkspaceContainerSpec(
+                        name="fixture", workspace_id=workspace_id, admitted_id=container["Id"],
+                        base_config_hash="", extra_mounts_hash="", mounts_explicit=False, create_argv=[],
+                        creation_config=config, runtime_state=state,
+                    )
+                    runtime.prepare_agy_box_profile(spec)
+                self.assertEqual(marker.read_text(), f'{container["Id"]}\n')
+                self.assertIn("statusLine", json.loads(paths.agy_settings_path(root).read_text()))
+                installed_hooks = json.loads(paths.agy_hooks_path(root).read_text())
+                self.assertIn(agy_settings.NOTIFY_KEY, installed_hooks)
+                self.assertIn(agy_settings.HERDR_KEY, installed_hooks)
+                self.assertEqual(installed_hooks["mine"], hooks["mine"])
 
     def test_apply_retires_abandoned_antigravity_browser_entries(self):
         """Host refresh can reclaim both host and private workspace registrations after abrupt exit."""
@@ -191,7 +259,8 @@ class ApplyConfigTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(data))
         config_module.save_config(saved)
-        with mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"):
+        with (mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"),
+              self.inspect_agy_box(box)):
             self.assertIn("applied updated agent-box package", upgrades.reconcile())
         marker = upgrades.APPLIED_PACKAGE.read_bytes()
         for root in (host, box):
@@ -265,6 +334,34 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("concurrent save", log.getvalue())
         self.assertTrue(paths.agy_skills_config_path().is_file())
         self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+
+    def test_antigravity_workflow_resolution_loop_leaves_package_refresh_retryable(self):
+        """A pathlib symlink loop defers the grant while the rest of package apply completes."""
+        config = self._fully_enabled()
+        config.agents.agy.workflow_permissions = True
+        config_module.save_config(config)
+        state = self.state / "workflow"
+        resolve = Path.resolve
+
+        def resolve_with_loop(path, *args, **kwargs):
+            if path == state:
+                raise RuntimeError("Symlink loop")
+            return resolve(path, *args, **kwargs)
+
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(paths, "WORKFLOW_STATE", state),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            with mock.patch.object(Path, "resolve", resolve_with_loop):
+                upgrades.before_launch()
+            self.assertIn("Unsafe Antigravity workflow directory", log.getvalue())
+            self.assertIn(str(state), log.getvalue())
+            self.assertIn("agent-box config apply", log.getvalue())
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            self.assertFalse(paths.agy_settings_path().exists())
+            self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
+            upgrades.before_launch()
+        self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+        self.assertIn(f"read_file({state})", paths.agy_settings_path().read_text())
 
     def test_it_installs_the_skills_the_configuration_enables(self):
         runtime.apply_config(self._enabled())

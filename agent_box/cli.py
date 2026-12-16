@@ -1000,6 +1000,15 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
     return (args[0], args[1:]) if args and args[0] in LAUNCH_AGENTS else (None, args)
 
 
+def _agy_read_only_launch(args):
+    from . import agy
+
+    agent, rest = _agent_and_rest(args)
+    if agent not in (None, "agy") or not agy.invocation(rest).read_only:
+        return False
+    return agent == "agy" or (rest[0].startswith("-") and effective_config().agents.default == "agy")
+
+
 @herdr.host_publisher
 def main() -> None:
     if sys.argv[1:2] in (["_agy-start"], ["_agy-watch"]):
@@ -1184,17 +1193,14 @@ def main() -> None:
                 raise SystemExit(runtime.host_main(*_agent_and_rest(rest), options, api_provider=name))
             runtime.runtime_main(rest, script_dir, options, api_provider=name)
             return
-        if options.host:
-            if args and args[0] in {"shell", "doctor"}:
-                die("--host runs an agent CLI; shell/doctor are container-only")
-            from . import runtime
-            from .upgrades import before_launch
-            before_launch()
-            raise SystemExit(runtime.host_main(*_agent_and_rest(args), options))
+        if options.host and args and args[0] in {"shell", "doctor"}:
+            die("--host runs an agent CLI; shell/doctor are container-only")
         from . import runtime
-        if args[:1] != ["doctor"]:
+        if args[:1] != ["doctor"] and not _agy_read_only_launch(args):
             from .upgrades import before_launch
             before_launch()
+        if options.host:
+            raise SystemExit(runtime.host_main(*_agent_and_rest(args), options))
         runtime.runtime_main(args, script_dir, options)
     except AgentBoxError as exc:
         die(str(exc))
