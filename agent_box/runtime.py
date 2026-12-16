@@ -5093,49 +5093,77 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
         return [str(exc)]
 
 
-def running_agy_box_profiles(profile_dir, errors):
-    """Find workspace profiles that can receive the current runtime's integrations."""
-    executable = host_podman.mount_inspector() if profile_dir.parent.is_dir() else None
+def agy_workspace_inventory():
+    """Confirm the entire Podman inventory before treating any profile as unmounted."""
+    executable = host_podman.mount_inspector()
     if not executable:
-        return {}, set()
-    try:
-        names = managed_container_names(local=True, executable=executable, timeout=5)
-        if not names:
-            return {}, set()
-        result = subprocess.run([executable, "--remote=false", "container", "inspect", *names],
-                                env=host_podman.local_environment(), capture_output=True, timeout=5)
-        if result.returncode:
-            return {}, set()
-        containers = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}, set()
-    if not isinstance(containers, list):
+        raise AgentBoxError("Podman is unavailable")
+    names = managed_container_names(local=True, executable=executable, strict=True, timeout=5)
+    if not names:
+        return []
+    result = subprocess.run([executable, "--remote=false", "container", "inspect", *names],
+                            env=host_podman.local_environment(), capture_output=True, text=True, timeout=5)
+    if result.returncode:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise AgentBoxError(f"could not inspect containers: {detail}")
+    containers = json.loads(result.stdout)
+    if not isinstance(containers, list) or len(containers) != len(names):
+        raise ValueError("unexpected response from podman container inspect")
+    remaining = set(names)
+    for container in containers:
+        try:
+            name = container["Name"].removeprefix("/")
+            labels = container["Config"]["Labels"]
+            identifier = container["Id"]
+            status = container["State"]["Status"]
+            mounts = container["Mounts"]
+            env = container["Config"].get("Env", [])
+            if (name not in remaining or not re.fullmatch(r"[0-9a-f]{64}", identifier)
+                    or not isinstance(status, str) or not status
+                    or labels.get(WORKSPACE_CONTAINER_LABEL) != "true"
+                    or not re.fullmatch(r"[0-9a-f]{16}", labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL, ""))
+                    or not all(isinstance(labels.get(key), str) and labels[key]
+                               for key in (WORKSPACE_CONTAINER_SCHEMA_LABEL, WORKSPACE_RUNTIME_LABEL))
+                    or not isinstance(mounts, list) or not isinstance(env, list)
+                    or any(not isinstance(entry, str) for entry in env)):
+                raise ValueError("invalid container in podman inspect response")
+            for mount in mounts:
+                destination, kind = mount["Destination"], mount["Type"]
+                if not isinstance(destination, str) or not destination.startswith("/") or not isinstance(kind, str) or not kind:
+                    raise ValueError("invalid mount in podman inspect response")
+                if kind in {"bind", "volume"}:
+                    source = mount["Source"]
+                    if not isinstance(source, str) or not source.startswith("/") or type(mount["RW"]) is not bool:
+                        raise ValueError("invalid bind or volume in podman inspect response")
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ValueError("incomplete container in podman inspect response") from exc
+        remaining.remove(name)
+    return containers
+
+
+def running_agy_box_profiles(profile_dir, containers, errors):
+    """Find workspace profiles that can receive the current runtime's integrations."""
+    if not containers:
         return {}, set()
     profiles = {}
     unverified = set()
     identity = runtime_bundle.identity(PACKAGE_ROOT)
     for container in containers:
-        try:
-            labels = container["Config"]["Labels"]
-            workspace_id = labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL)
-            identifier = container["Id"]
-            status = container["State"]["Status"]
-        except (AttributeError, KeyError, TypeError):
+        if workspace_box_recreatable(container):
             continue
-        if (isinstance(workspace_id, str) and re.fullmatch(r"[0-9a-f]{16}", workspace_id)
-                and _container_belongs_to_workspace(container, workspace_id)
-                and not workspace_box_recreatable(container)):
-            root = profile_dir / workspace_id
-            try:
-                if (status == "running" and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
-                        and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
-                    if (profile := inspect_agy_box_profile(container, root)) is not None:
-                        profiles[root] = profile
-                else:
-                    verify_agy_box_profile(container, root)
-            except (AgentBoxError, OSError, ValueError) as exc:
-                unverified.add(root)
-                errors.append(str(exc))
+        labels = container["Config"]["Labels"]
+        workspace_id = labels[WORKSPACE_CONTAINER_WORKSPACE_LABEL]
+        root = profile_dir / workspace_id
+        try:
+            if (container["State"]["Status"] == "running" and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
+                    and _container_belongs_to_workspace(container, workspace_id)):
+                if (profile := inspect_agy_box_profile(container, root)) is not None:
+                    profiles[root] = profile
+            else:
+                verify_agy_box_profile(container, root)
+        except (AgentBoxError, OSError, ValueError) as exc:
+            unverified.add(root)
+            errors.append(str(exc))
     return profiles, unverified
 
 
@@ -5146,8 +5174,17 @@ def agy_box_apply_targets(errors):
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"{exc}. Stop any boxes using the profile before retrying apply")
         return {}
-    profiles, unverified = running_agy_box_profiles(directory, errors)
-    workspaces = dict.fromkeys(root for root in existing if root not in unverified) | profiles
+    try:
+        # A live bind can outlast the removal of its profile directory.
+        containers = agy_workspace_inventory() if directory.parent.is_dir() else []
+    except (AgentBoxError, OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as exc:
+        if existing:
+            errors.append(f"Cannot verify Antigravity workspace profiles ({exc}). Restore access to local Podman")
+        return {}
+    profiles, unverified = running_agy_box_profiles(directory, containers, errors)
+    workspaces = dict.fromkeys(existing) | profiles
+    for root in unverified:
+        workspaces.pop(root, None)
     for root, profile in workspaces.items():
         if profile is not None:
             if not profile.skills_error:
@@ -5235,7 +5272,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     def check_agy_errors():
         if agy_errors:
             raise AgyRefreshError("; ".join(dict.fromkeys(agy_errors))
-                                  + ". Repair the Antigravity paths and run agent-box config apply")
+                                  + ". Resolve the reported problem and run agent-box config apply")
 
     if agy_workspace is not None:
         if not apply_agy:
@@ -5368,7 +5405,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
     except HerdrApplyError:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
-        raise HerdrApplyError(f"{exc}; repair the shared settings and run agent-box config apply") from exc
+        raise HerdrApplyError(f"{exc}. Resolve the reported problem and run agent-box config apply") from exc
     return report
 
 

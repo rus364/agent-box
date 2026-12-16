@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from dataclasses import replace
@@ -51,6 +52,7 @@ class ApplyConfigTests(unittest.TestCase):
             runtime,
             CLAUDE_HOME=self.claude,
             CODEX_HOME=self.root / "home/.codex",
+            CONFIG_ROOT=self.root / "config",
             XDG_CACHE_HOME=self.root / "cache",
             AGENT_SKILLS_DIR=self.shared,
             MANAGED_SKILLS_SOURCE=self.shipped,
@@ -86,8 +88,9 @@ class ApplyConfigTests(unittest.TestCase):
         return config
 
     @contextlib.contextmanager
-    def inspect_agy_box(self, workspace, *, running=True, current=True, available=True, mounts=()):
+    def inspect_agy_box(self, workspace, *, running=True, current=True, mounts=()):
         container = {
+            "Name": "fixture",
             "Id": "a" * 64, "State": {"Status": "running" if running else "exited", "Pid": os.getpid()},
             "Config": {"Labels": {
                 runtime.WORKSPACE_CONTAINER_LABEL: "true",
@@ -99,15 +102,18 @@ class ApplyConfigTests(unittest.TestCase):
                         "Source": str(workspace), "RW": True}, *mounts],
         }
 
-        def inspect(argv, **kwargs):
+        def podman(argv, **kwargs):
+            if argv[2] == "ps":
+                self.assertEqual(argv, ["/test/podman", "--remote=false", "ps", "--all", "--filter",
+                                        f"label={runtime.WORKSPACE_CONTAINER_LABEL}=true", "--format", "{{.Names}}"])
+                return runtime.subprocess.CompletedProcess(argv, 0, "fixture\n", "")
             self.assertEqual(argv, ["/test/podman", "--remote=false", "container", "inspect", "fixture"])
-            return runtime.subprocess.CompletedProcess(argv, 0, json.dumps([container]).encode(), b"")
+            return runtime.subprocess.CompletedProcess(argv, 0, json.dumps([container]), "")
 
         mounted = Path(f"/proc/{os.getpid()}/root") / paths.CONTAINER_AGY_ROOT.relative_to("/")
         samefile = os.path.samefile
-        with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman" if available else None),
-              mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
-              mock.patch.object(runtime.subprocess, "run", side_effect=inspect),
+        with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
+              mock.patch.object(runtime.subprocess, "run", side_effect=podman),
               mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
                                 samefile(source, workspace if target == mounted else target))):
             yield container
@@ -224,9 +230,9 @@ class ApplyConfigTests(unittest.TestCase):
                 prepare()
                 self.assertIn(owned_file_rule, allowed())
                 with mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None):
-                    self.assertTrue(any("cannot verify the running workspace box" in line
-                                        for line in runtime.apply_config(config)))
-                self.assertNotIn(owned_file_rule, allowed())
+                    with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity workspace profiles"):
+                        runtime.apply_config(config)
+                self.assertIn(owned_file_rule, allowed())
                 self.assertIn("command(agent-box workflow)", allowed())
                 prepare()
                 self.assertIn(owned_file_rule, allowed())
@@ -450,7 +456,7 @@ class ApplyConfigTests(unittest.TestCase):
                 self.assertEqual(_tree(old), before)
 
     def test_apply_defers_new_workspace_settings_and_hooks_until_current_admission(self):
-        """A stale, stopped or uninspectable box can revoke owned grants without acquiring new ones."""
+        """An inspected old runtime or stopped box can revoke owned grants without acquiring new ones."""
         config = self._fully_enabled()
         config.agents.agy.statusline = True
         config_module.save_config(config)
@@ -459,7 +465,7 @@ class ApplyConfigTests(unittest.TestCase):
         source = self.state / "workflow"
         source.mkdir(parents=True)
         self.enterContext(mock.patch.object(paths, "WORKFLOW_STATE", source))
-        for index, inspection in enumerate(({"current": False}, {"running": False}, {"available": False})):
+        for index, inspection in enumerate(({"current": False}, {"running": False})):
             with self.subTest(inspection=inspection):
                 checkout = self.root / str(index)
                 state = runtime.workspace_runtime_state(Workspace(checkout, checkout))
@@ -502,6 +508,117 @@ class ApplyConfigTests(unittest.TestCase):
                 self.assertIn(agy_settings.HERDR_KEY, installed_hooks)
                 self.assertEqual(installed_hooks["mine"], hooks["mine"])
 
+    def test_unverified_podman_inventory_preserves_antigravity_profiles_until_retry(self):
+        """Failed inventory cannot authorize revocations, browser cleanup or receipt changes."""
+        root = paths.agy_state_root(self.state, "0123456789abcdef")
+        settings = paths.agy_settings_path(root)
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"custom": true}')
+        agy_settings.reconcile_settings(root, statusline=True, container=True)
+        agy_settings.reconcile_hooks(root, notify=True)
+        runtime.herdr.reconcile_agy_hooks(True, root)
+        receipt = root / agy_settings.WORKSPACE_SETUP
+        runtime.mark_agy_box_setup(root, "a" * 64)
+        registry = paths.agy_mcp_path(root)
+        registry.write_text('{"mcpServers": {"mine": {"command": "/mine"}}}')
+        (registry.parent / agy_bridge.LOCK).touch()
+        agy_bridge.reconcile_servers(root, (runtime.BROWSER_MCP_SERVER_NAME,), False)
+        original = root.rename(root.with_name("original"))
+        shutil.copytree(original, root, symlinks=True)
+        before_original = _tree(original)
+        before_replacement = _tree(root)
+
+        saved = self._fully_enabled()
+        saved.host.notifications.enabled = saved.host.herdr_desktop = False
+        config_module.save_config(saved)
+        upgrades.APPLIED_PACKAGE.write_text('{"package": "previous"}')
+        previous = upgrades.APPLIED_PACKAGE.read_bytes()
+        with self.inspect_agy_box(root) as container:
+            inspected = json.dumps([container])
+
+        listed = (0, "fixture\n", "")
+        timed_out = runtime.subprocess.TimeoutExpired("podman", 5)
+        for case, executable, listing, inspection in (
+            ("unavailable", None, None, None),
+            ("cannot start", "/test/podman", FileNotFoundError("podman"), None),
+            ("failed listing", "/test/podman", (125, "", "cannot read container storage"), None),
+            ("listing timeout", "/test/podman", timed_out, None),
+            ("inspect timeout", "/test/podman", listed, timed_out),
+            ("inspect failed with output", "/test/podman", listed, (1, inspected, "inspect failed")),
+            ("invalid JSON", "/test/podman", listed, (0, "{", "")),
+            ("missing container", "/test/podman", listed, (0, "[]", "")),
+            ("wrong container", "/test/podman", listed, (0, json.dumps([dict(container, Name="other")]), "")),
+            ("missing mounts", "/test/podman", listed, (0, json.dumps([
+                {key: value for key, value in container.items() if key != "Mounts"}]), "")),
+            ("malformed mount", "/test/podman", listed, (0, json.dumps([dict(container, Mounts=[None])]), "")),
+        ):
+            def run(argv, **kwargs):
+                response = listing if argv[2] == "ps" else inspection
+                if isinstance(response, Exception):
+                    raise response
+                return runtime.subprocess.CompletedProcess(argv, *response)
+
+            with (self.subTest(case=case),
+                  mock.patch.object(runtime.host_podman, "mount_inspector", return_value=executable),
+                  mock.patch.object(runtime.subprocess, "run", side_effect=run),
+                  contextlib.redirect_stderr(io.StringIO()) as log):
+                upgrades.before_launch()
+                self.assertIn("Antigravity configuration refresh pending", log.getvalue())
+                self.assertIn("Restore access to local Podman", log.getvalue())
+                self.assertIn("agent-box config apply", log.getvalue())
+                with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity workspace profiles"):
+                    cli.config_apply()
+                self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), previous)
+                self.assertEqual(_tree(root), before_replacement)
+                self.assertEqual(_tree(original), before_original)
+
+        self.assertTrue((runtime.CODEX_HOME / "agents/ab-worker-1.toml").is_file())
+        with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
+              mock.patch.object(runtime.subprocess, "run", return_value=runtime.subprocess.CompletedProcess(
+                  [], 0, "", "")) as podman,
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+        podman.assert_called_once()
+        self.assertEqual(podman.call_args.args[0][2], "ps")
+        self.assertIn("applied updated agent-box package", log.getvalue())
+        self.assertNotEqual(upgrades.APPLIED_PACKAGE.read_bytes(), previous)
+        self.assertEqual(json.loads(settings.read_text()), {"custom": True})
+        self.assertFalse(receipt.exists())
+        self.assertFalse(agy_bridge.pending_registration(registry).exists())
+        self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
+        self.assertEqual(_tree(original), before_original)
+
+    def test_first_herdr_registration_completes_when_workspace_inventory_is_unverified(self):
+        """Podman failure preserves workspace receipts and still installs the independently usable menu."""
+        root = paths.agy_state_root(self.state, "0123456789abcdef")
+        root.mkdir(parents=True)
+        runtime.mark_agy_box_setup(root, "a" * 64)
+        before = _tree(root)
+        saved = Config()
+        config_module.save_config(saved)
+        app_dir = self.root / "herdr-app"
+        app_dir.mkdir()
+        with (mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(app_dir)}),
+              mock.patch.object(runtime, "interactive_terminal", return_value=True),
+              mock.patch.object(runtime.herdr, "terminal", return_value=True),
+              mock.patch.object(runtime.herdr, "terminal_created", return_value=123),
+              mock.patch.object(runtime, "warn") as warning):
+            with runtime.herdr.publisher_environment():
+                self.assertEqual(runtime.desktop_launch(saved, "codex", []), 123)
+            self.assertIn("agent-box config apply", warning.call_args.args[0])
+            self.assertIn("Podman is unavailable", warning.call_args.args[0])
+            marker = runtime.herdr.activation_marker(runtime.CODEX_HOME, runtime.CLAUDE_HOME)
+            self.assertTrue(runtime.herdr.profile_ready(marker, runtime.CODEX_HOME, runtime.CLAUDE_HOME))
+            self.assertEqual(_tree(root), before)
+
+    def test_host_only_antigravity_apply_needs_no_workspace_inventory(self):
+        """A host profile can finish applying on a machine that never mounted workspace state."""
+        config = Config()
+        config.agents.agy.statusline = True
+        with mock.patch.object(runtime.host_podman, "mount_inspector", side_effect=AssertionError("Podman lookup")):
+            runtime.apply_config(config)
+        self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
+
     def test_apply_retires_abandoned_antigravity_browser_entries(self):
         """Host refresh can reclaim both host and private workspace registrations after abrupt exit."""
         workspace = paths.agy_state_root(self.state, "0123456789abcdef")
@@ -512,7 +629,9 @@ class ApplyConfigTests(unittest.TestCase):
             (directory / agy_bridge.LOCK).touch()
             paths.agy_mcp_path(root).write_text('{"mcpServers": {"mine": {"command": "/mine"}}}')
             agy_bridge.reconcile_servers(root, (name,), False)
-        runtime.apply_config(Config())
+        with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
+              mock.patch.object(runtime, "managed_container_names", return_value=[])):
+            runtime.apply_config(Config())
         for root in (paths.CONTAINER_AGY_ROOT, workspace):
             registry = paths.agy_mcp_path(root)
             self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
@@ -615,6 +734,8 @@ class ApplyConfigTests(unittest.TestCase):
         revoked.host.herdr_desktop = False
         with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}),
               mock.patch("agent_box.config_menu.edit", return_value=EditResult(revoked)),
+              mock.patch.object(cli, "config_show"),
+              self.inspect_agy_box(box, running=False),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             cli.config_interactive()
         self.assertFalse(config_module.load_config().agents.agy.workflow_permissions)

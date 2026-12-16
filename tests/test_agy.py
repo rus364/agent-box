@@ -358,7 +358,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         skills = agents / "skills"
         with mock.patch.multiple(runtime, AGENTS_DIR=agents, AGENT_SKILLS_DIR=skills):
             shared = runtime.agent_tree_mounts()
-        return {"Id": "a" * 64, "State": {"Status": "running", "Pid": os.getpid()}, "Config": {
+        return {"Name": "fixture", "Id": "a" * 64, "State": {"Status": "running", "Pid": os.getpid()}, "Config": {
             "Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
                        runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.state.name,
                        runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
@@ -378,7 +378,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
               mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
               mock.patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess(
-                  [], 0, json.dumps([container]).encode(), b"")),
+                  [], 0, json.dumps([container]), "")),
               mock.patch.object(runtime, "apply_desktop_settings", return_value=[]),
               mock.patch.object(runtime.mcode_bridge, "cleanup_profiles", return_value=[])):
             runtime.apply_config(Config())
