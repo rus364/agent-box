@@ -1553,6 +1553,59 @@ class HerdrTests(unittest.TestCase):
             scope.unlink()
             runtime.protect_mounts({"/tools": (tools, False)})
 
+    def test_standalone_codex_packages_shielded_and_unrelated_path_links_ignored(self):
+        """A host Codex standalone binary under ~/.codex/packages stays protected read-only in boxes without blocking box launches, and unrelated PATH symlinks are not reserved."""
+        from agent_box.config import Config
+        from agent_box.workspace import Workspace
+
+        codex_home = runtime.CODEX_HOME
+        binary = codex_home / "packages" / "standalone" / "releases" / "0.178.0" / "bin" / "codex"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        unrelated = self.root / "unrelated-app" / "retroarch"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_text("#!/bin/sh\n")
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "codex").symlink_to(binary)
+        (tools / "retroarch").symlink_to(unrelated)
+        project = self.root / "workspace"
+        project.mkdir()
+        workspace = Workspace(project, project)
+        src = self.root / "pkg" / "agent_box"
+        src.mkdir(parents=True)
+        (src / "__main__.py").write_text("pass\n")
+
+        with (mock.patch.object(paths, "PACKAGE_ROOT", src),
+              mock.patch.dict(os.environ, {"PATH": str(tools), "HERDR_APP_HOME": str(self.root / "app")})):
+            _, _, codex_deps = herdr.protected_launchers([], None, agent="codex")
+            _, _, claude_deps = herdr.protected_launchers([], None, agent="claude")
+            self.assertIn(str(binary.resolve()), codex_deps)
+            self.assertNotIn(str(binary.resolve()), claude_deps)
+            self.assertNotIn(str(unrelated.resolve()), codex_deps)
+
+            scope = self.register_scope({"agent": "codex", "workspace": "1" * 16, "host": True}, "a" * 32)
+            scope.write_text(json.dumps(codex_deps))
+            binds = runtime.workspace_binds(workspace, [], runtime.PACKAGE_ROOT, Config())
+            self.assertEqual(binds[codex_home], (codex_home, False))
+            self.assertEqual(binds[codex_home / "packages"], (codex_home / "packages", True))
+            # Read-only ~/.codex/packages shields the reserved binary inside boxes.
+            runtime.protect_mounts(binds)
+            # Without the read-only shield or with an explicit writable child mount, protection still fires.
+            unshielded = {k: v for k, v in binds.items() if k != codex_home / "packages"}
+            with self.assertRaisesRegex(AgentBoxError, "overlaps a host recovery executable"):
+                runtime.protect_mounts(unshielded)
+            explicit_rw = {**binds, binary.parent: (binary.parent, False)}
+            with self.assertRaisesRegex(AgentBoxError, "overlaps a host recovery executable"):
+                runtime.protect_mounts(explicit_rw)
+            # Box recovery launcher accepts the same rw ~/.codex + ro ~/.codex/packages pair.
+            box_mounts = [
+                {"Type": "bind", "RW": False, "Source": str(codex_home / "packages"), "Destination": str(codex_home / "packages")},
+                {"Type": "bind", "RW": True, "Source": str(codex_home), "Destination": str(codex_home)},
+            ]
+            launcher, _, _ = herdr.protected_launchers(box_mounts, None, agent="codex")
+            self.assertIsNotNone(launcher)
+
     def abandoned_host(self, agent="codex"):
         key = "a" * 32
         with mock.patch.object(paths, "STATE_ROOT", self.root / "deleted-profile"):

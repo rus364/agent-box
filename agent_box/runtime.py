@@ -1658,6 +1658,14 @@ def workspace_binds(
         # a snapshot owned by one workspace box lifetime.
         (CODEX_HOME, CODEX_HOME, False),
         (CLAUDE_HOME, CLAUDE_HOME, False),
+    ]
+    # Standalone Codex installs its host executable under ~/.codex/packages.
+    # Keep that subtree read-only in boxes so containers use the image binary
+    # and cannot overwrite a host Codex binary reserved by Herdr recovery.
+    codex_packages = CODEX_HOME / "packages"
+    if codex_packages.is_dir() and not codex_packages.is_symlink():
+        pairs.append((codex_packages, codex_packages, True))
+    pairs += [
         # Shared tool caches/state. uv/mise own their concurrency handling;
         # Rust gets standard in-container homes backed by agent-box-private
         # persistent storage rather than the host's real ~/.cargo/~/.rustup.

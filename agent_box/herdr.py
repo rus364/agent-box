@@ -781,15 +781,53 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
         if any(os.environ.get(name) for name in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH")):
             return None
         writable = []
+        read_only_binds = []
         for mount in container["Mounts"]:
-            if mount["Type"] == "tmpfs" or mount["RW"] is False:
+            if mount["Type"] == "tmpfs":
                 continue
             source = Path(mount["Source"])
             if not source.is_absolute():
+                if mount["RW"] is False:
+                    continue
                 return None
-            writable.append(source.resolve())
+            resolved_source = source.resolve()
+            dest = mount.get("Destination")
+            target = Path(dest) if isinstance(dest, str) and dest else None
+            if mount["RW"] is False:
+                if target is not None:
+                    read_only_binds.append((target, resolved_source))
+                continue
+            writable.append((target, resolved_source))
+
+        def shielded(target, source, path):
+            if target is None or path == source or not path.is_relative_to(source):
+                return False
+            for ro_target, ro_source in read_only_binds:
+                if ro_target == target or not ro_target.is_relative_to(target) or not path.is_relative_to(ro_source):
+                    continue
+                try:
+                    if ro_target.relative_to(target) == ro_source.relative_to(source):
+                        return True
+                except ValueError:
+                    continue
+            return False
+
         def exposed(path):
-            return any(source.is_relative_to(path) or path.is_relative_to(source) for source in writable)
+            return any((source.is_relative_to(path) or path.is_relative_to(source)) and not shielded(target, source, path)
+                       for target, source in writable)
+
+        from .config import LAUNCH_AGENTS
+        recovery_commands = {
+            "agent-box", "podman", "tmux", "git", "sh", "bash", "env", "timeout",
+            "python", "python3", "node", "npm", "ssh", "xdg-open", "xclip", "xsel", "wl-paste", "wl-copy",
+        }
+        if agent is None:
+            recovery_commands.update(LAUNCH_AGENTS)
+            recovery_commands.add("mcode-tools")
+        else:
+            recovery_commands.add(agent)
+            if agent == "mcode":
+                recovery_commands.add("mcode-tools")
 
         command_dirs = {path.resolve() for path in directories}
         code = {interpreter, env_program, prefix.resolve(), exec_prefix.resolve(),
@@ -798,7 +836,8 @@ def isolated_box_launcher(container, package=None, *, search=None, dependencies=
             return None
         for directory in command_dirs:
             if directory.is_dir():
-                code.update(path.resolve() for path in directory.iterdir() if path.is_symlink())
+                code.update(path.resolve() for path in directory.iterdir()
+                            if path.name in recovery_commands and path.is_symlink())
         if exposed(package) or any(exposed(path) for path in code):
             return None
     except (KeyError, OSError, TypeError, ValueError, RuntimeError):
