@@ -42,7 +42,7 @@ from . import notify as notify_module
 from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
-from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
+from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, write_shared_text
 from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
@@ -5061,7 +5061,7 @@ def inspect_agy_box_profile(container, root):
 
 def mark_agy_box_setup(root, container_id):
     marker = root / agy_settings.WORKSPACE_SETUP
-    old, info = read_shared_file(marker)
+    old, info = agy_settings.read_workspace_setup(root)
     if old is not None and not re.fullmatch(rb"[0-9a-f]{64}\n", old):
         raise AgentBoxError(f"Invalid Antigravity workspace setup marker {marker}")
     wanted = f"{container_id}\n"
@@ -5108,7 +5108,7 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
                 errors.append(profile.skills_error)
                 defer_agy_box_setup(root, errors)
             else:
-                receipt, _ = read_shared_file(root / agy_settings.WORKSPACE_SETUP)
+                receipt, _ = agy_settings.read_workspace_setup(root)
                 ready = receipt == f"{identifier}\n".encode()
             saved = load_config()
             if ready and not saved.agents.agy.workflow_permissions and not os.path.lexists(
@@ -5378,7 +5378,13 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     check_agy_errors()
     for root, profile in profiles.items():
         if profile is not None:
-            mark_agy_box_setup(root, profile.container["Id"])
+            try:
+                mark_agy_box_setup(root, profile.container["Id"])
+            except (AgentBoxError, OSError, ValueError) as exc:
+                receipt = root / agy_settings.WORKSPACE_SETUP
+                agy_errors.append(f"Could not record Antigravity workspace setup at {receipt} ({exc})")
+                break
+    check_agy_errors()
     return report
 
 

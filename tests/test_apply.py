@@ -978,6 +978,47 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue(paths.agy_skills_config_path().is_file())
         self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
 
+    def test_antigravity_workspace_receipt_write_failure_keeps_launch_and_retry_available(self):
+        """A receipt write can fail after settings apply and still leave package refresh pending."""
+        saved = self._enabled()
+        saved.agents.agy.statusline = True
+        config_module.save_config(saved)
+        root = paths.agy_state_root(self.state, "0123456789abcdef")
+        root.mkdir(parents=True)
+        receipt = root / agy_settings.WORKSPACE_SETUP
+        with (self.inspect_agy_box(root) as container,
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(runtime, "host_main", return_value=0) as launch,
+              mock.patch("agent_box.project_config.load", return_value={}),
+              mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(cli.sys, "argv", ["agent-box", "--host", "codex"]),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            with mock.patch.object(runtime, "write_shared_text", side_effect=PermissionError("receipt denied")):
+                with self.assertRaises(SystemExit) as result:
+                    cli.main()
+                self.assertEqual(result.exception.code, 0)
+                launch.assert_called_once()
+                self.assertIn("Antigravity configuration refresh pending", log.getvalue())
+                self.assertIn(str(receipt), log.getvalue())
+                self.assertIn("receipt denied", log.getvalue())
+                self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+                self.assertFalse(receipt.exists())
+                self.assertTrue(paths.agy_settings_path(root).is_file())
+                with (mock.patch.object(cli.sys, "argv", ["agent-box", "config", "apply"]),
+                      contextlib.redirect_stderr(io.StringIO()) as manual_log,
+                      self.assertRaises(SystemExit) as manual):
+                    cli.main()
+                self.assertEqual(manual.exception.code, 1)
+                self.assertIn(str(receipt), manual_log.getvalue())
+                self.assertIn("receipt denied", manual_log.getvalue())
+                self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            with self.assertRaises(SystemExit) as retried:
+                cli.main()
+            self.assertEqual(retried.exception.code, 0)
+            self.assertIn("applied updated agent-box package", log.getvalue())
+            self.assertEqual(receipt.read_text(), f'{container["Id"]}\n')
+            self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+
     def test_antigravity_workflow_resolution_loop_leaves_package_refresh_retryable(self):
         """A pathlib symlink loop defers the grant while the rest of package apply completes."""
         config = self._fully_enabled()

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_box import agy_settings as settings, cli, paths
+from agent_box import agy_settings as settings, cli, config as config_module, paths
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -401,3 +401,80 @@ class AgySettingsTests(unittest.TestCase):
                     self.assertEqual(exit_code.exception.code, 1)
                     self.assertIn(expected, err.getvalue())
                     path.unlink()
+
+    def test_config_check_reports_active_managed_grants_for_an_old_host_workflow_directory(self):
+        """Host diagnostics use the saved opt-in and current directory even in a rendered host session."""
+        config = Config()
+        config.agents.agy.workflow_permissions = True
+        self.enterContext(mock.patch.object(config_module, "CONFIG_FILE", self.root.parent / "saved.json"))
+        self.enterContext(mock.patch("agent_box.runtime.inside_box", return_value=False))
+        config_module.save_config(config)
+        user_permissions = {"allow": [f"read_file({self.workflow})"], "ask": ["command(custom)"]}
+        profile = self.write(paths.agy_settings_path(), {"permissions": user_permissions})
+        settings.reconcile_settings(self.root, workflow_permissions=True)
+        marker = paths.agy_permissions_marker_path()
+        before = profile.read_bytes(), marker.read_bytes()
+        snapshot = self.write(self.root.parent / "snapshot.json", {"container": False})
+        for environment in ({}, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}):
+            with (self.subTest(environment=environment), mock.patch.dict(os.environ, environment),
+                  contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+                cli.config_command(["check", "agy"])
+                self.assertIn("no blocking", out.getvalue())
+                with (mock.patch.object(paths, "WORKFLOW_STATE", self.workflow.with_name("new-workflow")),
+                      self.assertRaises(SystemExit) as status):
+                    cli.config_command(["check", "agy"])
+                self.assertEqual(status.exception.code, 1)
+                self.assertIn("exceed the saved host policy", err.getvalue())
+                self.assertIn("agent-box config apply", err.getvalue())
+                self.assertNotIn("agent-box config check agy", err.getvalue())
+                self.assertEqual((profile.read_bytes(), marker.read_bytes()), before)
+
+        profile = self.write(profile, {"permissions": user_permissions})
+        original = profile.read_bytes()
+        with (mock.patch.object(paths, "WORKFLOW_STATE", self.workflow.with_name("new-workflow")),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            cli.config_command(["check", "agy"])
+        self.assertIn("no blocking", out.getvalue())
+        self.assertEqual((profile.read_bytes(), marker.read_bytes()), (original, before[1]))
+
+    def test_config_check_keeps_box_and_explicit_profile_diagnostics_local(self):
+        """The same pathname can name boxed rules or a fixture beyond saved host policy."""
+        settings.reconcile_settings(self.root, workflow_permissions=True)
+        saved = self.write(self.root.parent / "saved.json", {})
+        for inside_box, container, config_file in (
+            (True, False, saved), (False, True, saved), (False, False, saved.with_name("missing.json")),
+        ):
+            snapshot = self.write(self.root.parent / "snapshot.json", {"container": container})
+            with (self.subTest(inside_box=inside_box, container=container),
+                  mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+                  mock.patch.object(config_module, "CONFIG_FILE", config_file),
+                  mock.patch.object(config_module, "load_config", side_effect=AssertionError("read saved host policy")),
+                  mock.patch("agent_box.runtime.inside_box", return_value=inside_box),
+                  contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO())):
+                cli.config_command(["check", "agy"])
+            self.assertIn("no blocking", out.getvalue())
+
+        with (mock.patch.object(config_module, "effective_config", return_value=Config()),
+              mock.patch.object(settings, "verify_workflow_permissions") as verify):
+            self.assertEqual(settings.check_profile(self.root)[2], [])
+        verify.assert_not_called()
+
+    def test_workspace_setup_receipt_reads_and_cleanup_preserve_redirected_paths(self):
+        """A receipt belonging to another profile cannot admit setup or be retired through a symlink."""
+        other = self.root.with_name("other-profile")
+        other.mkdir()
+        original = other / settings.WORKSPACE_SETUP
+        original.write_text("a" * 64 + "\n")
+        self.root.symlink_to(other, target_is_directory=True)
+        for operation in (settings.read_workspace_setup, settings.clear_workspace_setup):
+            with self.assertRaisesRegex(AgentBoxError, "Redirected Antigravity directory"):
+                operation(self.root)
+        self.root.unlink()
+        self.root.mkdir()
+        receipt = self.root / settings.WORKSPACE_SETUP
+        receipt.symlink_to(original)
+        for operation in (settings.read_workspace_setup, settings.clear_workspace_setup):
+            with self.assertRaisesRegex(ValueError, "non-regular settings file"):
+                operation(self.root)
+        self.assertEqual(receipt.readlink(), original)
+        self.assertEqual(original.read_text(), "a" * 64 + "\n")

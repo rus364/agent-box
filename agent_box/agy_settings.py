@@ -285,8 +285,7 @@ def verify_workflow_permissions(root, *, workflow_box=None):
                 raise AgentBoxError(". ".join([message, *report]))
     except (AgentBoxError, OSError, RecursionError, ValueError) as exc:
         raise AgentBoxError(f"Cannot verify Antigravity workflow permissions. {str(exc).rstrip('.')}. "
-                            "Run agent-box config check agy and resolve any reported conflicts, "
-                            "then run agent-box config apply before retrying.") from exc
+                            "Resolve the reported problem and run agent-box config apply from a host terminal.") from exc
 
 
 def _publish(path, data, changed, original, info, marker_path=None, ownership=None, added=None, *,
@@ -498,21 +497,27 @@ def cleanup_workspace_states(state_root, *, report=None):
     return errors
 
 
-def clear_workspace_setup(root):
+def read_workspace_setup(root):
     marker = root / WORKSPACE_SETUP
     _check_directory(root, marker)
-    original, info = read_shared_file(marker)
+    return read_shared_file(marker)
+
+
+def clear_workspace_setup(root):
+    original, info = read_workspace_setup(root)
     if original is not None and re.fullmatch(rb"[0-9a-f]{64}\n", original):
-        retire_shared_file(marker, original, info)
+        retire_shared_file(root / WORKSPACE_SETUP, original, info)
 
 
 def check_profile(root=None):
     from . import agy_bridge
-    from .config import effective_config
+    from .config import effective_config, session_snapshot_only
 
-    root = paths.CONTAINER_AGY_ROOT if root is None else root
     warnings, errors = [], []
     config = effective_config(include_project=False)
+    check_saved_permissions = (root is None and not getattr(config, "_session_container", False)
+                               and not session_snapshot_only())
+    root = paths.CONTAINER_AGY_ROOT if root is None else root
     for name, path, marker in (
         ("settings", paths.agy_settings_path(root), paths.agy_permissions_marker_path(root)),
         ("hooks", paths.agy_hooks_path(root), paths.agy_hooks_marker_path(root)),
@@ -535,6 +540,8 @@ def check_profile(root=None):
                     errors.append(f"Invalid statusLine in {path}: expected an object")
                 elif _custom_statusline(statusline, config.agents.agy.statusline):
                     warnings.append(f"Custom Antigravity statusLine in {path}")
+                if check_saved_permissions:
+                    verify_workflow_permissions(root)
             elif name == "hooks":
                 events = {"SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"}
                 for group, entry in content.items():
