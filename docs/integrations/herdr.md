@@ -86,8 +86,10 @@ root conversation. After a crash, Herdr resumes the confirmed ID with
 `-c` can also record the exact selected ID. Box recovery uses the original
 private Antigravity state. If the account, workspace trust or settings
 change, use manual recovery. A refreshed OAuth credential can require
-manual recovery. Remote Control and other session-only flags retain live
-reattachment.
+manual recovery. Antigravity launches always use the system account’s
+passwd home. Herdr checks it before accepting account evidence and
+rechecks linked-worktree Git access during cold recovery. Remote Control
+and other session-only flags retain live reattachment.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,

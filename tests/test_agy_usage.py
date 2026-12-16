@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from agent_box import agy, cli, paths, runtime, statusline, usage
-from agent_box.config import Config, StatuslineConfig
+from agent_box.config import AGENT_PROXY_FILE, Config, StatuslineConfig
 
 
 class AgyUsageTests(unittest.TestCase):
@@ -146,3 +146,27 @@ class AgyUsageTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
             self.assertIn("API-key billing has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
+
+    def test_usage_resolves_proxy_only_for_live_queries(self):
+        """The live lookup uses the saved proxy or a shell's rendered proxy handoff."""
+        config = Config()
+        config.agents.proxy.enabled = True
+        config.agents.proxy.url = "http://proxy.invalid:3128"
+        config.agents.proxy.username = "fixture"
+        config.agents.proxy.password = "secret"
+        handoff = self.root / "proxy.json"
+        handoff.write_text(json.dumps(config.agents.proxy.environment()))
+        for boxed in (False, True):
+            config.agents.proxy.enabled = not boxed
+            env = {"HOME": "/ignored", **({AGENT_PROXY_FILE: str(handoff)} if boxed else {})}
+            with (self.subTest(boxed=boxed),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=config),
+                  mock.patch.dict(os.environ, env),
+                  mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run):
+                self.assertFalse(usage.usage_snapshot("agy", no_cache=True, allow_refresh=False)["fresh"])
+                run.assert_not_called()
+                data = usage.usage_snapshot("agy", no_cache=True)
+                self.assertEqual(data["source"], "live")
+                self.assertNotIn("secret", json.dumps(data))
+                self.assertEqual(run.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
+                self.assertEqual(run.call_args.kwargs["env"]["HTTPS_PROXY"], "http://fixture:secret@proxy.invalid:3128")

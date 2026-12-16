@@ -432,7 +432,9 @@ credentials are never renewed by agent-box.
 
 Antigravity usage reads the native Google OAuth subscription through
 `agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
-account. Plain and JSON output identify Gemini and third-party pools when
+account. Live usage and its login checks use the same agent proxy settings
+as a regular launch, including a workspace shell’s proxy handoff.
+Plain and JSON output identify Gemini and third-party pools when
 returned. Gemini API-key billing has no subscription quota. A short-lived
 quota cache is tied to the current file-backed login. For other credential
 stores, explicit usage checks the native Google OAuth login before and after

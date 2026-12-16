@@ -1531,6 +1531,8 @@ def native_account(agent, home, environment, *, settings=None):
 
 
 def agy_native_account(home, environment, settings):
+    if environment.get("HOME", str(paths.HOST_HOME)) != str(paths.HOST_HOME):
+        return None
     if settings.get("modelProvider") == "gemini":
         key = environment.get("GEMINI_API_KEY")
         return ["gemini", hashlib.sha256(key.encode()).hexdigest()] if key else None
@@ -1555,6 +1557,8 @@ def agy_settings_policy(cwd, environment, *, confirmed):
     account = None
     try:
         for path in files:
+            if path.is_relative_to(home):
+                agy_settings._check_directory(home, path)
             if path == registry:
                 data, _, _ = agy_settings.read_mcp_registry(path)
             else:

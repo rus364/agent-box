@@ -41,7 +41,7 @@ from . import notify as notify_module
 from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
-from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
+from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
@@ -1019,11 +1019,7 @@ def prepare_container_lifetime_state(
     if getattr(config, "_mcode_state", False):
         mcode_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if getattr(config, "_agy_state", False):
-        root = agy_state_root(STATE_ROOT, runtime_state.root.name)
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if getattr(config, "_agy_setup", True):
-            for line in apply_config(config, agy_workspace=root):
-                print(f"agent-box: {line}", file=sys.stderr)
+        agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
@@ -1870,6 +1866,42 @@ def box_workflow_storage(config, rest, spec, cwd, git_env):
                                   checkout=checkout[0] if checkout else None, writable=writable)
 
 
+def agy_workflow_git(config, cwd, environment, *, binds=None, container=None):
+    from .repo_binding import BINDING_FILE, repository_root
+
+    def visible(path):
+        if binds is None:
+            return True
+        covering = next((parent for parent in (path, *path.parents) if parent in binds), None)
+        return covering is not None and binds[covering] == (covering, False)
+
+    root = next((parent for parent in (cwd, *cwd.parents) if os.path.lexists(parent / ".git")), None)
+    if root is None:
+        return None
+    if not (root / BINDING_FILE).is_file() and not getattr(config, "_launch", {}).keys() & {"tracker", "project"}:
+        return None
+    try:
+        if not bound_workflow_checkout(config, root):
+            return None
+        directory = agy.linked_git_directory(root / ".git", environment, visible=visible)
+        if directory is not None:
+            if container:
+                checkout = running_box_checkout(container, cwd, environment)
+                verified = checkout is not None and checkout[0] == root and checkout[2] == directory
+                verified = verified and not any(
+                    target.is_relative_to(directory) and binds[target] != (target, False) for target in binds
+                )
+            else:
+                verified = repository_root(cwd, environ=environment, require_inside=True) == root
+            if not verified:
+                raise AgentBoxError("Antigravity cannot verify linked-worktree Git metadata in the launch environment. "
+                                    "Use an ordinary linked worktree with the common .git writable and visible.")
+        return directory
+    except AgentBoxError as exc:
+        warn(str(exc))
+        return None
+
+
 def kvm_args(config: Config, enabled: bool = True) -> list[str]:
     """``/dev/kvm`` passthrough, when there is something in the box to use it.
 
@@ -2472,6 +2504,7 @@ class WorkspaceContainerSpec:
     joined_cluster: tuple[str, str, int] | None = None
     check_mcode: bool = False
     check_agy: bool = False
+    setup_agy: bool = False
 
 
 def explicit_mounts_hash(mounts):
@@ -3694,6 +3727,9 @@ def launch_in_workspace_container(
             with mount_admission_lock():
                 ensure_workspace_container(spec)
             cleanup.push(finish_launch)
+            if spec.setup_agy:
+                for line in prepare_agy_box_profile(spec):
+                    warn(line)
             if clipboard_input:
                 target = None
                 admitted = inspect_workspace_container(spec.name)
@@ -3833,6 +3869,9 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     if agent in ("codex", "claude", "agy"):
         env.pop(mcode.BROKER, None)
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != mcode.BROKER]
+    if agent == "agy":
+        forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "HOME"]
+        forwarded.append(f"--env=HOME={HOST_HOME}")
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
         if sep and name in AGENT_PROXY_VARIABLES:
@@ -4263,7 +4302,6 @@ def _runtime_main(
         agy.check_bundled_command(rest)
     requested_agy = options.agy_state or (agent == "agy" and not agy.invocation(rest).info)
     config._agy_state = requested_agy
-    config._agy_setup = apply_integrations
     if existing is not None:
         has_agy_state = (
             paths.CONTAINER_AGY_ROOT in existing.binds
@@ -4322,7 +4360,6 @@ def _runtime_main(
 
     # Decided before the channel is claimed, because the claim records it.
     desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
-    config._agy_desktop = bool(desktop_created and apply_integrations)
     # A failed admission can indicate a writable launcher bundle. Retrying
     # must use the ordinary provider path without loading any Desktop helper.
     herdr_terminal = bool(desktop_created)
@@ -4377,6 +4414,9 @@ def _runtime_main(
     remote = not api_provider and remote_control_invocation(agent, rest, options)
     codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
     scoped_git = fresh_codex and config.workflow.enabled
+    agy_git = (agent == "agy" and apply_integrations and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
+               and config.workflow.enabled
+               and config.agents.agy.workflow_permissions and agy.workflow_git_candidate(rest))
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
     herdr_rollback = ExitStack()
     started_cluster = None
@@ -4422,11 +4462,6 @@ def _runtime_main(
                                             setup=not apply_integrations)
         elif agent == "agy":
             command = [agy.BINARY, *agy.container_args(rest, bypass_permissions=config.agents.agy.bypass_permissions)]
-            browsers = {name: browser.box_client(directory) for name, directory in
-                        ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            command = agy_bridge.command(command, browsers, container=True)
-            if config.box.links.enabled and agy.invocation(rest).command == "login":
-                command = [*BOX_HELPER, "_session", "agy", "--login-links", *command]
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -4442,17 +4477,27 @@ def _runtime_main(
                                             cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
         else:
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
+        if apply_integrations and has_agy_state and agent != "doctor":
+            spec = replace(spec, setup_agy=True)
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         provider_gate = None
 
-        def invocation_for(roots, command=command):
+        def invocation_for(roots, command=command, *, agy_dir=None):
             nonlocal provider_gate
             pane_env = None
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
+            if agent == "agy":
+                if agy_dir is not None:
+                    command = [command[0], *agy.workflow_git_args(command[1:], agy_dir)]
+                browsers = {name: browser.box_client(directory) for name, directory in
+                            ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
+                command = agy_bridge.command(command, browsers, container=True)
+                if config.box.links.enabled and agy.invocation(rest).command == "login":
+                    command = [*BOX_HELPER, "_session", "agy", "--login-links", *command]
             prefix = []
             if api_provider:
                 # Restore pane or direct settings before resolving the named
@@ -4531,7 +4576,7 @@ def _runtime_main(
                         route_env[herdr.RUN_ENV] = f"{agent}/{herdr_key}"
                     provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        created_ms=desktop_created, spec=spec,
-                                                       workflow_dirs=roots if not codex_remote else (),
+                                                       workflow_dirs=(agy_dir,) if agy_dir else roots if not codex_remote else (),
                                                        route_env=route_env, telegram=bool(channel))
                     herdr_rollback.callback(herdr.cancel_box_start, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
@@ -4553,7 +4598,9 @@ def _runtime_main(
 
         def box_invocation():
             roots = box_workflow_storage(config, rest, spec, workspace.cwd, git_env) if scoped_git else []
-            return invocation_for(roots)
+            agy_dir = agy_workflow_git(config, workspace.cwd, box_git_environment(config), binds=spec.binds,
+                                       container=spec.admitted_id or spec.name) if agy_git else None
+            return invocation_for(roots, agy_dir=agy_dir)
 
         bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
@@ -4576,7 +4623,7 @@ def _runtime_main(
         if fresh_codex and not scoped_git:
             source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
             codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
-        if scoped_git or herdr_terminal:
+        if scoped_git or agy_git or herdr_terminal:
             try:
                 rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
             finally:
@@ -4858,8 +4905,107 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     return recovery
 
 
+def mounted_agy_skills(container, root):
+    """Use the shared tree selected by this container's lifetime environment."""
+    destination = str(paths.CONTAINER_AGY_ROOT)
+    mounts = container.get("Mounts", [])
+    if not any(m.get("Type") == "bind" and m.get("Destination") == destination
+               and m.get("Source") == str(root) and m.get("RW") is True for m in mounts):
+        return None
+    binds = inspected_bind_mounts(container)
+    agy.check_image_mounts(binds)
+    if any(path != paths.CONTAINER_AGY_ROOT
+           and (path.is_relative_to(paths.CONTAINER_AGY_ROOT) or paths.CONTAINER_AGY_ROOT.is_relative_to(path))
+           for path in map(Path, binds)):
+        raise AgentBoxError("Overlapping Antigravity profile mounts. Stop the box and choose narrower mounts")
+    values = [entry.partition("=")[2] for entry in container.get("Config", {}).get("Env", [])
+              if entry.startswith("AGENT_BOX_AGENTS_DIR=")]
+    if not values:
+        return paths.DEFAULT_AGENTS_DIR / "skills"
+    skills = Path(values[-1]) / "skills"
+    covering = [m for m in mounts if m.get("Destination") and skills.is_relative_to(Path(m["Destination"]))]
+    mount = max(covering, key=lambda m: len(Path(m["Destination"]).parts), default={})
+    if (len(values) != 1 or not skills.is_absolute() or skills.resolve() != skills
+            or (skills.exists() and not skills.is_dir())
+            or mount.get("Type") != "bind" or mount["Destination"] != mount.get("Source")):
+        raise AgentBoxError(f"Cannot verify Antigravity's mounted skills directory {skills}. "
+                            "Stop and relaunch the box with the intended shared skills tree")
+    return skills
+
+
+def mark_agy_box_setup(root, container_id):
+    marker = root / agy_settings.WORKSPACE_SETUP
+    old, info = read_shared_file(marker)
+    if old is not None and not re.fullmatch(rb"[0-9a-f]{64}\n", old):
+        raise AgentBoxError(f"Invalid Antigravity workspace setup marker {marker}")
+    wanted = f"{container_id}\n"
+    if old != wanted.encode():
+        write_shared_text(marker, wanted, old, info)
+
+
+def prepare_agy_box_profile(spec):
+    from . import upgrades
+
+    if upgrades.in_session() or inside_box():
+        return []
+    root = agy_state_root(STATE_ROOT, spec.workspace_id)
+    container = inspect_workspace_container(spec.admitted_id or spec.name)
+    identifier = (container or {}).get("Id", "")
+    if (not container or not _container_belongs_to_workspace(container, spec.workspace_id)
+            or container.get("State", {}).get("Status") != "running"
+            or not re.fullmatch(r"[0-9a-f]{64}", identifier)):
+        raise AgentBoxError("Cannot verify the workspace box before preparing Antigravity integrations")
+    with upgrades.apply_lock():
+        try:
+            skills = mounted_agy_skills(container, root)
+            if skills is None:
+                raise AgentBoxError(agy.STATE_UNAVAILABLE)
+            receipt, _ = read_shared_file(root / agy_settings.WORKSPACE_SETUP)
+            if receipt == f"{identifier}\n".encode():
+                return []
+            report = apply_config(load_config(), agy_workspace=root, agy_skills_dir=skills)
+            mark_agy_box_setup(root, identifier)
+            return report
+        except (AgentBoxError, OSError, ValueError) as exc:
+            if spec.check_agy:
+                raise AgentBoxError(str(exc)) from exc
+            return [str(exc)]
+
+
+def running_agy_box_profiles(workspaces, errors):
+    """Resolve optional workspace skills only from verified local container mounts."""
+    executable = host_podman.mount_inspector() if workspaces else None
+    if not executable:
+        return {}
+    try:
+        names = managed_container_names(local=True, executable=executable, timeout=5)
+        if not names:
+            return {}
+        result = subprocess.run([executable, "--remote=false", "container", "inspect", *names],
+                                env=host_podman.local_environment(), capture_output=True, timeout=5)
+        if result.returncode:
+            return {}
+        containers = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    profiles = {}
+    for container in containers:
+        workspace_id = container.get("Config", {}).get("Labels", {}).get(WORKSPACE_CONTAINER_WORKSPACE_LABEL)
+        root = workspaces.get(workspace_id)
+        identifier = container.get("Id", "")
+        if (root is not None and _container_belongs_to_workspace(container, workspace_id)
+                and container.get("State", {}).get("Status") == "running"
+                and re.fullmatch(r"[0-9a-f]{64}", identifier)):
+            try:
+                if (skills := mounted_agy_skills(container, root)) is not None:
+                    profiles[root] = (identifier, skills)
+            except (AgentBoxError, OSError, ValueError) as exc:
+                errors.append(str(exc))
+    return profiles
+
+
 def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False,
-                 desktop_app_dir=None, mcode_session=None, agy_workspace=None) -> list[str]:
+                 desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -4874,7 +5020,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     lock; unchanged launches and rendered sessions never reapply host settings.
 
     ``session`` refreshes the shipped skills and agent profiles. Antigravity
-    settings and hooks are shared with the host even in a workspace box.
+    profile reconciliation uses the saved settings from a host terminal.
     The native Codex daemon is reconciled only when the saved opt-in is enabled.
 
     Returns the human-facing lines describing what happened, so every caller
@@ -4888,7 +5034,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
-    def reconcile_agy(root, *, container, skills=True):
+    def reconcile_agy(root, *, container, skills_dir):
         saved = getattr(config, "_project_base", config)
         selected = saved.agents.agy
 
@@ -4910,10 +5056,10 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
         notify = saved.host.notifications.usable
         reconcile(agy_settings.reconcile_hooks, paths.agy_hooks_path(root),
                   notify or os.path.lexists(paths.agy_hooks_marker_path(root)), notify=notify)
-        if skills:
+        if skills_dir is not None:
             reconcile(agy_settings.reconcile_skills, paths.agy_skills_config_path(root),
-                      AGENT_SKILLS_DIR != paths.DEFAULT_AGENTS_DIR / "skills"
-                      or os.path.lexists(paths.agy_skills_marker_path(root)), skills_dir=AGENT_SKILLS_DIR)
+                      skills_dir != paths.DEFAULT_AGENTS_DIR / "skills"
+                      or os.path.lexists(paths.agy_skills_marker_path(root)), skills_dir=skills_dir)
 
     def check_agy_errors():
         if agy_errors:
@@ -4923,16 +5069,16 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     if agy_workspace is not None:
         if not apply_agy:
             return report
-        reconcile_agy(agy_workspace, container=True)
+        reconcile_agy(agy_workspace, container=True, skills_dir=agy_skills_dir)
         saved = getattr(config, "_project_base", config)
-        if not saved.host.herdr_desktop or (getattr(config, "_agy_desktop", False)
-                                            or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME)):
+        if not saved.host.herdr_desktop or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME):
             report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace, cleanup_errors=agy_errors))
         report.extend(agy_bridge.cleanup(agy_workspace, report=report))
         check_agy_errors()
         return report
 
     ensure_state_dirs()
+    profiles = {}
     if not session:
         notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
         from . import codex_settings
@@ -4956,10 +5102,12 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
         report.extend(apply_desktop_settings(config, agy_errors=agy_errors))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
         if apply_agy:
-            reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False)
-            for root in agy_settings.workspace_states(STATE_ROOT):
-                # Each box retains the skill tree mounted for its lifetime.
-                reconcile_agy(root, container=True, skills=False)
+            reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False, skills_dir=AGENT_SKILLS_DIR)
+            workspaces = {root.name: root for root in agy_settings.workspace_states(STATE_ROOT)}
+            profiles = running_agy_box_profiles(workspaces, agy_errors)
+            for root in workspaces.values():
+                _, skills = profiles.get(root, (None, None))
+                reconcile_agy(root, container=True, skills_dir=skills)
             report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.
@@ -4967,6 +5115,8 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     from . import agent_profiles
     report.extend(agent_profiles.sync(getattr(config, "_project_base", config), CODEX_HOME, CLAUDE_HOME))
     check_agy_errors()
+    for root, (identifier, _) in profiles.items():
+        mark_agy_box_setup(root, identifier)
     return report
 
 
@@ -5486,6 +5636,8 @@ def _host_main(
                 if key not in forwarded:
                     env.pop(key, None)
         env.update(config.box.env.set)
+        if agent == "agy":
+            env = agy.native_environment(env)
         if "PATH" in config.box.env.set:
             env["PATH"] = coordinator_path(env)
         if agent in ("codex", "claude", "agy") and env.pop(mcode.BROKER, None):
@@ -5609,6 +5761,11 @@ def _host_main(
             if call.data_dir:
                 env[mcode.DATA_ENV] = str(workspace.cwd / call.data_dir)
         elif agent == "agy":
+            if (not os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and config.workflow.enabled
+                    and config.agents.agy.workflow_permissions and agy.workflow_git_candidate(rest)):
+                roots = [directory] if (directory := agy_workflow_git(config, workspace.cwd, env)) else []
+                if roots:
+                    command = [command[0], *agy.workflow_git_args(command[1:], roots[0])]
             command = agy_bridge.command(command, browsers)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
@@ -5635,7 +5792,7 @@ def _host_main(
                         def prepare_recovery():
                             herdr.start_record(key, agent, workspace, config, options, rest, api_provider,
                                                created_ms=desktop_created,
-                                               workflow_dirs=roots if workflow_state.HANDOFF_DIR_ENV in env else (),
+                                               workflow_dirs=roots if agent == "agy" or workflow_state.HANDOFF_DIR_ENV in env else (),
                                                route_env=desktop_env)
                             rollback.callback(herdr.retire, agent, key)
 

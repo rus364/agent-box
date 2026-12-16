@@ -499,7 +499,7 @@ def agy_usage_from_payload(obj):
 
 
 def _agy_snapshot(no_cache, allow_refresh):
-    from .runtime import runtime_config_base
+    from .runtime import agent_proxy_environment, runtime_config_base, separate_agent_proxy
 
     cached_windows, observed = [], 0
     identity = None
@@ -508,8 +508,7 @@ def _agy_snapshot(no_cache, allow_refresh):
         config = runtime_config_base()
         if executable == agy.BINARY and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
-        env = os.environ | config.box.env.overlay().set
-        env["HOME"] = str(paths.HOST_HOME)
+        env = agy.native_environment(os.environ | config.box.env.overlay().set)
         if agy.api_key_billing(env):
             raise AgentBoxError("API-key billing has no Antigravity subscription quota")
         identity = _agy_file_identity()
@@ -532,6 +531,9 @@ def _agy_snapshot(no_cache, allow_refresh):
         if not allow_refresh:
             cached_windows = []
             raise AgentBoxError("No fresh cached Antigravity usage")
+        with separate_agent_proxy() as inherited:
+            env = agy.native_environment(os.environ | config.box.env.overlay().set
+                                         | agent_proxy_environment(config, inherited))
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
         if identity is None and status is None:
             raise AgentBoxError("Sign in with agy login to check subscription quota")

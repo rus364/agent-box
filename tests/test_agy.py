@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase, mock
 
-from agent_box import agy, cli, config, launch_options, mcode, paths, project_config, runtime, upgrades
+from agent_box import agy, agy_settings, cli, config, launch_options, mcode, paths, project_config, runtime, upgrades
 from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -265,6 +265,110 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             runtime.prepare_container_lifetime_state(self.config, mount_notifications=False, runtime_state=runtime_state)
         self.assertEqual(token.read_text(), "fixture")
 
+    def test_guided_setup_box_finalizes_once_using_mounted_skills_and_saved_settings(self):
+        """A reused box can finish setup through an ordinary launch after read-only guided setup."""
+        with self.assertRaises(SystemExit):
+            runtime.runtime_main(["agy"], runtime.PACKAGE_ROOT, LaunchOptions(tmux=False), apply_integrations=False)
+        initial = self.launch.call_args.args[0]
+        self.assertFalse(initial.setup_agy)
+        self.assertTrue(self.plan_launch(["agy"]).args[0].setup_agy)
+        container, skills = self.agy_container_fixture()
+        running = replace(initial, admitted_id=container["Id"], creation_config=self.join_policy())
+        self.config.agents.agy.workflow_permissions = True
+        saved = Config()
+        with (mock.patch.object(runtime, "existing_workspace_spec", return_value=running),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(upgrades, "PACKAGE_APPLY_LOCK", self.root / "apply.lock"),
+              mock.patch.object(runtime, "load_config", return_value=saved),
+              mock.patch.object(runtime, "apply_config", wraps=runtime.apply_config) as apply):
+            self.assertFalse(paths.agy_skills_config_path(self.state).exists())
+            spec = self.plan_launch(["shell"]).args[0]
+            self.assertTrue(spec.setup_agy)
+            with mock.patch.object(upgrades, "in_session", return_value=True):
+                self.assertEqual(runtime.prepare_agy_box_profile(spec), [])
+            self.assertFalse(paths.agy_skills_config_path(self.state).exists())
+            runtime.prepare_agy_box_profile(spec)
+            self.assertEqual(json.loads(paths.agy_skills_config_path(self.state).read_text()),
+                             {"entries": [{"path": str(skills)}]})
+            self.assertFalse(paths.agy_settings_path(self.state).exists())
+            self.assertEqual(runtime.prepare_agy_box_profile(spec), [])
+            apply.assert_called_once_with(saved, agy_workspace=self.state, agy_skills_dir=skills)
+            container["Mounts"].pop()
+            self.assertIn("Cannot verify Antigravity's mounted skills", runtime.prepare_agy_box_profile(spec)[0])
+        self.assertEqual(agy_settings.cleanup_workspace_states(runtime.STATE_ROOT), [])
+        self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
+
+    def agy_container_fixture(self):
+        self.state.mkdir(parents=True)
+        agents = self.root / "mounted-agents"
+        skills = agents / "skills"
+        skills.mkdir(parents=True)
+        container = {"Id": "a" * 64, "State": {"Status": "running"}, "Config": {
+            "Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
+                       runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.state.name,
+                       runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA},
+            "Env": [f"AGENT_BOX_AGENTS_DIR={agents}"],
+        }, "Mounts": [
+            {"Type": "bind", "Destination": str(self.target), "Source": str(self.state), "RW": True},
+            {"Type": "bind", "Destination": str(agents), "Source": str(agents), "RW": False},
+        ]}
+        return container, skills
+
+    def test_global_apply_uses_existing_boxes_mounts_and_revokes_saved_permissions(self):
+        """Applying on the host retires owned grants and initializes the mounted custom skill source."""
+        container, skills = self.agy_container_fixture()
+        agy_settings.reconcile_settings(self.state, statusline=True, container=True)
+        with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
+              mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
+              mock.patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess(
+                  [], 0, json.dumps([container]).encode(), b"")),
+              mock.patch.object(runtime, "apply_desktop_settings", return_value=[]),
+              mock.patch.object(runtime.mcode_bridge, "cleanup_profiles", return_value=[])):
+            runtime.apply_config(Config())
+        self.assertEqual(json.loads(paths.agy_settings_path(self.state).read_text()), {})
+        self.assertEqual(json.loads(paths.agy_skills_config_path(self.state).read_text()),
+                         {"entries": [{"path": str(skills)}]})
+        self.assertEqual((self.state / agy_settings.WORKSPACE_SETUP).read_text().strip(), container["Id"])
+
+    def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
+        """Normal checkouts and unsafe or unselected paths leave the native argument list intact."""
+        primary = self.root / "primary"
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(["git", "init", "-q", str(primary)], env=env, check=True)
+        subprocess.run(["git", "-C", str(primary), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "--allow-empty", "-qm", "fixture"], env=env, check=True)
+        linked = self.root / "linked"
+        subprocess.run(["git", "-C", str(primary), "worktree", "add", "-qb", "linked", str(linked)], env=env, check=True)
+        common = primary / ".git"
+        self.config.workflow.enabled = True
+        self.config._launch = {"project": "fixture", "tracker": "https://example.invalid"}
+        args = ["--add-dir", "/somewhere", "--", "--settings"]
+        with (mock.patch.object(runtime, "bound_workflow_checkout", return_value=True),
+              mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/agy"),
+              mock.patch.object(runtime, "prepare_repository_guidance"),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None)):
+            for opt_in, root, native, expected in (
+                (False, linked, args, args),
+                (True, primary, args, args),
+                (True, linked, args, ["--add-dir", str(common), *args]),
+                (True, linked, ["--settings", "{}"], ["--settings", "{}"]),
+            ):
+                with (self.subTest(opt_in=opt_in, root=root, native=native),
+                      mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)),
+                      mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                    self.config.agents.agy.workflow_permissions = opt_in
+                    self.assertEqual(runtime.host_main("agy", native, LaunchOptions(tmux=False)), 0)
+                    self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", *expected])
+            with mock.patch.object(runtime, "running_box_checkout", return_value=(linked, common / "worktrees/linked", common)):
+                binds = {linked: (linked, False), common: (common, False)}
+                self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, binds=binds, container="fixture"), common)
+                binds[common] = (common, True)
+                self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env, binds=binds, container="fixture"))
+            backlink = common / "worktrees/linked/gitdir"
+            backlink.write_text(str(primary / ".git") + "\n")
+            self.assertIsNone(runtime.agy_workflow_git(self.config, linked, env))
+
     def test_inherited_provider_credentials_and_integrations_are_not_granted(self):
         """Only the configured notification pair reaches an opted-in Antigravity launch."""
         self.config.agents.host_env.api_keys = True
@@ -462,15 +566,27 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                         self.assertEqual(str(error.exception), agy.STATE_UNAVAILABLE)
                         call.assert_not_called()
 
-    def test_bare_host_uses_native_default_and_inherits_native_environment(self):
-        """Host launch uses the installed CLI and leaves its own account and installer available."""
+    def test_host_uses_passwd_home_even_with_a_user_overlay(self):
+        """Profile rendering and the native provider must always see the same account."""
         self.config.agents.default = "agy"
-        with (mock.patch.dict(os.environ, {"HOME": str(self.root / "native")}, clear=True),
+        with (mock.patch.object(runtime, "launch_config", side_effect=self.real_launch_config),
+              mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.dict(os.environ, {"HOME": str(self.root / "inherited")}, clear=True),
               mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/agy"),
               mock.patch.object(runtime.subprocess, "call", return_value=17) as call):
-            self.assertEqual(runtime.host_main(None, ["update"]), 17)
+            options = LaunchOptions(env=[("HOME", str(self.root / "explicit"))])
+            self.assertEqual(runtime.host_main(None, ["update"], options), 17)
         self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", "update"])
-        self.assertEqual(call.call_args.kwargs["env"]["HOME"], str(self.root / "native"))
+        self.assertEqual(call.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
+
+    def test_box_route_uses_passwd_home_before_provider_preflight(self):
+        """The observer must receive the same home as the image's Antigravity shim."""
+        config = Config()
+        config.box.env.set["HOME"] = str(self.root / "explicit")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root / "inherited")}, clear=True):
+            invocation, _ = runtime.invocation_env(config, "agy")
+        self.assertEqual([arg for arg in invocation if arg.startswith("HOME")], [f"HOME={paths.HOST_HOME}"])
 
     def test_state_and_binary_mount_boundaries(self):
         """Protect private state and the image binary while allowing ordinary binds without managed state."""

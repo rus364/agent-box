@@ -936,11 +936,12 @@ def config_command(args: list[str]) -> None:
         print(f"MiniMax: no hook or browser registration conflicts in {directory}")
     elif args == ["check", "agy"]:
         from . import agy_settings
-        directory, warnings = agy_settings.check_profile()
+        directory, warnings, errors = agy_settings.check_profile()
         for warning in warnings:
             print(f"agent-box: {warning}", file=sys.stderr)
-        if not warnings:
-            print(f"Antigravity: no settings or registration conflicts in {directory}")
+        if errors:
+            die("\n".join(errors))
+        print(f"Antigravity: no blocking settings or registration conflicts in {directory}")
     elif args == ["apply"]:
         config_apply()
     else:

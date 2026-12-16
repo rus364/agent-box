@@ -1,6 +1,8 @@
 """Antigravity settings belong to the user, including entries identical to defaults."""
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_box import agy_settings as settings, paths
+from agent_box import agy_settings as settings, cli, paths
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -150,7 +152,8 @@ class AgySettingsTests(unittest.TestCase):
                 self.assertTrue(any("preserved custom Antigravity statusLine" in line for line in report))
                 self.assertEqual(profile.read_bytes(), original)
                 with mock.patch("agent_box.config.effective_config", return_value=Config()):
-                    _, warnings = settings.check_profile()
+                    _, warnings, errors = settings.check_profile()
+                self.assertFalse(errors)
                 self.assertTrue(any("Custom Antigravity statusLine" in line for line in warnings))
 
     def test_skill_relocation_preserves_user_entries_and_drops_owned_sources(self):
@@ -230,10 +233,11 @@ class AgySettingsTests(unittest.TestCase):
         config.agents.agy.statusline = True
         with mock.patch("agent_box.config.effective_config", return_value=config), \
                 mock.patch.object(paths, "AGENTS_DIR", self.root.parents[0] / "custom"):
-            profile, warnings = settings.check_profile()
+            profile, warnings, errors = settings.check_profile()
             self.assertEqual(profile, self.root)
             self.assertFalse(profile.exists())
             self.assertEqual(len(warnings), 1)
+            self.assertFalse(errors)
             files = (
                 self.write(paths.agy_settings_path(), {"statusLine": {"command": "user"}}),
                 self.write(paths.agy_hooks_path(), {settings.NOTIFY_KEY: {"enabled": False}}),
@@ -242,11 +246,11 @@ class AgySettingsTests(unittest.TestCase):
             )
             files[3].write_text("{")
             before = [path.read_bytes() for path in files]
-            _, warnings = settings.check_profile()
-            output = "\n".join(warnings)
-            for expected in ("statusLine", settings.NOTIFY_KEY, "agent_box_browser", "agent_box_personal_browser",
-                             "skills.json", "AGENT_BOX_AGENTS_DIR"):
-                self.assertIn(expected, output)
+            _, warnings, errors = settings.check_profile()
+            for expected in ("statusLine", "AGENT_BOX_AGENTS_DIR"):
+                self.assertIn(expected, "\n".join(warnings))
+            for expected in (settings.NOTIFY_KEY, "agent_box_browser", "agent_box_personal_browser", "skills.json"):
+                self.assertIn(expected, "\n".join(errors))
             self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_check_accepts_only_a_zero_byte_mcp_placeholder(self):
@@ -257,13 +261,38 @@ class AgySettingsTests(unittest.TestCase):
         before = registry.stat()
         with mock.patch("agent_box.config.effective_config", return_value=Config()), \
                 mock.patch.object(paths, "AGENTS_DIR", paths.DEFAULT_AGENTS_DIR):
-            self.assertEqual(settings.check_profile(), (self.root, []))
+            self.assertEqual(settings.check_profile(), (self.root, [], []))
             self.assertEqual(registry.read_bytes(), b"")
             self.assertEqual(registry.stat().st_ctime_ns, before.st_ctime_ns)
             for path, contents in ((registry, b" \n"), (registry, b"{"), (paths.agy_hooks_path(), b"")):
                 with self.subTest(path=path.name, contents=contents):
                     path.write_bytes(contents)
-                    _, warnings = settings.check_profile()
-                    self.assertTrue(any(str(path) in warning for warning in warnings))
+                    _, _, errors = settings.check_profile()
+                    self.assertTrue(any(str(path) in error for error in errors))
                     self.assertEqual(path.read_bytes(), contents)
                     registry.write_bytes(b"")
+
+    def test_config_check_exit_status_distinguishes_advisories_from_conflicts(self):
+        """Automation can rely on the CLI exit status even when a profile is customized."""
+        config = Config()
+        config.agents.agy.statusline = True
+        profile = paths.agy_settings_path()
+        self.write(profile, {"statusLine": {"command": "custom"}})
+        with mock.patch("agent_box.config.effective_config", return_value=config):
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                cli.config_command(["check", "agy"])
+            self.assertIn("no blocking", out.getvalue())
+            self.assertIn("Custom Antigravity statusLine", err.getvalue())
+            for path, payload, expected in (
+                (profile, {"permissions": []}, "permissions"),
+                (paths.agy_skills_config_path(), {"entries": False}, "entries"),
+                (paths.agy_hooks_path(), {settings.NOTIFY_KEY: {"enabled": False}}, settings.NOTIFY_KEY),
+                (paths.agy_mcp_path(), {"mcpServers": {"agent_box_browser": {}}}, "agent_box_browser"),
+            ):
+                with self.subTest(path=path):
+                    self.write(path, payload)
+                    with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exit_code:
+                        cli.config_command(["check", "agy"])
+                    self.assertEqual(exit_code.exception.code, 1)
+                    self.assertIn(expected, err.getvalue())
+                    path.unlink()

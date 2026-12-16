@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shlex
+import stat
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -137,6 +138,96 @@ def container_args(args, *, bypass_permissions=False):
     return args
 
 
+def workflow_git_candidate(args):
+    call = invocation(args)
+    flags = args[:args.index("--")] if "--" in args else args
+    return (not call.info and call.command is None
+            and not any(arg.partition("=")[0] in {"--settings", "--project", "--remote-agent", "--new-project"}
+                        for arg in flags))
+
+
+def linked_git_directory(marker, environment, *, visible=lambda path: True):
+    """Prove an ordinary linked worktree's two-way connection before granting its common .git."""
+    if marker.is_dir() and not marker.is_symlink():
+        return None
+
+    def checked(path, mode, *, write=True):
+        info = path.lstat()
+        if (path.resolve(strict=True) != path or not mode(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_mode & 0o022
+                or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
+                or not visible(path)
+                or not os.access(path, os.R_OK | (os.W_OK if write else 0))):
+            raise ValueError
+        return info
+
+    def read(path):
+        expected = checked(path, stat.S_ISREG, write=False)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not os.path.samestat(expected, info) or info.st_ctime_ns != expected.st_ctime_ns or info.st_size > 8192:
+                raise ValueError
+            line = stream.read(8193).rstrip(b"\r\n")
+            if os.fstat(fd).st_ctime_ns != info.st_ctime_ns:
+                raise ValueError
+        if not line or any(c in line for c in (b"\r", b"\n", b"\0")):
+            raise ValueError
+        return os.fsdecode(line)
+
+    def target(pointer, value):
+        path = pointer.parent / value
+        normalized = Path(os.path.normpath(path))
+        if path.resolve(strict=True) != normalized:
+            raise ValueError
+        return normalized
+
+    try:
+        if any(name in environment for name in (
+            "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+        )):
+            raise ValueError
+        pointer = read(marker)
+        if not pointer.startswith("gitdir: "):
+            raise ValueError
+        gitdir = target(marker, pointer.removeprefix("gitdir: "))
+        if gitdir.parent.name != "worktrees":
+            raise ValueError
+        common = gitdir.parent.parent
+        common_pointer = gitdir / "commondir"
+        if (common.name != ".git" or common.is_relative_to(marker.parent)
+                or target(common_pointer, read(common_pointer)) != common):
+            raise ValueError
+        for directory in (common, common / "refs", common / "objects", gitdir.parent, gitdir):
+            checked(directory, stat.S_ISDIR)
+        for path in (common / "HEAD", common / "config", gitdir / "HEAD"):
+            checked(path, stat.S_ISREG)
+        for path in (gitdir / "index", common / "packed-refs"):
+            if os.path.lexists(path):
+                checked(path, stat.S_ISREG)
+        backlink = gitdir / "gitdir"
+        if (target(backlink, read(backlink)) != marker
+                or any(os.path.lexists(common / name) for name in (
+                    "commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates",
+                ))):
+            raise ValueError
+        return common
+    except (OSError, RuntimeError, ValueError):
+        raise AgentBoxError("Antigravity could not verify writable linked-worktree Git metadata. "
+                            "Use a host launch with an ordinary linked worktree or explicitly share "
+                            "its common .git directory with write access.") from None
+
+
+def workflow_git_args(args, directory):
+    flag = str(directory)
+    flags = args[:args.index("--")] if "--" in args else args
+    for index, arg in enumerate(flags):
+        if arg == f"--add-dir={flag}" or arg == "--add-dir" and flags[index + 1:index + 2] == [flag]:
+            return args
+    return ["--add-dir", flag, *args]
+
+
 def api_key_billing(environ=None):
     from .atomicio import parse_shared_json, read_shared_file
     env = os.environ if environ is None else environ
@@ -166,7 +257,8 @@ def oauth_status_fingerprint(executable, environment):
     from .host_k3s import probe_environment
 
     try:
-        result = subprocess.run([executable, "login", "--status"], env=probe_environment(environment),
+        result = subprocess.run([executable, "login", "--status"],
+                                env=probe_environment(native_environment(environment)),
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
         status = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
@@ -174,6 +266,11 @@ def oauth_status_fingerprint(executable, environment):
     except (OSError, subprocess.SubprocessError):
         pass
     return None
+
+
+def native_environment(environment):
+    """Match the passwd-derived account used for agent-box's integration files."""
+    return {**environment, "HOME": str(paths.HOST_HOME)}
 
 
 def login_environment(args, environ):

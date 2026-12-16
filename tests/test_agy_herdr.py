@@ -105,6 +105,8 @@ class AgyHerdrTests(unittest.TestCase):
             self.assertNotIn("fixture@example.invalid", repr(account))
             self.assertEqual(probe.call_args.args[0][1:], ["login", "--status"])
             self.assertEqual(probe.call_args.kwargs["timeout"], 5)
+            self.assertEqual(probe.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
+            self.assertIsNone(herdr.native_account("agy", self.home, {"HOME": "/unverified-home"}))
             result.stdout = b"Sign in first."
             self.assertIsNone(herdr.provider_settings("agy", self.cwd, {}))
 

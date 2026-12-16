@@ -62,8 +62,14 @@ routine Git commands and the dedicated workflow state directory to Antigravity�
 native allow list. The command rules govern approval. The absolute file rules
 let the CLI sandbox read and write workflow state, including locks, handoffs and
 review scratch files. The sandbox already grants the current workspace write
-access. Git operations that need files outside it, such as a linked worktree’s
-common Git directory, can still need native approval or a run from the host.
+access. For an opted-in workflow checkout opened from the host, agent-box can add
+a linked worktree’s common `.git` directory with a launch-scoped `--add-dir`.
+The directory must be a user-owned, ordinary Git directory, with a matching
+worktree backlink and writable access in the launch environment. Workspace
+boxes need an existing writable mount of that metadata, such as an explicit
+`--mount /path/to/main/.git`. Agent-box keeps the native permission rules and
+any existing `--add-dir` options. A session using `--settings` retains its
+own policy. If verification fails, the CLI keeps its existing sandbox access.
 The workflow directory must be dedicated to agent-box. Apply rejects broad paths,
 symlinks and path characters that can change the meaning of a permission rule.
 `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
@@ -77,6 +83,8 @@ Disable and uninstall remove unchanged entries that agent-box recorded adding.
 Existing entries stay in place, including hooks and status lines that match the
 agent-box defaults. Run `agent-box config check agy`
 in the target environment to see profile conflicts without launching Antigravity.
+Invalid files and blocked hook or MCP registrations give a nonzero exit
+status. Custom status lines and shared skills locations are advisory.
 If a profile uses a redirected directory or a conflicting settings file, repair
 the reported path and retry `agent-box config apply`. An automatic refresh that
 cannot finish leaves the package marker pending and allows unrelated launches.
@@ -298,6 +306,9 @@ configuration. Starting it installs and applies nothing, including in Herdr Desk
 MiniMax guided setup keeps the account and shared skill directory checks.
 It skips temporary skill links, browser registration and event hooks.
 You can reattach to a running pane. After process loss, restart guided setup.
+If Antigravity guided setup creates a box, the next regular host launch into
+that box initializes its private profile using the skills tree already mounted.
+Host `config apply` can also initialize the mounted profile.
 
 The agent changes settings only through checked commands, after showing you
 the change:

@@ -145,9 +145,9 @@ class AgyBridgeTests(unittest.TestCase):
         self.assertIn("preserved existing " + self.isolated, report[0])
         self.assertTrue(agy_bridge.owned_server(owned, self.personal))
         with mock.patch("agent_box.config.effective_config", return_value=Config()):
-            _, warnings = agy_settings.check_profile(self.root)
-        self.assertTrue(any(self.isolated in warning for warning in warnings))
-        self.assertFalse(any(self.personal in warning for warning in warnings))
+            _, _, errors = agy_settings.check_profile(self.root)
+        self.assertTrue(any(self.isolated in error for error in errors))
+        self.assertFalse(any(self.personal in error for error in errors))
         data = json.loads(self.registry.read_text())
         data["mcpServers"][self.personal]["disabled"] = True
         self.registry.write_text(json.dumps(data))

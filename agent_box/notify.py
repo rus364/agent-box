@@ -710,17 +710,23 @@ def _agy_reply(path):
                 return ""
             start = max(0, info.st_size - 1024 * 1024)
             stream.seek(start)
-            tail = stream.read(1024 * 1024).splitlines()
+            tail = stream.read(1024 * 1024)
+            current = os.fstat(stream.fileno())
+            if (current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                return ""
+            if start:
+                _, _, tail = tail.partition(b"\n")
     except (OSError, ValueError):
         return ""
-    for line in reversed(tail[1:] if start else tail):
-        try:
-            entry = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(entry, dict) and entry.get("type") == "PLANNER_RESPONSE" and not entry.get("tool_calls"):
-            if isinstance(content := entry.get("content"), str) and content.strip():
-                return content
+    # A later user, tool, or incomplete record cannot confirm the previous reply.
+    try:
+        entry = json.loads(tail.rstrip(b"\r\n").rpartition(b"\n")[2])
+    except (ValueError, RecursionError):
+        return ""
+    if (isinstance(entry, dict) and entry.get("type") == "PLANNER_RESPONSE"
+            and entry.get("status", "DONE") == "DONE" and entry.get("tool_calls") in (None, [])):
+        if isinstance(content := entry.get("content"), str) and content.strip():
+            return content
     return ""
 
 
@@ -751,7 +757,7 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
         if obj.get("terminationReason") == "ERROR":
             detail = str(obj.get("error") or "Antigravity stopped with an error.")[:1000]
             telegram_send(telegram_notice("❌", "Antigravity", project, "Stopped with an error", detail))
-        elif reply := _agy_reply(obj.get("transcriptPath")):
+        elif obj.get("terminationReason") == "NO_TOOL_CALL" and (reply := _agy_reply(obj.get("transcriptPath"))):
             telegram_send_rich_report("Antigravity", project, "Turn finished", reply)
         else:
             telegram_send(telegram_notice("✅", "Antigravity", project, "Turn finished"))

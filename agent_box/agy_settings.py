@@ -18,6 +18,7 @@ HERDR_KEY = "agent-box-herdr"
 NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec agent-box notify agy"}]}
 _STATUSLINE = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
 _STATUSLINE_KEY = "statusLine"
+WORKSPACE_SETUP = ".agent-box-workspace-setup"
 
 
 def _sandbox_state(container):
@@ -374,7 +375,17 @@ def cleanup(root, *, report=None):
 
 
 def cleanup_workspace_states(state_root, *, report=None):
-    return [error for root in workspace_states(state_root) for error in cleanup(root, report=report)]
+    errors = []
+    for root in workspace_states(state_root):
+        errors.extend(cleanup(root, report=report))
+        try:
+            marker = root / WORKSPACE_SETUP
+            original, info = read_shared_file(marker)
+            if original is not None and re.fullmatch(rb"[0-9a-f]{64}\n", original):
+                retire_shared_file(marker, original, info)
+        except (AgentBoxError, OSError, ValueError) as exc:
+            errors.append(str(exc))
+    return errors
 
 
 def check_profile(root=None):
@@ -382,7 +393,7 @@ def check_profile(root=None):
     from .config import effective_config
 
     root = paths.CONTAINER_AGY_ROOT if root is None else root
-    warnings = []
+    warnings, errors = [], []
     config = effective_config(include_project=False)
     for name, path in (("settings", paths.agy_settings_path(root)), ("hooks", paths.agy_hooks_path(root)),
                        ("MCP", paths.agy_mcp_path(root)), ("skills", paths.agy_skills_config_path(root))):
@@ -393,7 +404,7 @@ def check_profile(root=None):
                 _permissions(content, path)
                 statusline = content.get("statusLine")
                 if statusline is not None and not isinstance(statusline, dict):
-                    warnings.append(f"Invalid statusLine in {path}: expected an object")
+                    errors.append(f"Invalid statusLine in {path}: expected an object")
                 elif _custom_statusline(statusline, config.agents.agy.statusline):
                     warnings.append(f"Custom Antigravity statusLine in {path}")
             elif name == "hooks":
@@ -404,22 +415,22 @@ def check_profile(root=None):
                             or any(not isinstance(entry[event], list) or
                                    any(not isinstance(handler, dict) for handler in entry[event])
                                    for event in events & entry.keys())):
-                        warnings.append(f"Invalid hook group {group} in {path}")
+                        errors.append(f"Invalid hook group {group} in {path}")
                 for key, expected in ((NOTIFY_KEY, NOTIFY_HOOK), (HERDR_KEY, herdr_hook_entry())):
                     if key in content and not owns_hook(content[key], expected):
-                        warnings.append(f"Customized or disabled {key} hook in {path}")
+                        errors.append(f"Customized or disabled {key} hook in {path}")
             elif name == "MCP":
                 servers = content.get("mcpServers", {})
                 if not isinstance(servers, dict) or any(not isinstance(server, dict) for server in servers.values()):
-                    warnings.append(f"Invalid mcpServers in {path}: expected named objects")
+                    errors.append(f"Invalid mcpServers in {path}: expected named objects")
                 else:
                     for key in agy_bridge.server_names():
                         if key in servers and not agy_bridge.owned_server(servers[key], key):
-                            warnings.append(f"Existing Antigravity MCP server {key} in {path}")
+                            errors.append(f"Existing Antigravity MCP server {key} in {path}")
             else:
                 _skill_entries(content, path)
-        except AgentBoxError as exc:
-            warnings.append(str(exc))
+        except (AgentBoxError, OSError, RecursionError, ValueError) as exc:
+            errors.append(f"{path}: {exc}" if isinstance(exc, RecursionError) else str(exc))
     if paths.AGENTS_DIR != paths.DEFAULT_AGENTS_DIR:
         warnings.append(f"AGENT_BOX_AGENTS_DIR uses {paths.AGENTS_DIR}. Antigravity also discovers native shared skills.")
-    return root, warnings
+    return root, warnings, errors

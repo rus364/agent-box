@@ -22,11 +22,13 @@ class AgyNotifyTests(unittest.TestCase):
         }, clear=True))
         self.transcript = root / "transcript.jsonl"
         self.transcript.write_text('\n'.join(map(json.dumps, (
-            {"type": "PLANNER_RESPONSE", "content": "The final response."},
+            {"type": "USER_INPUT", "content": "Next request"},
             {"type": "PLANNER_RESPONSE", "content": "tool call details", "tool_calls": [{"name": "git"}]},
+            {"type": "PLANNER_RESPONSE", "content": "The final response."},
         ))))
         self.payload = {"hookEventName": "Stop", "conversationId": "root", "rootConversationId": "root",
-                        "cwd": "/home/fixture/project", "transcriptPath": str(self.transcript)}
+                        "cwd": "/home/fixture/project", "transcriptPath": str(self.transcript),
+                        "terminationReason": "NO_TOOL_CALL"}
         self.send = self.enterContext(mock.patch.object(notify, "telegram_send"))
         self.report = self.enterContext(mock.patch.object(notify, "telegram_send_rich_report"))
 
@@ -57,6 +59,23 @@ class AgyNotifyTests(unittest.TestCase):
         message = self.send.call_args.args[0]
         self.assertIn("error-project", message)
         self.assertIn("request failed", message)
+
+    def test_later_turn_and_incomplete_records_do_not_replay_old_replies(self):
+        """Only a confirmed final record from this turn can be shared with Telegram."""
+        previous = self.transcript.read_text()
+        for tail in (
+            '{"type":"USER_INPUT","content":"new turn"}',
+            '{"type":"USER_EXPLICIT","content":"new turn"}\n{"type":"PLANNER_RESPONSE","tool_calls":[{}]}',
+            '{"type":"PLANNER_RESPONSE","content":""}',
+            '{"type":"PLANNER_RESPONSE"',
+        ):
+            with self.subTest(tail=tail):
+                self.transcript.write_text(f"{previous}\n{tail}\n")
+                self.hook()
+        self.transcript.write_text(previous)
+        self.hook(terminationReason="USER_CANCELED")
+        self.report.assert_not_called()
+        self.assertEqual(self.send.call_count, 5)
 
     def test_child_and_disabled_launches_acknowledge_without_notifying(self):
         """Subagents and explicitly silent sessions never notify Telegram."""
