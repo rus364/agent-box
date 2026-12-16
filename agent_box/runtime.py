@@ -5400,13 +5400,12 @@ def _host_main(
         env[PRESSURE_REAP_OPT_OUT] = "1"
         proxy = agent_proxy_environment(config, inherited_proxy)
         notifications = session_notifications(config, agent, rest, host_env=env)
-        # ``box.env.set`` states what a session should have; a host session is still a
-        # session. ``box.env.forward`` has nothing to do here -- host mode already
-        # runs in the very shell those names would have been forwarded from, so
-        # the values are present already.
         if bundled_agy:
+            # Credentials inherited from another agent need an explicit grant.
+            forwarded = set(config.box.env.forward)
             for key in PROVIDER_API_KEY_ENV:
-                env.pop(key, None)
+                if key not in forwarded:
+                    env.pop(key, None)
         env.update(config.box.env.set)
         if "PATH" in config.box.env.set:
             env["PATH"] = coordinator_path(env)

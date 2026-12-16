@@ -303,6 +303,33 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertNotIn(key, call.call_args.kwargs["env"])
             self.assertEqual(probe.call_count, 3)
 
+    def test_nested_host_forwards_only_requested_provider_credentials(self):
+        """A nested Antigravity launch needs an explicit grant to use inherited provider credentials."""
+        variables = {"ANTHROPIC_API_KEY": "fixture-key", "ANTHROPIC_AUTH_TOKEN": "fixture-token"}
+        with (mock.patch.dict(os.environ, variables, clear=True),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(runtime, "launch_config", self.real_launch_config),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
+              mock.patch.object(agy, "check_image"),
+              mock.patch.object(agy, "state_mounted", return_value=True),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            self.config._agy_state_mounted = True
+            runtime_state = runtime.workspace_runtime_state(self.workspace)
+            snapshot = runtime.session_runtime(self.config, runtime_state=runtime_state)
+            os.environ["AGENT_BOX_RUNTIME_CONFIG"] = str(snapshot)
+            args = ["conversations", "--json"]
+
+            self.assertEqual(runtime.host_main("agy", args), 0)
+            self.assertTrue(variables.keys().isdisjoint(call.call_args.kwargs["env"]))
+
+            options, _ = launch_options.parse(["--env", "ANTHROPIC_API_KEY"])
+            self.assertEqual(runtime.host_main("agy", args, options), 0)
+            self.assertEqual(call.call_args.args[0], [agy.BINARY, *args])
+            env = call.call_args.kwargs["env"]
+            self.assertEqual(env["ANTHROPIC_API_KEY"], variables["ANTHROPIC_API_KEY"])
+            self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
+
     def test_nested_host_requires_state_admission_from_the_session_snapshot(self):
         """A native account bind cannot authorize logout, even with a writable mount."""
         runtime_state = runtime.workspace_runtime_state(self.workspace)
