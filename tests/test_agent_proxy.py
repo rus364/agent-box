@@ -458,7 +458,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_workspace_admission_failure_never_publishes_pane_credentials(self):
         """A failed broker reattach leaves the running box without a new secret file."""
         self.config.box.links.enabled = True
-        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
@@ -485,7 +485,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_workspace_spawn_failure_removes_unconsumed_pane_credentials(self):
         """A Podman spawn error means no detached pane can consume the handoff."""
-        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
@@ -514,7 +514,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_interrupted_workspace_checks_exec_and_pane_before_retiring_credentials(self):
         """A Podman exec still starting a pane needs its handoff after the launcher is interrupted."""
-        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
@@ -547,7 +547,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_failed_workspace_exec_removes_handoff_after_confirmed_container_removal(self):
         """The idle cleanup can confirm removal after an ambiguous Podman client exit."""
-        spec = mock.Mock(admitted_id='running', creation_config=self.config)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
         spec.name = 'box'
         spec.runtime_state = runtime.workspace_runtime_state(self.workspace)
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')

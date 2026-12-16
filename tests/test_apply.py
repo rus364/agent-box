@@ -128,9 +128,9 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_workspace_preparation_uses_saved_hook_choice_and_session_apply_preserves_it(self):
         """One --no-notify launch cannot change the hook for the rest of the box's lifetime."""
-        saved = self._fully_enabled()
-        launch = Config()
-        launch._project_base = saved
+        config_module.save_config(self._fully_enabled())
+        launch = config_module.load_config()
+        launch.host.notifications.enabled = False
         launch._agy_state = True
         workspace = Workspace(self.root, self.root)
         state = runtime.workspace_runtime_state(workspace)
@@ -138,8 +138,32 @@ class ApplyConfigTests(unittest.TestCase):
         with (mock.patch.object(runtime, "ensure_state_dirs"), mock.patch.object(runtime, "seed_git_config"),
               mock.patch.object(runtime, "seed_state_dir")):
             runtime.prepare_container_lifetime_state(launch, mount_notifications=False, runtime_state=state)
+        self.assertEqual(list(root.iterdir()), [])
+
+        container = {
+            "Id": "a" * 64,
+            "State": {"Status": "running"},
+            "Config": {"Labels": {
+                runtime.WORKSPACE_CONTAINER_LABEL: "true",
+                runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: state.root.name,
+                runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
+            }},
+            "Mounts": [{"Type": "bind", "Destination": str(paths.CONTAINER_AGY_ROOT),
+                        "Source": str(root), "RW": True}],
+        }
+        spec = runtime.WorkspaceContainerSpec(
+            name=runtime.workspace_container_name(workspace), workspace_id=state.root.name,
+            base_config_hash="", extra_mounts_hash="", mounts_explicit=False, create_argv=[],
+            creation_config=launch, runtime_state=state, admitted_id=container["Id"], setup_agy=True,
+        )
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(upgrades, "in_session", return_value=False)):
+            runtime.prepare_agy_box_profile(spec)
         hooks = paths.agy_hooks_path(root)
         self.assertIn(agy_settings.NOTIFY_KEY, json.loads(hooks.read_text()))
+        before = _tree(root)
+
         snapshot = Config()
         snapshot._agy_state_mounted = True
         snapshot.agents.agy.workflow_permissions = True
@@ -147,7 +171,7 @@ class ApplyConfigTests(unittest.TestCase):
         with (mock.patch.object(paths, "CONTAINER_AGY_ROOT", root),
               mock.patch.object(agy, "state_mounted", return_value=True)):
             runtime.apply_config(snapshot, session=True)
-        self.assertIn(agy_settings.NOTIFY_KEY, json.loads(hooks.read_text()))
+        self.assertEqual(_tree(root), before)
         self.assertFalse(paths.agy_settings_path(root).exists())
 
     def test_stale_host_and_box_apply_cannot_restore_revoked_antigravity_permissions(self):
