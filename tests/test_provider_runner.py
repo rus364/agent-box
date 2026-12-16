@@ -661,8 +661,14 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.review_report(cross_file)["findings"],
             [{"severity": "HIGH", "location": "`src/auth.py`:42"}],
         )
+        padded = "Verdict: NEEDS_WORK\n- [HIGH] ` src/file.py:20–25 ` — result is discarded\n"
+        self.assertEqual(
+            runner.review_report(padded)["findings"],
+            [{"severity": "HIGH", "location": "` src/file.py:20–25 `"}],
+        )
         fenced_nested = (
             "Verdict: PASS\n```text\n    ```\nCoverage: 82%\n```\n<pre>\nCoverage: 90%\n</pre>\n"
+            "- Example output\n  Coverage: sample\nCoverage:\n"
             "<!--\nCoverage: sample -->\nCoverage: inspected all files.\n"
         )
         self.assertEqual(runner.coverage_lines(fenced_nested), ["Coverage: inspected all files."])
