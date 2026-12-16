@@ -661,7 +661,10 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.review_report(cross_file)["findings"],
             [{"severity": "HIGH", "location": "`src/auth.py`:42"}],
         )
-        fenced_nested = "Verdict: PASS\n```text\n    ```\nCoverage: 82%\n```\n<pre>\nCoverage: 90%\n</pre>\nCoverage: inspected all files.\n"
+        fenced_nested = (
+            "Verdict: PASS\n```text\n    ```\nCoverage: 82%\n```\n<pre>\nCoverage: 90%\n</pre>\n"
+            "<!--\nCoverage: sample -->\nCoverage: inspected all files.\n"
+        )
         self.assertEqual(runner.coverage_lines(fenced_nested), ["Coverage: inspected all files."])
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report(

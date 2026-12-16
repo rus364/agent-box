@@ -553,7 +553,8 @@ def coverage_lines(text):
         return []
     result = []
     for index in candidates:
-        probe = ["ok" if (i != index and i in candidates) else line for i, line in enumerate(lines)]
+        probe = [COVERAGE_LINE.sub("ok ", line, count=1) if (i != index and i in candidates) else line
+                 for i, line in enumerate(lines)]
         if standalone_controls("\n".join(probe), COVERAGE_LINE):
             result.append(lines[index])
     return result
