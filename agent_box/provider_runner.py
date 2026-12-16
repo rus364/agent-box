@@ -125,7 +125,7 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 _LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
-COVERAGE_LINE = re.compile(r"^[ \t#*_`]*Coverage[*_`]*[ \t]*:", re.I)
+COVERAGE_LINE = re.compile(r"^ {0,3}[#*_`]*Coverage[*_`]*[ \t]*:", re.I)
 _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
 FINDING = re.compile(

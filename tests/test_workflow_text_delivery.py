@@ -659,6 +659,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
 
     def test_oversized_review_summary_preserves_coverage_disclosure(self):
         """A scout summary preserves standalone Coverage: disclosures while ignoring fenced logs and surfacing missing coverage."""
+        self.config.workflow.review.max_rounds = 5
         finding = "- [HIGH] change.py:1 — Preserve the boundary."
         coverage = "Coverage: inspected change.py; uninspected: cleanup path."
         fenced_log = "```text\nCoverage: 82%\n```\n"
@@ -675,13 +676,19 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=kept):
             result = self.run_workflow("review-result", "1", "--reconcile")
         self.assertIn(coverage, result["report"])
-        self.assertEqual(result["coverage"], {"reported": True, "lines": [coverage]})
+        self.assertEqual(result["coverage"], {"reported": True, "count": 1})
 
-        # Missing coverage disclosure is explicitly surfaced to the coordinator on a clean PASS.
-        with patch.object(workflow, "run", return_value=answer("Verdict: PASS\nAll clear.\n")):
-            missing = self.run_workflow("review", "1", "--managed")
-        self.assertEqual(missing["coverage"]["reported"], False)
-        self.assertIn("Coverage:", missing["coverage"]["warning"])
+        # Indented code examples and missing disclosures surface unreported coverage, and long Coverage: lines stay bounded inline.
+        for text in ("Verdict: PASS\n\n    Coverage: 82%\n", "Verdict: PASS\nAll clear.\n"):
+            with self.subTest(text=text), patch.object(workflow, "run", return_value=answer(text)):
+                missing = self.run_workflow("review", "1", "--managed")
+            self.assertEqual(missing["coverage"]["reported"], False)
+            self.assertIn("Coverage:", missing["coverage"]["warning"])
+        long_cov = "Coverage: " + "a" * 6000
+        with patch.object(workflow, "run", return_value=answer(f"Verdict: PASS\n{long_cov}\n")):
+            paged = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(paged["coverage"], {"reported": True, "count": 1})
+        self.assertIn("report_text", paged)
 
     def test_summary_failure_never_recurses_or_weakens_required_outcomes(self):
         """An invalid or oversized scout answer stops once, keeping the original available to its owner."""

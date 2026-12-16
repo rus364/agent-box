@@ -31,7 +31,7 @@ REVIEW_SCOPE = (
     "tracker state (other tasks' descriptions, relations or states), operator actions or anything else outside the "
     "repository are closed by the coordinator: list them under limitations as closed by the coordinator, and "
     "neither report findings on them nor return INCONCLUSIVE because of them; claims about them are not evidence. "
-    "If a path contains a severity bullet, wrap the entire path in backticks before the line number. "
+    "If a path contains a severity bullet or dash separator, wrap the entire path in backticks before the line number. "
 )
 
 # The workflow reads only the verdict line and finding severities; the rest is for the coordinator.
