@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -52,6 +53,74 @@ class MiniMaxUsageTests(unittest.TestCase):
         path.write_text(json.dumps({"schemaVersion": 1, "records": {key: record}}))
         path.chmod(0o600)
         return path
+
+    def expired(self):
+        directory = self.root / ".minimax-work"
+        path = self.login(directory)
+        for file in (path, path.with_name("auth-state.json")):
+            data = json.loads(file.read_text())
+            record = next(iter(data["records"].values())) if file == path else data
+            record["expiresAtMs"] = self.now - 1
+            file.write_text(json.dumps(data))
+        return directory
+
+    def test_explicit_usage_renews_the_selected_profile_before_fetching_quota(self):
+        """A native refresh can replace the login, so only the revalidated token may reach the quota service."""
+        for args in (["mcode"], ["mcode", "--json", "--no-cache"], [], ["all", "--json"]):
+            directory = self.expired()
+            for cached in self.cache.rglob("*.json"):
+                cached.unlink()
+
+            def renew(command, *, env, **kwargs):
+                self.assertEqual(command, ["mcode", "provider", "list", "--json"])
+                self.assertEqual(env["MINIMAX_DATA_DIR"], str(directory))
+                self.assertEqual(env["MAVIS_REGION"], "en")
+                self.assertNotIn("MINIMAX_PROFILE", env)
+                self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+                path = self.login(directory)
+                path.write_text(path.read_text().replace("private", "renewed"))
+
+            from agent_box.config import StatuslineConfig
+            self.http.reset_mock()
+            with (self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as output,
+                  mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(mcode_usage=True)),
+                  mock.patch.object(subprocess, "run", side_effect=renew) as run):
+                cli.usage_command(args)
+                run.assert_called_once()
+                self.assertNotIn("renewed", output.getvalue())
+                if not args:
+                    self.assertIn("\x1b[38;5;179m20/72", output.getvalue())
+                self.http.assert_called_once()
+                self.assertEqual(self.http.call_args.kwargs["headers"]["Authorization"], "Bearer renewed")
+
+    def test_only_an_expired_consistent_login_can_start_native_renewal(self):
+        """Redraws, reserve checks and signed-out profiles must never start an interactive sign-in."""
+        from agent_box.config import StatuslineConfig
+        directory = self.expired()
+        with (mock.patch.object(subprocess, "run") as run,
+              mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(mcode_usage=True))):
+            usage.usage_segments({})
+            self.assertFalse(usage.usage_snapshot("mcode", no_cache=True)["fresh"])
+            self.login(directory, status="signed_out")
+            self.assertFalse(usage.usage_snapshot("mcode", allow_refresh=True)["fresh"])
+            self.login(directory, expiresAtMs=self.now - 1)
+            self.assertFalse(usage.usage_snapshot("mcode", allow_refresh=True)["fresh"])
+            run.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_unsuccessful_renewal_or_account_switch_never_reports_a_new_quota(self):
+        """A successful provider listing alone does not prove the expired account recovered."""
+        for effect in (None, FileNotFoundError(), subprocess.TimeoutExpired("mcode", 10),
+                       lambda *a, **kw: self.login(self.root / ".minimax-work", epoch="other")):
+            self.expired()
+            with self.subTest(effect=effect), mock.patch.object(subprocess, "run", side_effect=effect) as run:
+                result = usage.usage_snapshot("mcode", allow_refresh=True)
+                self.assertFalse(result["fresh"])
+                self.assertTrue(result["error"])
+                run.assert_called_once()
+        self.http.assert_not_called()
 
     def test_active_native_api_key_cannot_consume_a_stale_subscription_reserve(self):
         """A valid OAuth login can remain on disk while key billing is active."""

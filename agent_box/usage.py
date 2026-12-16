@@ -40,7 +40,7 @@ STATUSLINE_SEPARATOR = " │ "
 CONTEXT_COLOR = "38;5;140"   # muted violet
 CLAUDE_COLOR = "38;5;173"    # muted terracotta
 CODEX_COLOR = "38;5;110"     # muted steel blue
-MCODE_COLOR = "38;5;108"     # muted green
+MCODE_COLOR = "38;5;179"     # muted yellow
 #: Orchid rather than a second violet: next to ``CONTEXT_COLOR`` on the status
 #: line a closer hue would stop telling the two segments apart.
 CUSTOM_COLOR = "38;5;133"    # muted orchid
@@ -301,6 +301,8 @@ def usage_segments(payload=None):
         try:
             if collect is claude_usage and payload is not None:
                 text = claude_usage_from_payload(payload) or collect(allow_refresh=False)
+            elif collect is mcode_usage and payload is not None:
+                text = collect(allow_refresh=False)
             else:
                 text = collect()
         except Exception:
@@ -387,8 +389,8 @@ def parse_payload(payload: str) -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
-def mcode_usage() -> str:
-    return format_snapshot(usage_snapshot("mcode"))
+def mcode_usage(*, allow_refresh=True) -> str:
+    return format_snapshot(usage_snapshot("mcode", allow_refresh=allow_refresh))
 
 
 def codex_usage() -> str:
@@ -476,8 +478,12 @@ print(json.dumps(usage_snapshot(**json.load(sys.stdin))))
         raise AgentBoxError(f"Cannot read {provider} subscription usage in the original environment") from None
 
 
-def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
+def usage_snapshot(provider, no_cache=False, *, allow_refresh=None):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
+    # Only an explicit usage command should start mcode. Workflow reserve
+    # checks and recovery continue to observe the existing login.
+    if allow_refresh is None:
+        allow_refresh = provider != "mcode"
     if provider not in PROVIDERS:
         raise AgentBoxError("Unknown usage provider")
     from .external_launch import BASELINE_ENV, builtin_environment
@@ -490,7 +496,7 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
             raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
             if mcode_account.billing_key(raw or b"", environment):
                 raise AgentBoxError("API-key billing has no Token Plan quota")
-            login = mcode_account.login(directory, environment)
+            login = mcode_account.login(directory, environment, allow_refresh=allow_refresh)
         except (OSError, AgentBoxError, ValueError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, AgentBoxError) else "cannot read billing source"
             return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,

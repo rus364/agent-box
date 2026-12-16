@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- MiniMax limits appear in yellow. Explicit usage queries ask the native CLI
+  to renew expired Token Plan logins. Status-line redraws remain read-only
+  with respect to credentials.
+
 - Local reviewer handoffs now instruct reviewers to continue through remaining
   changed code areas after finding a defect, consolidate duplicate symptoms by
   root cause, disclose inspected and uninspected scope after the verdict, and

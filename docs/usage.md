@@ -385,9 +385,12 @@ login. The next lookup after either quota reset requests new limits even
 when the cache is recent. If only one returned window has reset, the other
 still counts toward the workflow reserve. If the request fails, JSON marks cached limits
 as stale and the display hides expired windows.
-An expired login, unsupported credential store or rejected request
-can leave limits unavailable. Check `fresh` and `error` in JSON. MiniMax
-credentials are never renewed by agent-box.
+When a valid file login expires, `usage mcode` and enabled `usage all`
+queries ask `mcode provider list --json` to renew it once. MiniMax Code
+owns the credential update. Status-line redraws and workflow reserve
+checks never start MiniMax Code. If your login is missing or revoked,
+run `mcode login` in the same profile. Check `fresh` and `error` in JSON.
+The combined display shows MiniMax in yellow.
 
 `agent-box statusline` renders the workspace, Git state, context usage and
 provider limits in one line for Claude Code. It is on by default, but

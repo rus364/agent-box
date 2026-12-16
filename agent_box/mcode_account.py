@@ -1,4 +1,4 @@
-"""Read the public production CLI's file-backed login without refreshing it."""
+"""Validate the native MiniMax login and leave credential writes to mcode."""
 import base64
 import contextlib
 import hashlib
@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -112,7 +113,7 @@ def selected_region(directory, environment):
         raise UnsupportedBillingFormat("Check MAVIS_REGION or the MiniMax profile region (en or cn)") from None
 
 
-def login(directory, environment):
+def login(directory, environment, *, allow_refresh=False):
     """The native credential key includes the absolute path as seen by the CLI."""
     try:
         region = selected_region(directory, environment)
@@ -140,7 +141,7 @@ def login(directory, environment):
                 or state["region"] != region or state["buildEnv"] != "prod"
                 or credentials["schemaVersion"] != 1 or record["schemaVersion"] != 1
                 or record["tokenType"] != "Bearer" or type(generation) is not int or generation < 1
-                or type(expires) is not int or expires <= time.time() * 1000):
+                or type(expires) is not int or expires <= 0):
             raise ValueError
         for item in (state, record):
             if (item["clientId"] != "mcode-public" or item["audience"] != "agent-backend"
@@ -158,11 +159,32 @@ def login(directory, environment):
         if any(k in record and not isinstance(record[k], str) for k in ("subject", "accountId")):
             raise ValueError
         identity = hashlib.sha256(json.dumps([key, epoch, *principal]).encode()).hexdigest()
-        return Login(identity, region, token, expires)
+        if expires > time.time() * 1000:
+            return Login(identity, region, token, expires)
+        if not allow_refresh:
+            raise ValueError
     except (SharedFileConflict, UnsupportedBillingFormat):
         raise
     except (OSError, KeyError, TypeError, ValueError, RecursionError, AgentBoxError):
         raise AgentBoxError("MiniMax file login missing, expired or inconsistent. Sign in with mcode login.") from None
+
+    # The native CLI owns the refresh lock and the multi-file commit. Its list
+    # command can exit successfully even when the login did not refresh.
+    env = environment.copy()
+    for name in ("MINIMAX_PROFILE", "MAVIS_DATA_DIR", "__MAVIS_RUNTIME_MANAGED", mcode.BROKER):
+        env.pop(name, None)
+    env[mcode.DATA_ENV] = mcode.account_path(str(directory), Path.cwd())
+    env["MAVIS_REGION"] = region
+    try:
+        subprocess.run([mcode.managed_binary("mcode"), "provider", "list", "--json"],
+                       env=env, cwd=paths.HOST_HOME, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise AgentBoxError("Cannot renew MiniMax login. Check mcode and run mcode login.") from None
+    renewed = login(directory, environment)
+    if renewed.identity != identity:
+        raise SharedFileConflict("MiniMax account changed during renewal. Retry usage.")
+    return renewed
 
 
 def quota(data):

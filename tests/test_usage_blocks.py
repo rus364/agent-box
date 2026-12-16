@@ -73,7 +73,7 @@ class UsageBlockTests(unittest.TestCase):
                 mock.patch.object(usage, 'usage_snapshot', return_value={'fresh': True}) as snapshot, \
                 contextlib.redirect_stdout(io.StringIO()):
             cli.usage_command(['all', '--json', '--no-cache'])
-            snapshot.assert_called_once_with('codex', no_cache=True)
+            snapshot.assert_called_once_with('codex', no_cache=True, allow_refresh=True)
 
     def test_disabled_switches_survive_saved_and_rendered_configuration(self):
         """The status line inside a box must honor the host's opt-outs."""

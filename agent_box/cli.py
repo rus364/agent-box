@@ -156,7 +156,8 @@ def usage_command(args: list[str]) -> None:
         if provider == "all":
             blocks = usage_module.configured_usage_blocks()
             providers = tuple(p for p in providers if getattr(blocks, f"{p}_usage"))
-        snapshots = [usage_module.usage_snapshot(p, no_cache="--no-cache" in rest) for p in providers]
+        snapshots = [usage_module.usage_snapshot(p, no_cache="--no-cache" in rest, allow_refresh=True)
+                     for p in providers]
         if "--json" in rest:
             print(json.dumps(snapshots if provider == "all" else snapshots[0], indent=2))
         else:

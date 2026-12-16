@@ -326,7 +326,7 @@ class UsageCommandColorTests(unittest.TestCase):
                     unittest.mock.patch.object(usage_module, "usage_snapshot", return_value={"fresh": True}) as snapshot:
                 usage_command(args)
                 self.assertEqual(snapshot.call_args_list,
-                                 [unittest.mock.call(p, no_cache=True) for p in providers])
+                                 [unittest.mock.call(p, no_cache=True, allow_refresh=True) for p in providers])
 
     def test_single_provider_prints_only_the_numbers(self):
         self.assertEqual(self._run(["claude"]), "88/59 · 2h29m/4d15h")
