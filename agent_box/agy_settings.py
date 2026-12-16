@@ -21,8 +21,13 @@ _STATUSLINE_KEY = "statusLine"
 WORKSPACE_SETUP = ".agent-box-workspace-setup"
 
 
-def _sandbox_state(container):
-    state = paths.CONTAINER_WORKFLOW_STATE if container else paths.WORKFLOW_STATE
+def _literal_sandbox_path(path):
+    return (path.anchor == "/" and len(path.parts) >= 3 and ".." not in path.parts and ".git" not in path.parts
+            and re.fullmatch(r"/[\w./ -]+", str(path), flags=re.ASCII) is not None)
+
+
+def _sandbox_state():
+    state = paths.WORKFLOW_STATE
     personal = paths.agy_workflow_excluded_paths()
     broad = (paths.HOST_HOME, paths.XDG_DATA_HOME, paths.XDG_CACHE_HOME, paths.XDG_STATE_HOME,
              paths.STATE_ROOT, paths.CONTAINER_WORKFLOW_STATE.parent)
@@ -32,26 +37,29 @@ def _sandbox_state(container):
         resolved = state.resolve()
     except (OSError, RuntimeError) as exc:
         raise AgentBoxError(f"{invalid} ({exc})") from exc
-    if (not re.fullmatch(r"/[\w./ -]+", str(state), flags=re.ASCII)
-            or len(state.parts) < 3 or resolved != state or ".git" in state.parts
+    if (not _literal_sandbox_path(state) or resolved != state
             or any(state.is_relative_to(path) or path.is_relative_to(state) for path in personal)
             or any(path.is_relative_to(state) for path in broad)
             or state.parent == paths.HOST_HOME):
         raise AgentBoxError(invalid)
-    if not container:
-        try:
-            info = state.stat()
-        except FileNotFoundError:
-            pass
-        else:
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-                raise AgentBoxError(f"Unsafe Antigravity workflow directory {state!s}. Use a directory "
-                                    "owned and writable only by you")
+    try:
+        info = state.stat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise AgentBoxError(f"Unsafe Antigravity workflow directory {state!s}. Use a directory "
+                                "owned and writable only by you")
     return state
 
 
 def workflow_permission_rules(*, container=False):
-    state = _sandbox_state(container)
+    state = _sandbox_state()
+    if container:
+        # The mount destination is interpreted in the box's filesystem.
+        state = paths.CONTAINER_WORKFLOW_STATE
+        if not _literal_sandbox_path(state):
+            raise AgentBoxError(f"Unsafe Antigravity workflow destination {state!s}")
     # Global locks and atomic updates of balance.json need the workflow root.
     return (
         "command(agent-box tracker)", "command(agent-box workflow)",

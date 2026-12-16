@@ -59,6 +59,33 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.read(profile), original)
         self.assertFalse(marker.exists())
 
+    def test_box_rules_use_fixed_destination_despite_unrelated_host_path(self):
+        """Rules use the box mount path even when its host counterpart redirects."""
+        self.workflow.mkdir(mode=0o700)
+        destination = self.workflow.with_name("box-home") / "workflow"
+        destination.parent.mkdir()
+        unrelated = self.workflow.with_name("unrelated")
+        unrelated.mkdir()
+        unrelated.chmod(0o777)
+        destination.symlink_to(unrelated, target_is_directory=True)
+
+        with mock.patch.multiple(paths, CONTAINER_WORKFLOW_STATE=destination, CODEX_HOME=destination.parent):
+            for container, state in ((False, self.workflow), (True, destination)):
+                with self.subTest(container=container):
+                    root = self.root.with_name("box-profile") if container else self.root
+                    self.assertTrue(settings.reconcile_settings(root, workflow_permissions=True, container=container))
+                    allowed = self.read(paths.agy_settings_path(root))["permissions"]["allow"]
+                    self.assertEqual([rule for rule in allowed if rule.startswith(("read_file(", "write_file("))],
+                                     [f"read_file({state})", f"write_file({state})"])
+
+    def test_box_destination_must_not_inject_sandbox_rule_syntax(self):
+        """A literal box state path must not match other sandbox locations."""
+        destination = self.workflow.with_name("box-workflow*")
+        with (mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", destination),
+              self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow destination")):
+            settings.reconcile_settings(self.root, workflow_permissions=True, container=True)
+        self.assertFalse(self.root.exists())
+
     def test_unsafe_workflow_roots_cannot_grant_sandbox_access(self):
         """Broad, redirected and globbed paths must leave the native settings untouched."""
         linked = self.workflow.with_name("linked")
@@ -66,12 +93,16 @@ class AgySettingsTests(unittest.TestCase):
         broad = self.workflow.with_name("shared")
         broad.mkdir(mode=0o700)
         broad.chmod(0o777)
-        for state in (Path("/"), Path("/tmp"), paths.HOST_HOME, paths.XDG_CONFIG_HOME / "workflow",
-                      self.workflow.with_name("workflow*)"), linked, broad):
-            with (self.subTest(state=state), mock.patch.object(paths, "WORKFLOW_STATE", state),
-                  self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow directory")):
-                settings.reconcile_settings(self.root, workflow_permissions=True)
-            self.assertFalse(self.root.exists())
+        destination = self.workflow.with_name("box-workflow")
+        with mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", destination):
+            for state in (Path("/"), Path("/tmp"), paths.HOST_HOME, paths.XDG_CONFIG_HOME / "workflow",
+                          self.workflow.with_name("workflow*)"), linked, broad):
+                for container in (False, True):
+                    with (self.subTest(state=state, container=container),
+                          mock.patch.object(paths, "WORKFLOW_STATE", state),
+                          self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow directory")):
+                        settings.reconcile_settings(self.root, workflow_permissions=True, container=container)
+                    self.assertFalse(self.root.exists())
 
     def test_disabled_never_creates_files_and_malformed_settings_stay_intact(self):
         """A remove-only call has no directory side effects and invalid JSON stays available to repair."""
