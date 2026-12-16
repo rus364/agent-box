@@ -1714,6 +1714,7 @@ def effective_config(base=None, *, include_project=True) -> Config:
     launch = {}
     box_policy = getattr(base, "_box_policy", None)
     cluster_policy = getattr(base, "_cluster_policy", None)
+    agy_state = getattr(base, "_agy_state_mounted", None)
     if base is None:
         if not runtime_file:
             base = load_config()
@@ -1757,6 +1758,9 @@ def effective_config(base=None, *, include_project=True) -> Config:
             if cluster_policy is not None:
                 base.box.k3s = K3sConfig.from_dict(cluster_policy)
                 base._cluster_policy = cluster_policy
+            agy_state = rendered.get("agy_state")
+            if isinstance(agy_state, bool):
+                base._agy_state_mounted = agy_state
             if box_policy is not None:
                 apply_box_policy(base, box_policy)
     import copy
@@ -1781,6 +1785,8 @@ def effective_config(base=None, *, include_project=True) -> Config:
     if cluster_policy is not None:
         result.box.k3s = K3sConfig.from_dict(cluster_policy)
         result._cluster_policy = cluster_policy
+    if isinstance(agy_state, bool):
+        result._agy_state_mounted = agy_state
     return launch_options.apply(result, launch) if launch else result
 
 

@@ -1,5 +1,6 @@
 """Antigravity launch classification, image admission and workspace state."""
 
+import json
 import os
 import shlex
 import signal
@@ -8,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase, mock
 
-from agent_box import agy, cli, launch_options, mcode, paths, project_config, runtime, upgrades
+from agent_box import agy, cli, config, launch_options, mcode, paths, project_config, runtime, upgrades
 from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -111,6 +112,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.target = self.root / "home" / ".gemini"
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.target))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"))
+        self.real_launch_config = runtime.launch_config
         for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
                             ("ensure_workspace_image", "sha256:fixture")):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
@@ -163,6 +165,29 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(joined.binds[self.target], (self.state, False))
             self.assertEqual(joined.admitted_id, "fixture")
             self.assertEqual(self.plan_launch(["shell"]).args[0].binds, joined.binds)
+
+    def test_join_snapshots_and_doctor_flags_require_the_managed_bind(self):
+        """A shell join keeps the box's state grant, while a native account bind grants nothing."""
+        self.target.mkdir(parents=True)
+        runtime_state = runtime.workspace_runtime_state(self.workspace)
+        for options, bind_source, admitted in (
+            (LaunchOptions(agy_state=True), self.state, True),
+            (LaunchOptions(mounts=[str(self.target)]), self.target, False),
+        ):
+            with self.subTest(admitted=admitted):
+                created = self.plan_launch(["shell"], options).args[0]
+                self.assertEqual(created.binds[self.target], (bind_source, False))
+                existing = replace(created, admitted_id="fixture", creation_config=self.join_policy())
+                with mock.patch.object(runtime, "existing_workspace_spec", return_value=existing):
+                    _, _, _, flags, _ = self.plan_launch(["shell"]).args
+                    path = Path(next(flag.partition("=")[2] for flag in flags
+                                     if flag.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+                    source, target, read_only = runtime.tracker_mounts(self.config, runtime_state)[0]
+                    self.assertTrue(read_only)
+                    snapshot = source / path.relative_to(target)
+                    self.assertIs(json.loads(snapshot.read_text())["agy_state"], admitted)
+                    _, _, _, flags, _ = self.plan_launch(["doctor"]).args
+                    self.assertIn(f"AGENT_BOX_AGY_STATE={int(admitted)}", flags)
 
     def test_state_survives_lifetime_preparation_and_keeps_a_private_mode(self):
         """Preparing a replacement box must reuse the existing login and conversation directory."""
@@ -228,6 +253,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_nested_host_uses_bundled_binary_and_opted_in_account(self):
         """Nested host mode cannot bypass image and state admission by finding another CLI on PATH."""
+        self.config._agy_state_mounted = True
         args = ["conversations", "--json"]
         variables = {"ANTHROPIC_API_KEY": "fixture", mcode.BROKER: "parent-broker",
                      **dict.fromkeys(runtime.notify_module.BOT_KEYS, "fixture")}
@@ -248,6 +274,41 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             for key in variables:
                 self.assertNotIn(key, call.call_args.kwargs["env"])
             self.assertEqual(probe.call_count, 3)
+
+    def test_nested_host_requires_state_admission_from_the_session_snapshot(self):
+        """A native account bind cannot authorize logout, even with a writable mount."""
+        runtime_state = runtime.workspace_runtime_state(self.workspace)
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(config, "load_config", return_value=Config()),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(runtime, "launch_config", self.real_launch_config),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
+              mock.patch.object(agy, "check_image"),
+              mock.patch.object(agy, "state_mounted", return_value=True),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for admitted in (None, False, True):
+                with self.subTest(admitted=admitted):
+                    if admitted is not None:
+                        session_config = Config()
+                        session_config._agy_state_mounted = admitted
+                        snapshot = runtime.session_runtime(session_config, runtime_state=runtime_state)
+                        self.assertIs(json.loads(snapshot.read_text())["agy_state"], admitted)
+                        os.environ["AGENT_BOX_RUNTIME_CONFIG"] = str(snapshot)
+                    self.assertIs(getattr(config.effective_config(), "_agy_state_mounted", None), admitted)
+                    self.assertEqual(runtime.host_main("agy", ["--version"]), 0)
+                    self.assertEqual(call.call_args.args[0], [agy.BINARY, "--version"])
+                    nested_snapshot = Path(call.call_args.kwargs["env"]["AGENT_BOX_RUNTIME_CONFIG"])
+                    self.assertIs(json.loads(nested_snapshot.read_text()).get("agy_state"), admitted)
+                    call.reset_mock()
+                    if admitted is True:
+                        self.assertEqual(runtime.host_main("agy", ["logout"]), 0)
+                        self.assertEqual(call.call_args.args[0], [agy.BINARY, "logout"])
+                    else:
+                        with self.assertRaises(AgentBoxError) as error:
+                            runtime.host_main("agy", ["logout"])
+                        self.assertEqual(str(error.exception), agy.STATE_UNAVAILABLE)
+                        call.assert_not_called()
 
     def test_bare_host_uses_native_default_and_inherits_native_environment(self):
         """Host launch uses the installed CLI and leaves its own account and installer available."""
@@ -292,16 +353,40 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         with mock.patch.object(paths, "CONTAINER_AGY_ROOT", target):
             self.assertTrue(agy.state_mounted(mountinfo))
         mountinfo.write_text("2 1 1:2 / /usr/local/bin rw - ext4 /dev/fixture rw\n")
+        report = subprocess.check_output(["bash", "-c", self.doctor_agy_script(mountinfo)], text=True)
+        self.assertIn("agy:", report)
+        self.assertIn("overlaps the bundled Antigravity CLI runtime", report)
+
+    @staticmethod
+    def doctor_agy_script(mountinfo):
         lines = runtime.DOCTOR_SCRIPT.splitlines()
         start = next(i for i, line in enumerate(lines) if '"mcode:"' in line) + 1
         end = next(i for i, line in enumerate(lines) if '"agy:"' in line) + 1
-        script = ("\n".join(lines[start:end])
-                  .replace(shlex.quote(str(runtime.CONTAINER_LAUNCHER_ROOT)),
-                           shlex.quote(str(runtime.PACKAGE_ROOT.parent)))
-                  .replace("agy.check_local_image_mounts()", f"agy.check_local_image_mounts(agy.Path({str(mountinfo)!r}))"))
-        report = subprocess.check_output(["bash", "-c", script], text=True)
-        self.assertIn("agy:", report)
-        self.assertIn("overlaps the bundled Antigravity CLI runtime", report)
+        fixture = f"agy.Path({str(mountinfo)!r})"
+        return ("\n".join(lines[start:end])
+                .replace(shlex.quote(str(runtime.CONTAINER_LAUNCHER_ROOT)),
+                         shlex.quote(str(runtime.PACKAGE_ROOT.parent)))
+                .replace("agy.check_local_image_mounts()", f"agy.check_local_image_mounts({fixture})")
+                .replace("agy.state_mounted()", f"agy.state_mounted({fixture})"))
+
+    def test_doctor_requires_admission_and_a_writable_state_mount(self):
+        """A writable bind of the host account must not appear as persistent workspace state."""
+        mountinfo = self.root / "mountinfo"
+        script = self.doctor_agy_script(mountinfo).replace(
+            "version, _ = agy.probe_image()",
+            f"agy.paths.CONTAINER_AGY_ROOT = agy.Path({str(self.target)!r})\n    version = '1.5.30'",
+        )
+        for admitted, mode, label in (
+            ("0", "rw", "no workspace state"),
+            ("1", "ro", "no workspace state"),
+            ("1", "rw", "persistent workspace state"),
+        ):
+            with self.subTest(admitted=admitted, mode=mode):
+                mountinfo.write_text(f"2 1 1:2 / {self.target} {mode} - ext4 /dev/fixture rw\n")
+                report = subprocess.check_output(
+                    ["bash", "-c", script], text=True, env=dict(os.environ, AGENT_BOX_AGY_STATE=admitted),
+                )
+                self.assertEqual(report.split(), f"agy: 1.5.30 ({label})".split())
 
     def test_version_probe_rejects_missing_and_old_wrappers(self):
         """A stale image cannot silently fall back to the host installer."""

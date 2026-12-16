@@ -96,6 +96,11 @@
 - Managed Claude usage includes reasoning tokens when the CLI reports a complete
   breakdown by model.
 
+- Launch Antigravity CLI with `agent-box agy` in a workspace or
+  `agent-box --host agy` on the host. Use `--agy-state` to opt in to persistent
+  Antigravity state when starting a workspace with another agent or shell.
+  Run `agent-box build`, then stop and relaunch existing workspace boxes to
+  use the bundled CLI. [Antigravity CLI](docs/usage.md#antigravity-cli)
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
   Claude Code, Codex, MiniMax Code and Antigravity CLI in workspace and host mode.
   Existing sessions keep their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-agent-clis)

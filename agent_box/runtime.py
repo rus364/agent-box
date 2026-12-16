@@ -1209,6 +1209,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     # A nested --host uses the outer box even when a project or flag
     # selected a different cluster policy from the saved global default.
     cluster_policy = config.box.k3s.to_dict() if container and policy else getattr(config, "_cluster_policy", None)
+    agy_state = getattr(config, "_agy_state_mounted", None)
+    if container and policy:
+        agy_state = bool(agy_state)
     if cluster_policy is not None:
         launch = {key: value for key, value in launch.items() if key != "k3s"}
     browser_enabled = config.box.browser.active()
@@ -1279,6 +1282,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["box"]["browser"] = {"enabled": browser_enabled}
     if cluster_policy is not None:
         rendered["cluster_policy"] = copy.deepcopy(cluster_policy)
+    if agy_state is not None:
+        rendered["agy_state"] = agy_state
     atomic_write_json(directory / "config.json", rendered, 0o600)
 
 
@@ -3870,7 +3875,7 @@ else
   mcode_version="blocked (${mcode_mount_error:-could not verify workspace mounts})"
 fi
 printf "%-20s %s\n" "mcode:" "$mcode_version"
-agy_report=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' <<'PY'
+agy_report=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' "${AGENT_BOX_AGY_STATE:-0}" <<'PY'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -3884,7 +3889,8 @@ except ImportError:
 try:
     agy.check_local_image_mounts()
     version, _ = agy.probe_image()
-    print(version, "(persistent workspace state)" if agy.state_mounted() else "(no workspace state)")
+    has_state = sys.argv[2] == "1" and agy.state_mounted()
+    print(version, "(persistent workspace state)" if has_state else "(no workspace state)")
 except AgentBoxError as exc:
     print(exc)
 PY
@@ -4247,15 +4253,16 @@ def _runtime_main(
         agy.check_bundled_command(rest)
     requested_agy = options.agy_state or (agent == "agy" and not agy.invocation(rest).info)
     config._agy_state = requested_agy
+    expected_agy = (agy_state_root(STATE_ROOT, runtime_state.root.name), False)
+    has_agy_state = existing.binds.get(paths.CONTAINER_AGY_ROOT) == expected_agy if existing is not None else requested_agy
+    config._agy_state_mounted = has_agy_state
     admits_mcode = mcode_runtime_admitted(config, agent)
     admits_agy = agy_runtime_admitted(config, agent)
     if existing is not None:
         if admits_agy:
             agy.check_image_mounts(existing.binds)
-        if requested_agy:
-            state = agy_state_root(STATE_ROOT, runtime_state.root.name)
-            if existing.binds.get(paths.CONTAINER_AGY_ROOT) != (state, False):
-                raise AgentBoxError(agy.STATE_UNAVAILABLE)
+        if requested_agy and not has_agy_state:
+            raise AgentBoxError(agy.STATE_UNAVAILABLE)
         if admits_mcode:
             mcode.check_image_mounts(existing.binds)
         if requested_profiles:
@@ -4366,8 +4373,7 @@ def _runtime_main(
         elif agent == "doctor":
             print(browser.diagnose() if config.box.browser.active() else
                   "browser: disabled (enable Workspace box > Browser in agent-box config)", flush=True)
-            # The script runs inside the box and cannot read the host config,
-            # so the one bit it needs is forwarded per-exec.
+            # Pass host-verified launch details to the script inside the box.
             extra_env = [
                 *extra_env,
                 f"{BROWSER_ENABLED_ENV}={'1' if config.box.browser.active() else '0'}",
@@ -4376,6 +4382,7 @@ def _runtime_main(
                 f"{CLAUDE_SKILL_LINKS_ENV}={'1' if config.host.claude_skill_links else '0'}",
                 f"{IMAGE_TOOLS_ENV}={','.join(config.box.tools.enabled_groups())}",
                 f"AGENT_BOX_IMAGE={existing.image if existing else IMAGE}",
+                f"AGENT_BOX_AGY_STATE={'1' if has_agy_state else '0'}",
             ]
             command = ["bash", "-c", DOCTOR_SCRIPT]
         elif agent == "claude":
@@ -5366,7 +5373,9 @@ def _host_main(
     if bundled_agy:
         agy.check_bundled_command(rest)
         agy.check_image()
-        if not agy.invocation(rest).info and not agy.state_mounted():
+        if not agy.invocation(rest).info and not (
+            getattr(config, "_agy_state_mounted", False) is True and agy.state_mounted()
+        ):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
     if bundled_mcode:
         executable = mcode.BINARY
