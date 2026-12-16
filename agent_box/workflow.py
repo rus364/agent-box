@@ -66,43 +66,44 @@ REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "tas
                          *INSTRUCTION_FILES)
 
 
-def review_input_names(path, written=(), *, manifest_sha256=None, dir_fd=None):
-    """A parent round's subtask files vary, so the round's own manifest names them.
+def review_input_entries(path, written, manifest_sha256, dir_fd):
+    """A parent round's manifest names its variable artifacts and binds them for cleanup.
 
     `written` covers a failed write that never reached the manifest.
     """
     names = {*REVIEW_EVIDENCE_FILES, *written}
-    filename = Path(path) / "manifest.json" if dir_fd is None else "manifest.json"
+    digests = {}
     changed = "Review evidence manifest changed; leaving package untouched"
     try:
-        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        try:
+        fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        with os.fdopen(fd, "rb") as manifest:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 if manifest_sha256 is not None:
                     raise AgentBoxError(changed)
-                return names
-            with os.fdopen(fd, "rb", closefd=False) as manifest:
-                raw = manifest.read()
-        finally:
-            os.close(fd)
+                return names, digests
+            raw = manifest.read()
     except FileNotFoundError:
-        return names
+        return names, None
     except OSError as exc:
         if manifest_sha256 is not None:
             raise AgentBoxError(changed) from exc
-        return names
+        return names, digests
     if manifest_sha256 is not None and hashlib.sha256(raw).hexdigest() != manifest_sha256:
         raise AgentBoxError(changed)
 
     try:
         data = json.loads(raw.decode("utf-8"))
-        names.update(Path(item["path"]).name for item in data["artifacts"].values())
-        names.update(Path(item["artifact_path"]).name for item in data.get("repository_instructions", []))
+        artifacts = [(Path(item["path"]).name, item) for item in data["artifacts"].values()]
+        artifacts += [(Path(item["artifact_path"]).name, item) for item in data.get("repository_instructions", [])]
+        names.update(name for name, _ in artifacts)
+        if manifest_sha256 is not None:
+            digests = {name: item["sha256"] for name, item in artifacts}
         from .text_delivery import page_name
         names.update(page_name(index) for index in range(1, data.get("required_reading", {}).get("pages", 0) + 1))
-    except (ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return names
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        if manifest_sha256 is not None:
+            raise AgentBoxError(f"Invalid {path / 'manifest.json'}; leaving package untouched") from exc
+    return names, digests
 
 
 def repository_instructions(root, settings=None, *, config=None):
@@ -373,6 +374,15 @@ def review_budget_path(root, binding, task):
     return WORKFLOW_STATE / "review-budgets" / repository_key(root) / f"{key}.json"
 
 
+def valid_review_input_binding(value):
+    if not isinstance(value, dict):
+        return False
+    directory, digest = value.get("directory"), value.get("manifest_sha256")
+    return (isinstance(directory, dict) and directory.keys() == {"device", "inode"}
+            and all(type(part) is int and part >= 0 for part in directory.values())
+            and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None)
+
+
 def read_review_state(root, binding, task):
     path = review_budget_path(root, binding, task)
     try:
@@ -387,15 +397,15 @@ def read_review_state(root, binding, task):
                          or not isinstance(value.get("ceiling_reason"), str)
                          or not value["ceiling_reason"].strip()))):
             raise ValueError("invalid budget structure")
-        if "pending_input" in value:
-            pending_input = value["pending_input"]
-            directory = pending_input.get("directory") if isinstance(pending_input, dict) else None
-            if (not value.get("pending") or value.get("pending_backend") not in ("native", "managed")
-                    or not isinstance(directory, dict) or directory.keys() != {"device", "inode"}
-                    or any(type(part) is not int or part < 0 for part in directory.values())
-                    or not isinstance(digest := pending_input.get("manifest_sha256"), str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-                raise ValueError("invalid pending review input binding")
+        if "pending_input" in value and (
+                not value.get("pending") or value.get("pending_backend") not in ("native", "managed")
+                or not valid_review_input_binding(value["pending_input"])):
+            raise ValueError("invalid pending review input binding")
+        abandoned_inputs = value.get("abandoned_inputs", [])
+        if (not isinstance(abandoned_inputs, list) or any(
+                not valid_review_input_binding(item) or not isinstance(item.get("round"), str) or not item["round"]
+                for item in abandoned_inputs)):
+            raise ValueError("invalid abandoned review input binding")
         results = value.get("results", [])
         if (not isinstance(results, list) or len(results) > review_results.MAX_FILES
                 or any(not isinstance(item, dict) or not isinstance(item.get("round"), str)
@@ -442,6 +452,34 @@ def require_review_budget(task, budget):
             f"workflow review-budget {task.id} --reason TEXT")
 
 
+def retire_abandoned_review_inputs(root, binding, task, state):
+    abandoned = state.get("abandoned_inputs", [])
+    unanswered = state.get("pending")
+    # An unanswered cloud round retains the exact request it already published.
+    if (unanswered and state.get("pending_backend") != "cloud"
+            and not any(item["round"] == unanswered for item in state.get("results", []))):
+        if prior_input := state.get("pending_input"):
+            if not any(item["round"] == unanswered for item in abandoned):
+                abandoned.append({"round": unanswered, "directory": prior_input["directory"],
+                                  "manifest_sha256": prior_input["manifest_sha256"]})
+                # Each deletion must remain retryable even if the next reservation goes ahead.
+                state["abandoned_inputs"] = abandoned
+                save_review_state(root, binding, task, state)
+        else:
+            with contextlib.suppress(AgentBoxError, OSError):
+                cleanup_review_evidence(review_evidence_path(root, task.id, unanswered))
+    for item in abandoned[:]:
+        path = review_evidence_path(root, task.id, item["round"])
+        try:
+            cleanup_input_directory(path, item["directory"], manifest_sha256=item["manifest_sha256"])
+        except (AgentBoxError, OSError):
+            continue
+        abandoned.remove(item)
+        if not abandoned:
+            state.pop("abandoned_inputs", None)
+        save_review_state(root, binding, task, state)
+
+
 def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None,
                  pending_input=None):
     """Open a round under the caller's review lock.
@@ -471,12 +509,12 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         saved.pop("review", None)
         # Retire the previous verdict before publishing a new round; result ingestion uses
         # this same lock so a late verdict cannot slip between these writes.
-        previous = dict(state)
-        state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
-        state.pop("pending_input", None)
-        if pending_input is not None:
-            state["pending_input"] = {key: pending_input[key] for key in ("directory", "manifest_sha256")}
         try:
+            retire_abandoned_review_inputs(root, binding, task, state)
+            state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
+            state.pop("pending_input", None)
+            if pending_input is not None:
+                state["pending_input"] = {key: pending_input[key] for key in ("directory", "manifest_sha256")}
             save_evidence(root, task, saved)
             save_review_state(root, binding, task, state)
         except BaseException as exc:
@@ -492,18 +530,6 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
                 raise AgentBoxError("Opening a review round requires write access to its protected "
                                     "acceptance evidence and budget; request permission for the review command") from exc
             raise
-    unanswered = previous.get("pending")
-    if (unanswered and previous.get("pending_backend") != "cloud"
-            and not any(item["round"] == unanswered for item in previous.get("results", []))):
-        # The execution lock excludes earlier managed runs, so their unanswered input can be retired.
-        # A cloud round keeps its input whatever opens next: the request is already published, and that
-        # text is what stops the next round from paying the bot for a question it was asked once.
-        old_path = review_evidence_path(root, task.id, unanswered)
-        with contextlib.suppress(AgentBoxError, OSError):
-            if prior_input := previous.get("pending_input"):
-                cleanup_input_directory(old_path, prior_input["directory"], manifest_sha256=prior_input["manifest_sha256"])
-            else:
-                cleanup_review_evidence(old_path)
     return review_budget_summary(state, limit)
 
 
@@ -1602,12 +1628,14 @@ def checked_input_directory(path, identity, written, *, manifest_sha256=None, ve
             raise AgentBoxError(f"Delegation input directory is not a directory: {path}") from exc
         if identity is not None and file_identity(os.fstat(pkg_fd)) != identity:
             raise AgentBoxError("Delegation input package was replaced; leaving it untouched")
-        names = review_input_names(path, written, manifest_sha256=manifest_sha256, dir_fd=pkg_fd)
+        names, digests = review_input_entries(path, written, manifest_sha256, pkg_fd)
         files, directories = set(), []
         with os.scandir(pkg_fd) as entries:
             for entry in entries:
                 name = entry.name
                 candidate = path / name
+                if manifest_sha256 is not None and digests is None and name != "descriptor.json":
+                    raise AgentBoxError(f"Review evidence manifest is missing; leaving package untouched: {path}")
                 if name != NAV_DIR and not (name in written and name.startswith(".pending-nav-")):
                     if name not in names or not (entry.is_file(follow_symlinks=False) or entry.is_symlink()):
                         raise AgentBoxError(f"Unknown delegation input content; leaving package untouched: {candidate}")
@@ -1641,7 +1669,7 @@ def checked_input_directory(path, identity, written, *, manifest_sha256=None, ve
                         check_cleanup_navigation_entry(candidate, child, sub_fd, ledger,
                                                        verify_page_bytes=verify_page_bytes)
                 directories.append((name, sub_fd, ledger))
-        yield pkg_fd, directories, files
+        yield pkg_fd, directories, files, digests or {}
 
 
 def check_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
@@ -1650,13 +1678,31 @@ def check_input_directory(path, identity=None, written=(), *, manifest_sha256=No
         pass
 
 
+def cleanup_artifact_revision(path, name, pkg_fd, expected):
+    changed = f"Review evidence changed; leaving package untouched: {path / name}"
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pkg_fd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or hashlib.file_digest(stream, "sha256").hexdigest() != expected
+                    or os.fstat(fd).st_ctime_ns != info.st_ctime_ns):
+                raise AgentBoxError(changed)
+            return info
+    except OSError as exc:
+        raise AgentBoxError(changed) from exc
+
+
 def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
     path = Path(path).absolute()
     with checked_input_directory(path, identity, written, manifest_sha256=manifest_sha256,
                                  verify_page_bytes=True) as package:
         if package is None:
             return
-        pkg_fd, directories, files = package
+        pkg_fd, directories, files, digests = package
+        # Check all surviving artifacts before removing any part of the package.
+        revisions = {name: cleanup_artifact_revision(path, name, pkg_fd, digests[name])
+                     for name in files & digests.keys()}
         for name, sub_fd, ledger in directories:
             candidate = path / name
             require_input_directory_identity(candidate, sub_fd, pkg_fd)
@@ -1680,6 +1726,11 @@ def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=
         metadata = ("manifest.json", "descriptor.json")
         for name in (*files.difference(metadata), *metadata):
             with contextlib.suppress(FileNotFoundError):
+                if name in revisions:
+                    before = revisions[name]
+                    current = os.stat(name, dir_fd=pkg_fd, follow_symlinks=False)
+                    if not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns:
+                        raise AgentBoxError(f"Review evidence changed; leaving package untouched: {path / name}")
                 os.unlink(name, dir_fd=pkg_fd)
         require_input_directory_identity(path, pkg_fd)
     path.rmdir()
@@ -3039,6 +3090,7 @@ def native_result(args, root, binding, adapter, config, task):
     with lock(root, "review-budget"):
         state = read_review_state(root, binding, task)
         round_id = state.get("pending")
+        pending_input = state.get("pending_input")
         if state.get("pending_backend") != "native" or any(item["round"] == round_id for item in state.get("results", [])):
             raise AgentBoxError(f"No native review round is pending; choose a new round via agent-box workflow inspect {task.id}")
         if args.round is not None and args.round != round_id:
@@ -3074,10 +3126,18 @@ def native_result(args, root, binding, adapter, config, task):
                 f"effort {expected['effort']}; an answer from another model is not recorded. Rerun the reviewer on "
                 f"that profile and submit its answer to this round, or run {expected['managed']}")
     input_error = None
-    try:
-        read_delegation_input(root, descriptor)
-    except (AgentBoxError, OSError) as exc:
-        input_error = exc
+    artifact = descriptor.get("input")
+    if isinstance(pending_input, dict) and (
+            not isinstance(artifact, dict)
+            or any(artifact.get(key) != pending_input[key] for key in ("manifest_sha256", "directory"))):
+        input_error = AgentBoxError("Native review input binding differs from the pending round")
+        # An INCONCLUSIVE receipt must carry only the trusted cleanup binding.
+        descriptor["input"] = pending_input
+    else:
+        try:
+            read_delegation_input(root, descriptor)
+        except (AgentBoxError, OSError) as exc:
+            input_error = exc
     try:
         report = {**review_report(text), "text": text}
     except ProviderFailure as exc:

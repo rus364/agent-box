@@ -2194,6 +2194,43 @@ open('consumed', 'w').close()
             self.assertFalse(unreadable.exists())
             self.assertFalse(failed.exists())
 
+    def test_malformed_navigation_selector_allows_corrected_read(self):
+        """A malformed filename leaves the round usable for a corrected patch read."""
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            package = private / "evidence"
+            index = self.build_single_file_review(package, b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n")
+            page = index.with_name("f0001-p000001.txt")
+            manifest = json.loads((package / "manifest.json").read_bytes())
+            reading = dict(pages=[], changes=True, nav_checksums_sha256=manifest["navigation"]["checksums_sha256"],
+                           nav_scope="base...head")
+            route = {"assignment": {"required_reads": reading}}
+            server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
+            unreadable = private / "unreadable-source"
+            receipt = private / "read-patch"
+
+            reply = self.inspect_reply(server, index.with_name("f001-p000001.txt"))
+            self.assertNotIn("isError", reply)
+            text = reply["content"][0]["text"]
+            self.assertTrue(nav.nav_page_fits(text.encode()))
+            self.assertEqual(text, "Invalid navigation page selector: f001-p000001.txt. "
+                                   "Use exact filenames linked from nav/index-000001.txt.")
+            self.assertFalse(failed.exists())
+            self.assertFalse(unreadable.exists())
+            self.assertFalse(receipt.exists())
+
+            reply = self.inspect_reply(server, page)
+            self.assertNotIn("isError", reply)
+            self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
+            self.assertTrue(receipt.exists())
+            self.assertFalse(failed.exists())
+            self.assertFalse(unreadable.exists())
+
+            for entry in (index.with_name(nav.NAV_CHECKSUMS), index.parent):
+                with self.subTest(entry=entry):
+                    reply = self.inspect_reply(server, entry)
+                    self.assertIs(reply.get("isError"), True, reply)
+
     def test_dispatch_binding_rejects_coordinated_navigation_replacement(self):
         """A matching page, ledger and manifest cannot change the dispatched evidence."""
         with tempfile.TemporaryDirectory() as tmp:

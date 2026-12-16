@@ -954,9 +954,14 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise ValueError
     leaf = parts[-1] if parts else "."
     in_nav = not write and base in paths and parts[:1] == (NAV_DIR,)
-    if in_nav and (len(parts) != 2 or not NAV_PAGE_PATTERN.fullmatch(leaf)):
-        raise ValueError
     if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
+        raise ValueError
+    if in_nav and (len(parts) != 2 or not NAV_PAGE_PATTERN.fullmatch(leaf)):
+        if len(parts) == 2 and leaf.endswith(".txt"):
+            selector = ascii(leaf[:60])[1:-1] + ("..." if len(leaf) > 60 else "")
+            raise InvalidSliceError(
+                f"Invalid navigation page selector: {selector}. Use exact filenames linked from nav/index-000001.txt."
+            )
         raise ValueError
     if write and (".agent-box.json" in parts or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):

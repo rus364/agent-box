@@ -1326,6 +1326,84 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertNotEqual(next_round["round"], opened["round"])
         self.assertEqual({page.name: page.read_bytes() for page in (package_dir / "nav").iterdir()}, expected)
 
+    def test_native_result_uses_saved_binding_after_metadata_and_navigation_replacement(self):
+        """A self-consistent replacement cannot earn a PASS or become a cleanup target."""
+        opened = self.native_round()
+        round_id = opened["round"]
+        package_dir = self.delegation_input(opened).parent
+        descriptor_path = package_dir / "descriptor.json"
+        manifest_path = package_dir / "manifest.json"
+        descriptor = json.loads(descriptor_path.read_text())
+        manifest = json.loads(manifest_path.read_text())
+        state = workflow.read_review_state(self.root, BINDING, self.task)
+
+        foreign_patch = Path(self.directory.name) / "foreign.diff"
+        foreign_patch.write_bytes(
+            b"diff --git a/foreign.py b/foreign.py\nnew file mode 100644\n"
+            b"--- /dev/null\n+++ b/foreign.py\n@@ -0,0 +1 @@\n+foreign = True\n"
+        )
+        nav = package_dir / "nav"
+        shutil.rmtree(nav)
+        _, manifest["navigation"] = workflow.build_review_navigation(
+            package_dir, foreign_patch, b"A\tforeign.py\n", manifest["boundaries"],
+        )
+        manifest_bytes = json.dumps(manifest).encode()
+        descriptor["input"]["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+        self.assertNotEqual(descriptor["input"]["manifest_sha256"], state["pending_input"]["manifest_sha256"])
+        workflow.atomic_write_bytes(manifest_path, manifest_bytes, 0o400)
+        workflow.atomic_write_text(descriptor_path, json.dumps(descriptor), 0o400)
+        workflow.check_input_directory(package_dir)
+        expected = {page.name: page.read_bytes() for page in nav.iterdir()}
+
+        with self.assertRaisesRegex(AgentBoxError, "Native review input binding differs from the pending round"):
+            self.native_result("Verdict: PASS\n\nReviewed.\n", round_id=round_id)
+        self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), state)
+
+        result = self.native_result("Verdict: INCONCLUSIVE\nChanged review input binding.\n", round_id=round_id)
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        state = workflow.read_review_state(self.root, BINDING, self.task)
+        self.assertNotIn("pending", state)
+        record, = state["results"]
+        self.assertIs(record["cleanup_pending"], True)
+        self.assertEqual({page.name: page.read_bytes() for page in nav.iterdir()}, expected)
+
+    def test_native_inconclusive_preserves_replaced_full_diff(self):
+        """An unrelated file at the original patch path must survive cleanup."""
+        opened = self.native_round()
+        full_diff = self.delegation_input(opened).parent / "full.diff"
+        foreign_content = b"Unrelated content to preserve.\n"
+        workflow.atomic_write_bytes(full_diff, foreign_content, 0o400)
+
+        result = self.native_result(
+            "Verdict: INCONCLUSIVE\nChanged full.diff.\n", round_id=opened["round"],
+        )
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertIs(record["cleanup_pending"], True)
+        self.assertEqual(full_diff.read_bytes(), foreign_content)
+
+    def test_next_native_round_retries_interrupted_abandoned_cleanup(self):
+        """A newer reservation must retain the abandoned package binding for the next cleanup."""
+        first = self.native_round()
+        first_dir = self.delegation_input(first).parent
+        first_input = workflow.read_review_state(self.root, BINDING, self.task)["pending_input"]
+
+        with patch.object(workflow, "cleanup_input_directory", side_effect=[OSError("Interrupted cleanup")]) as cleanup:
+            second = self.native_round()
+        cleanup.assert_called_once_with(first_dir, first_input["directory"], manifest_sha256=first_input["manifest_sha256"])
+        state = workflow.read_review_state(self.root, BINDING, self.task)
+        self.assertEqual(state["pending"], second["round"])
+        self.assertEqual(state["abandoned_inputs"], [{"round": first["round"], **first_input}])
+        self.assertTrue(first_dir.is_dir())
+
+        self.run_workflow("review-budget", "1", "--reason", "Resume after the cleanup interruption")
+        third = self.native_round()
+        state = workflow.read_review_state(self.root, BINDING, self.task)
+        self.assertEqual(state["pending"], third["round"])
+        self.assertNotIn("abandoned_inputs", state)
+        self.assertFalse(first_dir.exists())
+        self.assertFalse(self.delegation_input(second).parent.exists())
+
     def test_managed_timeout_cleanup_uses_bound_descriptor(self):
         """A managed timeout must preserve foreign pages authenticated by a substituted descriptor."""
         expected = {}
