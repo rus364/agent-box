@@ -127,8 +127,8 @@ _LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
 COVERAGE_LINE = re.compile(r"^[#*_]*Coverage[*_]*[ \t]*:[ \t]*\S", re.I)
 _LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
-_SPAN_1 = r"(?P<_q1>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q1)(?!\x60))[^\r\n])+?" + _LINE_SPEC + r"[ \t]*(?P=_q1)(?!\x60)"
-_SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?P=_q2)(?!\x60)" + _LINE_SPEC
+_SPAN_1 = r"(?P<_q1>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q1)(?!\x60))[^\r\n])+?" + _LINE_SPEC + r"[ \t]*(?<!\x60)(?P=_q1)(?!\x60)"
+_SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?<!\x60)(?P=_q2)(?!\x60)" + _LINE_SPEC
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
     + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S[^\r\n]*?" + _LINE_SPEC + r")"
@@ -557,7 +557,8 @@ def coverage_lines(text):
         if index == 0:
             return True
         prev = lines[index - 1]
-        return (not prev.strip() or prev.startswith("#") or prev.rstrip().endswith("-->")
+        return (not prev.strip() or (index - 1) in fenced or prev.startswith("#")
+                or prev.rstrip().endswith("-->") or bool(re.match(r"^ {0,3}([-*_])(?:\s*\1){2,}\s*$", prev))
                 or VERDICT_LINE.match(prev) or FINDING.match(prev) or COVERAGE_LINE.match(prev))
 
     candidates = [i for i, line in enumerate(lines)

@@ -656,6 +656,11 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.review_report(double_quoted)["findings"],
             [{"severity": "MEDIUM", "location": "``a`b 13:10–12 — follow-up.md``:42"}],
         )
+        longer_run = "Verdict: NEEDS_WORK\n- [HIGH] `notes``:7 — draft.md`:42 — unsafe default\n"
+        self.assertEqual(
+            runner.review_report(longer_run)["findings"],
+            [{"severity": "HIGH", "location": "`notes``:7 — draft.md`:42"}],
+        )
         cross_file = "Verdict: NEEDS_WORK\n- [HIGH] `src/auth.py`:42 — see `src/helper.py:17` — unauthorized access\n"
         self.assertEqual(
             runner.review_report(cross_file)["findings"],
@@ -673,6 +678,8 @@ class ProviderRunnerTests(unittest.TestCase):
             "<!--\nCoverage: sample -->\nCoverage: inspected all files.\n"
         )
         self.assertEqual(runner.coverage_lines(fenced_nested), ["Coverage: inspected all files."])
+        self.assertEqual(runner.coverage_lines("Verdict: PASS\n```text\nok\n```\nCoverage: after fence.\n---\nCoverage: after rule.\n"),
+                         ["Coverage: after fence.", "Coverage: after rule."])
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report(
                 "Verdict: NEEDS_WORK\n- [HIGH] src/a.py:10–20 — first observed at src/b.py:45 — result discarded\n",
