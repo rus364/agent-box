@@ -1382,6 +1382,22 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIs(record["cleanup_pending"], True)
         self.assertEqual(full_diff.read_bytes(), foreign_content)
 
+    def test_native_inconclusive_preserves_replaced_required_reading_page(self):
+        """An unrelated file at a mandatory reading path must survive cleanup."""
+        opened = self.native_round()
+        page = self.delegation_input(opened).parent / "page-000001.txt"
+        foreign_content = b"Foreign required reading page to preserve.\n"
+        self.assertTrue(page.is_file())
+        workflow.atomic_write_bytes(page, foreign_content, 0o400)
+
+        result = self.native_result(
+            "Verdict: INCONCLUSIVE\nChanged page-000001.txt.\n", round_id=opened["round"],
+        )
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertIs(record["cleanup_pending"], True)
+        self.assertEqual(page.read_bytes(), foreign_content)
+
     def test_next_native_round_retries_interrupted_abandoned_cleanup(self):
         """A newer reservation must retain the abandoned package binding for the next cleanup."""
         first = self.native_round()
@@ -1501,6 +1517,46 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("INCONCLUSIVE", "applied"))
         self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
         self.assertFalse(self.delegation_input(result).parent.exists())
+
+    def test_managed_invalid_input_reconciles_deferred_cleanup(self):
+        """A missing patch page blocks acceptance and leaves owned evidence eligible for cleanup."""
+        (self.root / "change.py").write_text("value = 1\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "Add reviewed change")
+
+        def provider(route, role, root, prompt, *, read_paths, **kwargs):
+            (Path(read_paths[0]) / "nav/f0001-p000001.txt").unlink()
+            return answer()
+
+        with patch.object(workflow, "run", side_effect=managed_runner(provider)) as runner:
+            result = self.run_workflow("review", "1", "--managed")
+
+        runner.assert_called_once()
+        self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("PASS", "invalid_input"))
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertIs(record["cleanup_pending"], True)
+        package_dir = self.delegation_input(result).parent
+        self.assertTrue(package_dir.is_dir())
+
+        retried = self.run_workflow("review-result", "1", f"--round={result['round']}", "--reconcile")
+        self.assertEqual(retried["reconciliation"]["status"], "invalid_input")
+        record, = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+        self.assertNotIn("cleanup_pending", record)
+        self.assertFalse(package_dir.exists())
+        self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
+
+    def test_managed_review_verifies_delegation_input_once_before_launch(self):
+        """Dispatch verifies the evidence once to avoid rereading the whole package."""
+        def provider(*args, **kwargs):
+            read_input.assert_called_once()
+            return answer()
+
+        with (patch.object(workflow, "read_delegation_input", wraps=workflow.read_delegation_input) as read_input,
+              patch.object(workflow, "run", side_effect=managed_runner(provider)) as runner):
+            result = self.run_workflow("review", "1", "--managed")
+
+        runner.assert_called_once()
+        self.assertEqual(result["reconciliation"]["status"], "applied")
 
     def test_managed_reviews_use_exact_bytes_and_clean_only_owned_packages(self):
         """A changed input after dispatch keeps the verdict private; a failure retires its input unspent."""

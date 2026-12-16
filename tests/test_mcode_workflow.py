@@ -2219,6 +2219,17 @@ open('consumed', 'w').close()
             self.assertFalse(unreadable.exists())
             self.assertFalse(receipt.exists())
 
+            overlong_index = index.with_name("index-" + "0" * 300 + "1.txt")
+            reply = self.inspect_reply(server, overlong_index)
+            self.assertNotIn("isError", reply)
+            text = reply["content"][0]["text"]
+            self.assertLess(len(text.encode()), 256)
+            self.assertTrue(text.startswith("Invalid navigation page selector: "), text)
+            self.assertIn("Use exact filenames linked from nav/index-000001.txt.", text)
+            self.assertFalse(failed.exists())
+            self.assertFalse(unreadable.exists())
+            self.assertFalse(receipt.exists())
+
             reply = self.inspect_reply(server, page)
             self.assertNotIn("isError", reply)
             self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))

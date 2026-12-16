@@ -73,6 +73,7 @@ def review_input_entries(path, written, manifest_sha256, dir_fd):
     """
     names = {*REVIEW_EVIDENCE_FILES, *written}
     digests = {}
+    reading = None
     changed = "Review evidence manifest changed; leaving package untouched"
     try:
         fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
@@ -80,14 +81,14 @@ def review_input_entries(path, written, manifest_sha256, dir_fd):
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 if manifest_sha256 is not None:
                     raise AgentBoxError(changed)
-                return names, digests
+                return names, digests, reading
             raw = manifest.read()
     except FileNotFoundError:
-        return names, None
+        return names, None, reading
     except OSError as exc:
         if manifest_sha256 is not None:
             raise AgentBoxError(changed) from exc
-        return names, digests
+        return names, digests, reading
     if manifest_sha256 is not None and hashlib.sha256(raw).hexdigest() != manifest_sha256:
         raise AgentBoxError(changed)
 
@@ -99,11 +100,12 @@ def review_input_entries(path, written, manifest_sha256, dir_fd):
         if manifest_sha256 is not None:
             digests = {name: item["sha256"] for name, item in artifacts}
         from .text_delivery import page_name
-        names.update(page_name(index) for index in range(1, data.get("required_reading", {}).get("pages", 0) + 1))
+        reading = data.get("required_reading", {})
+        names.update(page_name(index) for index in range(1, reading.get("pages", 0) + 1))
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         if manifest_sha256 is not None:
             raise AgentBoxError(f"Invalid {path / 'manifest.json'}; leaving package untouched") from exc
-    return names, digests
+    return names, digests, reading if manifest_sha256 is not None else None
 
 
 def repository_instructions(root, settings=None, *, config=None):
@@ -659,7 +661,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     except (AgentBoxError, OSError):
                         if not local_inconclusive:
                             record.update(
-                                status="invalid_input", changes=["canonical_input"],
+                                status="invalid_input", changes=["canonical_input"], cleanup_pending=True,
                                 reason="Canonical input changed after dispatch; result retained without acceptance")
                             save_review_state(root, binding, task, state)
                             return review_result_summary(task, config, state, record, value, path, root)
@@ -1628,7 +1630,7 @@ def checked_input_directory(path, identity, written, *, manifest_sha256=None, ve
             raise AgentBoxError(f"Delegation input directory is not a directory: {path}") from exc
         if identity is not None and file_identity(os.fstat(pkg_fd)) != identity:
             raise AgentBoxError("Delegation input package was replaced; leaving it untouched")
-        names, digests = review_input_entries(path, written, manifest_sha256, pkg_fd)
+        names, digests, reading = review_input_entries(path, written, manifest_sha256, pkg_fd)
         files, directories = set(), []
         with os.scandir(pkg_fd) as entries:
             for entry in entries:
@@ -1669,7 +1671,7 @@ def checked_input_directory(path, identity, written, *, manifest_sha256=None, ve
                         check_cleanup_navigation_entry(candidate, child, sub_fd, ledger,
                                                        verify_page_bytes=verify_page_bytes)
                 directories.append((name, sub_fd, ledger))
-        yield pkg_fd, directories, files, digests or {}
+        yield pkg_fd, directories, files, digests or {}, reading
 
 
 def check_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
@@ -1678,31 +1680,45 @@ def check_input_directory(path, identity=None, written=(), *, manifest_sha256=No
         pass
 
 
-def cleanup_artifact_revision(path, name, pkg_fd, expected):
-    changed = f"Review evidence changed; leaving package untouched: {path / name}"
+def review_artifact_revision(path, name, pkg_fd, expected, *, label="Review evidence", max_bytes=None):
+    changed = f"{label} changed; leaving package untouched: {path / name}"
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=pkg_fd)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or hashlib.file_digest(stream, "sha256").hexdigest() != expected
-                    or os.fstat(fd).st_ctime_ns != info.st_ctime_ns):
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AgentBoxError(changed)
+            digest = (hashlib.file_digest(stream, "sha256") if max_bytes is None
+                      else hashlib.sha256(stream.read(max_bytes + 1)))
+            if digest.hexdigest() != expected or os.fstat(fd).st_ctime_ns != info.st_ctime_ns:
                 raise AgentBoxError(changed)
             return info
     except OSError as exc:
         raise AgentBoxError(changed) from exc
 
 
-def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=None):
+def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=None, input_digests=None):
     path = Path(path).absolute()
     with checked_input_directory(path, identity, written, manifest_sha256=manifest_sha256,
                                  verify_page_bytes=True) as package:
         if package is None:
             return
-        pkg_fd, directories, files, digests = package
+        pkg_fd, directories, files, digests, reading = package
+        if input_digests is not None:
+            digests.update(input_digests)
         # Check all surviving artifacts before removing any part of the package.
-        revisions = {name: cleanup_artifact_revision(path, name, pkg_fd, digests[name])
+        revisions = {name: review_artifact_revision(path, name, pkg_fd, digests[name])
                      for name in files & digests.keys()}
+        reading_pages = set()
+        if reading:
+            from .text_delivery import page_name
+            reading_pages = files.intersection(map(page_name, range(1, reading["pages"] + 1)))
+        if reading_pages:
+            for name, content in rebuild_required_reading(path, reading, Path(reading["path"]).parent):
+                if name in reading_pages:
+                    revisions[name] = review_artifact_revision(
+                        path, name, pkg_fd, hashlib.sha256(content).hexdigest(),
+                        label="Review required reading", max_bytes=len(content))
         for name, sub_fd, ledger in directories:
             candidate = path / name
             require_input_directory_identity(candidate, sub_fd, pkg_fd)
@@ -1722,15 +1738,16 @@ def cleanup_input_directory(path, identity=None, written=(), *, manifest_sha256=
                     os.unlink(NAV_CHECKSUMS, dir_fd=sub_fd)
             require_input_directory_identity(candidate, sub_fd, pkg_fd)
             os.rmdir(name, dir_fd=pkg_fd)
-        # A retry needs the ledger binding while any navigation pages remain.
+        # An interrupted cleanup still needs the reading sources and ledger binding.
         metadata = ("manifest.json", "descriptor.json")
-        for name in (*files.difference(metadata), *metadata):
+        for name in (*reading_pages, *files.difference(metadata, reading_pages), *metadata):
             with contextlib.suppress(FileNotFoundError):
                 if name in revisions:
                     before = revisions[name]
                     current = os.stat(name, dir_fd=pkg_fd, follow_symlinks=False)
                     if not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns:
-                        raise AgentBoxError(f"Review evidence changed; leaving package untouched: {path / name}")
+                        label = "Review required reading" if name in reading_pages else "Review evidence"
+                        raise AgentBoxError(f"{label} changed; leaving package untouched: {path / name}")
                 os.unlink(name, dir_fd=pkg_fd)
         require_input_directory_identity(path, pkg_fd)
     path.rmdir()
@@ -1749,7 +1766,8 @@ def cleanup_delegation_input(root, descriptor):
         cleanup_input_directory(path, artifact["directory"], manifest_sha256=artifact.get("manifest_sha256"))
 
 
-def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False, expected_manifest_sha256=None):
+def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False, expected_manifest_sha256=None,
+                          required_reads=None):
     """A reviewer round publishes one owner-read-only input bound to its descriptor."""
     path = delegation_input_path(root, descriptor)
     resolved = path.resolve()
@@ -1774,7 +1792,7 @@ def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False, exp
         if local_evidence:
             descriptor["input"]["manifest_sha256"] = manifest_sha256
         atomic_write_text(path / "descriptor.json", json.dumps(descriptor, sort_keys=True), 0o400)
-        read_delegation_input(root, descriptor)
+        read_delegation_input(root, descriptor, required_reads=required_reads)
     except BaseException:
         if "input" in descriptor:
             cleanup_delegation_input(root, descriptor)
@@ -1969,14 +1987,19 @@ def required_reading(directory, sources, recorded_directory=None):
     return raw, list(page_files(directory, raw, PAGE_BYTES))
 
 
-def check_required_reading(directory, manifest, recorded_directory):
-    reading = manifest.get("required_reading")
-    if not isinstance(reading, dict):
-        raise AgentBoxError("Review evidence manifest has no required reading")
+def rebuild_required_reading(directory, reading, recorded_directory):
     raw, pages = required_reading(directory, reading["sources"], recorded_directory)
     if (len(raw) != reading["bytes"] or hashlib.sha256(raw).hexdigest() != reading["sha256"]
             or len(pages) != reading["pages"]):
         raise AgentBoxError("Review required reading changed")
+    return pages
+
+
+def check_required_reading(directory, manifest, recorded_directory):
+    reading = manifest.get("required_reading")
+    if not isinstance(reading, dict):
+        raise AgentBoxError("Review evidence manifest has no required reading")
+    pages = rebuild_required_reading(directory, reading, recorded_directory)
     for name, expected in pages:
         page = directory / name
         if page.is_symlink() or not page.is_file():
@@ -3048,15 +3071,21 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             saved = round_evidence()
             prepare(config)
             prompt, manifest_sha256 = prepare_local_handoff(saved)
-            assignment = {"review_head": saved["head"], "required_reads": {}}
+            required_reads = {}
+            assignment = {"review_head": saved["head"], "required_reads": required_reads}
             managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
             bind_delegation_input(root, descriptor, prompt, local_evidence=True,
-                                  expected_manifest_sha256=manifest_sha256)
-            delivered = read_delegation_input(root, descriptor, required_reads=assignment["required_reads"])
+                                  expected_manifest_sha256=manifest_sha256, required_reads=required_reads)
+            # Required reading can change after binding, so recheck its bounded pages before dispatch.
+            from .text_delivery import METADATA_BYTES, PAGE_BYTES, page_name
+            with open_directory(package_path) as pkg_fd:
+                for index, digest in enumerate(required_reads["pages"], 1):
+                    review_artifact_revision(package_path, page_name(index), pkg_fd, digest,
+                                             label="Review required reading", max_bytes=PAGE_BYTES + METADATA_BYTES)
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
                          settings=settings, final_review=final, pending_input=descriptor["input"])
             try:
-                completed(execute(config.workflow, selected, "reviewer", root, delivered,
+                completed(execute(config.workflow, selected, "reviewer", root, prompt,
                         assignment=assignment,
                         read_paths=[package_path], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, repository, task.id, round_id)))
