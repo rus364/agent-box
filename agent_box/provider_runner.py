@@ -548,12 +548,25 @@ def review_report(text):
 def coverage_lines(text):
     """Extract standalone top-level Coverage: disclosures using the shared Markdown boundary parser."""
     lines = text.splitlines()
-    candidates = [i for i, line in enumerate(lines) if COVERAGE_LINE.match(line)]
+    fences = report_fences(text, VERDICT_LINE, FINDING) or {}
+    fenced = set()
+    for start, end in fences.items():
+        fenced.update(range(start, end + 1))
+
+    def starts_block(index):
+        if index == 0:
+            return True
+        prev = lines[index - 1]
+        return (not prev.strip() or prev.startswith("#") or prev.rstrip().endswith("-->")
+                or VERDICT_LINE.match(prev) or FINDING.match(prev) or COVERAGE_LINE.match(prev))
+
+    candidates = [i for i, line in enumerate(lines)
+                  if i not in fenced and COVERAGE_LINE.match(line) and starts_block(i)]
     if not candidates:
         return []
     result = []
     for index in candidates:
-        probe = [re.sub(r"(?i)Coverage", "Ok", line, count=1) if (i != index and i in candidates) else line
+        probe = [re.sub(r"(?i)Coverage", "Ok", line, count=1) if (i != index and COVERAGE_LINE.match(line)) else line
                  for i, line in enumerate(lines)]
         if standalone_controls("\n".join(probe), COVERAGE_LINE):
             result.append(lines[index])

@@ -668,7 +668,8 @@ class ProviderRunnerTests(unittest.TestCase):
         )
         fenced_nested = (
             "Verdict: PASS\n```text\n    ```\nCoverage: 82%\n```\n<pre>\nCoverage: 90%\n</pre>\n"
-            "- Example output\n  Coverage: sample\nCoverage:\n`Coverage: span\nCoverage: 82%`\n"
+            "- Example output\n  Coverage: sample\n- Lazy continuation\nCoverage: lazy\nCoverage:\n"
+            "`Coverage: span\nCoverage: 82%`\n"
             "<!--\nCoverage: sample -->\nCoverage: inspected all files.\n"
         )
         self.assertEqual(runner.coverage_lines(fenced_nested), ["Coverage: inspected all files."])
