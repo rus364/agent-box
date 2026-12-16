@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import claude_settings, external_launch, notify, runtime
+from agent_box import claude_settings, external_launch, notify, paths, runtime
 from agent_box.config import Config, HostConfig, NotificationsConfig, TrackerConnection
 from agent_box.errors import AgentBoxError
 from agent_box.mounts import MountSpec
@@ -30,6 +30,7 @@ class IsolatedRuntimeTest(unittest.TestCase):
             mock.patch.object(runtime, "load_config", return_value=Config()),
             mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
             mock.patch.object(runtime, "CLAUDE_HOME", state / "claude"),
+            mock.patch.object(paths, "CONTAINER_AGY_ROOT", state / ".gemini"),
             mock.patch.object(runtime, "CODEX_HOME", state / "codex"),
             mock.patch.object(runtime, "XDG_CACHE_HOME", state / "cache"),
             mock.patch.object(runtime, "AGENT_SKILLS_DIR", state / "agents/skills"),

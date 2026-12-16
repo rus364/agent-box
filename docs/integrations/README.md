@@ -7,23 +7,22 @@ runtime with none of them enabled. Each page describes what you can turn on,
 what it exposes and what it costs. Clipboard image paste is built in and reads
 only after an explicit Ctrl+V.
 
-Switching agents? The [MiniMax Code matrix](minimax.md) compares the three
-CLIs and identifies which checks still need a live account or desktop.
+Switching agents? The [MiniMax Code matrix](minimax.md) compares MiniMax with Claude and Codex and identifies which checks still need a live account or desktop.
 
 | Integration | Default | What it is |
 | --- | --- | --- |
-| [Shared skills](skills.md) | links on, workflow off | One skill tree for Claude Code, Codex and MiniMax Code, including the owned workflow skills |
+| [Shared skills](skills.md) | links on, workflow off | One skill tree for Claude Code, Codex, MiniMax Code and Antigravity CLI |
 | [Tracker](tracker.md) | off | Task commands for Vikunja, Jira and GitHub Projects |
 | [Workflow](workflow.md) | off | Sequential tasks, model routing, fresh review and parent PRs |
 | [External API providers](external-providers.md) | off | Named API keys, separate CLI endpoints, explicit launches and workflow candidates |
 | [Agent browser](browser.md) | off | An isolated browser container per agent session, including host mode |
-| [Web links and CLI callbacks](links.md) | host access off | Display CLI links; optionally route localhost callbacks through the host and SSH/Coder |
+| [Web links and CLI callbacks](links.md) | host access off | Display CLI links and optionally route localhost callbacks, including Antigravity sign-in |
 | [k3s cluster](k3s.md) | off | A per-project Kubernetes cluster in a rootless sidecar next to the box |
-| [Host audio](audio.md) | off | The host microphone and speakers in the box, e.g. for Claude Code `/voice` |
-| [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into container agent terminals |
-| [Telegram](telegram.md) | off | Anthropic's official channel for control, plus one-way notifications |
+| [Host audio](audio.md) | off | The host microphone and speakers in the box, including Antigravity `mic-serve` |
+| [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into interactive container agent terminals |
+| [Telegram](telegram.md) | off | Anthropic’s official channel for control and one-way notices from the supported CLIs |
 | [Herdr Desktop](herdr.md) | automatic in Desktop | Launch an agent on the host or in Podman, see when it needs input and return to a live pane |
-| [Remote Control](remote-control.md) | off | Native Claude/Codex remote access for new interactive sessions |
+| [Remote Control](remote-control.md) | off | Native Claude, Codex and Antigravity remote access for new interactive sessions |
 | [Git and GitHub](git.md) | identity on, credentials off | What of your Git and GitHub setup reaches a session |
 | [Container registries](registries.md) | off | Chosen podman, skopeo and Helm logins from the host |
 | [Kubernetes configs](kubeconfigs.md) | off | Chosen kubeconfig files from the host's `~/.kube` |

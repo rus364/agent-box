@@ -45,8 +45,9 @@ def passthrough_frame(report):
 
 
 class Reports:
-    def __init__(self, agent):
+    def __init__(self, agent, watcher=None):
         self.agent = agent
+        self.watcher = watcher
         self.replay_requested = False
         self.children = {}
         self.pending = b""
@@ -108,6 +109,8 @@ class Reports:
                 continue
             report = status(body, self.agent)
             if report:
+                if self.watcher is not None:
+                    self.watcher.feed(OPEN + report + END, incoming)
                 child = report.partition(b":id=")[2]
                 if not child:
                     if report.startswith(b"state=clear:"):
@@ -238,7 +241,15 @@ def run(agent, command):
         print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",
               file=sys.stderr, flush=True)
         os.execvpe(command[0], command, env)
-    reports = Reports(agent)
+    watcher = None
+    if agent == "agy":
+        from .notify import AgyStatusWatcher, BOT_KEYS, NOTIFY_OFF_ENV
+        if not env.get(NOTIFY_OFF_ENV) and all(env.get(key) for key in BOT_KEYS):
+            # The box pane receives its grant over the private admission stream.
+            os.environ.pop(NOTIFY_OFF_ENV, None)
+            os.environ.update({key: env[key] for key in BOT_KEYS})
+            watcher = AgyStatusWatcher()
+    reports = Reports(agent, watcher)
     # Newly attached clients receive the current state from the same ordered PTY
     # stream as native events, including events emitted while tmux was attaching.
     signal.signal(signal.SIGUSR1, reports.request_replay)

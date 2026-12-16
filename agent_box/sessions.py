@@ -27,7 +27,7 @@ TMUX_CONFIG_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/tmux.conf"
 TMUX_SOCKET = "agent-box"
 # Live recovery needs a status relay. Cold recovery additionally needs a
 # confirmed native conversation and account for the provider.
-DESKTOP_PROGRAMS = {"claude": b"claude-code", "codex": b"codex", "mcode": b"mcode"}
+DESKTOP_PROGRAMS = {"claude": b"claude-code", "codex": b"codex", "mcode": b"mcode", "agy": b"antigravity"}
 DESKTOP_RECOVERY_AGENTS = frozenset(DESKTOP_PROGRAMS)
 
 

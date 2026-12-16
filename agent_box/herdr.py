@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
-from . import mcode, paths
+from . import agy, mcode, paths
 from .sessions import DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
 
 
@@ -158,7 +158,7 @@ def host_mount_boundaries():
 
 def _programs():
     from .config import AGENT_LABELS
-    icons = {"claude": "claude", "codex": "codex"}
+    icons = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
     for provider, label in AGENT_LABELS.items():
         if provider not in DESKTOP_RECOVERY_AGENTS:
             continue
@@ -276,7 +276,7 @@ def launcher_hint(host, workspace, *args):
     return launcher_command(host, workspace, *args)
 
 
-RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session"}
+RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session", "agy": "--conversation"}
 
 
 MCODE_ACCOUNT_ENV = (mcode.DATA_ENV, "MAVIS_DATA_DIR", "MINIMAX_PROFILE")
@@ -424,14 +424,15 @@ HOST_ADMISSION_ENV = "AGENT_BOX_HERDR_HOST_ADMISSION"
 IDENTITY_ENV = {RUN_ENV, BOX_HOOK_ENV, ROOT_PID_ENV}
 PRIVATE_ENV = CORE_ENV | IDENTITY_ENV | {HELPERS_ENV, HOST_ADMISSION_ENV}
 TOKEN = "OSC7577_TOKEN"
-IDENTITY_HOOK_AGENTS = frozenset({"claude", "codex"})
-HOOK = (
-    'test -z "${AGENT_BOX_HERDR_RUN:-}" || '
+IDENTITY_HOOK_AGENTS = frozenset({"claude", "codex", "agy"})
+IDENTITY_COMMAND = (
     'if test "${AGENT_BOX_HERDR_BOX_HOOK:-}" = 1; then '
     f'exec /usr/bin/python3 -I -S {shlex.quote(str(paths.CONTAINER_LAUNCHER))} _herdr-identity; '
     'else exec agent-box _herdr-identity; fi'
 )
+HOOK = 'test -z "${AGENT_BOX_HERDR_RUN:-}" || ' + IDENTITY_COMMAND
 EVENTS = ("SessionStart", "UserPromptSubmit")
+AGY_EVENTS = ("SessionStart", "PreInvocation")
 
 
 def reconcile_identity_hooks(settings, enabled, path, report):
@@ -512,6 +513,24 @@ def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
     return report, None
 
 
+def reconcile_agy_hooks(enabled, root, *, cleanup_errors=None):
+    from . import agy_settings
+    path = paths.agy_hooks_path(root)
+    report = []
+    try:
+        if agy_settings.reconcile_hooks(root, herdr_desktop=enabled, report=report):
+            report.append(f"updated Herdr session identity hooks in {path}")
+    except SharedFileConflict:
+        raise
+    except (AgentBoxError, OSError, ValueError) as exc:
+        message = f"Herdr Desktop: preserved {path} ({exc})"
+        if cleanup_errors is not None:
+            cleanup_errors.append(message)
+        else:
+            report.append(message)
+    return report
+
+
 def identity_path(agent, key, *, directory=None):
     if agent not in DESKTOP_RECOVERY_AGENTS or not re.fullmatch(r"[0-9a-f]{32}", key):
         raise AgentBoxError("Invalid Herdr session reference")
@@ -536,6 +555,18 @@ def mcode_selector(args):
         return True
     option, _, value = args[0].partition("=")
     return option in {"--session", "--resume"} and conversation(value, "mcode")
+
+
+def agy_selector(args):
+    selectors = {"--conversation", "--resume", "-r"}
+    if len(args) == 2:
+        return args[0] in selectors and conversation(args[1], "agy")
+    if len(args) != 1:
+        return False
+    if args[0] in {"-c", "--continue"}:
+        return True
+    option, _, value = args[0].partition("=")
+    return option in selectors and conversation(value, "agy")
 
 
 def identity_bytes(session, policy):
@@ -610,19 +641,28 @@ def root_hook(agent, expected, parent):
 
 def identity_hook():
     marker = os.environ.get(RUN_ENV, "").split("/")
+    if marker[0] == "agy":
+        print("{}", flush=True)
     if len(marker) != 2:
         return
     try:
         if (marker[0] not in IDENTITY_HOOK_AGENTS
                 or not root_hook(marker[0], int(os.environ.get(ROOT_PID_ENV, "0")), os.getppid())):
             return
-        # An identity hook is silent, including in unrelated or untrusted sessions.
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
             return
         event = json.loads(raw)
-        session = event.get("session_id")
-        if event.get("hook_event_name") not in EVENTS or event.get("agent_id") or not conversation(session, marker[0]):
+        if marker[0] == "agy":
+            session = event.get("conversationId")
+            if (event.get("hookEventName") not in AGY_EVENTS
+                    or event.get("rootConversationId", session) != session):
+                return
+        else:
+            session = event.get("session_id")
+            if event.get("hook_event_name") not in EVENTS or event.get("agent_id"):
+                return
+        if not conversation(session, marker[0]):
             return
         save_conversation(marker, session)
     except (OSError, ValueError, AttributeError, AgentBoxError):
@@ -1062,7 +1102,7 @@ def linked_claude_hooks_missing(path):
         return True
 
 
-def profile_ready(marker, codex_home, claude_home):
+def profile_ready(marker, codex_home, claude_home, *, agent=None):
     from . import runtime_bundle
     from .claude_settings import read_hook_file
     state = registration_state(marker)
@@ -1072,6 +1112,14 @@ def profile_ready(marker, codex_home, claude_home):
         return False
     if state.get("package") != runtime_bundle.identity(paths.PACKAGE_ROOT):
         return False
+    if agent == "agy":
+        from . import agy_settings
+        try:
+            contents, _, _ = agy_settings._read(paths.agy_hooks_path())
+        except (AgentBoxError, OSError, ValueError):
+            return False
+        if agy_settings.HERDR_KEY not in contents:
+            return False
     if state.get("codex_hooks") is not None:
         try:
             blocked = blocked_hook_entry(codex_file.lstat())
@@ -1457,7 +1505,10 @@ def box_running(container):
     return True
 
 
-def native_account(codex, home, environment):
+def native_account(agent, home, environment, *, settings=None):
+    if agent == "agy":
+        return agy_native_account(home, environment, settings or {})
+    codex = agent == "codex"
     # Codex supplies an account ID in the current credential entry. Claude's
     # cached profile cannot establish which account owns a changed token.
     name, filename = ("CODEX_AUTH_PATH", "auth.json") if codex else ("CLAUDE_CREDENTIALS_PATH", ".credentials.json")
@@ -1478,6 +1529,81 @@ def native_account(codex, home, environment):
     return credentials
 
 
+def agy_native_account(home, environment, settings):
+    if settings.get("modelProvider") == "gemini":
+        key = environment.get("GEMINI_API_KEY")
+        return ["gemini", hashlib.sha256(key.encode()).hexdigest()] if key else None
+    tokens = []
+    for path in paths.agy_oauth_paths(home):
+        contents, _ = read_shared_file(path)
+        if contents and contents.strip():
+            tokens.append([path.name, hashlib.sha256(contents).hexdigest()])
+    if tokens:
+        return ["oauth-files", tokens]
+    try:
+        from .host_k3s import probe_environment
+        result = subprocess.run([agy.managed_binary("agy"), "login", "--status"], env=probe_environment(environment),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        status = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
+            return ["oauth-status", hashlib.sha256(status).hexdigest()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def agy_settings_policy(cwd, environment, *, confirmed):
+    from . import agy_bridge, agy_settings
+    home = paths.CONTAINER_AGY_ROOT
+    settings = paths.agy_settings_path(home)
+    config = paths.agy_config_dir(home)
+    registry = paths.agy_mcp_path(home)
+    files = [settings, paths.agy_hooks_path(home), registry,
+             paths.agy_skills_config_path(home), config / "config.json"]
+    files.extend(directory / ".agents" / name for directory in [*reversed(cwd.parents), cwd]
+                 for name in ("hooks.json", "skills.json"))
+    selection = [str(home.resolve())]
+    account = None
+    try:
+        for path in files:
+            if path == registry:
+                data, _, _ = agy_settings.read_mcp_registry(path)
+            else:
+                original, _ = read_shared_file(path)
+                data = {} if original is None else parse_shared_json(original)
+            if not isinstance(data, dict):
+                return None
+            if path == settings:
+                account = native_account("agy", home, environment, settings=data)
+                if account is None:
+                    return None
+            if path in (settings, config / "config.json"):
+                trusted = data.pop("trustedWorkspaces", None)
+                if confirmed and trusted is not None:
+                    def relevant(key):
+                        return isinstance(key, str) and Path(key).is_absolute() and cwd.is_relative_to(Path(key))
+                    if isinstance(trusted, dict):
+                        current = {key: value for key, value in trusted.items() if relevant(key)}
+                    elif isinstance(trusted, list) and all(isinstance(key, str) for key in trusted):
+                        current = [key for key in trusted if relevant(key)]
+                    else:
+                        return None
+                    if current:
+                        data["trustedWorkspaces"] = current
+            if path == registry:
+                servers = data.pop("mcpServers", {})
+                if not isinstance(servers, dict):
+                    return None
+                remaining = {key: value for key, value in servers.items() if not agy_bridge.owned_server(value, key)}
+                if remaining:
+                    data["mcpServers"] = remaining
+            if data:
+                selection.append([str(path), data])
+    except (AgentBoxError, OSError, ValueError):
+        return None
+    return hashlib.sha256(json.dumps([account, *selection], sort_keys=True).encode()).hexdigest()
+
+
 def claude_unverified_auth(environment):
     # The account may be selected by external credentials even when the
     # profile name, launch environment and Claude's own files are unchanged.
@@ -1493,6 +1619,8 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
     if agent == "mcode":
         from .mcode_account import recovery_policy
         return recovery_policy(cwd, environment)
+    if agent == "agy":
+        return agy_settings_policy(cwd, environment, confirmed=confirmed)
     if agent not in {"codex", "claude"}:
         return None
     codex = agent == "codex"
@@ -1509,7 +1637,7 @@ def provider_settings(agent, cwd, environment, *, confirmed=False):
         files.append(layers[0] / "requirements.toml")
     else:
         files.extend(sorted((layers[0] / "managed-settings.d").glob("*.json")))
-    selection = [str(home.resolve()), native_account(codex, home, environment)]
+    selection = [str(home.resolve()), native_account(agent, home, environment)]
     for path in dict.fromkeys(files):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -1684,10 +1812,11 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 confirmed = native_policy(agent, workspace, route_env or {}, container, session=previous["session"])
                 if not confirmed or confirmed != previous["binding_policy"]:
                     raise manual("MiniMax conversation, account or settings changed")
-            if previous and agent == "codex":
+            if previous and agent in {"codex", "agy"}:
                 actual = native_policy(agent, workspace, route_env or {}, container, confirmed=True)
                 if not actual or actual != previous["binding_policy"]:
-                    raise manual("confirmed Codex project trust or settings changed")
+                    label = "Codex" if agent == "codex" else "Antigravity"
+                    raise manual(f"confirmed {label} project trust or settings changed")
             bot = telegram_binding(telegram, route_env or {})
             if previous and bot != previous["telegram"]:
                 raise manual("the original Telegram channel is unavailable or changed")
@@ -1705,13 +1834,13 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             if previous and (created_ms != previous["created_ms"] or terminal_created() != created_ms):
                 raise manual("terminal changed during recovery")
             # MiniMax uses --continue. The bare word is an ordinary prompt.
-            commands = mcode.COMMANDS if agent == "mcode" else {"resume", "fork", "continue"}
+            commands = {"mcode": mcode.COMMANDS, "agy": agy.COMMANDS}.get(agent, {"resume", "fork", "continue"})
             plain = not args or (len(args) == 1 and not args[0].startswith("-") and args[0] not in commands)
             if len(args) == 2 and args[0] == "--":
                 plain = True
             exact = (len(args) == 2 and args[0] == RESUME_SELECTOR[agent]
                      and conversation(args[1], agent))
-            selector = agent == "mcode" and mcode_selector(args)
+            selector = (agent == "mcode" and mcode_selector(args)) or (agent == "agy" and agy_selector(args))
             same_home = not home_var or paths.env_path(home_var, inherited_home, route_env or {}) == registered_home
             if not same_home and not api_provider:
                 if previous:
@@ -1719,16 +1848,22 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 print(f"agent-box: Herdr live reattachment only: {home_var} differs from the registered provider home. "
                       f"Set {home_var} in the host shell before starting agent-box to register recovery hooks there.", file=sys.stderr)
             # A plain launch may have joined a box that already shared its profiles.
-            mcode_state = any(m.get("Type") == "bind" and m.get("RW") is True
-                              and m.get("Destination") == str(paths.CONTAINER_MCODE_ROOT)
-                              and m.get("Source") == str(paths.mcode_state_root(
-                                  runtime.STATE_ROOT, runtime.workspace_identity(workspace)))
-                              for m in admitted.get("Mounts", []))
+            def private_provider_state(destination, state_root):
+                return any(mount.get("Type") == "bind" and mount.get("RW") is True
+                           and mount.get("Destination") == str(destination)
+                           and mount.get("Source") == str(state_root(runtime.STATE_ROOT,
+                                                                     runtime.workspace_identity(workspace)))
+                           for mount in admitted.get("Mounts", []))
+
+            mcode_state = bool(spec) and private_provider_state(paths.CONTAINER_MCODE_ROOT, paths.mcode_state_root)
+            agy_state = bool(spec) and private_provider_state(paths.CONTAINER_AGY_ROOT, paths.agy_state_root)
             cold = (same_home and native is not None
                     and not api_provider and bot != "unverified" and (plain or exact or selector)
                     and not getattr(getattr(config.agents, agent, None), "remote_control", False)
-                    and all(option.name in {"host", "workspace"} or (mcode_state and option.name == "mcode-state")
-                            for option in options.given()))
+                    and (agent != "agy" or options.host or agy_state)
+                    and all(option.name in {"host", "workspace"}
+                            or (mcode_state and option.name == "mcode-state")
+                            or (agy_state and option.name == "agy-state") for option in options.given()))
             if cold and agent == "claude" and linked_claude_hooks_missing(registered_home / "settings.json"):
                 cold = False
                 print("agent-box: Herdr live reattachment only: linked Claude settings lack recovery hooks; "
@@ -1745,7 +1880,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "effective_policy": effective_policy, "container": container,
                       "admitted_access": admitted_access(config), "shared_policy": policy_digest(creation_policy) if spec else None,
                       "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
-                      "mcode_state": mcode_state,
+                      "mcode_state": mcode_state, "agy_state": agy_state,
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
                       "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
@@ -2349,7 +2484,8 @@ def _restore_record(key, allow_cold, attachment):
         agent = record["agent"]
         identity_path(agent, key)
         options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "",
-                                mcode_state=not record["host"] and record.get("mcode_state") is True)
+                                mcode_state=not record["host"] and record.get("mcode_state") is True,
+                                agy_state=not record["host"] and record.get("agy_state") is True)
         workspace = runtime.resolved_workspace(options.workspace)
         location = workspace.cwd.stat()
         if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)

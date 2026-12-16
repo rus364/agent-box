@@ -38,7 +38,7 @@ from . import personal_browser, clipboard, herdr, workflow_state
 from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
-from . import agy, browser, host_k3s, k3s, mcode, mcode_bridge, paths
+from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
@@ -122,8 +122,8 @@ KEEPER_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/keeper.sh"
 #: script whose output belongs on the caller's stdout.
 TMUX_AGENTS = frozenset((*LAUNCH_AGENTS, "shell"))
 BOX_COMMANDS = TMUX_AGENTS | {"doctor"}
-BROWSER_AGENTS = frozenset({"claude", "codex", "mcode"})
-NOTIFICATION_AGENTS = frozenset({"claude", "codex", "mcode"})
+BROWSER_AGENTS = frozenset({"claude", "codex", "mcode", "agy"})
+NOTIFICATION_AGENTS = frozenset({"claude", "codex", "mcode", "agy"})
 CONTAINER_RUNTIME_PATH = (
     f"{HOST_HOME}/.local/share/mise/shims:{HOST_HOME}/.cargo/bin:/usr/local/bin:{HOST_HOME}/.local/bin:"
     "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1018,7 +1018,11 @@ def prepare_container_lifetime_state(
     if getattr(config, "_mcode_state", False):
         mcode_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if getattr(config, "_agy_state", False):
-        agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = agy_state_root(STATE_ROOT, runtime_state.root.name)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if getattr(config, "_agy_setup", True):
+            for line in apply_config(config, agy_workspace=root):
+                print(f"agent-box: {line}", file=sys.stderr)
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
@@ -1258,6 +1262,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
                        "statusline": {key: value for key, value in config.agents.claude.statusline.to_dict().items()
                                       if key != "enabled"}},
             "codex": config.agents.codex.to_dict(),
+            "agy": config.agents.agy.to_dict(),
             "external_apis": external,
         },
         "credentials": {"github": config.credentials.github.to_dict(),
@@ -3792,8 +3797,8 @@ def session_notifications(config, agent, rest, *, host_env=None):
             # session can supply this pair, never a mix with --env values.
             keys = notify_module.BOT_KEYS
             return {k: env[k] for k in keys} if all(env.get(k) for k in keys) else {}
-        if agent != "mcode":
-            # Host hooks read their own file. MiniMax uses a separate observer.
+        if agent not in {"mcode", "agy"}:
+            # MiniMax and Antigravity also use an interactive observer.
             return {}
     bot = config.host.notifications
     return notify_module.bot_environment(bot) if bot.usable else {}
@@ -4257,6 +4262,7 @@ def _runtime_main(
         agy.check_bundled_command(rest)
     requested_agy = options.agy_state or (agent == "agy" and not agy.invocation(rest).info)
     config._agy_state = requested_agy
+    config._agy_setup = apply_integrations
     if existing is not None:
         has_agy_state = (
             paths.CONTAINER_AGY_ROOT in existing.binds
@@ -4314,8 +4320,8 @@ def _runtime_main(
     # launch. This layer only reads the choices and prepares runtime state.
 
     # Decided before the channel is claimed, because the claim records it.
-    desktop_created = (desktop_launch(config, agent, rest, register=apply_integrations)
-                       if desktop_recovery and agent != "agy" else None)
+    desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
+    config._agy_desktop = bool(desktop_created and apply_integrations)
     # A failed admission can indicate a writable launcher bundle. Retrying
     # must use the ordinary provider path without loading any Desktop helper.
     herdr_terminal = bool(desktop_created)
@@ -4327,10 +4333,13 @@ def _runtime_main(
     detachable = options.tmux and (agent != "mcode" or mcode.interactive(rest)) and (agent != "agy" or agy.interactive(rest))
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, detachable) else None
     if session is None:
+        herdr_key = None
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    session_tools = agent != "agy" and (agent != "mcode" or (apply_integrations and mcode.interactive(rest, batch=True)))
-    browser_dir = browser_session(config, workspace, runtime_state, agent) if session_tools else None
+    session_tools = (apply_integrations and host_interactive_invocation(agent, rest, batch=True)
+                     if agent in {"mcode", "agy"} else True)
+    browser_dir = (browser_session(config, workspace, runtime_state, agent)
+                   if session_tools and (agent != "agy" or config.box.browser.active()) else None)
     if browser_dir is not None:
         try:
             inherited = existing.browser_mounts if existing is not None else extra_mounts
@@ -4411,7 +4420,12 @@ def _runtime_main(
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
                                             setup=not apply_integrations)
         elif agent == "agy":
-            command = [agy.BINARY, *rest]
+            command = [agy.BINARY, *agy.container_args(rest, bypass_permissions=config.agents.agy.bypass_permissions)]
+            browsers = {name: browser.box_client(directory) for name, directory in
+                        ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
+            command = agy_bridge.command(command, browsers, container=True)
+            if config.box.links.enabled and agy.invocation(rest).command == "login":
+                command = [*BOX_HELPER, "_session", "agy", "--login-links", *command]
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -4447,6 +4461,8 @@ def _runtime_main(
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
                                                 herdr_desktop=herdr_terminal,
                                                 wait_for_connection=options.overrides.get("remote-control") is True)
+            if agent == "agy" and notifications and interactive_terminal(agent, rest) and not (prefix or herdr_key):
+                prefix = [*BOX_HELPER, "_session", "agy", "--notify-only"]
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
@@ -4824,13 +4840,13 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     try:
         app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME, discover_running=True)
         marker = herdr.activation_marker(CODEX_HOME, CLAUDE_HOME, app_dir=app_dir)
-        if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
+        if herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME, agent=agent):
             return recovery
         with host_k3s.admission_lock(), upgrades.apply_lock():
             saved = load_config()
             if not saved.host.herdr_desktop:
                 return None
-            if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME):
+            if not herdr.profile_ready(marker, CODEX_HOME, CLAUDE_HOME, agent=agent):
                 report = apply_config(saved, desktop_first_use=True, desktop_app_dir=app_dir)
                 for line in report:
                     if "preserved" in line:
@@ -4842,7 +4858,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
 
 
 def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False,
-                 desktop_app_dir=None, mcode_session=None) -> list[str]:
+                 desktop_app_dir=None, mcode_session=None, agy_workspace=None) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -4857,10 +4873,8 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     lock; unchanged launches and rendered sessions never reapply host settings.
 
     ``session`` applies only what a rendered session snapshot describes --
-    the shipped skills and the configured agent profiles. The host-only
-    writers (notification credentials and hooks, status line,
-    Claude skill links, runtime render) are skipped: the snapshot does not
-    carry those sections, so reconciling them would remove host state.
+    the shipped skills, agent profiles and local Antigravity settings. Host
+    notification credentials, hooks and Claude integrations stay on the host.
     The native Codex daemon is reconciled only when the saved opt-in is enabled.
 
     Returns the human-facing lines describing what happened, so every caller
@@ -4871,6 +4885,39 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
         return mcode_bridge.reconcile(*mcode_session)
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
+
+    def reconcile_agy(root, *, container, skills=True):
+        saved = getattr(config, "_project_base", config)
+        selected = saved.agents.agy
+        try:
+            if agy_settings.reconcile_settings(root, workflow_permissions=selected.workflow_permissions,
+                                               statusline=selected.statusline, container=container, report=report):
+                report.append(f"reconciled Antigravity settings in {root}")
+        except (AgentBoxError, OSError) as exc:
+            if (isinstance(exc, SharedFileConflict) or selected.workflow_permissions or selected.statusline
+                    or os.path.lexists(paths.agy_permissions_marker_path(root))):
+                raise
+            report.append(f"preserved {paths.agy_settings_path(root)} ({exc})")
+        if not session:
+            notify = saved.host.notifications.usable
+            try:
+                if agy_settings.reconcile_hooks(root, notify=notify, report=report):
+                    report.append(f"reconciled Antigravity notification hook in {root}")
+            except (AgentBoxError, OSError) as exc:
+                if notify or isinstance(exc, SharedFileConflict):
+                    raise
+                report.append(f"preserved {paths.agy_hooks_path(root)} ({exc})")
+        if skills and agy_settings.reconcile_skills(root, AGENT_SKILLS_DIR, report=report):
+            report.append(f"reconciled Antigravity skill sources in {root}")
+
+    if agy_workspace is not None:
+        reconcile_agy(agy_workspace, container=True)
+        saved = getattr(config, "_project_base", config)
+        if not saved.host.herdr_desktop or (getattr(config, "_agy_desktop", False)
+                                            or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME)):
+            report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace))
+        report.extend(agy_bridge.cleanup(agy_workspace, report=report))
+        return report
 
     ensure_state_dirs()
     if not session:
@@ -4895,6 +4942,15 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
 
         report.extend(apply_desktop_settings(config))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
+        reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False)
+        for root in agy_settings.workspace_states(STATE_ROOT):
+            # Each box retains the skill tree mounted for its lifetime.
+            reconcile_agy(root, container=True, skills=False)
+        report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
+        report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
+    elif getattr(config, "_agy_state_mounted", False) is True and agy.state_mounted():
+        reconcile_agy(paths.CONTAINER_AGY_ROOT, container=True)
+        report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.
     # Shared agent homes always use the saved lists, never one project's overlay.
     from . import agent_profiles
@@ -4948,6 +5004,8 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
+            for root in (paths.CONTAINER_AGY_ROOT, *agy_settings.workspace_states(STATE_ROOT)):
+                report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=errors))
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
             if enabled:
                 report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
@@ -5202,8 +5260,12 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
     hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
     done.extend(hooks)
+    profile_errors.extend(agy_settings.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
+    profile_errors.extend(agy_settings.cleanup_workspace_states(STATE_ROOT, report=done))
     done.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=profile_errors))
     profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done))
+    profile_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
+    profile_errors.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=done))
     done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
 
     disabled = Config()
@@ -5470,7 +5532,7 @@ def _host_main(
         browser_output = host_browser_output_root(STATE_ROOT, workspace_id)
         browser_dir = None
         browser_command = None
-        session_tools = (mcode.interactive(rest, batch=True) if agent == "mcode" else
+        session_tools = (host_interactive_invocation(agent, rest, batch=True) if agent in {"mcode", "agy"} else
                          agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))
         if session_tools and config.box.browser.active():
             browser_dir = browser_root / uuid.uuid4().hex
@@ -5506,7 +5568,7 @@ def _host_main(
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
         agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
-        if agent == "mcode":
+        if agent in {"mcode", "agy"}:
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
         remote = not api_provider and remote_control_invocation(agent, rest, options)
@@ -5521,7 +5583,7 @@ def _host_main(
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
-        desktop_created = desktop_launch(config, agent, rest) if agent != "agy" else None
+        desktop_created = desktop_launch(config, agent, rest)
         herdr_terminal = bool(desktop_created)
         if agent == "mcode":
             command = mcode_bridge.command(command, browsers, notifications=bool(notifications), desktop=herdr_terminal,
@@ -5533,6 +5595,8 @@ def _host_main(
                 env["MINIMAX_PROFILE"] = call.profile
             if call.data_dir:
                 env[mcode.DATA_ENV] = str(workspace.cwd / call.data_dir)
+        elif agent == "agy":
+            command = agy_bridge.command(command, browsers)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
         if herdr_terminal and agent == "codex" and not api_provider and not (remote and config.agents.codex.remote_control):
@@ -5543,8 +5607,12 @@ def _host_main(
             command = remote_control_command(command, agent, config, container=False, fallback_roots=roots,
                                              herdr_desktop=herdr_terminal,
                                              wait_for_connection=options.overrides.get("remote-control") is True)
-        if tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest):
-            tmux = shutil.which("tmux")
+        detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
+        tmux = shutil.which("tmux") if detachable else None
+        if (agent == "agy" and notifications and interactive_terminal(agent, rest)
+                and not (remote and config.agents.agy.remote_control) and not (herdr_terminal and tmux)):
+            command = [*helper(False), "_session", "agy", "--notify-only", *command]
+        if detachable:
             if tmux is not None:
                 if herdr_terminal:
                     key = uuid.uuid4().hex
@@ -5613,7 +5681,7 @@ def remote_control_command(command: list[str], agent: str, config: Config, *, co
 def remote_control_invocation(agent: str, rest: list[str], options: LaunchOptions | None = None) -> bool:
     if not interactive_terminal(agent, rest):
         return False
-    if agent in {"claude", "codex"}:
+    if agent in {"claude", "codex", "agy"}:
         return True
     if options and options.overrides.get("remote-control"):
         warn(f"Remote Control is unavailable for {agent}. This session is local only.")

@@ -23,7 +23,8 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import (
-    aws_cloud, claude_settings, cloud, host_k3s, kubeconfigs, mcode_account, registries, runtime, upgrades,
+    agy_bridge, agy_settings, aws_cloud, claude_settings, cloud, host_k3s, kubeconfigs, mcode_account, paths, registries,
+    runtime, upgrades,
 )
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
@@ -40,6 +41,8 @@ class UninstallTestCase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.claude = self.root / "home/.claude"
+        self.agy = self.root / "home/.gemini"
+        self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.agy))
         self.shared = self.root / "home/.agents/skills"
         self.shipped = self.root / "shipped"
         self.state = self.root / "state"
@@ -170,6 +173,54 @@ class UninstallTests(UninstallTestCase):
                 self.assertEqual(self._uninstall(*args), 0)
                 self.assertFalse(profile.exists())
                 self.assertEqual(self.config_root.exists(), not args)
+
+    def test_uninstall_cleans_antigravity_integrations_without_removing_workspace_accounts(self):
+        """Verify private mounts before removing owned integrations while preserving both accounts."""
+        workspace = paths.agy_state_root(self.state, "0123456789abcdef")
+        for root in (self.agy, workspace):
+            profile = paths.agy_settings_path(root)
+            profile.parent.mkdir(parents=True)
+            profile.write_text('{"permissions":{"deny":["command(git push)"]},"modelProvider":"gemini"}')
+            (profile.parent / "fixture-login").write_text("login")
+            agy_settings.reconcile_settings(root, workflow_permissions=True, statusline=True, container=root == workspace)
+            agy_settings.reconcile_skills(root, self.shared)
+            agy_settings.reconcile_hooks(root, notify=True, herdr_desktop=True)
+            (paths.agy_config_dir(root) / agy_bridge.LOCK).touch()
+            agy_bridge.reconcile_servers(root, (runtime.BROWSER_MCP_SERVER_NAME,), False)
+        linked = workspace.with_name("fedcba9876543210")
+        personal = self.root / "personal"
+        agy_settings.reconcile_hooks(personal, notify=True)
+        linked.symlink_to(personal, target_is_directory=True)
+        snapshots = {path: path.read_bytes() for root in (self.agy, workspace, personal)
+                     for path in root.rglob("*") if path.is_file()}
+        with (contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(runtime, "managed_container_names", return_value=[]) as boxes):
+            with self.assertRaisesRegex(AgentBoxError, "cannot verify workspace agy directory") as refusal:
+                self._uninstall(podman="/bin/true")
+            self.assertIn(str(linked), str(refusal.exception))
+            self.assertEqual(linked.readlink(), personal)
+            for path, contents in snapshots.items():
+                self.assertEqual(path.read_bytes(), contents, path)
+            boxes.assert_not_called()
+
+            linked.unlink()
+            self.assertEqual(self._uninstall(podman="/bin/true"), 0)
+            self.assertEqual(boxes.call_args_list,
+                             [mock.call(strict=True), mock.call(strict=True, executable="/bin/true", local=True)])
+        for root in (self.agy, workspace):
+            profile = paths.agy_settings_path(root)
+            self.assertEqual(json.loads(profile.read_text()),
+                             {"permissions": {"deny": ["command(git push)"]}, "modelProvider": "gemini"})
+            self.assertEqual((profile.parent / "fixture-login").read_text(), "login")
+            self.assertEqual(json.loads(paths.agy_hooks_path(root).read_text()), {})
+            self.assertEqual(json.loads(paths.agy_skills_config_path(root).read_text()), {})
+            self.assertFalse(paths.agy_permissions_marker_path(root).exists())
+            self.assertFalse(paths.agy_skills_marker_path(root).exists())
+            registry = paths.agy_mcp_path(root)
+            self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {}})
+            self.assertFalse(agy_bridge.pending_registration(registry).is_symlink())
+        personal_hooks = paths.agy_hooks_path(personal)
+        self.assertEqual(personal_hooks.read_bytes(), snapshots[personal_hooks])
 
     def test_uninstall_cleans_only_idle_owned_minimax_commands(self):
         """Cleanup after a box crash cannot touch active sessions, linked profiles or edited hooks."""

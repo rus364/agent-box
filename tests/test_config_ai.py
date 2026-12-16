@@ -151,6 +151,7 @@ class ConfigAiTests(unittest.TestCase):
         self.assertNotIn(("--dry-run", ""), config(["set", "--dry-run", ""])[1])
         self.assertEqual({word for word, _ in config(["proposal", ""])[1]}, {"apply", "discard"})
         self.assertEqual({word for word, _ in config(["ai", ""])[1]}, {"claude", "codex", "mcode", "agy"})
+        self.assertEqual({word for word, _ in config(["check", ""])[1]}, {"mcode", "agy"})
         self.assertIn(("ai", ""), config([""])[1])
 
 

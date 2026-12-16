@@ -21,7 +21,7 @@ from threading import Event, Thread
 from pathlib import Path
 
 from .errors import AgentBoxError
-from . import host_k3s
+from . import agy, agy_bridge, host_k3s
 from .external_config import toml_string
 from .paths import CODEX_REMOTE_LOCK, SESSION_TEMP_ROOT, expand_user
 
@@ -88,6 +88,66 @@ def claude_preflight(executable: str) -> None:
     if (result.returncode or not isinstance(account, dict) or not account.get("loggedIn")
             or account.get("authMethod") != "claude.ai" or account.get("apiProvider") != "firstParty"):
         raise Unavailable("Claude Remote Control requires first-party claude.ai login")
+
+
+def agy_command(command: list[str]) -> list[str]:
+    prefix, provider = agy_bridge.split_command(command)
+    args, tail = options(provider)
+    flags = {arg.partition("=")[0] for arg in args}
+    if "--remote-control" in flags:
+        return command
+    if flags & {"--conversation", "--resume", "-r", "--continue", "-c", "--remote-agent", "--settings"}:
+        raise Unavailable("Antigravity resume, remote agents and explicit settings use native launch behavior")
+    if agy.api_key_billing():
+        raise Unavailable("Antigravity Remote Control requires Google OAuth")
+    return [*prefix, provider[0], *args, "--remote-control", *tail]
+
+
+def agy_preflight(executable: str) -> None:
+    env = host_k3s.probe_environment()
+    # Antigravity 1.5.30 writes help to stderr.
+    help_result = subprocess.run([executable, "--help"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                 stderr=subprocess.STDOUT, timeout=5, env=env)
+    if help_result.returncode or b"--remote-control" not in help_result.stdout:
+        raise Unavailable("installed Antigravity does not advertise --remote-control")
+    result = subprocess.run([executable, "login", "--status"], stdout=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, env=env)
+    if result.returncode:
+        raise Unavailable("Antigravity Remote Control requires agy login")
+
+
+def _run_agy(command, *, automatic_remote):
+    from .clipboard import TerminalProxy
+    from .herdr import ROOT_PID_ENV
+    from .notify import AgyStatusWatcher, BOT_KEYS, NOTIFY_OFF_ENV
+    from .sessions import shell_status
+
+    if automatic_remote:
+        try:
+            candidate = agy_command(command)
+            if candidate != command:
+                agy_preflight(agy_bridge.split_command(command)[1][0])
+            command = candidate
+        except (Unavailable, AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+            notice(str(exc) if isinstance(exc, Unavailable) else "Antigravity capability check failed")
+    if os.environ.get(ROOT_PID_ENV) == str(os.getpid()):
+        # The Herdr PTY already relays status and owns the native hook PID.
+        host_k3s.register_provider(command)
+        os.execvp(command[0], command)
+    granted = not os.environ.get(NOTIFY_OFF_ENV) and all(os.environ.get(key) for key in BOT_KEYS)
+    if not (granted and sys.stdin.isatty() and sys.stdout.isatty()):
+        return wait_for_client(command)
+
+    if host_k3s.CHILD_ENV in os.environ:
+        # The actual PTY child must retain any host cluster reservation.
+        from .runtime import helper
+        command = [*helper(False), "_session", "agy", "--provider", *command]
+    proxy = TerminalProxy("", output_filter=AgyStatusWatcher().feed)
+    try:
+        proxy.start(command, env=os.environ | {"TERM_PROGRAM": "ghostty"})
+        return shell_status(proxy.wait())
+    finally:
+        proxy.close()
 
 
 def reconcile_native_daemon(codex_home: Path) -> list[str]:
@@ -623,9 +683,18 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wa
 
 
 def main(arguments: list[str]) -> int:
-    if len(arguments) < 2 or arguments[0] not in {"claude", "codex"}:
+    if len(arguments) < 2 or arguments[0] not in {"claude", "codex", "agy"}:
         raise AgentBoxError("Internal session launcher requires PROVIDER COMMAND [ARGS]")
     provider, command = arguments[0], arguments[1:]
+    if provider == "agy" and command[0] in {"--provider", "--login-links"}:
+        mode, *command = command
+        if not command:
+            raise AgentBoxError("Missing Antigravity command")
+        if mode == "--login-links":
+            os.execvpe(command[0], command, agy.login_environment(command[1:], os.environ))
+        else:
+            host_k3s.register_provider(command)
+            os.execvp(command[0], command)
     previous = {}
     try:
         def interrupted(number, frame):
@@ -643,6 +712,13 @@ def main(arguments: list[str]) -> int:
             if command[:1] == ["--local-handoffs"] and len(command) >= 4:
                 roots, command = command[1:3], command[3:]
             return run_codex(command, roots, herdr_fallback=desktop, wait_for_connection=wait)
+        if provider == "agy":
+            notify_only = command[:1] == ["--notify-only"]
+            if notify_only:
+                command = command[1:]
+            if not command:
+                raise AgentBoxError("Missing Antigravity command")
+            return _run_agy(command, automatic_remote=not notify_only)
         try:
             candidate = claude_command(command)
             if candidate != command:

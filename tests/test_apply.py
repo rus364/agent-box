@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
+from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -39,6 +39,8 @@ class ApplyConfigTests(unittest.TestCase):
         self.shared = self.root / "home/.agents/skills"
         self.shipped = self.root / "shipped"
         self.state = self.root / "state"
+        self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "home/.gemini"))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "host-private"))
         self.shared.mkdir(parents=True)
         (self.shipped / "ab-tracker/scripts").mkdir(parents=True)
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja\n")
@@ -79,6 +81,73 @@ class ApplyConfigTests(unittest.TestCase):
         config.workflow.enabled = True
         config.workflow.worker.tiers["1"] = [{"provider": "codex", "model": "chosen-model", "effort": "medium", "speed": "inherit", "api_provider": ""}]
         return config
+
+    def test_apply_updates_host_and_existing_workspace_antigravity_policy(self):
+        """A package refresh reconciles settings using each environment's workflow state path."""
+        config = self._fully_enabled()
+        config.agents.agy.workflow_permissions = True
+        config.agents.agy.statusline = True
+        workspace = paths.agy_state_root(self.state, "0123456789abcdef")
+        workspace.mkdir(parents=True)
+        with mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"):
+            runtime.apply_config(config)
+        for profile, workflow in ((paths.CONTAINER_AGY_ROOT, self.state / "workflow"),
+                                  (workspace, paths.CONTAINER_WORKFLOW_STATE)):
+            native = json.loads(paths.agy_settings_path(profile).read_text())
+            self.assertIn(f"read_file({workflow})", native["permissions"]["allow"])
+            self.assertEqual(native["statusLine"]["command"], "agent-box statusline")
+            self.assertIn(agy_settings.NOTIFY_KEY, json.loads(paths.agy_hooks_path(profile).read_text()))
+
+    def test_apply_retires_abandoned_antigravity_browser_entries(self):
+        """Host refresh can reclaim both host and private workspace registrations after abrupt exit."""
+        workspace = paths.agy_state_root(self.state, "0123456789abcdef")
+        name = runtime.BROWSER_MCP_SERVER_NAME
+        for root in (paths.CONTAINER_AGY_ROOT, workspace):
+            directory = paths.agy_config_dir(root)
+            directory.mkdir(parents=True)
+            (directory / agy_bridge.LOCK).touch()
+            paths.agy_mcp_path(root).write_text('{"mcpServers": {"mine": {"command": "/mine"}}}')
+            agy_bridge.reconcile_servers(root, (name,), False)
+        runtime.apply_config(Config())
+        for root in (paths.CONTAINER_AGY_ROOT, workspace):
+            registry = paths.agy_mcp_path(root)
+            self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
+            self.assertFalse(agy_bridge.pending_registration(registry).is_symlink())
+
+    def test_disabled_antigravity_settings_damage_does_not_block_other_integrations(self):
+        """Unused native files are preserved and diagnosed during package refresh."""
+        path = paths.agy_settings_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("{")
+        config = self._enabled()
+        report = runtime.apply_config(config)
+        self.assertEqual(path.read_text(), "{")
+        self.assertTrue(any(str(path) in line for line in report))
+        self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
+
+    def test_workspace_preparation_uses_saved_hook_choice_and_session_apply_preserves_it(self):
+        """One --no-notify launch cannot change the hook for the rest of the box's lifetime."""
+        saved = self._fully_enabled()
+        launch = Config()
+        launch._project_base = saved
+        launch._agy_state = True
+        workspace = Workspace(self.root, self.root)
+        state = runtime.workspace_runtime_state(workspace)
+        root = paths.agy_state_root(self.state, state.root.name)
+        with (mock.patch.object(runtime, "ensure_state_dirs"), mock.patch.object(runtime, "seed_git_config"),
+              mock.patch.object(runtime, "seed_state_dir")):
+            runtime.prepare_container_lifetime_state(launch, mount_notifications=False, runtime_state=state)
+        hooks = paths.agy_hooks_path(root)
+        self.assertIn(agy_settings.NOTIFY_KEY, json.loads(hooks.read_text()))
+        snapshot = Config()
+        snapshot._agy_state_mounted = True
+        snapshot.agents.agy.workflow_permissions = True
+        snapshot.agents.agy.statusline = True
+        with (mock.patch.object(paths, "CONTAINER_AGY_ROOT", root),
+              mock.patch.object(agy, "state_mounted", return_value=True)):
+            runtime.apply_config(snapshot, session=True)
+        self.assertIn(agy_settings.NOTIFY_KEY, json.loads(hooks.read_text()))
+        self.assertIn("statusLine", json.loads(paths.agy_settings_path(root).read_text()))
 
     def test_it_installs_the_skills_the_configuration_enables(self):
         runtime.apply_config(self._enabled())
@@ -176,9 +245,10 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue((self.state / "runtime/tracker/config.json").is_file())
 
     def test_it_is_idempotent(self):
-        first = runtime.apply_config(self._enabled())
-        second = runtime.apply_config(self._enabled())
-        self.assertEqual(first, second)
+        runtime.apply_config(self._enabled())
+        before = _tree(self.root)
+        runtime.apply_config(self._enabled())
+        self.assertEqual(_tree(self.root), before)
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
 
     def test_turning_an_integration_off_and_applying_again_removes_it(self):
@@ -241,7 +311,7 @@ class ApplyConfigTests(unittest.TestCase):
             "home/.agents/skills/ab-tracker/.agent-box-managed.json",
         })
         self.assertIn(f"applying the rendered session configuration {snapshot}", output.getvalue())
-        self.assertIn("host-only and untouched", output.getvalue())
+        self.assertIn("Host-only integrations are untouched", output.getvalue())
 
     def test_session_apply_renders_shared_profiles_from_the_saved_layer_not_a_project_overlay(self):
         """Profiles live in the host-backed agent homes and are matched against saved lists at launch.

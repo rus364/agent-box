@@ -16,6 +16,8 @@ including when agent-box uses default settings.
 | Codex · agent-box (host) | `agent-box --host codex` |
 | MiniMax Code · agent-box (box) | `agent-box mcode` |
 | MiniMax Code · agent-box (host) | `agent-box --host mcode` |
+| Antigravity CLI · agent-box (box) | `agent-box agy` |
+| Antigravity CLI · agent-box (host) | `agent-box --host agy` |
 
 MiniMax Code reports terminal status directly. Leave `tui.programStatus`
 enabled in MiniMax settings to see it in Desktop. A kept terminal can
@@ -74,6 +76,18 @@ and access restrictions such as `--no-notify`. Reapply any other mounts or
 environment options your project needs. The hint omits unrelated paths
 and credentials. As with Claude and Codex, one-off mounts and environment
 options support live reattachment and require manual selection after exit.
+
+Antigravity uses the bundled `icons/antigravity.svg` in the menu and native
+OSC 7501 status for both host and boxed panes. Keep `SessionStart` and
+`PreInvocation` in the native `agent-box-herdr` hook group to record the
+root conversation. After a crash, Herdr resumes the confirmed ID with
+`agy --conversation ID` in the original worktree and account. Resume aliases
+`--resume` and `-r` and the latest-conversation selectors `--continue` and
+`-c` can also record the exact selected ID. Box recovery uses the original
+private Antigravity state. If the account, workspace trust or settings
+change, use manual recovery. A refreshed OAuth credential can require
+manual recovery. Remote Control and other session-only flags retain live
+reattachment.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
 Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
@@ -182,7 +196,7 @@ reservation. If a directory is temporarily unavailable, restore it instead.
 When the pane's agent process is gone, a kept terminal can start the same
 conversation through agent-box. It validates the terminal, working directory,
 launch settings, provider routing, native account and root conversation ID, then uses `codex resume ID`,
-`claude --resume ID` or `mcode --session ID` in the original mode. The first prompt is never resent.
+`claude --resume ID`, `mcode --session ID` or `agy --conversation ID` in the original mode. The first prompt is never resent.
 Automatic recovery leaves the menu and repository guidance alone. MiniMax renews its temporary session hooks.
 If the provider crashes while the launcher is attached, agent-box attempts
 one recovery. A second failure returns control. A normal provider exit,
@@ -208,7 +222,7 @@ In-flight commands and unsubmitted input belong to the lost process.
 - If the public `agent-box` command is absent from `PATH`, an absolute or
   Python module invocation can still start the session. Use the same launcher
   with `attach` to return to it. Automatic recovery requires the public command
-  on the launcher's `PATH`. Claude and Codex host hooks also need it on
+  on the launcher's `PATH`. Claude, Codex and Antigravity host hooks also need it on
   the provider's `PATH`. MiniMax invokes its hook client by absolute path.
   For host sessions, use manual attachment if Core cannot represent the
   working directory. Podman needs a UTF-8 working directory. If a box can
@@ -225,7 +239,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   a different home from the one containing the registered hooks. Agent-box
   reports this at launch and offers live reattachment and manual resume.
 - On first launch Codex may ask you to review the `agent-box _herdr-identity`
-  hooks. Review them through Codex's normal trust prompt. All three providers use
+  hooks. Review them through Codex's normal trust prompt. All four providers use
   session hooks to record only the root conversation ID. In a box, a private
   Podman exec stream accepts IDs from the original pane and stores them on
   the host. The same private channel delivers that pane’s launch environment.
@@ -236,7 +250,7 @@ In-flight commands and unsubmitted input belong to the lost process.
   regular file, the next verified Desktop launch checks it again.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use
-  the original mode with `codex resume`, `claude --resume` or `mcode --session` and select the
+  the original mode with `codex resume`, `claude --resume`, `mcode --session` or `agy --conversation ID` to open the
   conversation. If agent-box settings are unreadable, manual attachment can
   still open the live pane with its previous Desktop owner. An unreadable
   recovery record also leaves ownership with the previous terminal. A moved worktree

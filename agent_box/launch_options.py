@@ -76,7 +76,7 @@ OPTIONS = (
     Option("personal-browser", ACCESS, "Connect to the desktop browser through its Playwright extension", form="pair"),
     Option("personal-browser-profile", ACCESS, "Desktop browser profile directory for this launch; does not enable access", "PROFILE"),
     Option("browser", ACCESS, "Do not start the agent browser MCP server", form="negated"),
-    Option("remote-control", ACCESS, "Claude and Codex Remote Control. The --no- form also keeps Claude off Telegram", form="pair"),
+    Option("remote-control", ACCESS, "Claude, Codex and Antigravity Remote Control. The --no- form also keeps Claude off Telegram", form="pair"),
     Option("notify", ACCESS, "Telegram notifications; turning them on needs them set up in agent-box config",
            form="pair"),
 )
@@ -264,6 +264,7 @@ def apply(config, overrides):
             config.box.browser.off = True
         elif key == "remote-control":
             config.agents.claude.remote_control = config.agents.codex.remote_control = value
+            config.agents.agy.remote_control = value
             config.agents.claude.telegram_channel = config.agents.claude.telegram_channel and value
         elif key == "notify" and not value:
             config.host.notifications.enabled = False

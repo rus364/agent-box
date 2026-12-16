@@ -52,6 +52,7 @@ Telegram. `--no-remote-control` also keeps one launch off Telegram.
 | Claude | It waits for input, needs a permission, completes or fails |
 | Codex | A turn completes, with the final assistant message |
 | MiniMax | A permission is requested or a turn finishes, with project name and status only |
+| Antigravity | A turn finishes or fails, or the interactive session requests permission, input or sign-in |
 
 Claude and Codex messages include sanitized, length-limited text. Code with
 ambiguous link, table or fence boundaries can show escaped markup. An oversized
@@ -82,6 +83,11 @@ removes unchanged commands after the last launch exits. It keeps the bot
 credentials out of the MiniMax process, browser and hook settings. Respond
 to prompts in the terminal. Phone control is unavailable with MiniMax Code
 0.8.8 on Linux.
+
+Antigravity uses the `agent-box notify agy` command from its native `Stop`
+hook. Interactive terminal status reports also send one notice per blocked
+episode. Herdr Desktop forwards the same OSC 7501 status to Desktop.
+Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 
 **Where the token goes.** The bot token stays in
 `~/.config/agent-box/config.json` (mode 0600). Boxes never see that file; they

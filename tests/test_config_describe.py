@@ -221,6 +221,16 @@ class ConfigDescribeTests(unittest.TestCase):
         # A token-named switch stores no credential; masking it would hide the setting itself.
         self.assertIs(fields["credentials.github.token"]["effective"], True)
 
+    def test_antigravity_settings_are_described_as_opt_in_global_settings(self):
+        """Guided setup must see the new switches without proposing repository permission policy."""
+        _, fields = self.describe()
+        for path in ("agents.agy.remote_control", "agents.agy.bypass_permissions",
+                     "agents.agy.workflow_permissions", "agents.agy.statusline",
+                     "agents.claude.statusline.agy_usage"):
+            self.assertEqual(fields[path]["source"], "default")
+            self.assertFalse(fields[path]["default"])
+            self.assertFalse(fields[path]["project_allowed"])
+
     def test_a_session_snapshot_claims_no_global_value_for_host_only_settings(self):
         """Inside a box a missing section is unknown; reporting defaults would misstate the host's choices."""
         config = Config()

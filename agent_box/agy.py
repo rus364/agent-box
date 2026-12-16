@@ -126,6 +126,42 @@ def state_mounted(mountinfo=Path("/proc/self/mountinfo")):
         raise AgentBoxError(f"Cannot verify the Antigravity CLI state mount: {exc}") from exc
 
 
+def container_args(args, *, bypass_permissions=False):
+    flags = args[:args.index("--")] if "--" in args else args
+    call = invocation(args)
+    session = call.command is None or (call.command == "acp" and not call.acp_login)
+    if (bypass_permissions and session and not call.info
+            and not any(arg.partition("=")[0] == "--dangerously-skip-permissions" for arg in flags)):
+        return ["--dangerously-skip-permissions", *args]
+    return args
+
+
+def api_key_billing(environ=None):
+    from .atomicio import parse_shared_json, read_shared_file
+    env = os.environ if environ is None else environ
+    if not env.get("GEMINI_API_KEY"):
+        return False
+    path = paths.agy_settings_path()
+    try:
+        contents, _ = read_shared_file(path)
+        data = parse_shared_json(contents) if contents is not None else {}
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot read Antigravity billing mode from {path}") from exc
+    return isinstance(data, dict) and data.get("modelProvider") == "gemini"
+
+
+def login_environment(args, environ):
+    from .links import SOCKET_ENV
+
+    call = invocation(args)
+    socket = environ.get(SOCKET_ENV)
+    if (call.command == "login" and not call.info and "--status" not in args and socket and Path(socket).is_socket()
+            and not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))):
+        # agy requires a graphical display even when BROWSER uses the link broker.
+        return {**environ, "DISPLAY": ":0"}
+    return environ
+
+
 def managed_binary(provider):
     if provider == "agy":
         from . import runtime

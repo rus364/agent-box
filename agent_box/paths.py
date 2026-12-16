@@ -337,6 +337,42 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
 CONTAINER_AGY_ROOT = HOST_HOME / ".gemini"
+AGY_USAGE_CACHE_DIR = XDG_CACHE_HOME / "agent-box/agy-usage"
+
+
+def agy_settings_path(root=None) -> Path:
+    return (CONTAINER_AGY_ROOT if root is None else root) / "antigravity-cli/settings.json"
+
+
+def agy_permissions_marker_path(root=None) -> Path:
+    return agy_settings_path(root).with_name(".agent-box-permissions.json")
+
+
+def agy_oauth_paths(root=None) -> tuple[Path, ...]:
+    directory = agy_settings_path(root).parent
+    return (directory / "antigravity-oauth-token", directory / "antigravity-oauth-token-unified-session")
+
+
+def agy_config_dir(root=None) -> Path:
+    return (CONTAINER_AGY_ROOT if root is None else root) / "config"
+
+
+def agy_hooks_path(root=None) -> Path:
+    return agy_config_dir(root) / "hooks.json"
+
+
+def agy_mcp_path(root=None) -> Path:
+    return agy_config_dir(root) / "mcp_config.json"
+
+
+def agy_skills_config_path(root=None) -> Path:
+    return agy_config_dir(root) / "skills.json"
+
+
+def agy_skills_marker_path(root=None) -> Path:
+    return agy_config_dir(root) / ".agent-box-skills.json"
+
+
 MCODE_PROFILES_HOME = HOST_HOME
 CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 

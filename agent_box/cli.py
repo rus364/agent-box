@@ -40,7 +40,7 @@ def usage_text() -> None:
   agent-box [OPTIONS] [{agents}|shell|doctor] [AGENT ARGS...]
   agent-box [OPTIONS] ext API [{external}] [AGENT ARGS...]
   agent-box [--host] [--workspace PATH] attach [SESSION] | stop
-  agent-box config [--project | show | describe [PATH] | check [mcode] | apply]
+  agent-box config [--project | show | describe [PATH] | check [mcode|agy] | apply]
   agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
   agent-box config ai [{agents}]
@@ -92,6 +92,7 @@ Configuration:
   config ai [AGENT]       Configure agent-box with an agent session in the box; offers global proposals after it
   config check            Check the Claude Telegram channel setup
   config check mcode      Check MiniMax hooks, browsers and shared skills without starting tools
+  config check agy        Check Antigravity settings, hooks, MCP and skills without starting tools
   config apply            Apply the saved file after editing it by hand
   usage                   Remaining subscription limits
   notify test             Send a test Telegram notification
@@ -107,8 +108,8 @@ Other:
   tracker, workflow       Task tracker and workflow; see their --help
   text                    Temporary UTF-8 page delivery; see text --help
   selftest                Fast checks without Podman
-  statusline, notify claude|codex
-                          Entry points for Claude and Codex hooks
+  statusline, notify claude|codex|agy
+                          Entry points for agent status lines and notification hooks
 
 Environment:
   AGENT_BOX_ENV_NAME=VALUE  --env NAME=VALUE as a shell prefix
@@ -116,7 +117,7 @@ Environment:
   AGENT_BOX_CONFIG_DIR      Instead of ~/.config/agent-box
   AGENT_BOX_STATE_DIR       Instead of ~/.local/share/agent-box
   AGENT_BOX_AGENTS_DIR      Instead of ~/.agents
-  AGENT_BOX_STATUSLINE=0    Leave Claude's status line alone when applying
+  AGENT_BOX_STATUSLINE=0    Leave native status lines alone when applying
 
 Examples:
   agent-box
@@ -144,10 +145,10 @@ def usage_command(args: list[str]) -> None:
     rest = [arg for arg in args if arg.startswith("-")]
     positional = [arg for arg in args if not arg.startswith("-")]
     if len(positional) > 1:
-        die("usage accepts one provider: codex, claude, mcode, or all")
+        die("usage accepts one provider: codex, claude, mcode, agy, or all")
     provider = positional[0] if positional else "all"
     if provider != "all" and provider not in usage_module.PROVIDERS:
-        die(f"unsupported usage provider '{provider}'; expected codex, claude, mcode, or all")
+        die(f"unsupported usage provider '{provider}'; expected codex, claude, mcode, agy, or all")
     if set(rest) - {"--no-cache", "--json"}:
         die("usage accepts --no-cache and --json")
     if rest:
@@ -182,7 +183,7 @@ def usage_command(args: list[str]) -> None:
 
 def notify_command(args: list[str]) -> None:
     if not args:
-        die("notify action required; expected test, claude, or codex")
+        die("notify action required; expected test, claude, codex, or agy")
     action, rest = args[0], args[1:]
     if action == "test":
         if rest:
@@ -202,8 +203,18 @@ def notify_command(args: list[str]) -> None:
             die("agent-box notify codex accepts at most one payload argument")
         payload_text = rest[0] if rest else sys.stdin.read()
         notify_module.notify_codex(payload_text)
+    elif action == "agy":
+        if not rest:
+            notify_module.notify_agy()
+            return
+        import argparse
+        parser = argparse.ArgumentParser(prog="agent-box notify agy")
+        parser.add_argument("--event", required=True, choices=("blocked",))
+        parser.add_argument("--kind", required=True, choices=tuple(notify_module.AGY_BLOCKED_NOTICES))
+        parser.add_argument("--message")
+        notify_module.notify_agy(**vars(parser.parse_args(rest)))
     else:
-        die(f"unsupported notify action '{action}'; expected test, claude, or codex")
+        die(f"unsupported notify action '{action}'; expected test, claude, codex, or agy")
 
 
 # -- config ----------------------------------------------------------------
@@ -885,9 +896,8 @@ def config_apply() -> None:
     config = effective_config() if session else load_config()
     if session:
         print(f"agent-box: applying the rendered session configuration "
-              f"{effective_config_source()['path']}: skills and profiles only; "
-              "notifications, hooks, status line, credentials and Claude "
-              "links are host-only and untouched")
+              f"{effective_config_source()['path']}: skills, profiles and mounted Antigravity settings. "
+              "Host-only integrations are untouched")
     for line in (runtime.apply_config(config, session=True) if session else upgrades.reconcile(force=True)):
         print(f"agent-box: {line}")
     from .external_config import model_warnings
@@ -922,6 +932,13 @@ def config_command(args: list[str]) -> None:
         if problems:
             die("\n".join(problems))
         print(f"MiniMax: no hook or browser registration conflicts in {directory}")
+    elif args == ["check", "agy"]:
+        from . import agy_settings
+        directory, warnings = agy_settings.check_profile()
+        for warning in warnings:
+            print(f"agent-box: {warning}", file=sys.stderr)
+        if not warnings:
+            print(f"Antigravity: no settings or registration conflicts in {directory}")
     elif args == ["apply"]:
         config_apply()
     else:
@@ -982,6 +999,15 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 
 @herdr.host_publisher
 def main() -> None:
+    if sys.argv[1:2] in (["_agy-start"], ["_agy-watch"]):
+        from . import agy_bridge
+        if sys.argv[1] == "_agy-start" and len(sys.argv) >= 4:
+            agy_bridge.start(sys.argv[2], sys.argv[3:])
+        elif sys.argv[1:] == ["_agy-watch"]:
+            agy_bridge.watch()
+        else:
+            die("Invalid Antigravity integration arguments")
+        return
     if sys.argv[1:2] in (["_mcode-start"], ["_mcode-watch"]):
         from . import mcode_bridge
         if sys.argv[1] == "_mcode-start" and len(sys.argv) >= 4:
@@ -1013,7 +1039,8 @@ def main() -> None:
                 session = sys.argv[3] if len(sys.argv) == 4 else None
                 print(recovery_policy(Path.cwd(), os.environ | herdr.read_environment(sys.stdin.buffer), session) or "")
                 return
-            if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (["claude"], ["codex"], ["codex", "confirmed"]):
+            if sys.argv[1] == "_herdr-policy" and sys.argv[2:] in (
+                    ["claude"], ["codex"], ["codex", "confirmed"], ["agy"], ["agy", "confirmed"]):
                 print(herdr.provider_settings(sys.argv[2], Path.cwd(), os.environ | herdr.read_environment(sys.stdin.buffer), confirmed=len(sys.argv) == 4) or "")
                 return
             if sys.argv[1] == "_herdr-start" and len(sys.argv) >= 5 and runtime.inside_box():
@@ -1056,6 +1083,10 @@ def main() -> None:
         # Before the project configuration loads: a broken .agent-box.json must not break Tab.
         from . import completion
         completion.main(sys.argv[2:])
+        return
+    if sys.argv[1:3] == ["notify", "agy"]:
+        # A Stop hook needs its JSON reply even in a project with broken configuration.
+        notify_command(sys.argv[2:])
         return
     from . import launch_options, mcode, project_config
     mcode.restore_account(os.environ)

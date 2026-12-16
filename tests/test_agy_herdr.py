@@ -1,0 +1,262 @@
+"""Recovery binds Antigravity Desktop panes to the original root conversation and account."""
+
+from contextlib import nullcontext, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from agent_box import agy_bridge, agy_settings, herdr, herdr_pane, notify, paths, runtime
+from agent_box.config import Config
+from agent_box.errors import HerdrStateUnavailable
+from agent_box.launch_options import LaunchOptions
+from agent_box.workspace import Workspace
+
+
+CONVERSATION = "12345678-abcd-1234-abcd-123456789012"
+
+
+class AgyHerdrTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = self.root / "profile"
+        self.cwd = self.root / "worktree" / "subdir"
+        self.cwd.mkdir(parents=True)
+        self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.home))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+
+    @staticmethod
+    def _json(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+
+    def test_menu_uses_the_native_icon_for_both_launch_modes(self):
+        """The generated entries use the shipped Antigravity icon and the normal admission commands."""
+        programs = dict(herdr._programs())
+        for mode, flags in (("host", ["--host"]), ("box", [])):
+            entry = programs[f"agent-box-agy-{mode}"]
+            self.assertEqual(entry["icon"], "icons/antigravity.svg")
+            self.assertEqual(entry["run"], ["agent-box", *flags, "agy"])
+
+    def test_hook_reconciliation_preserves_customizations_and_emits_inactive_reply(self):
+        """The two owned groups can be enabled and retired independently."""
+        path = paths.agy_hooks_path()
+        personal = {"enabled": True, "Stop": [{"type": "command", "command": "true"}]}
+        self._json(path, {"personal": personal})
+        self.assertTrue(agy_settings.reconcile_hooks(self.home, notify=True, herdr_desktop=True))
+        result = subprocess.run(["/bin/sh", "-c", agy_settings.herdr_hook_command()],
+                                capture_output=True, text=True, env={}, check=True, timeout=5)
+        self.assertEqual(result.stdout, "{}\n")
+        data = json.loads(path.read_text())
+        self.assertEqual(data[agy_settings.HERDR_KEY], agy_settings.herdr_hook_entry())
+        self.assertTrue(agy_settings.reconcile_hooks(self.home, herdr_desktop=False))
+        self.assertEqual(json.loads(path.read_text()), {"personal": personal, agy_settings.NOTIFY_KEY: agy_settings.NOTIFY_HOOK})
+        data[agy_settings.HERDR_KEY]["enabled"] = False
+        self._json(path, data)
+        report = []
+        self.assertEqual(agy_settings.cleanup(self.home, report=report), [])
+        del data[agy_settings.NOTIFY_KEY]
+        self.assertEqual(json.loads(path.read_text()), data)
+        self.assertTrue(any(agy_settings.HERDR_KEY in line for line in report))
+
+    def test_root_identity_requires_native_event_and_exact_parent(self):
+        """Antigravity always gets JSON, while only root events from its pane can bind recovery."""
+        other = "00000000-0000-0000-0000-000000000000"
+        os.environ.update({herdr.RUN_ENV: "agy/" + "a" * 32, herdr.ROOT_PID_ENV: "500"})
+        for event, root, parent, accepted in (
+                ("SessionStart", None, 500, True), ("PreInvocation", CONVERSATION, 500, True),
+                ("PreInvocation", other, 500, False), ("Stop", None, 500, False),
+                ("SessionStart", None, 501, False)):
+            with self.subTest(event=event, root=root, parent=parent):
+                payload = {"hookEventName": event, "conversationId": CONVERSATION}
+                if root is not None:
+                    payload["rootConversationId"] = root
+                with (mock.patch.object(herdr.os, "getppid", return_value=parent),
+                      mock.patch.object(herdr.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))),
+                      mock.patch.object(herdr, "save_conversation") as save,
+                      redirect_stdout(io.StringIO()) as output):
+                    herdr.identity_hook()
+                self.assertEqual(output.getvalue(), "{}\n")
+                if accepted:
+                    save.assert_called_once_with(["agy", "a" * 32], CONVERSATION)
+                else:
+                    save.assert_not_called()
+
+    def test_oauth_uses_file_evidence_or_verified_login_status(self):
+        """Unverified authentication only permits live reattachment and no credential enters a receipt."""
+        for filename in paths.agy_oauth_paths(self.home):
+            filename.parent.mkdir(parents=True, exist_ok=True)
+            filename.write_text("private-token")
+            with mock.patch.object(herdr.subprocess, "run") as probe:
+                account = herdr.native_account("agy", self.home, {})
+            self.assertEqual(account[0], "oauth-files")
+            self.assertNotIn("private-token", repr(account))
+            probe.assert_not_called()
+            filename.unlink()
+        result = subprocess.CompletedProcess([], 0, b"Signed in as fixture@example.invalid (Google OAuth).\n", b"")
+        with mock.patch.object(herdr.subprocess, "run", return_value=result) as probe:
+            account = herdr.native_account("agy", self.home, {})
+            self.assertEqual(account[0], "oauth-status")
+            self.assertNotIn("fixture@example.invalid", repr(account))
+            self.assertEqual(probe.call_args.args[0][1:], ["login", "--status"])
+            self.assertEqual(probe.call_args.kwargs["timeout"], 5)
+            result.stdout = b"Sign in first."
+            self.assertIsNone(herdr.provider_settings("agy", self.cwd, {}))
+
+    def test_api_key_and_worktree_trust_are_bound_but_browser_registrations_are_transient(self):
+        """A sibling's trust or browser changes cannot invalidate the original workspace binding."""
+        env = {"GEMINI_API_KEY": "private-key"}
+        path = paths.agy_settings_path()
+        self._json(path, {"modelProvider": "gemini"})
+        unconfirmed = herdr.provider_settings("agy", self.cwd, env)
+        self.assertIsNotNone(unconfirmed)
+        self.assertIsNone(herdr.provider_settings("agy", self.cwd, {}))
+        self.assertNotEqual(unconfirmed, herdr.provider_settings("agy", self.cwd, {"GEMINI_API_KEY": "different"}))
+        self._json(path, {"modelProvider": "gemini", "trustedWorkspaces": {str(self.cwd.parent): True}})
+        confirmed = herdr.provider_settings("agy", self.cwd, env, confirmed=True)
+        self.assertNotEqual(unconfirmed, confirmed)
+        self._json(path, {"modelProvider": "gemini", "trustedWorkspaces": {
+            str(self.cwd.parent): True, str(self.root / "sibling"): False}})
+        browsers = agy_bridge.server_names()
+        self._json(paths.agy_mcp_path(), {"mcpServers": {name: agy_bridge.server_entry(name) for name in browsers}})
+        self.assertEqual(herdr.provider_settings("agy", self.cwd, env), unconfirmed)
+        self.assertEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), confirmed)
+        self._json(self.cwd.parent / ".agents" / "skills.json", {"entries": [{"path": "/skills"}]})
+        self.assertNotEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), confirmed)
+
+    def test_empty_mcp_registry_keeps_recovery_policy_valid(self):
+        """Only the native MCP placeholder equals a missing file for recovery purposes."""
+        env = {"GEMINI_API_KEY": "private-key"}
+        self._json(paths.agy_settings_path(), {"modelProvider": "gemini"})
+        policy = herdr.provider_settings("agy", self.cwd, env)
+        self.assertIsNotNone(policy)
+        registry = paths.agy_mcp_path()
+        registry.parent.mkdir()
+        registry.touch()
+        self.assertEqual(herdr.provider_settings("agy", self.cwd, env), policy)
+        for contents in (b" \n", b"{"):
+            with self.subTest(contents=contents):
+                registry.write_bytes(contents)
+                self.assertIsNone(herdr.provider_settings("agy", self.cwd, env))
+                self.assertEqual(registry.read_bytes(), contents)
+        self._json(registry, {"mcpServers": {"custom": {"command": "local-tool"}}})
+        self.assertNotEqual(herdr.provider_settings("agy", self.cwd, env), policy)
+        registry.write_bytes(b"")
+        paths.agy_hooks_path().touch()
+        self.assertIsNone(herdr.provider_settings("agy", self.cwd, env))
+
+    def test_resume_selectors_are_exact_and_support_native_aliases(self):
+        """Only a plain launch or a recognized selector can be replayed as an exact conversation."""
+        for args in (["-c"], ["--continue"], ["--conversation", CONVERSATION],
+                     ["--resume", CONVERSATION], ["-r=" + CONVERSATION]):
+            self.assertTrue(herdr.agy_selector(args), args)
+        for args in (["-r", "latest"], ["--continue", "prompt"], ["--settings", "file.json"]):
+            self.assertFalse(herdr.agy_selector(args), args)
+        self.assertEqual(herdr.RESUME_SELECTOR["agy"], "--conversation")
+
+    def test_box_recovery_requires_the_private_state_and_rechecks_confirmed_policy(self):
+        """An exact replacement passes the original state flag and refuses policy drift before starting."""
+        workspace = Workspace(self.cwd.parent, self.cwd)
+        state = self.root / "state"
+        private = self.root / "host-private"
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", private))
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", state))
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", state))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.dict(os.environ, {"HC_TERMINAL_SOCKET": "/fixture", "HC_TERMINAL_ID": "t1"}))
+        self.enterContext(mock.patch.object(herdr, "terminal", return_value=True))
+        self.enterContext(mock.patch.object(herdr, "terminal_created", return_value=23))
+        for stream in ("stdin", "stdout"):
+            self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
+        config = Config()
+        config.host.herdr_desktop = True
+        options = LaunchOptions(agy_state=True)
+        spec = SimpleNamespace(name="box", base_config_hash="base", extra_mounts_hash=runtime.explicit_mounts_hash([]),
+                               recovery_config_hash="recovery")
+        source = paths.agy_state_root(state, runtime.workspace_identity(workspace))
+        admitted = {"Id": "box-id", "HostConfig": {"IpcMode": "private"}, "Mounts": []}
+        key = "d" * 32
+
+        self.enterContext(mock.patch.object(runtime, "launch_config", return_value=config))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=admitted))
+        self.enterContext(mock.patch.object(runtime, "protect_container_mounts"))
+        self.enterContext(mock.patch.object(runtime, "private_host_state", return_value=nullcontext([])))
+        self.enterContext(mock.patch.object(runtime.host_k3s, "admission_lock", return_value=nullcontext()))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(herdr, "box_running", return_value=False))
+        self.enterContext(mock.patch.object(herdr, "check_recovery_admission"))
+        self.enterContext(mock.patch.object(herdr, "check_admitted_access"))
+        creation = {"format_version": runtime.migrations.BOX_POLICY.version, "workflow_mount": False}
+        self.enterContext(mock.patch.object(herdr, "box_creation_policy", return_value=creation))
+        self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=self.root / "package"))
+        self.enterContext(mock.patch.object(herdr, "protected_launchers", return_value=(["agent-box"], None, [])))
+        native = self.enterContext(mock.patch.object(herdr, "native_policy", return_value="a" * 64))
+        self.enterContext(mock.patch.object(herdr, "keep_recovery_dependencies", return_value=nullcontext()))
+        self.enterContext(mock.patch.object(herdr.subprocess, "Popen"))
+        self.enterContext(mock.patch.object(herdr, "read_binding", return_value=(CONVERSATION, "b" * 64, "")))
+
+        ephemeral = "c" * 32
+        herdr.start_record(ephemeral, "agy", workspace, config, options, ["-c"], "", created_ms=23, spec=spec)
+        record = herdr.read_receipt(herdr.private_root() / ephemeral)
+        self.assertFalse(record["agy_state"])
+        self.assertFalse(record["cold"])
+
+        admitted["Mounts"] = [{"Type": "bind", "RW": True, "Destination": str(self.home), "Source": str(source)}]
+        herdr.start_record(key, "agy", workspace, config, options, ["-c"], "", created_ms=23, spec=spec)
+        record = herdr.read_receipt(herdr.private_root() / key)
+        self.assertTrue(record["agy_state"])
+        self.assertTrue(record["cold"])
+
+        def replace(args, package, restored_options):
+            self.assertEqual(args, ["agy", "--conversation", CONVERSATION])
+            self.assertTrue(restored_options.agy_state)
+            # The initial policy still matches. The confirmed trust differs.
+            with self.assertRaisesRegex(HerdrStateUnavailable, "confirmed Antigravity"):
+                herdr.start_record("e" * 32, "agy", workspace, config, restored_options,
+                                   args[1:], "", created_ms=23, spec=spec)
+
+        with mock.patch.object(runtime, "runtime_main", side_effect=replace) as launch:
+            herdr.restore(key)
+        launch.assert_called_once()
+        self.assertTrue(any(call.kwargs.get("confirmed") for call in native.call_args_list))
+
+        # As long as the original pane is present, recovery attaches without a new provider.
+        labels = {runtime.WORKSPACE_CONTAINER_LABEL: "true",
+                  runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: runtime.workspace_identity(workspace),
+                  runtime.WORKSPACE_CONTAINER_BASE_CONFIG_LABEL: "base",
+                  runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL: spec.extra_mounts_hash}
+        admitted["Config"] = {"Labels": labels}
+        with (mock.patch.object(herdr, "box_running", return_value=True),
+              mock.patch("agent_box.sessions.tmux_sessions", return_value=["agy-" + key]),
+              mock.patch.object(herdr, "observe"),
+              mock.patch.object(herdr, "publish"),
+              mock.patch.object(runtime, "attach_main", return_value=0) as attach,
+              mock.patch.object(runtime.TmuxSession, "recorded_status", return_value=None),
+              mock.patch.object(runtime, "runtime_main") as launch):
+            self.assertEqual(herdr.restore(key), 0)
+            launch.assert_not_called()
+        attach.assert_called_once_with(["agy-" + key], "", observe_desktop=False, container_id=admitted["Id"],
+                                       recovery_scope=herdr.recovery_scope(record, key))
+
+
+    def test_native_reports_are_forwarded_and_blocked_episodes_notify_once(self):
+        """The same OSC frame reaches Desktop and Telegram without parsing the replay twice."""
+        seen = []
+        reports = herdr_pane.Reports("agy", notify.AgyStatusWatcher(seen.append))
+        incoming = bytearray()
+        report = b"state=blocked:app=antigravity:kind=permission"
+        frame = herdr_pane.OPEN + b"state=blocked:kind=permission:app=antigravity\x07"
+        self.assertEqual(reports.feed(frame[:12], incoming), b"")
+        self.assertEqual(reports.feed(frame[12:] + frame, incoming), herdr_pane.passthrough_frame(report) * 2)
+        self.assertEqual(seen, ["permission"])
+        reports.request_replay()
+        self.assertIn(herdr_pane.passthrough_frame(report), reports.replay())
+        self.assertEqual(seen, ["permission"])
+        reports.feed(herdr_pane.OPEN + b"state=working\x07" + herdr_pane.OPEN + b"state=blocked:kind=auth\x07", incoming)
+        self.assertEqual(seen, ["permission", "auth"])

@@ -98,13 +98,15 @@ even when you supply it through `--api-key-env NAME`.
 
 ```bash
 agent-box agy login --no-browser
+agent-box --links agy login
 agent-box agy login --status
 agent-box agy --resume
 agent-box agy --print --output-format json "inspect this repository"
 ```
 
 Follow the sign-in instructions printed by the CLI. For browser login with
-a loopback callback, use the [web-link integration](integrations/links.md#local-workstation).
+a loopback callback, use `--links` before `agy` to opt in to the
+[web-link integration](integrations/links.md#local-workstation).
 On a bare host, `agent-box --host agy` uses the installed CLI and its native
 account. From a managed box, that command uses the bundled CLI and the same
 workspace account as `agent-box agy`.
@@ -119,6 +121,12 @@ every process in the box can read that mount. To start with a different agent
 or shell, use `agent-box --agy-state shell` or put `--agy-state` before the
 agent name. To add state after a box was started without it, save active
 sessions, stop the box and relaunch. Help and version work without the mount.
+
+Under **Agents → Antigravity CLI**, the container bypass setting adds
+`--dangerously-skip-permissions` only when enabled. To grant routine workflow
+and tracker operations while keeping Antigravity’s normal approval flow,
+enable the separate workflow permissions setting. Antigravity also accepts
+its native `--settings`, `--mode` and `--sandbox` options.
 
 Interactive and resume sessions can detach. Print, JSON and ACP protocol
 commands run directly with separate stdout and stderr. Use
@@ -184,7 +192,7 @@ over the global and project configuration and travel in the session snapshot,
 so nested launches inside the session inherit them; `agent-box config show`
 inside the session names them.
 
-In interactive Claude Code, Codex and MiniMax Code container sessions, press Ctrl+V at
+In interactive Claude Code, Codex, MiniMax Code and Antigravity CLI container sessions, press Ctrl+V at
 the prompt to paste a PNG image. The built-in bridge also works with
 `--no-tmux`. See [clipboard images](integrations/clipboard.md) for host
 dependencies and limits.
@@ -352,7 +360,7 @@ Inside a managed workspace, `--host` uses that box's cluster policy. In an
 ordinary Podman container, use `--no-k3s` to run the installed CLI without
 a managed cluster.
 
-Run Claude Code, Codex or MiniMax Code in a Herdr Desktop terminal for automatic live status
+Run Claude Code, Codex, MiniMax Code or Antigravity CLI in a Herdr Desktop terminal for automatic live status
 and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr.md).
 
 Host clipboard input stays native to each CLI; the automatic image bridge
@@ -390,19 +398,20 @@ agent-box usage claude
 agent-box usage all --no-cache   # ask enabled providers
 agent-box usage codex --json
 MINIMAX_PROFILE=work agent-box usage mcode --json --no-cache
+agent-box usage agy --json
 ```
 
 ```text
 97/88 · 4h51m/5d23h │ 83/61 · 3h24m/4d11h
 ```
 
-The unlabelled segments show Claude, Codex and MiniMax in order, each in
+The unlabelled segments show Claude, Codex, MiniMax and Antigravity in order, each in
 its own colour. Single-provider output is plain. In `agent-box config`, open
-Agents → Claude → Status line to toggle Claude, Codex, MiniMax and
-custom usage. These switches control both the status line and `usage all` (including
+Agents → Claude → Status line to toggle Claude, Codex, MiniMax, Antigravity
+and custom usage. These switches control both the status line and `usage all` (including
 `--json` and `--no-cache`): disabled blocks collect no data, make no API calls
 and do not run their custom command. All start disabled. An empty custom
-command adds no block. Explicit `usage claude`, `usage codex` and `usage mcode`
+command adds no block. Explicit `usage claude`, `usage codex`, `usage mcode` and `usage agy`
 still query the chosen provider. `--no-cache` requests live usage for the selected providers.
 Claude tokens are renewed on demand, only after expiry or HTTP 401 and at most
 once per call; there is no background refresh.
@@ -421,11 +430,19 @@ An expired login, unsupported credential store or rejected request
 can leave limits unavailable. Check `fresh` and `error` in JSON. MiniMax
 credentials are never renewed by agent-box.
 
+Antigravity usage reads the native Google OAuth subscription through
+`agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
+account. It reports Gemini and third-party pools when returned. Gemini API-key
+billing has no subscription quota. Antigravity can feed quota from its native
+status line into the same cache without polling.
+
 `agent-box statusline` renders the workspace, Git state, context usage and
 provider limits in one line for Claude Code. It is on by default, but
 agent-box fills Claude's `statusLine` slot in `~/.claude/settings.json` only
 when that slot is empty, and removes only its own command when you switch it
 off. Since Claude sessions outside agent-box read the same file, the line
-appears there too. Status-line reads never renew credentials.
+appears there too. Antigravity can use the same renderer when
+`agents.agy.statusline` is enabled and its native slot is available.
+Status-line reads never renew credentials.
 `AGENT_BOX_STATUSLINE=0` leaves the file alone while applying, and
 `agent-box uninstall` removes the line.

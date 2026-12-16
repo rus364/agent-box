@@ -222,9 +222,12 @@ class RenderTests(unittest.TestCase):
 
     def test_render_disables_credential_refresh(self):
         """Repeated status-line callbacks must not rotate account tokens."""
+        blocks = usage.configured_usage_blocks()
+        blocks.agy_usage = True
         with mock.patch.object(usage, "usage_snapshot", return_value={"windows": []}) as snapshot:
             self._render_without_usage_stubs()
         self.assertIn(mock.call("claude", allow_refresh=False), snapshot.call_args_list)
+        self.assertIn(mock.call("agy", allow_refresh=False), snapshot.call_args_list)
 
     def _render_without_usage_stubs(self):
         with mock.patch.object(statusline, "git_branch", return_value="main"), \

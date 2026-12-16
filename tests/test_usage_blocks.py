@@ -27,18 +27,20 @@ class UsageBlockTests(unittest.TestCase):
 
     def test_each_switch_gates_collection_in_both_displays(self):
         """All combinations keep enabled blocks and never touch disabled sources."""
-        for flags in itertools.product((False, True), repeat=4):
+        for flags in itertools.product((False, True), repeat=5):
             config = Config()
             blocks = config.agents.claude.statusline
-            blocks.claude_usage, blocks.codex_usage, blocks.mcode_usage, blocks.custom_usage = flags
+            blocks.claude_usage, blocks.codex_usage, blocks.mcode_usage, blocks.agy_usage, blocks.custom_usage = flags
             for display in ('cli', 'statusline'):
                 with self.subTest(flags=flags, display=display), contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch('agent_box.config.effective_config', return_value=config))
                     stack.enter_context(mock.patch.dict(os.environ, {'NO_COLOR': '1'}))
                     collectors = [stack.enter_context(mock.patch.object(usage, name, return_value=text))
                                   for name, text in (('claude_usage', 'CLAUDE'), ('codex_usage', 'CODEX'),
-                                                     ('mcode_usage', 'MCODE'), ('custom_usage', 'CUSTOM'))]
+                                                     ('mcode_usage', 'MCODE'), ('agy_usage', 'AGY'),
+                                                     ('custom_usage', 'CUSTOM'))]
                     payload = stack.enter_context(mock.patch.object(usage, 'claude_usage_from_payload', return_value=''))
+                    agy_payload = stack.enter_context(mock.patch.object(usage, 'agy_usage_from_payload', return_value=''))
                     stack.enter_context(mock.patch.object(statusline, 'format_prompt', return_value='PROMPT'))
                     if display == 'cli':
                         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -46,10 +48,11 @@ class UsageBlockTests(unittest.TestCase):
                         line = out.getvalue().strip()
                     else:
                         line = statusline.render('{"rate_limits": {}}')
-                    for enabled, collector, text in zip(flags, collectors, ('CLAUDE', 'CODEX', 'MCODE', 'CUSTOM')):
+                    for enabled, collector, text in zip(flags, collectors, ('CLAUDE', 'CODEX', 'MCODE', 'AGY', 'CUSTOM')):
                         self.assertEqual(collector.call_count, int(enabled))
                         self.assertEqual(text in line, enabled)
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
+                    self.assertEqual(agy_payload.call_count, int(flags[3] and display == 'statusline'))
                     self.assertNotIn('—', line)
                     self.assertNotIn('│ │', line)
 
@@ -60,7 +63,7 @@ class UsageBlockTests(unittest.TestCase):
         config.agents.claude.statusline.codex_usage = False
         for args, expected in ((['all', '--json'], []), (['--no-cache'], []),
                                (['claude', '--json', '--no-cache'], ['claude']),
-                               (['codex', '--json'], ['codex'])):
+                               (['codex', '--json'], ['codex']), (['agy', '--json'], ['agy'])):
             with self.subTest(args=args), mock.patch('agent_box.config.effective_config', return_value=config), \
                     mock.patch.object(usage, 'usage_snapshot', return_value={'fresh': True}) as snapshot, \
                     contextlib.redirect_stdout(io.StringIO()) as out:
@@ -81,6 +84,7 @@ class UsageBlockTests(unittest.TestCase):
         blocks = config.agents.claude.statusline
         blocks.claude_usage = blocks.codex_usage = blocks.custom_usage = False
         blocks.mcode_usage = True
+        blocks.agy_usage = True
         blocks.command = 'echo balance'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

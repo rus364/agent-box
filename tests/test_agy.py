@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -147,6 +148,37 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertFalse(self.launch.call_args.kwargs["tty"])
                 self.assertIs(self.launch.call_args.kwargs["image_probe"], agy.check_image)
 
+    def test_bypass_skips_agent_management_and_does_not_duplicate_native_flags(self):
+        """Only box conversation processes use the saved bypass choice."""
+        flag = "--dangerously-skip-permissions"
+        self.config.agents.agy.bypass_permissions = True
+        for args in (["login"], ["logout"], ["mcp", "list"], ["models"], ["usage"], ["--help"], ["--version"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.plan_launch(["agy", *args]).args[2], [agy.BINARY, *args])
+        for args in ([], ["-p", "prompt"], [flag], [flag + "=false"]):
+            with self.subTest(args=args):
+                command = self.plan_launch(["agy", *args]).args[2]
+                self.assertEqual(sum(arg.partition("=")[0] == flag for arg in command), 1)
+
+    def test_login_link_bootstrap_is_scoped_to_login_and_a_live_broker(self):
+        """The CLI sees the synthetic display only for brokered login without a real display."""
+        from agent_box.links import SOCKET_ENV
+
+        self.config.box.links.enabled = True
+        command = self.plan_launch(["agy", "login"]).args[2]
+        self.assertEqual(command[-5:], ["_session", "agy", "--login-links", agy.BINARY, "login"])
+        self.assertEqual(self.plan_launch(["agy", "models"]).args[2], [agy.BINARY, "models"])
+        endpoint = str(self.root / "links.sock")
+        with socket.socket(socket.AF_UNIX) as listener:
+            self.assertNotIn("DISPLAY", agy.login_environment(["login"], {SOCKET_ENV: endpoint}))
+            listener.bind(endpoint)
+            self.assertEqual(agy.login_environment(["login"], {SOCKET_ENV: endpoint})["DISPLAY"], ":0")
+            self.assertNotIn("DISPLAY", agy.login_environment(["models"], {SOCKET_ENV: endpoint}))
+            self.assertNotIn("DISPLAY", agy.login_environment(["login", "--status"], {SOCKET_ENV: endpoint}))
+            for display in ("DISPLAY", "WAYLAND_DISPLAY"):
+                env = {SOCKET_ENV: endpoint, display: "existing-display"}
+                self.assertIs(agy.login_environment(["login"], env), env)
+
     def test_state_opt_in_and_immutable_box_join(self):
         """Only creation can grant workspace state and informational launches can join either box."""
         without, *_ = self.plan_launch(["shell"]).args
@@ -234,26 +266,68 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(token.read_text(), "fixture")
 
     def test_inherited_provider_credentials_and_integrations_are_not_granted(self):
-        """An Antigravity exec gets only explicitly selected or common transport environment."""
+        """Only the configured notification pair reaches an opted-in Antigravity launch."""
         self.config.agents.host_env.api_keys = True
-        self.config.host.notifications.enabled = True
         self.config.host.notifications.telegram_token = "123:fixture"
         self.config.host.notifications.telegram_chat_id = "123"
         self.config.box.env.set[mcode.BROKER] = "configured-broker"
         values = {"HTTPS_PROXY": "http://proxy:8080", "ANTHROPIC_API_KEY": "fixture",
                   "ANTHROPIC_BASE_URL": "https://internal.example", mcode.BROKER: "parent-broker",
-                  **dict.fromkeys(runtime.notify_module.BOT_KEYS, "fixture")}
+                  **dict.fromkeys(runtime.notify_module.BOT_KEYS, "inherited")}
+        configured = runtime.notify_module.bot_environment(self.config.host.notifications)
         with (mock.patch.dict(os.environ, values, clear=True),
               mock.patch.object(runtime, "browser_session") as browser,
               mock.patch.object(runtime.personal_browser, "prepare") as personal):
-            _, _, _, flags, env = self.plan_launch(["agy", "-p", "hello"]).args
+            for enabled, suppressed in ((False, False), (True, True), (True, False)):
+                with self.subTest(enabled=enabled, suppressed=suppressed):
+                    self.config.host.notifications.enabled = enabled
+                    options, argv = launch_options.parse(
+                        [*(["--no-notify"] if suppressed else []), "agy", "-p", "hello"])
+                    options.tmux = False
+                    # The fixture replaces launch_config; apply the parsed override here.
+                    launch_options.apply(self.config, options.overrides)
+                    _, _, _, flags, env = self.plan_launch(argv, options).args
+                    self.assertIn("HTTPS_PROXY", flags)
+                    self.assertEqual(env["HTTPS_PROXY"], values["HTTPS_PROXY"])
+                    self.assertFalse(any(flag.startswith("ANTHROPIC_") for flag in flags))
+                    self.assertNotIn(mcode.BROKER, env)
+                    self.assertNotIn(mcode.BROKER, flags)
+                    actual = {key: env[key] for key in configured if key in env}
+                    self.assertEqual(actual, configured if enabled and not suppressed else {})
         browser.assert_not_called()
         personal.assert_not_called()
-        self.assertIn("HTTPS_PROXY", flags)
-        self.assertEqual(env["HTTPS_PROXY"], values["HTTPS_PROXY"])
-        self.assertFalse(any(flag.startswith("ANTHROPIC_") for flag in flags))
-        self.assertNotIn(mcode.BROKER, env)
-        self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(env))
+
+
+    def test_browser_grants_use_normal_host_and_box_launch_paths(self):
+        """Turning one browser off leaves the other launch grant scoped to its own MCP name."""
+        self.config.box.browser.enabled = True
+        self.config.host.personal_browser.enabled = True
+        personal = runtime.personal_browser.SERVER
+        isolated = runtime.BROWSER_MCP_SERVER_NAME
+        with (mock.patch.object(runtime, "browser_session", return_value=self.root / "isolated"),
+              mock.patch.object(runtime.personal_browser, "prepare", return_value=(("desktop",), "fixture")),
+              mock.patch.object(runtime.browser, "prepare", return_value=["/fixture/browser"]),
+              mock.patch.object(runtime, "record_workspace_path"),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/agy"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for flags, expected in (([], {isolated, personal}), (["--no-browser"], {personal}),
+                                    (["--no-personal-browser"], {isolated})):
+                with self.subTest(flags=flags):
+                    self.config.box.browser.off = False
+                    self.config.host.personal_browser.enabled = True
+                    options, argv = launch_options.parse([*flags, "agy", "-p", "hello"])
+                    options.tmux = False
+                    # This fixture replaces launch_config with the supplied configuration.
+                    launch_options.apply(self.config, options.overrides)
+                    boxed = self.plan_launch(argv, options).args[2]
+                    self.assertEqual(runtime.host_main("agy", argv[1:], options), 0)
+                    hosted = call.call_args.args[0]
+                    for command, executable in ((boxed, agy.BINARY), (hosted, "/fixture/agy")):
+                        prefix, provider = runtime.agy_bridge.split_command(command)
+                        self.assertEqual(provider, [executable, "-p", "hello"])
+                        self.assertEqual(prefix[-2], "_agy-start")
+                        self.assertEqual(set(json.loads(prefix[-1])["browsers"]), expected)
 
     def test_detached_session_keeps_proxy_changes_in_its_own_handoff(self):
         """A fresh Antigravity pane cannot inherit the previous client's proxy or credentials."""

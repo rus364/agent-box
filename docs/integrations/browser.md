@@ -1,6 +1,6 @@
 # Agent browser
 
-The optional `agent_box_browser` MCP server gives Claude, Codex and MiniMax an isolated
+The optional `agent_box_browser` MCP server gives Claude, Codex, MiniMax and Antigravity an isolated
 headless Chromium. Playwright MCP and Chromium come together in one official
 image, pinned by digest. Each agent session gets its own browser container and
 in-memory profile, in both ordinary workspace mode and native `--host` mode.
@@ -35,6 +35,16 @@ The client checks the parent process before connecting. On final exit
 agent-box removes its unchanged entries. An empty registry and lock file
 can remain. Existing servers with the same name are preserved and reported.
 Paths in your own server commands must be available where MiniMax runs.
+
+Antigravity uses a temporary MCP entry in `~/.gemini/config/mcp_config.json`
+for each requested browser. The registry is shared by concurrent sessions.
+Its local client checks the parent PID and presents an empty tool list to any
+session without that browser grant. Isolated and personal browser grants are
+checked independently. Existing servers with either name are kept and
+reported. The last observer removes unchanged entries. After an interrupted
+launch, `agent-box config apply`, uninstall or the next browser-enabled
+launch can clean up an abandoned registration. Close edits to the registry
+before restarting integrated sessions.
 
 ## What it does and does not touch
 

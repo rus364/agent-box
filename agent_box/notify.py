@@ -699,6 +699,143 @@ def notify_codex(payload: str | None) -> None:
     telegram_send_rich_report("Codex", project, "Turn finished", detail)
 
 
+def _agy_reply(path):
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return ""
+            start = max(0, info.st_size - 1024 * 1024)
+            stream.seek(start)
+            tail = stream.read(1024 * 1024).splitlines()
+    except (OSError, ValueError):
+        return ""
+    for line in reversed(tail[1:] if start else tail):
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(entry, dict) and entry.get("type") == "PLANNER_RESPONSE" and not entry.get("tool_calls"):
+            if isinstance(content := entry.get("content"), str) and content.strip():
+                return content
+    return ""
+
+
+AGY_BLOCKED_NOTICES = {
+    "permission": ("🔐", "Permission required in the terminal"),
+    "question": ("💬", "Waiting for input in the terminal"),
+    "auth": ("🔑", "Sign-in required in the terminal"),
+}
+
+
+def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
+    """Acknowledge every hook invocation, including disabled and child events."""
+    if event is not None:
+        if event == "blocked" and kind in AGY_BLOCKED_NOTICES and load_credentials():
+            icon, title = AGY_BLOCKED_NOTICES[kind]
+            telegram_send(telegram_notice(icon, "Antigravity", notify_project(os.getcwd()), title,
+                                          (message or "")[:1000]))
+        return
+    try:
+        obj = parse_payload(sys.stdin.read() if stdin_text is None else stdin_text)
+        if obj.get("hookEventName") != "Stop" or not load_credentials():
+            return
+        if obj.get("rootConversationId") and obj["rootConversationId"] != obj.get("conversationId"):
+            return
+        workspace = obj.get("workspacePaths")
+        cwd = obj.get("cwd") or (workspace[0] if isinstance(workspace, list) and workspace else "")
+        project = notify_project(cwd if isinstance(cwd, str) else "")
+        if obj.get("terminationReason") == "ERROR":
+            detail = str(obj.get("error") or "Antigravity stopped with an error.")[:1000]
+            telegram_send(telegram_notice("❌", "Antigravity", project, "Stopped with an error", detail))
+        elif reply := _agy_reply(obj.get("transcriptPath")):
+            telegram_send_rich_report("Antigravity", project, "Turn finished", reply)
+        else:
+            telegram_send(telegram_notice("✅", "Antigravity", project, "Turn finished"))
+    finally:
+        print("{}")
+
+
+class AgyStatusWatcher:
+    """Watch the provider's OSC stream without waiting on Telegram."""
+
+    def __init__(self, dispatch=None):
+        from queue import Queue
+
+        self.pending = b""
+        self.blocked = False
+        self.dispatch = dispatch or self._dispatch
+        self.queue = Queue(maxsize=4)
+        self.worker = None
+
+    def _dispatch(self, kind):
+        from queue import Full
+        from threading import Thread
+
+        try:
+            self.queue.put_nowait(kind)
+        except Full:
+            return
+        if self.worker is None:
+            self.worker = Thread(target=self._send, daemon=True)
+            self.worker.start()
+
+    def _send(self):
+        while True:
+            notify_agy(event="blocked", kind=self.queue.get())
+
+    def feed(self, chunk, incoming):
+        from .herdr_pane import CAPABILITIES, END, OPEN, STATES
+
+        data = self.pending + chunk
+        self.pending = b""
+        output = bytearray()
+        while data:
+            start = data.find(OPEN)
+            if start == -1:
+                # Only a partial introducer has to survive to the next read.
+                cut = next((n for n in range(len(OPEN) - 1, 0, -1) if data.endswith(OPEN[:n])), 0)
+                if cut:
+                    self.pending = data[-cut:]
+                    data = data[:-cut]
+                output.extend(data)
+                break
+            output.extend(data[:start])
+            data = data[start:]
+            end = re.search(rb"\x07|\x1b\\|\x18|\x1a", data[len(OPEN):])
+            if end is None:
+                if len(data) <= 8192:
+                    self.pending = data
+                else:
+                    output.extend(data)
+                break
+            body = data[len(OPEN):len(OPEN) + end.start()]
+            length = len(OPEN) + end.end()
+            if end.group() in (END, b"\x07") and body == b"?":
+                # Answer locally once. A tmux client might never relay this query.
+                incoming.extend(CAPABILITIES)
+            else:
+                output.extend(data[:length])
+                if end.group() in (END, b"\x07") and len(body) <= 8192:
+                    fields = dict(part.split(b"=", 1) for part in body.split(b":") if b"=" in part)
+                    if fields.get(b"state") in STATES:
+                        self._state(fields)
+            data = data[length:]
+        return bytes(output)
+
+    def _state(self, fields):
+        if fields[b"state"] != b"blocked":
+            self.blocked = False
+            return
+        kind = fields.get(b"kind", b"").decode("ascii", errors="replace")
+        if not self.blocked and kind in AGY_BLOCKED_NOTICES:
+            self.blocked = True
+            self.dispatch(kind)
+
+
 # -- Claude settings.json hook wiring -------------------------------------
 
 def hook_entry(matcher: str | None = None) -> dict[str, Any]:

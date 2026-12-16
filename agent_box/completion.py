@@ -94,13 +94,26 @@ def external_command(args):
 def config_words(args):
     """``config`` subcommands, then the arguments of the one already given."""
     if len(args) > 1 and args[0] == "check":
-        return fixed("mcode")(args[1:])
+        return fixed("mcode", "agy")(args[1:])
     if len(args) > 1 and args[0] == "set":
         once = ("--project", "--global", "--dry-run")
         return "words", [(word, "") for word in (*once, "--reset") if word == "--reset" or word not in args[1:-1]]
     if len(args) > 1 and args[0] in ("proposal", "ai"):
         return fixed(*(("apply", "discard") if args[0] == "proposal" else LAUNCH_AGENTS))(args[1:])
     return fixed("--project", "show", "describe", "set", "proposal", "ai", "check", "apply")(args)
+
+
+def notify_words(args):
+    if len(args) > 1 and args[0] == "agy":
+        if args[-2] == "--event":
+            return fixed("blocked")(args[1:])
+        if args[-2] == "--kind":
+            from .notify import AGY_BLOCKED_NOTICES
+            return fixed(*AGY_BLOCKED_NOTICES)(args[1:])
+        if args[-2] == "--message":
+            return fixed()(args[1:])
+        return fixed("--event", "--kind", "--message")(args[1:])
+    return fixed("test", "agy")(args) if len(args) <= 1 else fixed()(args)
 
 
 def workspaces_words(args):
@@ -118,7 +131,7 @@ COMMANDS = {
     "attach": fixed(), "stop": fixed("--cluster-data", "--podman-data"), "workspaces": workspaces_words,
     "config": config_words,
     "usage": fixed(*USAGE_PROVIDERS, "all", "--no-cache", "--json"),
-    "notify": fixed("test"),
+    "notify": notify_words,
     "links": fixed("open"),
     "build": fixed(), "update": fixed(), "rebuild": fixed(),
     "uninstall": fixed("--purge", "--yes"),

@@ -65,7 +65,8 @@ class ConfigMenuTests(unittest.TestCase):
         data.pop('version')
         expected = {
             (): ['agents', 'box', 'credentials', 'tracker', 'workflow', 'host'],
-            ('agents',): ['default', 'claude', 'codex', 'proxy', 'host_env', 'external_apis'],
+            ('agents',): ['default', 'claude', 'codex', 'agy', 'proxy', 'host_env', 'external_apis'],
+            ('agents', 'agy'): ['remote_control', 'bypass_permissions', 'workflow_permissions', 'statusline'],
             ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions'],
             ('agents', 'claude'): ['remote_control', 'telegram_channel', 'bypass_permissions', 'statusline'],
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
@@ -493,10 +494,11 @@ class ConfigMenuTests(unittest.TestCase):
         config.agents.claude.statusline.claude_usage = True
         config.agents.claude.statusline.codex_usage = True
         config.agents.claude.statusline.mcode_usage = True
+        config.agents.claude.statusline.agy_usage = True
         config.agents.claude.statusline.custom_usage = True
         keys = [*select("agents"), "\n", *select("claude", ("agents",)), "\n",
                 *select("statusline", ("agents", "claude")), "\n"]
-        for key in ("claude_usage", "codex_usage", "mcode_usage", "custom_usage"):
+        for key in ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage"):
             keys.extend([*select(key, ("agents", "claude", "statusline")), " "])
         keys.extend(["\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
         result, _ = self.edit(config, keys)
@@ -504,6 +506,7 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertFalse(blocks.claude_usage)
         self.assertFalse(blocks.codex_usage)
         self.assertFalse(blocks.mcode_usage)
+        self.assertFalse(blocks.agy_usage)
         self.assertFalse(blocks.custom_usage)
         self.assertEqual(blocks.command, "echo balance")
 

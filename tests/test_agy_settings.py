@@ -1,0 +1,215 @@
+"""Antigravity settings belong to the user, including entries identical to defaults."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from agent_box import agy_settings as settings, paths
+from agent_box.config import Config
+from agent_box.errors import AgentBoxError
+
+
+class AgySettingsTests(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(temporary) / "profile"
+        self.workflow = Path(temporary) / "workflow"
+        self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root))
+        self.enterContext(mock.patch.object(paths, "WORKFLOW_STATE", self.workflow))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+
+    @staticmethod
+    def write(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=4) + "\n")
+        return path
+
+    @staticmethod
+    def read(path):
+        return json.loads(path.read_text())
+
+    def test_workflow_settings_own_only_appended_rules_and_follow_state_root(self):
+        """Refresh moves the state grants and retains independently set permission priorities."""
+        user_permissions = {"allow": ["command(agent-box tracker)", "command(git log)", "command(custom)"],
+                            "ask": ["command(git add)"], "deny": ["command(git push)", "command(git fetch)"]}
+        original = {"permissions": user_permissions, "modelProvider": "gemini"}
+        profile = self.write(paths.agy_settings_path(), original)
+        self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=True))
+        marker = paths.agy_permissions_marker_path()
+        wanted = settings.workflow_permission_rules()
+        owned = [rule for rule in wanted if rule not in user_permissions["allow"]]
+        self.assertEqual(self.read(marker), {"added": owned})
+        self.assertEqual(self.read(profile)["permissions"],
+                         {**user_permissions, "allow": [*user_permissions["allow"], *owned]})
+        self.assertIn("\n    \"permissions\"", profile.read_text())
+        self.assertNotIn("command(git push)", owned)
+        self.assertNotIn("agent-box-permissions", profile.read_text())
+        with mock.patch.object(paths, "WORKFLOW_STATE", self.workflow / "moved"):
+            self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=True))
+            allowed = self.read(profile)["permissions"]["allow"]
+            self.assertIn(f"write_file({self.workflow / 'moved/workspaces'})", allowed)
+        self.assertNotIn(f"write_file({self.workflow / 'workspaces'})", allowed)
+        self.assertTrue(settings.reconcile_settings(self.root, workflow_permissions=False))
+        self.assertEqual(self.read(profile), original)
+        self.assertFalse(marker.exists())
+
+    def test_disabled_never_creates_files_and_malformed_settings_stay_intact(self):
+        """A remove-only call has no directory side effects and invalid JSON stays available to repair."""
+        self.assertFalse(settings.reconcile_settings(self.root, workflow_permissions=False, statusline=False))
+        self.assertFalse(settings.reconcile_hooks(self.root, notify=False))
+        self.assertFalse(settings.reconcile_skills(self.root))
+        self.assertFalse(self.root.exists())
+        path = self.write(paths.agy_settings_path(), {"permissions": []})
+        original = path.read_bytes()
+        with self.assertRaisesRegex(AgentBoxError, "Invalid permissions"):
+            settings.reconcile_settings(self.root, workflow_permissions=True)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(paths.agy_permissions_marker_path().exists())
+
+    def test_interrupted_publish_recovers_ownership_before_disable(self):
+        """If the writer stops after publication, cleanup can still identify its exact additions."""
+        profile = self.write(paths.agy_settings_path(), {"permissions": {"allow": ["command(custom)"]}})
+        current_write = settings.write_shared_text
+
+        def interrupted(*args, **kwargs):
+            current_write(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(settings, "write_shared_text", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                settings.reconcile_settings(self.root, workflow_permissions=True)
+        self.assertIn("pending", self.read(paths.agy_permissions_marker_path()))
+        settings.reconcile_settings(self.root, workflow_permissions=False)
+        self.assertEqual(self.read(profile), {"permissions": {"allow": ["command(custom)"]}})
+        self.assertFalse(paths.agy_permissions_marker_path().exists())
+
+    def test_concurrent_apply_cannot_duplicate_grants_or_lose_the_owner(self):
+        """Two consenting sessions share one settings file and remove the same owned entries."""
+        def apply(_):
+            return settings.reconcile_settings(self.root, workflow_permissions=True, container=True)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            self.assertCountEqual(executor.map(apply, range(2)), [True, False])
+        wanted = list(settings.workflow_permission_rules(container=True))
+        self.assertIn(f"read_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
+        self.assertEqual(self.read(paths.agy_permissions_marker_path()), {"added": wanted})
+        self.assertEqual(self.read(paths.agy_settings_path()), {"permissions": {"allow": wanted}})
+
+    def test_status_line_slot_honors_user_configuration_and_apply_override(self):
+        """An opt-out environment cannot remove a working status line during apply."""
+        custom = {"statusLine": {"type": "command", "command": "local-status"}}
+        profile = self.write(paths.agy_settings_path(), custom)
+        self.assertFalse(settings.reconcile_settings(self.root, statusline=True))
+        self.assertEqual(self.read(profile), custom)
+        self.write(profile, {"statusLine": {}})
+        self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
+        self.assertEqual(self.read(profile)["statusLine"], {"type": "command", "command": "agent-box statusline"})
+        self.assertTrue(settings.reconcile_settings(self.root, statusline=False))
+        self.assertEqual(self.read(profile), {})
+        self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
+        with mock.patch.dict(os.environ, {"AGENT_BOX_STATUSLINE": "0"}):
+            self.assertFalse(settings.reconcile_settings(self.root, statusline=False))
+            self.assertIn("statusLine", self.read(profile))
+            self.assertTrue(settings.reconcile_settings(self.root, uninstall=True))
+        self.assertEqual(self.read(profile), {})
+
+    def test_customized_agent_box_status_line_survives_disable_and_uninstall(self):
+        """Keeping the command does not give agent-box ownership of the user's presentation settings."""
+        for customization in ({"padding": 4}, {"enabled": False}, {"stack_with_default": True}):
+            with self.subTest(customization=customization):
+                profile = self.write(paths.agy_settings_path(), {"statusLine": {
+                    "type": "command", "command": "agent-box statusline", **customization,
+                }})
+                original = profile.read_bytes()
+                for enabled in (True, False):
+                    report = []
+                    self.assertFalse(settings.reconcile_settings(self.root, statusline=enabled, report=report))
+                    self.assertTrue(any("preserved custom Antigravity statusLine" in line for line in report))
+                    self.assertEqual(profile.read_bytes(), original)
+                report = []
+                self.assertEqual(settings.cleanup(self.root, report=report), [])
+                self.assertTrue(any("preserved custom Antigravity statusLine" in line for line in report))
+                self.assertEqual(profile.read_bytes(), original)
+                with mock.patch("agent_box.config.effective_config", return_value=Config()):
+                    _, warnings = settings.check_profile()
+                self.assertTrue(any("Custom Antigravity statusLine" in line for line in warnings))
+
+    def test_skill_relocation_preserves_user_entries_and_drops_owned_sources(self):
+        """Native default discovery needs no registration and user sources must outlive cleanup."""
+        default = paths.DEFAULT_AGENTS_DIR / "skills"
+        self.assertFalse(settings.reconcile_skills(self.root, default))
+        self.assertFalse(paths.agy_skills_config_path().exists())
+        user_path = self.root / "user"
+        owned_path = self.root / "shared"
+        original = {"entries": [{"path": str(user_path), "user": True}]}
+        config = self.write(paths.agy_skills_config_path(), original)
+        self.assertFalse(settings.reconcile_skills(self.root, user_path))
+        self.assertTrue(settings.reconcile_skills(self.root, owned_path))
+        self.assertIn({"path": str(owned_path)}, self.read(config)["entries"])
+        self.assertTrue(settings.reconcile_skills(self.root, default))
+        self.assertEqual(self.read(config), original)
+        self.assertFalse(paths.agy_skills_marker_path().exists())
+
+    def test_hooks_preserve_customized_owned_name_and_other_groups(self):
+        """Ownership requires the whole enabled named entry to match."""
+        original = {"ordinary": {"enabled": True, "Stop": [{"type": "command", "command": "user"}]}}
+        path = self.write(paths.agy_hooks_path(), original)
+        self.assertTrue(settings.reconcile_hooks(self.root, notify=True))
+        self.assertEqual(self.read(path)[settings.NOTIFY_KEY], settings.NOTIFY_HOOK)
+        self.assertTrue(settings.reconcile_hooks(self.root, notify=False))
+        self.assertEqual(self.read(path), original)
+        custom = {**original, settings.NOTIFY_KEY: {**settings.NOTIFY_HOOK, "enabled": False}}
+        self.write(path, custom)
+        report = []
+        self.assertFalse(settings.reconcile_hooks(self.root, notify=True, report=report))
+        self.assertFalse(settings.reconcile_hooks(self.root, notify=False, report=report))
+        self.assertIn("preserved custom", report[0])
+        self.assertEqual(self.read(path), custom)
+
+    def test_check_profile_reports_conflicts_without_rewriting_any_file(self):
+        """Diagnostics expose integration conflicts and syntax errors without consuming credentials."""
+        config = Config()
+        config.agents.agy.statusline = True
+        with mock.patch("agent_box.config.effective_config", return_value=config), \
+                mock.patch.object(paths, "AGENTS_DIR", self.root.parents[0] / "custom"):
+            profile, warnings = settings.check_profile()
+            self.assertEqual(profile, self.root)
+            self.assertFalse(profile.exists())
+            self.assertEqual(len(warnings), 1)
+            files = (
+                self.write(paths.agy_settings_path(), {"statusLine": {"command": "user"}}),
+                self.write(paths.agy_hooks_path(), {settings.NOTIFY_KEY: {"enabled": False}}),
+                self.write(paths.agy_mcp_path(), {"mcpServers": {"agent_box_browser": {}, "agent_box_personal_browser": {}}}),
+                self.write(paths.agy_skills_config_path(), {}),
+            )
+            files[3].write_text("{")
+            before = [path.read_bytes() for path in files]
+            _, warnings = settings.check_profile()
+            output = "\n".join(warnings)
+            for expected in ("statusLine", settings.NOTIFY_KEY, "agent_box_browser", "agent_box_personal_browser",
+                             "skills.json", "AGENT_BOX_AGENTS_DIR"):
+                self.assertIn(expected, output)
+            self.assertEqual([path.read_bytes() for path in files], before)
+
+    def test_check_accepts_only_a_zero_byte_mcp_placeholder(self):
+        """Antigravity's placeholder is valid without a write. Other invalid files still need repair."""
+        registry = paths.agy_mcp_path()
+        registry.parent.mkdir(parents=True)
+        registry.touch()
+        before = registry.stat()
+        with mock.patch("agent_box.config.effective_config", return_value=Config()), \
+                mock.patch.object(paths, "AGENTS_DIR", paths.DEFAULT_AGENTS_DIR):
+            self.assertEqual(settings.check_profile(), (self.root, []))
+            self.assertEqual(registry.read_bytes(), b"")
+            self.assertEqual(registry.stat().st_ctime_ns, before.st_ctime_ns)
+            for path, contents in ((registry, b" \n"), (registry, b"{"), (paths.agy_hooks_path(), b"")):
+                with self.subTest(path=path.name, contents=contents):
+                    path.write_bytes(contents)
+                    _, warnings = settings.check_profile()
+                    self.assertTrue(any(str(path) in warning for warning in warnings))
+                    self.assertEqual(path.read_bytes(), contents)
+                    registry.write_bytes(b"")

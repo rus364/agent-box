@@ -94,7 +94,7 @@ class BrowserSessionStateTests(IsolatedRuntimeTest):
         # The second launch finds the box the first one brought up.
         running = {"State": {"Status": "running"}}
         with mock.patch.object(runtime.os, "getpid", return_value=202):
-            second = self._session(browser_config(), "codex", container=running)
+            second = self._session(browser_config(), "agy", container=running)
         self.assertNotEqual(first, second)
         self.assertTrue((first / "output").is_dir())
         self.assertTrue((second / "output").is_dir())

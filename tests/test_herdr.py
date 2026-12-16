@@ -54,6 +54,7 @@ class HerdrTests(unittest.TestCase):
                 entry = data["programs"][f"agent-box-{agent}-{mode}"]
                 self.assertEqual(entry["run"], ["agent-box", *flags, agent])
         self.assertEqual(data["programs"]["agent-box-mcode-box"]["icon"], "icons/agent.svg")
+        self.assertEqual(data["programs"]["agent-box-agy-box"]["icon"], "icons/antigravity.svg")
         data["programs"]["agent-box-codex-box"]["icon"] = "custom.svg"
         data["programs"]["agent-box-mcode-host"]["icon"] = "my-mcode.svg"
         data["programs"]["agent-box-codex-host"]["agent-box-owned"] = 1

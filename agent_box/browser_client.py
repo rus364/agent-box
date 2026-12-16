@@ -1,4 +1,4 @@
-"""Standalone stdio and MiniMax event client for host and workspace sessions."""
+"""Standalone browser stdio and MiniMax event client for host and workspace sessions."""
 import contextlib
 import json
 import os
@@ -12,8 +12,8 @@ import threading
 def main():
     if sys.argv[1:] in (["--mcode-event"], ["--mcode-event", "--preserve-empty"]):
         return event()
-    if len(sys.argv) == 3 and sys.argv[1] == "--mcode-client":
-        return client(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] in {"--mcode-client", "--agy-client"}:
+        return client(sys.argv[2], kind=sys.argv[1].removeprefix("--").removesuffix("-client"))
     endpoint = Path(sys.argv[1])
     # Relative connect avoids AF_UNIX's short pathname limit for state roots.
     os.chdir(endpoint.parent)
@@ -47,16 +47,16 @@ def parent_pid(pid):
     return int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[1])
 
 
-def address(pid):
+def address(pid, kind="mcode"):
     # Host networking shares abstract sockets across different PID namespaces.
     namespace = os.stat("/proc/self/ns/pid").st_ino
-    return f"\0agent-box-mcode-{namespace}-{os.getuid()}-{pid}"
+    return f"\0agent-box-{kind}-{namespace}-{os.getuid()}-{pid}"
 
 
 def peer_pid(sock):
     pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if uid != os.getuid():
-        raise ValueError("unexpected MiniMax peer")
+        raise ValueError("unexpected agent peer")
     return pid
 
 
@@ -79,12 +79,12 @@ def empty_server():
         print(json.dumps(reply), flush=True)
 
 
-def client(name):
+def client(name, kind="mcode"):
     provider = os.getppid()
     with socket.socket(socket.AF_UNIX) as sock:
         try:
             sock.settimeout(3)
-            sock.connect(address(provider))
+            sock.connect(address(provider, kind))
             if parent_pid(peer_pid(sock)) != provider:
                 raise ValueError("unrelated session")
             sock.sendall(name.encode("ascii") + b"\n")
@@ -93,7 +93,7 @@ def client(name):
                 print("agent-box browser unavailable: cannot start the browser client", file=sys.stderr)
                 return 1
             active = reply == b"1"
-        except (ValueError, OSError):
+        except (ValueError, OSError, IndexError):
             active = False
         if active:
             sock.settimeout(None)

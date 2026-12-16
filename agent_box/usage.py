@@ -19,9 +19,9 @@ from typing import Any
 from .atomicio import atomic_write_json, read_json
 from .errors import AgentBoxError
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
-from . import mcode_account, usage_auth
+from . import agy, mcode_account, paths, usage_auth
 
-PROVIDERS = ("codex", "claude", "mcode")
+PROVIDERS = ("codex", "claude", "mcode", "agy")
 
 PLACEHOLDER_USAGE = "—/— · —/—"
 #: Where Claude usage is cached, whether it arrived over OAuth or in a
@@ -41,6 +41,7 @@ CONTEXT_COLOR = "38;5;140"   # muted violet
 CLAUDE_COLOR = "38;5;173"    # muted terracotta
 CODEX_COLOR = "38;5;110"     # muted steel blue
 MCODE_COLOR = "38;5;108"     # muted green
+AGY_COLOR = "38;5;74"       # muted cyan
 #: Orchid rather than a second violet: next to ``CONTEXT_COLOR`` on the status
 #: line a closer hue would stop telling the two segments apart.
 CUSTOM_COLOR = "38;5;133"    # muted orchid
@@ -295,12 +296,15 @@ def usage_segments(payload=None):
         (config.claude_usage, claude_usage, CLAUDE_COLOR),
         (config.codex_usage, codex_usage, CODEX_COLOR),
         (config.mcode_usage, mcode_usage, MCODE_COLOR),
+        (config.agy_usage, agy_usage, AGY_COLOR),
     ):
         if not enabled:
             continue
         try:
             if collect is claude_usage and payload is not None:
                 text = claude_usage_from_payload(payload) or collect(allow_refresh=False)
+            elif collect is agy_usage and payload is not None:
+                text = agy_usage_from_payload(payload) or collect(allow_refresh=False)
             else:
                 text = collect()
         except Exception:
@@ -414,11 +418,142 @@ def claude_usage(*, allow_refresh=True) -> str:
     return format_snapshot(usage_snapshot("claude", allow_refresh=allow_refresh))
 
 
+def agy_usage_windows(data, observed_at):
+    """Keep both subscription pools and normalize relative reset times once."""
+    if not isinstance(data, dict):
+        return []
+    candidates = []
+    if isinstance(quota := data.get("quota"), dict):
+        candidates = [(key, "", bucket) for key, bucket in quota.items()]
+    else:
+        command = data.get("command")
+        response = command.get("data") if isinstance(command, dict) else None
+        groups = response.get("groups") if isinstance(response, dict) else None
+        for group in groups if isinstance(groups, list) else ():
+            if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+                continue
+            candidates.extend((bucket.get("id"), group.get("name"), bucket) for bucket in group["buckets"]
+                              if isinstance(bucket, dict))
+    windows = []
+    for name, group, bucket in candidates:
+        if not isinstance(name, str) or not isinstance(bucket, dict):
+            continue
+        label = bucket.get("window") or name.rsplit("-", 1)[-1]
+        if label not in ("5h", "weekly"):
+            continue
+        fraction = bucket.get("remaining_fraction")
+        if not finite(fraction):
+            continue
+        if name.startswith("3p-") or group == "Claude and GPT models":
+            models = ["3p"]
+        elif name.startswith("gemini-") or group == "Gemini Models":
+            models = []
+        else:
+            continue
+        reset_time = bucket.get("reset_time")
+        unstarted = fraction >= 1 and reset_time in (None, "")
+        reset = None if unstarted else parse_epoch(reset_time)
+        if not unstarted and reset is None and finite(bucket.get("reset_in_seconds")):
+            reset = observed_at + bucket["reset_in_seconds"]
+        if reset is None and not unstarted:
+            continue
+        window = {"seconds": 18000 if label == "5h" else 604800,
+                  "remaining": max(0, min(100, fraction * 100)), "reset_at": reset, "models": models}
+        if unstarted:
+            window["unstarted"] = True
+        windows.append(window)
+    return windows
+
+
+def agy_usage_cache_path(email="default"):
+    directory = paths.AGY_USAGE_CACHE_DIR
+    if agy.managed_binary("agy") == agy.BINARY:
+        # Boxes can share a persistent tool cache, while their accounts are
+        # on separate state mounts. Key the cache directory to that mount.
+        info = paths.CONTAINER_AGY_ROOT.stat()
+        directory /= f"box-{info.st_dev:x}-{info.st_ino:x}"
+    return directory / (hashlib.sha256(email.encode()).hexdigest() + ".json")
+
+
+def _cache_agy_usage(cache, data, observed):
+    try:
+        atomic_write_json(cache, {"data": data, "observed_at": observed}, 0o600)
+    except OSError:
+        pass
+
+
+def agy_usage_from_payload(obj):
+    if not isinstance(obj.get("quota"), dict):
+        return ""
+    observed = time.time()
+    windows = agy_usage_windows(obj, observed)
+    if not windows:
+        return ""
+    try:
+        _cache_agy_usage(agy_usage_cache_path(), {"quota": obj["quota"]}, observed)
+    except (OSError, ValueError):
+        pass
+    return format_snapshot({"windows": windows})
+
+
+def _agy_snapshot(no_cache, allow_refresh):
+    from .runtime import runtime_config_base
+
+    cached_windows, observed = [], 0
+    try:
+        executable = agy.managed_binary("agy")
+        config = runtime_config_base()
+        if executable == agy.BINARY and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
+            raise AgentBoxError(agy.STATE_UNAVAILABLE)
+        env = os.environ | config.box.env.overlay().set
+        if agy.api_key_billing(env):
+            raise AgentBoxError("API-key billing has no Antigravity subscription quota")
+        cache = agy_usage_cache_path()
+        try:
+            saved = read_json(cache)
+            if isinstance(saved, dict) and finite(saved.get("observed_at")):
+                observed = saved["observed_at"]
+                cached_windows = agy_usage_windows(saved.get("data"), observed)
+        except (OSError, ValueError, RecursionError):
+            pass
+        now = time.time()
+        ttl = int(os.environ.get("AGY_USAGE_CACHE_TTL", "60"))
+        if (not no_cache and cached_windows and 0 <= now - observed < ttl
+                and all(current_window(window, now) for window in cached_windows)):
+            return {"provider": "agy", "fresh": True, "source": "cache", "observed_at": observed,
+                    "windows": cached_windows}
+        if not allow_refresh:
+            raise AgentBoxError("No fresh cached Antigravity usage")
+        result = subprocess.run([executable, "usage", "--json"], input="", env=env,
+                                text=True, capture_output=True, timeout=10)
+        if result.returncode:
+            if "sign in" in result.stderr.lower():
+                raise AgentBoxError("Sign in with agy login to check subscription quota")
+            raise AgentBoxError("Antigravity usage command failed")
+        data = json.loads(result.stdout)
+        now = time.time()
+        windows = agy_usage_windows(data, now)
+        if not windows:
+            raise AgentBoxError("No recognizable Antigravity usage windows")
+        _cache_agy_usage(cache, data, now)
+        return {"provider": "agy", "fresh": True, "source": "live", "observed_at": now, "windows": windows}
+    except (AgentBoxError, OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+        error = str(exc) if isinstance(exc, AgentBoxError) else "Cannot read Antigravity usage"
+        return {"provider": "agy", "fresh": False, "source": "cache" if cached_windows else "unavailable",
+                "observed_at": observed if cached_windows else 0, "windows": cached_windows, "error": f"agy: {error}"}
+
+
+def agy_usage(*, allow_refresh=True):
+    return format_snapshot(usage_snapshot("agy", allow_refresh=allow_refresh))
+
+
 def usage_windows(provider, data, observed_at):
     """Normalize budget windows without discarding model-specific restrictions."""
     windows = []
     if not isinstance(data, dict):
         return windows
+    if provider == "agy":
+        return agy_usage_windows(data, observed_at)
     if provider == "mcode":
         return mcode_account.windows(mcode_account.quota(data))
     if provider == "codex":
@@ -455,7 +590,7 @@ def usage_windows(provider, data, observed_at):
 
 
 def current_window(window, now):
-    return window.get("unlimited") or window["reset_at"] > now
+    return bool(window.get("unlimited") or window.get("unstarted") or window["reset_at"] > now)
 
 
 def _builtin_snapshot(environment, provider, no_cache, allow_refresh):
@@ -483,6 +618,8 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
     from .external_launch import BASELINE_ENV, builtin_environment
     if os.environ.get(BASELINE_ENV):
         return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh)
+    if provider == "agy":
+        return _agy_snapshot(no_cache, allow_refresh)
     if provider == "mcode":
         try:
             environment = mcode_account.configured_environment()
@@ -597,6 +734,8 @@ def format_snapshot(snapshot):
         window = next((w for w in windows if (w["seconds"] > 86400) == weekly), None)
         if window and window.get("unlimited"):
             return "∞", "—"
+        if window and window.get("unstarted"):
+            return str(int(window["remaining"])), "—"
         return (str(int(window["remaining"])), compact_time(window["reset_at"] - now)) if window else ("—", "—")
     a, ar = segment(False)
     b, br = segment(True)

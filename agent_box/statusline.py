@@ -1,4 +1,4 @@
-"""The whole status line agent-box renders for Claude Code.
+"""The status line agent-box renders for Claude Code and Antigravity CLI.
 
 ``agent-box usage`` answers "how much of my subscription is left"; this module
 answers the different question Claude Code's ``statusLine`` actually asks,
@@ -11,7 +11,7 @@ Keeping that composition here, rather than in a hand-written wrapper script,
 is what makes it version-controlled, testable, and identical on the host and
 inside the container, where ``agent-box`` is mounted onto PATH.
 
-Claude Code pipes a JSON payload in on stdin and prints whatever comes back.
+Both CLIs pipe a JSON payload in on stdin and print what comes back.
 Nothing here reaches the model's context: a status line is an ordinary shell
 command whose output only ever goes to the terminal.
 """
@@ -114,7 +114,7 @@ def format_prompt(cwd: Path, *, now: str, virtual_env: str = "") -> str:
 
 
 def payload_cwd(obj: dict) -> Path:
-    """The directory Claude Code is working in, however it reported it."""
+    """Read the working directory reported by the running agent."""
     workspace = obj.get("workspace")
     candidates = [
         workspace.get("current_dir") if isinstance(workspace, dict) else None,
@@ -127,7 +127,7 @@ def payload_cwd(obj: dict) -> Path:
 
 
 def render(payload: str, *, now: str | None = None) -> str:
-    """Build the complete status line from one Claude Code payload."""
+    """Build the complete status line from one agent payload."""
     obj = usage_module.parse_payload(payload)
     cwd = payload_cwd(obj)
     return usage_module.join_segments(

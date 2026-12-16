@@ -100,7 +100,10 @@
   `agent-box --host agy` on the host. Use `--agy-state` to opt in to persistent
   Antigravity state when starting a workspace with another agent or shell.
   Run `agent-box build`, then stop and relaunch existing workspace boxes to
-  use the bundled CLI. [Antigravity CLI](docs/usage.md#antigravity-cli)
+  use the bundled CLI. Antigravity supports native permissions and status-line
+  setup, temporary isolated and personal browser MCP grants, Telegram notices,
+  Google OAuth Remote Control, and Herdr live reattachment and exact recovery.
+  [Antigravity CLI](docs/usage.md#antigravity-cli)
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
   Claude Code, Codex, MiniMax Code and Antigravity CLI in workspace and host mode.
   Existing sessions keep their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-agent-clis)

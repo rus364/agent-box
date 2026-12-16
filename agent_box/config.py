@@ -96,11 +96,13 @@ class StatuslineConfig:
     codex_usage: bool = False
     mcode_usage: bool = False
     custom_usage: bool = False
+    agy_usage: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "command": self.command,
                 "claude_usage": self.claude_usage, "codex_usage": self.codex_usage,
-                "mcode_usage": self.mcode_usage, "custom_usage": self.custom_usage}
+                "mcode_usage": self.mcode_usage, "agy_usage": self.agy_usage,
+                "custom_usage": self.custom_usage}
 
     @classmethod
     def from_dict(cls, data: Any) -> "StatuslineConfig":
@@ -108,6 +110,7 @@ class StatuslineConfig:
                    claude_usage=_bool(data, "claude_usage", False),
                    codex_usage=_bool(data, "codex_usage", False),
                    mcode_usage=_bool(data, "mcode_usage", False),
+                   agy_usage=_bool(data, "agy_usage", False),
                    custom_usage=_bool(data, "custom_usage", False))
 
 
@@ -1331,6 +1334,25 @@ class AgentProxyConfig:
 
 
 @dataclass
+class AgyConfig:
+    remote_control: bool = False
+    bypass_permissions: bool = False
+    workflow_permissions: bool = False
+    statusline: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"remote_control": self.remote_control, "bypass_permissions": self.bypass_permissions,
+                "workflow_permissions": self.workflow_permissions, "statusline": self.statusline}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "AgyConfig":
+        return cls(remote_control=_bool(data, "remote_control", False),
+                   bypass_permissions=_bool(data, "bypass_permissions", False),
+                   workflow_permissions=_bool(data, "workflow_permissions", False),
+                   statusline=_bool(data, "statusline", False))
+
+
+@dataclass
 class AgentsConfig:
     """Which agent starts, how each CLI runs, and which APIs it may reach."""
 
@@ -1342,12 +1364,14 @@ class AgentsConfig:
     host_env: HostEnvConfig = field(default_factory=HostEnvConfig)
     proxy: AgentProxyConfig = field(default_factory=AgentProxyConfig)
     external_apis: dict[str, ExternalProvider] = field(default_factory=dict)
+    agy: AgyConfig = field(default_factory=AgyConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "default": self.default,
             "claude": self.claude.to_dict(),
             "codex": self.codex.to_dict(),
+            "agy": self.agy.to_dict(),
             "host_env": self.host_env.to_dict(),
             "proxy": self.proxy.to_dict(),
             "external_apis": {name: spec.to_dict() for name, spec in self.external_apis.items()},
@@ -1361,6 +1385,7 @@ class AgentsConfig:
             default=agent if agent in LAUNCH_AGENTS else "claude",
             claude=ClaudeConfig.from_dict(data.get("claude")),
             codex=CodexConfig.from_dict(data.get("codex")),
+            agy=AgyConfig.from_dict(data.get("agy")),
             host_env=HostEnvConfig.from_dict(data.get("host_env")),
             proxy=AgentProxyConfig.from_dict(data.get("proxy")),
             external_apis=parse_connections(data.get("external_apis")),

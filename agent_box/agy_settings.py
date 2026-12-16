@@ -1,0 +1,376 @@
+"""Reconcile agent-box entries in the native Antigravity profile."""
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+
+from . import claude_settings, paths
+from .atomicio import parse_shared_json, read_shared_file, retire_shared_file, write_shared_json, write_shared_text
+from .errors import AgentBoxError
+
+NOTIFY_KEY = "agent-box-notify"
+HERDR_KEY = "agent-box-herdr"
+NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec agent-box notify agy"}]}
+_STATUSLINE = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
+
+
+def workflow_permission_rules(*, container=False):
+    state = paths.CONTAINER_WORKFLOW_STATE if container else paths.WORKFLOW_STATE.absolute()
+    return (
+        "command(agent-box tracker)", "command(agent-box workflow)",
+        f"read_file({state})", f"write_file({state / 'workspaces'})",
+        *(f"command(git {operation})" for operation in (
+            "status", "diff", "log", "branch", "checkout", "switch", "add", "commit",
+            "rev-parse", "show", "merge", "fetch",
+        )),
+    )
+
+
+def _read(path, *, allow_empty=False):
+    try:
+        original, info = read_shared_file(path)
+        value = {} if original is None or (allow_empty and original == b"") else parse_shared_json(original)
+        if not isinstance(value, dict):
+            raise ValueError("expected a JSON object")
+        return value, original, info
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot read Antigravity configuration {path}: {exc}") from exc
+
+
+def read_mcp_registry(path):
+    """Accept the zero-byte registry agy initializes before registering servers."""
+    return _read(path, allow_empty=True)
+
+
+@contextmanager
+def _locked(root, path, create):
+    # Working directories are shared with running boxes. Lock their inode
+    # without leaving a new lock file when there is nothing to reconcile.
+    if root.is_symlink() or path.parent.is_symlink():
+        raise AgentBoxError(f"Refusing redirected Antigravity configuration directory {path.parent}")
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+    try:
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield False
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), path.parent.stat(follow_symlinks=False)):
+            raise AgentBoxError(f"Antigravity configuration directory changed: {path.parent}. Retry apply.")
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _string_list(value, path, key):
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise AgentBoxError(f"Invalid {key} in {path}: expected an array of strings")
+    return value
+
+
+def _permissions(data, path):
+    permissions = data.get("permissions", {})
+    if not isinstance(permissions, dict):
+        raise AgentBoxError(f"Invalid permissions in {path}: expected an object")
+    for key in ("allow", "ask", "deny"):
+        _string_list(permissions.get(key, []), path, f"permissions.{key}")
+    return permissions
+
+
+def _skill_entries(data, path):
+    entries = data.get("entries", [])
+    if not isinstance(entries, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("path"), str) for item in entries
+    ):
+        raise AgentBoxError(f"Invalid entries in {path}: expected an array of objects with paths")
+    return entries
+
+
+def _replace_owned(entries, owned, wanted, make_entry, key):
+    result = list(entries)
+    for value in owned:
+        if value not in wanted and make_entry(value) in result:
+            # We append, so keep an earlier copy when a user now has duplicates.
+            index = len(result) - 1 - result[::-1].index(make_entry(value))
+            del result[index]
+    additions = []
+    for value in wanted:
+        item = make_entry(value)
+        if not any(key(entry) == value for entry in result):
+            result.append(item)
+            additions.append(value)
+        elif value in owned and item in result:
+            additions.append(value)
+    return result, additions
+
+
+def _style(data, original):
+    if original is None:
+        return json.dumps(data, indent=2, ensure_ascii=True) + "\n"
+    text = original.decode("utf-8")
+    indent = re.search(r"\n([ \t]+)\x22", text)
+    rendered = json.dumps(data, ensure_ascii=False, indent=indent[1] if indent else None,
+                          separators=(",", ":") if ":" in text and ": " not in text else None)
+    if "\r\n" in text:
+        rendered = rendered.replace("\n", "\r\n")
+    return rendered.encode("utf-8", "backslashreplace").decode("utf-8") + text[len(text.rstrip()):]
+
+
+def _digest(contents):
+    return None if contents is None else hashlib.sha256(contents).hexdigest()
+
+
+def _write_marker(path, added, original, info):
+    if added:
+        write_shared_json(path, {"added": added}, original, info)
+    elif original is not None:
+        retire_shared_file(path, original, info)
+
+
+def _ownership(path, primary, contents):
+    marker, original, info = _read(path)
+    if original is None:
+        return [], original, info
+    added = _string_list(marker.get("added"), path, "added")
+    if "pending" in marker:
+        pending = marker["pending"]
+        if not isinstance(pending, dict) or not {"before", "after", "added"} <= pending.keys():
+            raise AgentBoxError(f"Invalid pending ownership update in {path}")
+        current = _digest(contents)
+        if current == pending["after"]:
+            added = _string_list(pending["added"], path, "pending.added")
+        elif current != pending["before"]:
+            raise AgentBoxError(f"Interrupted Antigravity update in {path}. Compare ownership with {primary} before retrying.")
+        _write_marker(path, added, original, info)
+        _, original, info = _read(path)
+    return added, original, info
+
+
+def _publish(path, data, changed, original, info, marker_path=None, ownership=None, added=None):
+    if ownership is not None:
+        owned, marker, marker_info = ownership
+        if owned != added:
+            if changed:
+                rendered = _style(data, original)
+                # Commit ownership only after publication. A crash between the
+                # two writes can be resolved from the exact shared-file bytes.
+                pending = {"before": _digest(original), "after": _digest(rendered.encode()), "added": added}
+                write_shared_json(marker_path, {"added": owned, "pending": pending}, marker, marker_info)
+                try:
+                    write_shared_text(path, rendered, original, info)
+                except Exception:
+                    # A failed exchange can leave either version in place.
+                    # Settle a known version and preserve evidence on ambiguity.
+                    current, _ = read_shared_file(path)
+                    if _digest(current) in (pending["before"], pending["after"]):
+                        _ownership(marker_path, path, current)
+                    raise
+                _ownership(marker_path, path, rendered.encode())
+                return True
+            _write_marker(marker_path, added, marker, marker_info)
+    if changed:
+        write_shared_text(path, _style(data, original), original, info)
+    return changed
+
+
+def _custom_statusline(value, enabled):
+    return value not in (None, {}, _STATUSLINE) and (
+        enabled or isinstance(value, dict) and value.get("command") == _STATUSLINE["command"]
+    )
+
+
+def reconcile_settings(root, *, workflow_permissions=None, statusline=None, container=False,
+                       report=None, uninstall=False):
+    statusline = False if uninstall else claude_settings.statusline_intent(statusline)
+    if workflow_permissions is None and statusline is None:
+        return False
+    path = paths.agy_settings_path(root)
+    marker = paths.agy_permissions_marker_path(root)
+    with _locked(root, path, workflow_permissions is True or statusline is True) as locked:
+        if not locked:
+            return False
+        data, original, info = _read(path)
+        changed = False
+        ownership = added = None
+        if workflow_permissions is not None:
+            ownership = _ownership(marker, path, original)
+        if workflow_permissions or (ownership and ownership[0]):
+            permissions = _permissions(data, path)
+            allowed = permissions.get("allow", [])
+            wanted = workflow_permission_rules(container=container) if workflow_permissions else ()
+            result, added = _replace_owned(allowed, ownership[0], wanted, str, str)
+            if result != allowed:
+                if result:
+                    permissions["allow"] = result
+                else:
+                    permissions.pop("allow", None)
+                if permissions:
+                    data["permissions"] = permissions
+                else:
+                    data.pop("permissions", None)
+                changed = True
+        elif ownership is not None:
+            added = []
+        if statusline is not None:
+            current = data.get("statusLine")
+            if statusline and current in (None, {}):
+                data["statusLine"] = _STATUSLINE.copy()
+                changed = True
+            elif not statusline and current == _STATUSLINE:
+                del data["statusLine"]
+                changed = True
+            elif report is not None and _custom_statusline(current, statusline):
+                report.append(f"preserved custom Antigravity statusLine in {path}")
+        return _publish(path, data, changed, original, info, marker, ownership, added)
+
+
+def herdr_hook_command():
+    from .herdr import IDENTITY_COMMAND
+    # The native CLI expects a JSON response even when no Herdr session is active.
+    return ('if test -z "${AGENT_BOX_HERDR_RUN:-}"; then printf \'{}\\n\'; '
+            f'else {IDENTITY_COMMAND}; fi')
+
+
+def herdr_hook_entry():
+    from .herdr import AGY_EVENTS
+    handler = {"type": "command", "command": herdr_hook_command()}
+    return {"enabled": True, **{event: [handler.copy()] for event in AGY_EVENTS}}
+
+
+def owns_hook(entry, expected):
+    return isinstance(entry, dict) and entry.get("enabled") is True and entry == expected
+
+
+def reconcile_hooks(root, *, notify=None, herdr_desktop=None, report=None):
+    groups = ((NOTIFY_KEY, NOTIFY_HOOK, notify), (HERDR_KEY, herdr_hook_entry(), herdr_desktop))
+    if all(intent is None for _, _, intent in groups):
+        return False
+    path = paths.agy_hooks_path(root)
+    with _locked(root, path, notify is True or herdr_desktop is True) as locked:
+        if not locked:
+            return False
+        data, original, info = _read(path)
+        changed = False
+        for key, expected, intent in groups:
+            if intent is None:
+                continue
+            if key in data:
+                if not owns_hook(data[key], expected):
+                    if report is not None:
+                        report.append(f"preserved custom Antigravity {key} hook in {path}")
+                elif not intent:
+                    del data[key]
+                    changed = True
+            elif intent:
+                data[key] = expected
+                changed = True
+        return _publish(path, data, changed, original, info)
+
+
+def reconcile_skills(root, skills_dir=None, *, uninstall=False, report=None):
+    path = paths.agy_skills_config_path(root)
+    marker = paths.agy_skills_marker_path(root)
+    custom = not uninstall and skills_dir is not None and skills_dir != paths.DEFAULT_AGENTS_DIR / "skills"
+    wanted = (str(Path(skills_dir).absolute()),) if custom else ()
+    if not custom and not os.path.lexists(marker):
+        return False
+    with _locked(root, path, custom) as locked:
+        if not locked:
+            return False
+        data, original, info = _read(path)
+        entries = _skill_entries(data, path)
+        ownership = _ownership(marker, path, original)
+        if report is not None:
+            for entry in entries:
+                if entry["path"] in ownership[0] and entry != {"path": entry["path"]}:
+                    report.append(f"preserved customized Antigravity skill source {entry['path']} in {path}")
+        result, added = _replace_owned(entries, ownership[0], wanted,
+                                       lambda value: {"path": value}, lambda item: item["path"])
+        if result != entries:
+            if result:
+                data["entries"] = result
+            else:
+                data.pop("entries", None)
+        return _publish(path, data, result != entries, original, info, marker, ownership, added)
+
+
+def workspace_states(state_root):
+    directory = paths.agy_state_root(state_root, "")
+    if directory.is_symlink() or not directory.is_dir():
+        return
+    for root in sorted(directory.iterdir()):
+        if re.fullmatch(r"[0-9a-f]{16}", root.name) and not root.is_symlink() and root.is_dir():
+            yield paths.agy_state_root(state_root, root.name)
+
+
+def cleanup(root, *, report=None):
+    errors = []
+    for reconcile, options in (
+        (reconcile_settings, {"workflow_permissions": False, "uninstall": True}),
+        (reconcile_hooks, {"notify": False, "herdr_desktop": False}),
+        (reconcile_skills, {"uninstall": True}),
+    ):
+        try:
+            if reconcile(root, report=report, **options) and report is not None:
+                report.append(f"removed Antigravity integration entries from {root}")
+        except (AgentBoxError, OSError, ValueError) as exc:
+            errors.append(str(exc))
+    return errors
+
+
+def cleanup_workspace_states(state_root, *, report=None):
+    return [error for root in workspace_states(state_root) for error in cleanup(root, report=report)]
+
+
+def check_profile(root=None):
+    from . import agy_bridge
+    from .config import effective_config
+
+    root = paths.CONTAINER_AGY_ROOT if root is None else root
+    warnings = []
+    config = effective_config(include_project=False)
+    for name, path in (("settings", paths.agy_settings_path(root)), ("hooks", paths.agy_hooks_path(root)),
+                       ("MCP", paths.agy_mcp_path(root)), ("skills", paths.agy_skills_config_path(root))):
+        try:
+            content, _, _ = read_mcp_registry(path) if name == "MCP" else _read(path)
+            if name == "settings":
+                _permissions(content, path)
+                statusline = content.get("statusLine")
+                if statusline is not None and not isinstance(statusline, dict):
+                    warnings.append(f"Invalid statusLine in {path}: expected an object")
+                elif _custom_statusline(statusline, config.agents.agy.statusline):
+                    warnings.append(f"Custom Antigravity statusLine in {path}")
+            elif name == "hooks":
+                events = {"SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"}
+                for group, entry in content.items():
+                    if (not isinstance(entry, dict)
+                            or ("enabled" in entry and type(entry["enabled"]) is not bool)
+                            or any(not isinstance(entry[event], list) or
+                                   any(not isinstance(handler, dict) for handler in entry[event])
+                                   for event in events & entry.keys())):
+                        warnings.append(f"Invalid hook group {group} in {path}")
+                for key, expected in ((NOTIFY_KEY, NOTIFY_HOOK), (HERDR_KEY, herdr_hook_entry())):
+                    if key in content and not owns_hook(content[key], expected):
+                        warnings.append(f"Customized or disabled {key} hook in {path}")
+            elif name == "MCP":
+                servers = content.get("mcpServers", {})
+                if not isinstance(servers, dict) or any(not isinstance(server, dict) for server in servers.values()):
+                    warnings.append(f"Invalid mcpServers in {path}: expected named objects")
+                else:
+                    for key in agy_bridge.server_names():
+                        if key in servers and not agy_bridge.owned_server(servers[key], key):
+                            warnings.append(f"Existing Antigravity MCP server {key} in {path}")
+            else:
+                _skill_entries(content, path)
+        except AgentBoxError as exc:
+            warnings.append(str(exc))
+    if paths.AGENTS_DIR != paths.DEFAULT_AGENTS_DIR:
+        warnings.append(f"AGENT_BOX_AGENTS_DIR uses {paths.AGENTS_DIR}. Antigravity also discovers native shared skills.")
+    return root, warnings

@@ -13,6 +13,7 @@ from test_runtime import IsolatedRuntimeTest
 FLAGS = {
     "codex": "--dangerously-bypass-approvals-and-sandbox",
     "claude": "--dangerously-skip-permissions",
+    "agy": "--dangerously-skip-permissions",
 }
 
 
@@ -74,7 +75,8 @@ class PermissionModesTests(IsolatedRuntimeTest):
         """RC and external providers must not silently restore the unconditional bypass."""
         for agent, flag in FLAGS.items():
             for enabled in (False, True):
-                for route in ("ordinary", "remote", "external"):
+                routes = ("ordinary", "remote") if agent == "agy" else ("ordinary", "remote", "external")
+                for route in routes:
                     with self.subTest(agent=agent, enabled=enabled, route=route):
                         config = Config()
                         getattr(config.agents, agent).bypass_permissions = enabled
@@ -90,7 +92,8 @@ class PermissionModesTests(IsolatedRuntimeTest):
             args = [flag, *(('resume', 'fixture') if agent == 'codex' else ('--resume', 'fixture'))]
             with self.subTest(agent=agent):
                 command = self.container_command(agent, Config(), args)
-                self.assertEqual(command, [agent, *args])
+                executable = runtime.agy.BINARY if agent == "agy" else agent
+                self.assertEqual(command, [executable, *args])
 
     def test_codex_remote_new_threads_have_no_injected_permission_override_when_off(self):
         """The default RC TUI must be eligible for upstream resume's no-override path."""

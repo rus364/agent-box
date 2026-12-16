@@ -1,10 +1,10 @@
 # Remote Control
 
-Remote Control lets you follow and drive a new interactive Claude or Codex
-session from the provider's own app or web interface. Enable
-**Agents → Claude → Remote control** or **Agents → Codex → Remote control**
-(`agents.claude.remote_control`, `agents.codex.remote_control`) in
-`agent-box config`; both are off by default and global only.
+Remote Control lets you follow and drive a new interactive Claude, Codex or
+Antigravity session from the provider's own app or web interface. Enable
+**Remote control** for the agent you use in `agent-box config`
+(`agents.claude.remote_control`, `agents.codex.remote_control` or
+`agents.agy.remote_control`). These settings are off by default and global only.
 
 The setting applies to new interactive terminal launches, in boxes and with
 `--host`. Running sessions, batch commands and workflow delegates
@@ -12,6 +12,17 @@ The setting applies to new interactive terminal launches, in boxes and with
 overrides it for one launch. When automatic Remote Control is off, agent-box
 uses the ordinary provider command. Ineligible launches also use the ordinary
 command and show a short notice.
+
+## Antigravity CLI
+
+Agent-box verifies CLI support and Google OAuth sign-in with
+`agy login --status`, then adds the native `--remote-control` flag.
+Follow the pairing instructions from Antigravity. Gemini API-key billing,
+resumed conversations, explicit settings and remote-agent launches use
+their native launch behavior. For one session use
+`agent-box --remote-control agy`. The native `agy remote-control` command
+is also available through agent-box. Keep the original Herdr pane for live
+reattachment when Remote Control is enabled.
 
 ## MiniMax Code
 

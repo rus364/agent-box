@@ -21,6 +21,7 @@ agent-box config show       # effective settings, tokens redacted
 agent-box config apply      # apply the saved file without questions
 agent-box config check      # verify the Claude Telegram channel setup
 agent-box config check mcode  # inspect the selected MiniMax profile for hook and MCP conflicts
+agent-box config check agy    # inspect Antigravity settings, hooks, MCP and skill sources
 agent-box config ai         # set things up together with an agent
 ```
 
@@ -54,6 +55,18 @@ rendering credential files and reconciling Claude's `settings.json`.
 `agent-box config apply` does the same from the saved file, which is what you
 want after editing `config.json` by hand. Package upgrades through uv/pipx apply
 on the next host launch; PATH and package updates belong to that installer.
+
+**Antigravity CLI.** Under **Agents → Antigravity CLI**, enable
+`agents.agy.workflow_permissions` to add the workflow and tracker commands,
+workflow state paths and routine Git commands to Antigravity’s native allow
+list. `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
+to workspace sessions. `agents.agy.remote_control` requests native Remote
+Control for eligible sessions. `agents.agy.statusline` installs
+`agent-box statusline` in an available native slot. These settings start off.
+Use `agents.claude.statusline.agy_usage` to show Antigravity quota in the
+shared status line and `usage all`. Application preserves custom hooks, MCP
+servers, permission entries and status lines. Run `agent-box config check agy`
+in the target environment to see profile conflicts without launching Antigravity.
 
 **Model lists.** Worker, scout, sync and reviewer models are ordered
 candidate lists: add, reorder, change effort or speed, or remove a candidate.
@@ -117,7 +130,7 @@ alone. The interactive menu refuses in a box.
 
 ## Defaults
 
-**Clipboard images.** Interactive Claude Code, Codex and MiniMax Code terminals in a box support
+**Clipboard images.** Interactive Claude Code, Codex, MiniMax Code and Antigravity CLI terminals in a box support
 Ctrl+V PNG paste automatically, including attach and `--no-tmux`. There is no
 configuration switch; only an explicit host key reads an image. See
 [host dependencies, bounds and cleanup](integrations/clipboard.md).
@@ -263,7 +276,7 @@ there for the sessions of that box.
 
 ## Guided setup with `config ai`
 
-`agent-box config ai [claude|codex|mcode]` starts an interactive session in this
+`agent-box config ai [claude|codex|mcode|agy]` starts an interactive session in this
 workspace's box whose first prompt is the shipped `ab-config` skill. The agent
 reads the repository and `agent-box config describe`, asks about your goals in
 your language, and explains each recommendation: its purpose, consequences,

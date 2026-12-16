@@ -1,6 +1,6 @@
 # Clipboard images
 
-Paste PNG images into interactive container Codex, Claude Code and MiniMax Code sessions with
+Paste PNG images into interactive container Codex, Claude Code, MiniMax Code and Antigravity CLI sessions with
 **Ctrl+V**. The bridge is built in: no setting, enable step, launch flag or
 container rebuild is required. New launches and `agent-box attach` use it
 automatically; an already attached terminal needs reattaching to use updated
@@ -16,7 +16,7 @@ formats need a source application that also offers PNG.
 ## Terminal and remote behavior
 
 - Interactive agent launches, including external API sessions, work
-  with tmux or `--no-tmux`. Reattaching a `codex-*`, `claude-*` or `mcode-*` session enables
+  with tmux or `--no-tmux`. Reattaching a `codex-*`, `claude-*`, `mcode-*` or `agy-*` session enables
   the bridge automatically. Use it while the agent's prompt has focus, rather
   than a shell, editor or tmux scroll mode.
 - Raw Ctrl+V, CSI-u Ctrl+V and xterm modifyOtherKeys Ctrl+V are recognized.

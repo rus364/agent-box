@@ -62,6 +62,12 @@ HELP = {
     "agents.claude.statusline.custom_usage": "Show the custom command block in the status line and `agent-box usage all`. Off skips running the command and keeps its saved text.",
     "agents.claude.statusline.command": "Extra segment in Claude's status line and `agent-box usage all`: shell command whose first output line is shown after provider usage; empty shows nothing. Runs where the line is drawn (Claude's status line runs inside the box), cached 60s, 5s timeout, failures show —. Pass keys via environment, not in the command.",
     "agents.codex": "Codex interactive session settings, including --host.",
+    "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
+    "agents.agy.remote_control": "Request Remote Control for new interactive Antigravity sessions on the host or in a box. Requires Google sign-in. Resume, API-key billing and explicit settings keep their native launch behavior.",
+    "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to Antigravity container sessions. Host launches keep native permissions.",
+    "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations, and to access workflow handoffs. Existing ask and deny rules take precedence.",
+    "agents.agy.statusline": "Install agent-box statusline in Antigravity's empty statusLine slot. Existing custom commands stay in place.",
+    "agents.claude.statusline.agy_usage": "Show Antigravity subscription limits in the status line and agent-box usage all. Status redraws use session data or cache. Explicit usage agy can query the CLI.",
     "agents.codex.remote_control": (
         "Request Remote Control through a private app-server for new interactive Codex sessions. "
         "Unsupported launches keep the ordinary CLI. Only one Remote Control server can stay online per CODEX_HOME, so host config apply disables "
@@ -215,7 +221,8 @@ LABELS = {
     "language": "Engineering language", "tracker_language": "Tracker language",
     "default": "Default agent", "statusline": "Status line",
     **AGENT_LABELS, "claude": "Claude", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
-    "claude_usage": "Claude usage", "codex_usage": "Codex usage", "mcode_usage": "MiniMax usage", "custom_usage": "Custom usage",
+    "claude_usage": "Claude usage", "codex_usage": "Codex usage", "mcode_usage": "MiniMax usage",
+    "agy_usage": "Antigravity usage", "workflow_permissions": "Workflow permissions", "custom_usage": "Custom usage",
     "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
     "env": "Environment", "host_env": "Provider environment", "tools": "Image tools",
     "registries": "Container registries", "hosts": "Registry hosts", "helm_repositories": "Helm repositories",
@@ -229,6 +236,12 @@ LABELS = {
 }
 #: Labels a bare key cannot carry because the same key means something else elsewhere.
 PATH_LABELS = {
+    "agents.agy": "Antigravity CLI",
+    "agents.agy.remote_control": "Remote Control",
+    "agents.agy.bypass_permissions": "Bypass permissions (container)",
+    "agents.agy.workflow_permissions": "Workflow permissions",
+    "agents.agy.statusline": "Status line",
+    "agents.claude.statusline.agy_usage": "Antigravity usage",
     "agents.proxy": "HTTP proxy", "agents.proxy.no_proxy": "Bypass proxy for",
     "box.network": "Network", "box.network.mode": "Network mode",
     "box.network.ports": "Workspace published ports", "box.network.host_ports": "Host services",
@@ -348,7 +361,7 @@ MENU_GROUPS = {
     ),
     ("agents",): (
         ("Launch", ("default",)),
-        ("Agent CLIs", ("claude", "codex")),
+        ("Agent CLIs", ("claude", "codex", "agy")),
         ("Provider access", ("proxy", "host_env", "external_apis")),
     ),
     ("box",): (
@@ -368,6 +381,11 @@ MENU_GROUPS = {
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),
         ("Delegation", ("timeout_seconds", "text_max_bytes", "text_retention_days")),
+    ),
+    ("agents", "agy"): (
+        ("Remote access", ("remote_control",)),
+        ("Permissions", ("bypass_permissions", "workflow_permissions")),
+        ("Display", ("statusline",)),
     ),
     ("agents", "codex"): (
         ("Native agents", ("native_agent_wait",)),

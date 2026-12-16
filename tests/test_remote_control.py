@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import agent_profiles, codex_settings, config_menu, remote_control as rc, runtime
+from agent_box import agent_profiles, codex_settings, config_menu, launch_options, paths, remote_control as rc, runtime
 from agent_box.config import Config
 from agent_box.paths import HOST_LAUNCHER
 
@@ -24,6 +24,7 @@ class RemoteControlTests(unittest.TestCase):
         config = Config()
         config.agents.claude.remote_control = True
         config.agents.codex.remote_control = True
+        config.agents.agy.remote_control = True
         config.agents.claude.telegram_channel = True
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -32,14 +33,15 @@ class RemoteControlTests(unittest.TestCase):
             loaded = Config.from_dict(data)
             self.assertTrue(loaded.agents.claude.remote_control)
             self.assertTrue(loaded.agents.codex.remote_control)
+            self.assertTrue(loaded.agents.agy.remote_control)
             self.assertEqual(loaded.agents.codex.native_agent_wait.interval_seconds, 28 * 60)
             self.assertEqual(data['agents']['claude'], {'remote_control': True, 'bypass_permissions': False, 'statusline': {
-                'command': '', 'claude_usage': False, 'codex_usage': False, 'mcode_usage': False, 'custom_usage': False}})
+                'command': '', 'claude_usage': False, 'codex_usage': False, 'mcode_usage': False, 'agy_usage': False, 'custom_usage': False}})
 
     def test_off_preserves_exact_native_command_for_both_launch_modes(self):
         """Disabled RC must not impose server limitations on profiles or arguments."""
         config = Config.from_dict(Config().to_dict())
-        for provider in ('claude', 'codex'):
+        for provider in ('claude', 'codex', 'agy'):
             self.assertFalse(getattr(config.agents, provider).remote_control)
             command = [provider, '-p', 'custom', '--', 'prompt']
             for container in (False, True):
@@ -58,6 +60,87 @@ class RemoteControlTests(unittest.TestCase):
                 self.assertFalse(runtime.remote_control_invocation(provider, args))
         with mock.patch.object(runtime.sys.stdin, 'isatty', return_value=False):
             self.assertFalse(runtime.remote_control_invocation('codex', []))
+
+    def test_agy_native_remote_control_preserves_prompt_and_explicit_flag(self):
+        """The launch flag belongs before the separator and only on eligible new sessions."""
+        command = ["agy", "prompt", "--", "--resume"]
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(rc.agy_command(command), ["agy", "prompt", "--remote-control", "--", "--resume"])
+            explicit = ["agy", "--remote-control", "--settings", "user.json"]
+            self.assertIs(rc.agy_command(explicit), explicit)
+            for flag in ("--resume=id", "--conversation", "-r", "--continue", "-c", "--settings", "--remote-agent"):
+                with self.subTest(flag=flag), self.assertRaises(rc.Unavailable):
+                    rc.agy_command(["agy", flag])
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(paths, "CONTAINER_AGY_ROOT", Path(temp)), \
+                mock.patch.dict(os.environ, {"GEMINI_API_KEY": "private"}, clear=True):
+            settings = paths.agy_settings_path()
+            settings.parent.mkdir()
+            settings.write_text('{"modelProvider": "gemini"}')
+            with self.assertRaisesRegex(rc.Unavailable, "Google OAuth"):
+                rc.agy_command(["agy"])
+
+    def test_agy_remote_control_accepts_help_on_either_stream_and_requires_login(self):
+        """Antigravity writes help to stderr and must still pass both checks before enabling Remote Control."""
+        with tempfile.TemporaryDirectory() as temp:
+            executable = Path(temp) / "agy"
+            probes = Path(temp) / "probes"
+            executable.write_text(r'''#!/bin/sh
+printf '%s\n' "$*" >> "$AGY_TEST_PROBES"
+case "$*" in
+    --help)
+        printf 'private help text %s\n' "$AGY_TEST_OPTION" >&"$AGY_TEST_HELP_FD"
+        exit "$AGY_TEST_HELP_STATUS" ;;
+    'login --status')
+        printf 'private login text\n'
+        printf 'private login diagnostic\n' >&2
+        exit "$AGY_TEST_LOGIN_STATUS" ;;
+    *) exit 2 ;;
+esac
+''')
+            executable.chmod(0o700)
+            command = [str(executable), "prompt"]
+            for help_fd, option, help_status, login_status, reason in (
+                (2, "--remote-control", 0, 0, ""),
+                (1, "--remote-control", 0, 0, ""),
+                (2, "--remote-control", 0, 1, "requires agy login"),
+                (2, "--mode", 0, 0, "does not advertise --remote-control"),
+                (2, "--remote-control", 1, 0, "does not advertise --remote-control"),
+            ):
+                probes.write_text("")
+                env = {"AGY_TEST_PROBES": str(probes), "AGY_TEST_OPTION": option,
+                       "AGY_TEST_HELP_FD": str(help_fd), "AGY_TEST_HELP_STATUS": str(help_status),
+                       "AGY_TEST_LOGIN_STATUS": str(login_status)}
+                with (self.subTest(help_fd=help_fd, option=option, help_status=help_status, login_status=login_status),
+                      mock.patch.dict(os.environ, env, clear=True),
+                      mock.patch.object(rc, "wait_for_client", return_value=19) as client,
+                      contextlib.redirect_stdout(io.StringIO()) as stdout,
+                      contextlib.redirect_stderr(io.StringIO()) as stderr):
+                    self.assertEqual(rc.main(["agy", *command]), 19)
+                    client.assert_called_once_with(command if reason else [*command, "--remote-control"])
+                    expected_probes = ["--help"]
+                    if not help_status and option == "--remote-control":
+                        expected_probes.append("login --status")
+                    self.assertEqual(probes.read_text().splitlines(), expected_probes)
+                    self.assertEqual(stdout.getvalue(), "")
+                    if reason:
+                        self.assertIn(reason, stderr.getvalue())
+                        self.assertNotIn("private", stderr.getvalue())
+                    else:
+                        self.assertEqual(stderr.getvalue(), "")
+
+    def test_agy_remote_control_launch_options_and_interactive_route(self):
+        """Host and workspace launches share the opt-in without wrapping management commands."""
+        config = Config()
+        for option, enabled in (("--remote-control", True), ("--no-remote-control", False)):
+            options, args = launch_options.parse([option, "agy"])
+            launch_options.apply(config, options.overrides)
+            self.assertEqual(args, ["agy"])
+            self.assertIs(config.agents.agy.remote_control, enabled)
+        with (mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True)):
+            self.assertTrue(runtime.remote_control_invocation("agy", []))
+            self.assertFalse(runtime.remote_control_invocation("agy", ["login"]))
+            self.assertFalse(runtime.remote_control_invocation("agy", ["-p", "prompt"]))
 
     def test_claude_prompt_integrations_and_separator_keep_their_arguments(self):
         """Optional RC names must not swallow the prompt or variadic MCP values."""
