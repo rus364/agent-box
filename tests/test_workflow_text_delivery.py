@@ -658,18 +658,30 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         run.assert_not_called()
 
     def test_oversized_review_summary_preserves_coverage_disclosure(self):
-        """A scout summary must not drop uninspected scope disclosed on a Coverage: line."""
+        """A scout summary preserves standalone Coverage: disclosures while ignoring fenced logs and surfacing missing coverage."""
         finding = "- [HIGH] change.py:1 — Preserve the boundary."
         coverage = "Coverage: inspected change.py; uninspected: cleanup path."
-        report = f"Verdict: NEEDS_WORK\n{finding}\n{coverage}\n" + "x" * 70000
+        fenced_log = "```text\nCoverage: 82%\n```\n"
+        report = f"Verdict: NEEDS_WORK\n{finding}\n{coverage}\n{fenced_log}" + "x" * 70000
         omitted = f"Verdict: NEEDS_WORK\n{finding}\nConfirmed."
+        commented = f"Verdict: NEEDS_WORK\n{finding}\n<!--\n{coverage}\n-->\nConfirmed."
         kept = f"Verdict: NEEDS_WORK\n{finding}\n{coverage}\nConfirmed."
         with patch.object(workflow, "run", side_effect=[answer(report), omitted]):
             with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
                 self.run_workflow("review", "1", "--managed")
+        with patch.object(workflow, "run", return_value=commented):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+                self.run_workflow("review-result", "1", "--reconcile")
         with patch.object(workflow, "run", return_value=kept):
             result = self.run_workflow("review-result", "1", "--reconcile")
         self.assertIn(coverage, result["report"])
+        self.assertEqual(result["coverage"], {"reported": True, "lines": [coverage]})
+
+        # Missing coverage disclosure is explicitly surfaced to the coordinator on a clean PASS.
+        with patch.object(workflow, "run", return_value=answer("Verdict: PASS\nAll clear.\n")):
+            missing = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(missing["coverage"]["reported"], False)
+        self.assertIn("Coverage:", missing["coverage"]["warning"])
 
     def test_summary_failure_never_recurses_or_weakens_required_outcomes(self):
         """An invalid or oversized scout answer stops once, keeping the original available to its owner."""

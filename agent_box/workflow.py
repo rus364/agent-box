@@ -631,17 +631,17 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 cached = record.get("report_delivery", {}).get("text", report)
                 if len(cached.encode("utf-8")) > config.workflow.text_max_bytes and reconcile and state is not None:
                     from .text_summary import compact
-                    from .provider_runner import FINDING, VERDICT_LINE, marker_lines, report_fences
+                    from .provider_runner import FINDING, VERDICT_LINE, coverage_lines
                     binding.require_task_projects(adapter, [adapter.get(task.id)])
-                    coverage_line = re.compile(r"^[ \t#*_`]*Coverage[*_`]*[ \t]*:", re.I)
-                    fences = report_fences(report, VERDICT_LINE, FINDING) or {}
+                    orig_coverage = coverage_lines(report)
                     protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
-                    protected.extend(line for line in marker_lines(report, fences) if coverage_line.match(line))
+                    protected.extend(orig_coverage)
                     text, summary = compact(report, config, root, label="reviewer report", protected=protected)
                     parsed = review_report(text)
                     original = value["output"]["report"]
-                    if (parsed["verdict"], parsed["findings"]) != (original["verdict"], original["findings"]):
-                        raise AgentBoxError("TEXT_SUMMARY_FAILED: reviewer summary changed the verdict or findings; original retained")
+                    if ((parsed["verdict"], parsed["findings"]) != (original["verdict"], original["findings"])
+                            or coverage_lines(text) != orig_coverage):
+                        raise AgentBoxError("TEXT_SUMMARY_FAILED: reviewer summary changed the verdict, findings or coverage; original retained")
                     record["report_delivery"] = {"text": text, "summary": summary}
                     save_review_state(root, binding, task, state)
                 report = record.get("report_delivery", {}).get("text", report)
@@ -790,10 +790,14 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
     descriptor, output = value["descriptor"], value["output"]
     findings = output["report"]["findings"]
     streams = review_results.stream_path(WORKFLOW_STATE, repository_key(root), task.id, record["round"])
+    from .provider_runner import coverage_lines
+    cov = coverage_lines(output["report"]["text"])
     result = {"task": task.id, "round": record["round"], "scope": descriptor["scope"],
               "verdict": output["report"]["verdict"],
               "findings": {severity: count for severity in reversed(SEVERITIES)
                            if (count := sum(item["severity"] == severity for item in findings))},
+              "coverage": ({"reported": True, "lines": cov} if cov
+                           else {"reported": False, "warning": "Reviewer did not include a Coverage: disclosure"}),
               "result_path": str(path), "route": output["route"],
               **({"stream_path": str(streams)} if streams.is_dir() else {}),
               **({"raw_streams": "temporary"} if output.get("diagnostics", {}).get("raw_streams") == "temporary" else {}),

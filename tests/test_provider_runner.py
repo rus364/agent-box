@@ -646,6 +646,16 @@ class ProviderRunnerTests(unittest.TestCase):
             runner.review_report(quoted)["findings"],
             [{"severity": "HIGH", "location": "`notes 2. [HIGH] draft.md:7–9`"}],
         )
+        quoted_path = "Verdict: NEEDS_WORK\n- [MEDIUM] `notes/Meeting 13:10–12 — follow-up.md`:42 — problem\n"
+        self.assertEqual(
+            runner.review_report(quoted_path)["findings"],
+            [{"severity": "MEDIUM", "location": "`notes/Meeting 13:10–12 — follow-up.md`:42"}],
+        )
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(
+                "Verdict: NEEDS_WORK\n- [HIGH] src/a.py:10–20 — first observed at src/b.py:45 — result discarded\n",
+                set(), {"20"}, set(),
+            )
 
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""

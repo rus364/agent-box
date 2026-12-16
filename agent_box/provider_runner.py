@@ -125,10 +125,13 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 _LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
+COVERAGE_LINE = re.compile(r"^[ \t#*_`]*Coverage[*_`]*[ \t]*:", re.I)
+_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
-    + r"[ \t]+(\x60[^\r\n\x60]+?" + _LINE_SPEC + r"\x60|\S[^\r\n]*?" + _LINE_SPEC + r")"
+    + r"[ \t]+(\x60[^\r\n\x60]+?" + _LINE_SPEC + r"\x60|\x60[^\r\n\x60]+?\x60" + _LINE_SPEC
+    + r"|\S[^\r\n]*?" + _LINE_SPEC + r")"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
@@ -485,7 +488,11 @@ def redact_report(report, urls, secrets, custom):
                 return line
         if finding := FINDING.match(line):
             start, end = finding.span(2)
-            return line[:start] + clean(finding[2], location=True) + clean(line[end:])
+            orig_coord = re.search(_LINE_SPEC + r"\x60?\Z", finding[2])
+            cleaned_loc = clean(finding[2], location=True)
+            if orig_coord and not cleaned_loc.endswith(orig_coord[0]):
+                invalid("response", "credential overlaps report control syntax")
+            return line[:start] + cleaned_loc + clean(line[end:])
         return clean(line)
 
     def controls(text):
@@ -536,6 +543,42 @@ def review_report(text):
     if verdict[1] == "NEEDS_WORK" and not findings:
         invalid("verdict", "NEEDS_WORK requires at least one severity-tagged finding")
     return {"verdict": verdict[1], "findings": findings}
+
+
+def coverage_lines(text):
+    """Extract standalone top-level Coverage: disclosures outside fences and HTML comments."""
+    result = []
+    fence = None
+    in_comment = False
+    for line in text.splitlines():
+        if fence is not None:
+            stripped = line.lstrip(" \t")
+            if stripped.startswith(fence[0] * fence[1]) and not stripped.strip(fence[0] + " \t"):
+                fence = None
+            continue
+        if in_comment:
+            if "-->" in line:
+                line = line.split("-->", 1)[1]
+                in_comment = False
+            else:
+                continue
+        if match := _FENCE_OPEN.match(line):
+            marker = match[1]
+            if marker[0] == "~" or "`" not in line[match.end():]:
+                fence = (marker[0], len(marker))
+                continue
+        raw_line = line
+        while "<!--" in line:
+            before, after = line.split("<!--", 1)
+            if "-->" in after:
+                line = before + after.split("-->", 1)[1]
+            else:
+                line = before
+                in_comment = True
+                break
+        if COVERAGE_LINE.match(line):
+            result.append(raw_line)
+    return result
 
 
 TOKEN_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens", "cache_write_input_tokens",
