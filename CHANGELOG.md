@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Local reviewer handoffs now instruct reviewers to continue through remaining
+  changed code areas after finding a defect, consolidate duplicate symptoms by
+  root cause, disclose inspected and uninspected scope after the verdict, and
+  require a reachable failure path and violated contract for blocking runtime
+  findings. The shared verdict parser now accepts backtick-wrapped locations
+  and line ranges (`path:start-end`) without weakening malformed-finding checks.
+
 - Local reviews start at `nav/index-000001.txt` and follow direct file and
   hunk links. Each page fits 8,192 UTF-8 bytes, 150 lines and 1,000 bytes per
   line. Agent-box streams hash-bound verification, and clipped reads can

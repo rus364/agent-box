@@ -172,7 +172,15 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertEqual(execute.call_args.args[4], prepared)
 
     def test_native_and_managed_reviews_receive_current_reviewer_guidance(self):
-        """Both local routes get the same role guidance and preserve read-only review rules."""
+        """Both routes must ask for supported findings and coverage before the coordinator accepts a verdict."""
+        reviewer_guidance = behavior.instructions("reviewer")
+        self.assertNotIn(behavior.CHOICES, reviewer_guidance)
+        for role in ("coordinator", "worker", "scout", "sync"):
+            self.assertIn(behavior.CHOICES, behavior.instructions(role), role)
+        for guidance in ("Do not stop after finding a defect", "consolidating duplicate symptoms",
+                         "reachable failure path"):
+            self.assertIn(guidance, reviewer_guidance)
+
         self.config.workflow.review.policy = "always"
         self.config.workflow.review.incremental = "off"
         install_profiles(self.config)
@@ -184,13 +192,20 @@ class BehaviorDeliveryTests(WorkflowCase):
         self.assertEqual(reviewer.count(delegation.REPORT_FORMAT), 1)
         self.assertIn("tracker comments or previous-agent history", text)
         self.assertIn('ask "then what?"', text)
-        self.assertIn(behavior.instructions("reviewer"), text)
-        self.assertNotIn("Workflow behavior (coordinator)", text)
         self.native_result()
         self.run_as(None)
         with patch.object(workflow, "run", return_value=answer()) as run:
             self.command("review", "1")
-        self.assertIn(behavior.instructions("reviewer"), run.call_args.args[3])
+        for route, handoff in (("native", text), ("managed", run.call_args.args[3])):
+            with self.subTest(route=route):
+                self.assertIn(reviewer_guidance, handoff)
+                self.assertNotIn("Workflow behavior (coordinator)", handoff)
+                for guidance in (
+                    "After the verdict line, note inspected areas and explicitly list any uninspected scope",
+                    "CRITICAL — reachable user data loss in a supported workflow",
+                    "MEDIUM — a reachable defect in a realistic edge or error path, or a test gap hiding one",
+                ):
+                    self.assertIn(guidance, handoff)
 
     def test_native_and_managed_sync_receive_identical_sync_guidance(self):
         """A fresh sync gets its write and recovery rules without coordinator instructions."""

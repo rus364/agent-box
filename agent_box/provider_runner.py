@@ -125,8 +125,12 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 _LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
-FINDING = re.compile(r"^[ \t]*" + _BULLET + _SEVERITY
-                     + r"[ \t]+(\S[^\r\n]*?:[1-9][0-9]*)[ \t]+[—–-][ \t]+(?=\S)")
+_LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
+FINDING = re.compile(
+    r"^[ \t]*" + _BULLET + _SEVERITY
+    + r"[ \t]+(\x60[^\r\n\x60]+?" + _LINE_SPEC + r"\x60|\S[^\r\n]*?" + _LINE_SPEC + r")"
+    + r"[ \t]+[—–-][ \t]+(?=\S)"
+)
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
 _LABEL = re.compile(r"\[([^\[\]\r\n]*)")
@@ -137,7 +141,7 @@ _HEADING_MARKS = re.compile(r"(?:[\s*_~>#:.,]|<[a-zA-Z][\w-]*" + OPEN_TAG_END + 
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
 _LOCATION_BREAK = re.compile(r"\s[—–-]\s+|(?::|#L)[0-9]+(?=[:\s])")
-_SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:-L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
+_SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:[-–]L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|:\s|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
 # A reserved bullet or field ends at punctuation too. Other words need
@@ -462,9 +466,9 @@ def redact_report(report, urls, secrets, custom):
                 continue
             marker = "<redacted>" if location else "<redacted credential>"
             if value not in secrets and value.isdecimal():
-                coordinate = len(text) - len(value) if location and text.endswith(":" + value) else -1
-                text = re.sub(r"(?<!\d)" + value + r"(?!\d)",
-                              lambda m: value if m.start() == coordinate else marker, text)
+                coordinates = re.search(_LINE_SPEC + r"\x60?\Z", text) if location else None
+                end = coordinates.start() if coordinates else len(text)
+                text = re.sub(r"(?<!\d)" + value + r"(?!\d)", marker, text[:end]) + text[end:]
             elif value not in secrets and len(value) < 4:
                 text = re.sub(r"(?<!\w)" + re.escape(value) + r"(?!\w)", marker, text)
             else:
@@ -491,6 +495,7 @@ def redact_report(report, urls, secrets, custom):
             if VERDICT_LINE.match(line) or SYNC_LINE.match(line):
                 yield line
             else:
+                yield bool(FINDING.match(line))
                 yield from finding_markers(line)
 
     cleaned = "".join(clean_line(line) for line in report.splitlines(keepends=True))

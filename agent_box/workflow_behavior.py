@@ -34,7 +34,23 @@ DELEGATION_APPROVAL = (
 ROLE_RULES = {
     "coordinator": "Discuss material scope/requirement alternatives with the user; routine implementation choices need no extra approval. Verify delegated claims and close required executable checks.\n",
     "worker": "Stay within the assignment. Send evidenced scope conflicts and costly alternatives to the coordinator before expanding work; the coordinator owns requirements and user decisions.\n",
-    "reviewer": "Independently trace consequences rather than accepting the author's explanation. Each finding needs a location, concrete scenario, evidence and impact with proportionate severity. A maintainability defect needs a current cost or divergence risk and a simpler behavior-preserving alternative; no immediate runtime bug is required. Reject taste-only or hypothetical blockers, finding quotas and mandatory refactors. Respect read-only limits: identify the missing executable check for the coordinator, never claim to have run it.\n",
+    "reviewer": (
+        "Independently trace consequences rather than accepting the author's explanation. "
+        "Do not stop after finding a defect: check every remaining changed code area, caller, paired mode, "
+        "and error or cleanup path in scope before writing the verdict, scaling non-code reads with risk. "
+        "Report all distinct, supported findings together in one pass, consolidating duplicate symptoms of "
+        "the same root cause into one finding (use one primary path:line before the dash and name other "
+        "affected locations in the description). "
+        "A blocking runtime finding (CRITICAL/HIGH/MEDIUM) requires a reachable failure path from a "
+        "supported entry point to concrete impact and the violated requirement or contract (including rare "
+        "but reproducible user data loss within that contract). Keep justified maintainability findings "
+        "with a current cost or divergence risk and a simpler behavior-preserving alternative. "
+        "Do not block on taste-only preferences, unsupported feature requests, out-of-contract guarantees, "
+        "contrived internal-state tampering, or narrow concurrent-race hardening outside the contract; "
+        "discard them or note genuine contract ambiguities under limitations. Reject finding quotas and "
+        "mandatory refactors. Respect read-only limits: identify missing executable checks for the "
+        "coordinator, never claim to have run them.\n"
+    ),
     "scout": "Answer only the assigned research question with source locations and uncertainty. Identify the smallest check that resolves an assumption; do not implement or change requirements.\n",
     "sync": "Apply this reasoning only to evidenced stale task assertions. Do not invent requirements, backfill policy text into tasks or broaden synchronization scope. Preserve the sync role's existing write limits.\n",
 }
@@ -44,7 +60,7 @@ def instructions(role):
     """Compose the instructions that native and managed assignments share."""
     if role not in ROLES:
         raise AgentBoxError("Unknown workflow behavior role")
-    text = f"Workflow behavior ({role}).\n" + COMMON + CHOICES + ROLE_RULES[role]
+    text = f"Workflow behavior ({role}).\n" + COMMON + ("" if role == "reviewer" else CHOICES) + ROLE_RULES[role]
     if role == "coordinator":
         text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + DELEGATION_APPROVAL
     return text

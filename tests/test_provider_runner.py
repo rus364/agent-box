@@ -218,6 +218,27 @@ class ProviderRunnerTests(unittest.TestCase):
             self.assertEqual((caught.exception.category, caught.exception.stage, caught.exception.reason),
                              ("invalid-report", "verdict", reason))
 
+    def test_review_report_accepts_backticked_and_ranged_locations_across_many_findings(self):
+        """A large review must keep each cited location and severity so the coordinator can verify every defect."""
+        from agent_box import provider_runner as runner
+        locations = [
+            "`agent_box/cli.py:20`",
+            "`agent_box/cli.py:20-25`",
+            "`agent_box/cli.py:20–25`",
+            "agent_box/config.py:10-15",
+            "agent_box/config.py:10–15",
+            "`agent_box/config.py`:10",
+        ] + [f"agent_box/workflow.py:{line}" for line in range(30, 44)]
+        severities = ("CRITICAL", "HIGH", "MEDIUM", "LOW") * 5
+        findings = [
+            {"severity": severity, "location": location} for severity, location in zip(severities, locations)
+        ]
+        report = "Verdict: NEEDS_WORK\n" + "\n".join(
+            f"- [{item['severity']}] {item['location']} — check {index} fails"
+            for index, item in enumerate(findings, start=1)
+        )
+        self.assertEqual(runner.review_report(report), {"verdict": "NEEDS_WORK", "findings": findings})
+
     def test_literal_examples_cannot_supply_a_review_decision_or_finding(self):
         """An incomplete review may show the requested format without issuing that verdict."""
         from agent_box import provider_runner as runner
@@ -593,6 +614,26 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.assertRaises(AgentBoxError):
                 parse('[label with `]` inside](doc "start\n' + label + '\nend")')
 
+    def test_redact_report_preserves_backticked_and_ranged_numeric_coordinates(self):
+        """Redact custom values without losing verifiable citations and reject overlaps with real secrets."""
+        from agent_box import provider_runner as runner
+        prefix = "Verdict: NEEDS_WORK\n- [HIGH] "
+        for location, value, expected in (
+            ("dir20/a.py:20", "20", "dir<redacted>/a.py:20"),
+            ("`dir20/a.py:20`", "20", "`dir<redacted>/a.py:20`"),
+            ("dir20/a.py:20-25", "20", "dir<redacted>/a.py:20-25"),
+            ("`dir25/a.py:20–25`", "25", "`dir<redacted>/a.py:20–25`"),
+        ):
+            with self.subTest(location=location):
+                report = f"{prefix}{location} — unexpected value {value}\n"
+                cleaned = runner.redact_report(report, set(), set(), {value})
+                self.assertEqual(cleaned, f"{prefix}{expected} — unexpected value <redacted credential>\n")
+                self.assertEqual(runner.review_report(cleaned)["findings"],
+                                 [{"severity": "HIGH", "location": expected}])
+
+        with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
+            runner.redact_report(f"{prefix}`src/a.py:20–25` — bug", set(), {"20"}, set())
+
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""
         from agent_box import provider_runner as runner
@@ -655,6 +696,17 @@ class ProviderRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report("Verdict: PASS\n- **HIGH** b:2 — bug", set(), {"HIGH"}, set())
         runner.review_report("Verdict: PASS\n- High confidence after checking service.py.\nRead src/high.py:2")
+
+    def test_review_report_rejects_disguised_severities_with_en_dash_ranges(self):
+        """A malformed severity with a ranged citation must block acceptance of an incomplete verdict."""
+        from agent_box import provider_runner as runner
+        for report in (
+            "Verdict: NEEDS_WORK\n- [LOW] doc.md:1 — typo\n- HIGH agent_box/cli.py:10–20 — problem",
+            "Verdict: PASS\n- MEDIUM src/a.py:10–12 — bug",
+            "Verdict: PASS\n- High wrong account in agent_box/cli.py:10–20 — missing check",
+        ):
+            with self.subTest(report=report), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report(report)
 
     def test_uppercase_severity_bullets_with_wrapped_sources_cannot_lower_the_ceiling(self):
         """An explanation before a source must not hide a second, more serious issue."""
