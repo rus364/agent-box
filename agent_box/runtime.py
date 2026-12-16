@@ -2801,14 +2801,18 @@ def workspace_lock_path(workspace: Workspace) -> Path:
 def workspace_box_state(container):
     if not container:
         return None
-    command = container.get("Config", {}).get("CreateCommand") or ()
-    if len(command) < 2 or command[-2] != str(KEEPER_PATH):
+    command = container.get("Config", {}).get("CreateCommand")
+    if (not isinstance(command, list) or len(command) < 2 or command[-2] != str(KEEPER_PATH)
+            or any(not isinstance(arg, str) or "\0" in arg for arg in command)):
         return None
     lock = Path(command[-1])
     if not lock.is_absolute() or lock.name != WORKSPACE_LOCK_FILE or len(lock.parents) < 4:
         return None
     if lock.parent.parent.name == "workspaces" and lock.parents[2].name == "runtime":
-        return lock.parents[3].resolve()
+        try:
+            return lock.parents[3].resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
     return None
 
 
@@ -5148,6 +5152,8 @@ def running_agy_box_profiles(profile_dir, containers, errors):
     profiles = {}
     unverified = set()
     identity = runtime_bundle.identity(PACKAGE_ROOT)
+    state_root = STATE_ROOT.resolve()
+    destination = str(paths.CONTAINER_AGY_ROOT)
     for container in containers:
         if workspace_box_recreatable(container):
             continue
@@ -5155,13 +5161,19 @@ def running_agy_box_profiles(profile_dir, containers, errors):
         workspace_id = labels[WORKSPACE_CONTAINER_WORKSPACE_LABEL]
         root = profile_dir / workspace_id
         try:
+            owner = workspace_box_state(container)
+            if owner is not None and owner != state_root:
+                # A retargeted state directory alias can disagree with the live profile bind.
+                if not any(mount["Type"] in {"bind", "volume"} and os.path.normpath(mount["Destination"]) == destination
+                           and Path(mount["Source"]).resolve() == root.resolve() for mount in container["Mounts"]):
+                    continue
             if (container["State"]["Status"] == "running" and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
                     and _container_belongs_to_workspace(container, workspace_id)):
                 if (profile := inspect_agy_box_profile(container, root)) is not None:
                     profiles[root] = profile
             else:
                 verify_agy_box_profile(container, root)
-        except (AgentBoxError, OSError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             unverified.add(root)
             errors.append(str(exc))
     return profiles, unverified
@@ -5285,7 +5297,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
         saved = getattr(config, "_project_base", config)
         if not saved.host.herdr_desktop or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME):
             report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace, cleanup_errors=agy_errors))
-        report.extend(agy_bridge.cleanup(agy_workspace, report=report))
+        agy_errors.extend(agy_bridge.cleanup(agy_workspace, report=report))
         check_agy_errors()
         return report
 
@@ -5322,9 +5334,9 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
                     reconcile_agy(root, container=True, skills_dir=None, revoke_only=True)
                 else:
                     reconcile_agy(root, container=True, skills_dir=profile.skills, workflow_box=profile.container)
-            report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
+            agy_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             for root in profiles:
-                report.extend(agy_bridge.cleanup(root, report=report))
+                agy_errors.extend(agy_bridge.cleanup(root, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.
     # Shared agent homes always use the saved lists, never one project's overlay.
     from . import agent_profiles

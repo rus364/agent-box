@@ -4,6 +4,7 @@ Low-level launches do not reapply settings. CLI package-update dispatch and its
 once-only/retry guarantees are exercised by test_upgrades.
 """
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -17,7 +18,7 @@ from unittest import mock
 from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
 from agent_box.config_menu import EditResult
-from agent_box.errors import AgentBoxError, SharedFileConflict
+from agent_box.errors import AgentBoxError, AgyRefreshError, SharedFileConflict
 from agent_box.workspace import Workspace
 
 
@@ -619,23 +620,153 @@ class ApplyConfigTests(unittest.TestCase):
             runtime.apply_config(config)
         self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
 
+    def test_antigravity_apply_ignores_foreign_boxes_in_a_mixed_inventory(self):
+        """A foreign box must leave its profile alone and allow local setup and cleanup to finish."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        foreign_state = self.root / "foreign"
+        active = paths.agy_state_root(self.state, "0123456789abcdef")
+        dormant = paths.agy_state_root(self.state, "fedcba9876543210")
+        foreign = paths.agy_state_root(foreign_state, dormant.name)
+        for root in (active, dormant, foreign):
+            root.mkdir(parents=True)
+            agy_settings.reconcile_settings(root, statusline=True, container=True)
+        before = _tree(foreign)
+        with self.inspect_agy_box(foreign) as other, self.inspect_agy_box(active) as local:
+            local["Config"]["CreateCommand"] = [
+                "bash", str(runtime.KEEPER_PATH),
+                str(self.state / "runtime/workspaces" / active.name / runtime.WORKSPACE_LOCK_FILE),
+            ]
+            other["Config"]["CreateCommand"] = [
+                "bash", str(runtime.KEEPER_PATH),
+                str(foreign_state / "runtime/workspaces" / foreign.name / runtime.WORKSPACE_LOCK_FILE),
+            ]
+            with mock.patch.object(runtime, "agy_workspace_inventory", return_value=[other, local]):
+                runtime.apply_config(Config())
+        self.assertEqual(_tree(foreign), before)
+        for root in (active, dormant):
+            self.assertEqual(json.loads(paths.agy_settings_path(root).read_text()), {})
+        self.assertEqual((active / agy_settings.WORKSPACE_SETUP).read_text().strip(), local["Id"])
+
+    def test_antigravity_apply_checks_local_binds_with_ambiguous_keeper_metadata(self):
+        """Malformed keeper metadata or an alias of the local state cannot bypass profile verification."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        root = paths.agy_state_root(self.state, "0123456789abcdef")
+        root.mkdir(parents=True)
+        agy_settings.reconcile_settings(root, statusline=True, container=True)
+        before = _tree(root)
+        profile_alias = self.root / "profile-alias"
+        profile_alias.symlink_to(root, target_is_directory=True)
+        state_alias = self.root / "state-alias"
+        state_alias.symlink_to(self.state, target_is_directory=True)
+        keeper = str(runtime.KEEPER_PATH)
+        lock = state_alias / "runtime/workspaces" / root.name / runtime.WORKSPACE_LOCK_FILE
+        with self.inspect_agy_box(root) as container:
+            container["Mounts"][0]["Source"] = str(profile_alias)
+            for command in (None, "bash", 5, {"argv": [keeper, str(lock)]}, [keeper, None],
+                            [keeper, str(lock) + "\0"], ["bash", keeper, str(lock)]):
+                with self.subTest(command=command):
+                    container["Config"]["CreateCommand"] = command
+                    with self.assertRaisesRegex(AgyRefreshError, "bind source is not this workspace"):
+                        runtime.apply_config(Config())
+                    self.assertEqual(_tree(root), before)
+            state_alias.unlink()
+            state_alias.symlink_to(self.root / "foreign-state", target_is_directory=True)
+            with self.assertRaisesRegex(AgyRefreshError, "bind source is not this workspace"):
+                runtime.apply_config(Config())
+            self.assertEqual(_tree(root), before)
+
+    def _temporary_agy_browser(self, root):
+        registry = paths.agy_mcp_path(root)
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        (registry.parent / agy_bridge.LOCK).touch()
+        registry.write_text('{"mcpServers": {"mine": {"command": "/mine"}}}')
+        agy_bridge.reconcile_servers(root, (runtime.BROWSER_MCP_SERVER_NAME,), False)
+        return registry
+
     def test_apply_retires_abandoned_antigravity_browser_entries(self):
-        """Host refresh can reclaim both host and private workspace registrations after abrupt exit."""
+        """Host refresh reclaims idle registrations in either profile and leaves active sessions alone."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         workspace = paths.agy_state_root(self.state, "0123456789abcdef")
-        name = runtime.BROWSER_MCP_SERVER_NAME
-        for root in (paths.CONTAINER_AGY_ROOT, workspace):
-            directory = paths.agy_config_dir(root)
-            directory.mkdir(parents=True)
-            (directory / agy_bridge.LOCK).touch()
-            paths.agy_mcp_path(root).write_text('{"mcpServers": {"mine": {"command": "/mine"}}}')
-            agy_bridge.reconcile_servers(root, (name,), False)
+        host_registry = self._temporary_agy_browser(paths.CONTAINER_AGY_ROOT)
+        workspace_registry = self._temporary_agy_browser(workspace)
+        pending_host = agy_bridge.pending_registration(host_registry)
+        before, pending = host_registry.read_bytes(), pending_host.read_bytes()
         with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
               mock.patch.object(runtime, "managed_container_names", return_value=[])):
-            runtime.apply_config(Config())
-        for root in (paths.CONTAINER_AGY_ROOT, workspace):
-            registry = paths.agy_mcp_path(root)
+            with (host_registry.parent / agy_bridge.LOCK).open("rb") as active:
+                fcntl.flock(active, fcntl.LOCK_SH)
+                report = runtime.apply_config(Config())
+                self.assertEqual(host_registry.read_bytes(), before)
+                self.assertEqual(pending_host.read_bytes(), pending)
+            report.extend(runtime.apply_config(Config()))
+        for registry in (host_registry, workspace_registry):
             self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
             self.assertFalse(agy_bridge.pending_registration(registry).exists())
+            self.assertIn(f"retired temporary Antigravity browser registrations in {registry}", report)
+
+    def test_antigravity_browser_cleanup_failure_defers_package_and_workspace_markers(self):
+        """Host refresh retries cleanup in either profile after preserving a malformed native registry."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        config_module.save_config(Config())
+        workspace = paths.agy_state_root(self.state, "0123456789abcdef")
+        workspace.mkdir(parents=True)
+        setup = workspace / agy_settings.WORKSPACE_SETUP
+        with (self.inspect_agy_box(workspace) as container,
+              mock.patch.object(upgrades, "in_session", return_value=False)):
+            for root in (paths.CONTAINER_AGY_ROOT, workspace):
+                with self.subTest(root=root):
+                    upgrades.forget()
+                    setup.unlink(missing_ok=True)
+                    registry = self._temporary_agy_browser(root)
+                    receipt = agy_bridge.pending_registration(registry)
+                    before, pending = registry.read_bytes(), receipt.read_bytes()
+                    registry.write_bytes(b"{")
+                    with self.assertRaisesRegex(AgyRefreshError, f"preserved {registry}"):
+                        upgrades.reconcile()
+                    self.assertEqual(registry.read_bytes(), b"{")
+                    self.assertEqual(receipt.read_bytes(), pending)
+                    self.assertFalse(setup.exists())
+                    self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+
+                    registry.write_bytes(before)
+                    self.assertIn(f"retired temporary Antigravity browser registrations in {registry}",
+                                  upgrades.reconcile())
+                    self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
+                    self.assertFalse(receipt.exists())
+                    self.assertEqual(setup.read_text().strip(), container["Id"])
+                    self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+
+    def test_antigravity_first_workspace_setup_retries_failed_browser_cleanup(self):
+        """An ordinary launch can mark first setup complete only after retiring abandoned browser entries."""
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
+        root = paths.agy_state_root(self.state, state.root.name)
+        registry = self._temporary_agy_browser(root)
+        receipt = agy_bridge.pending_registration(registry)
+        before, pending = registry.read_bytes(), receipt.read_bytes()
+        registry.write_bytes(b"{")
+        setup = root / agy_settings.WORKSPACE_SETUP
+        saved = Config()
+        config_module.save_config(saved)
+        with (self.inspect_agy_box(root) as container,
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(upgrades, "in_session", return_value=False)):
+            spec = runtime.WorkspaceContainerSpec(
+                "fixture", state.root.name, "", "", False, [], saved, state,
+                admitted_id=container["Id"], requires_agy_profile=True,
+            )
+            with self.assertRaisesRegex(AgentBoxError, f"preserved {registry}"):
+                runtime.prepare_agy_box_profile(spec)
+            self.assertEqual(registry.read_bytes(), b"{")
+            self.assertEqual(receipt.read_bytes(), pending)
+            self.assertFalse(setup.exists())
+
+            registry.write_bytes(before)
+            self.assertIn(f"retired temporary Antigravity browser registrations in {registry}",
+                          runtime.prepare_agy_box_profile(spec))
+            self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
+            self.assertFalse(receipt.exists())
+            self.assertEqual(setup.read_text().strip(), container["Id"])
 
     def test_disabled_antigravity_settings_damage_does_not_block_other_integrations(self):
         """Unused native files are preserved and diagnosed during package refresh."""
