@@ -69,16 +69,18 @@ class AgySettingsTests(unittest.TestCase):
         unrelated.chmod(0o777)
         destination.symlink_to(unrelated, target_is_directory=True)
 
-        with mock.patch.multiple(paths, CONTAINER_WORKFLOW_STATE=destination, CODEX_HOME=destination.parent):
+        with (mock.patch.multiple(paths, CONTAINER_WORKFLOW_STATE=destination, CODEX_HOME=destination.parent),
+              mock.patch.object(os.path, "samefile", return_value=True) as samefile):
             for container, state in ((False, self.workflow), (True, destination)):
                 with self.subTest(container=container):
                     root = self.root.with_name("box-profile") if container else self.root
                     self.assertTrue(settings.reconcile_settings(
                         root, workflow_permissions=True, container=container,
-                        workflow_mounts=[self.workflow_bind(destination)]))
+                        workflow_box=self.workflow_box(destination)))
                     allowed = self.read(paths.agy_settings_path(root))["permissions"]["allow"]
                     self.assertEqual([rule for rule in allowed if rule.startswith(("read_file(", "write_file("))],
                                      [f"read_file({state})", f"write_file({state})"])
+            samefile.assert_called_once_with(self.workflow, Path(f"/proc/{os.getpid()}/root") / destination.relative_to("/"))
 
     def test_box_destination_must_not_inject_sandbox_rule_syntax(self):
         """A literal box state path must not match other sandbox locations."""
@@ -86,7 +88,7 @@ class AgySettingsTests(unittest.TestCase):
         with mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", destination):
             report = []
             settings.reconcile_settings(self.root, workflow_permissions=True, container=True,
-                                        workflow_mounts=[self.workflow_bind(destination)], report=report)
+                                        workflow_box=self.workflow_box(destination), report=report)
             self.assertIn("Unsafe Antigravity workflow destination", report[0])
             allowed = self.read(paths.agy_settings_path())["permissions"]["allow"]
             self.assertFalse(any(rule.startswith(("read_file(", "write_file(")) for rule in allowed))
@@ -111,7 +113,7 @@ class AgySettingsTests(unittest.TestCase):
                     box = self.root.with_name("box-profile")
                     settings.reconcile_settings(
                         box, workflow_permissions=True, container=True,
-                        workflow_mounts=[self.workflow_bind(destination, source=state)], report=report)
+                        workflow_box=self.workflow_box(destination, source=state), report=report)
                     self.assertIn("Unsafe Antigravity workflow directory", report[0])
                     allowed = self.read(paths.agy_settings_path(box))["permissions"]["allow"]
                     self.assertFalse(any(rule.startswith(("read_file(", "write_file(")) for rule in allowed))
@@ -149,23 +151,25 @@ class AgySettingsTests(unittest.TestCase):
     def test_concurrent_apply_cannot_duplicate_grants_or_lose_the_owner(self):
         """Two consenting sessions share one settings file and remove the same owned entries."""
         self.workflow.mkdir()
-        mounts = [self.workflow_bind(paths.CONTAINER_WORKFLOW_STATE)]
+        self.enterContext(mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", self.workflow))
+        box = self.workflow_box(self.workflow)
 
         def apply(_):
             return settings.reconcile_settings(self.root, workflow_permissions=True, container=True,
-                                               workflow_mounts=mounts)
+                                               workflow_box=box)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertCountEqual(executor.map(apply, range(2)), [True, False])
-        wanted = list(settings.workflow_permission_rules(container=True, workflow_mounts=mounts))
+        wanted = list(settings.workflow_permission_rules(container=True, workflow_box=box))
         self.assertIn(f"read_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
         self.assertIn(f"write_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
         self.assertEqual(self.read(paths.agy_permissions_marker_path()), {"added": wanted})
         self.assertEqual(self.read(paths.agy_settings_path()), {"permissions": {"allow": wanted}})
 
-    def workflow_bind(self, destination, *, source=None):
-        return {"Type": "bind", "Source": str(self.workflow if source is None else source),
-                "Destination": str(destination), "RW": True}
+    def workflow_box(self, destination, *, source=None):
+        return {"State": {"Pid": os.getpid()}, "Mounts": [
+            {"Type": "bind", "Source": str(self.workflow if source is None else source),
+             "Destination": str(destination), "RW": True}]}
 
     def test_status_line_slot_honors_user_configuration_and_apply_override(self):
         """An opt-out environment cannot remove a working status line during apply."""
@@ -322,6 +326,35 @@ class AgySettingsTests(unittest.TestCase):
                     self.assertTrue(any(str(path) in error for error in errors))
                     self.assertEqual(path.read_bytes(), contents)
                     registry.write_bytes(b"")
+
+    def test_check_diagnoses_interrupted_native_ownership_without_settling(self):
+        """A known interrupted write can be retried, while a subsequent edit needs review."""
+        cases = (
+            (paths.agy_settings_path(), paths.agy_permissions_marker_path(),
+             lambda: settings.reconcile_settings(self.root, workflow_permissions=True)),
+            (paths.agy_hooks_path(), paths.agy_hooks_marker_path(),
+             lambda: settings.reconcile_hooks(self.root, notify=True)),
+            (paths.agy_skills_config_path(), paths.agy_skills_marker_path(),
+             lambda: settings.reconcile_skills(self.root, self.root / "shared")),
+        )
+        self.enterContext(mock.patch("agent_box.config.effective_config", return_value=Config()))
+        for path, marker, reconcile in cases:
+            with self.subTest(path=path):
+                self.write(path, {})
+                with (mock.patch.object(settings, "write_shared_text", side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    reconcile()
+                before = marker.read_bytes()
+                self.assertEqual(settings.check_profile()[2], [])
+                self.assertEqual(marker.read_bytes(), before)
+                self.write(path, {"mine": {"enabled": False}})
+                intervening = path.read_bytes()
+                _, _, errors = settings.check_profile()
+                self.assertTrue(any("Interrupted Antigravity update" in error and str(marker) in error
+                                    for error in errors), errors)
+                self.assertEqual(path.read_bytes(), intervening)
+                self.assertEqual(marker.read_bytes(), before)
+                marker.unlink()
 
     def test_config_check_exit_status_distinguishes_advisories_from_conflicts(self):
         """Automation can rely on the CLI exit status even when a profile is customized."""

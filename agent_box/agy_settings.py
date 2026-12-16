@@ -54,14 +54,17 @@ def _sandbox_state():
     return state
 
 
-def _box_sandbox_state(mounts):
+def _box_sandbox_state(box):
     # Inspect records the box's bind even when the host path at the same
     # destination means something else or is a symlink.
     destination = paths.CONTAINER_WORKFLOW_STATE
     if not _literal_sandbox_path(destination):
         raise AgentBoxError(f"Unsafe Antigravity workflow destination {destination}")
+    box = box or {}
+    unverified = f"Cannot verify a writable Antigravity workflow bind from {paths.WORKFLOW_STATE} to {destination}"
+    retry = "Stop and relaunch the box with the intended workflow directory"
     overlapping = []
-    for mount in mounts:
+    for mount in box.get("Mounts", []):
         target = Path(os.path.normpath(mount["Destination"]))
         if target.is_relative_to(destination) or destination.is_relative_to(target):
             overlapping.append(mount)
@@ -69,17 +72,25 @@ def _box_sandbox_state(mounts):
         mount = overlapping[0]
         if (mount.get("Type") == "bind" and mount.get("Destination") == str(destination)
                 and mount.get("RW") is True and mount.get("Source") == str(paths.WORKFLOW_STATE)):
-            source = _sandbox_state()
-            if source.is_dir() and os.access(source, os.W_OK | os.X_OK):
-                return destination
-    raise AgentBoxError(f"Cannot verify a writable Antigravity workflow bind from {paths.WORKFLOW_STATE} "
-                        f"to {destination}. Stop and relaunch the box with the intended workflow directory")
+            pid = box.get("State", {}).get("Pid")
+            try:
+                source = _sandbox_state()
+                if type(pid) is int and pid > 0 and source.is_dir() and os.access(source, os.W_OK | os.X_OK):
+                    # A bind pins its directory even when Podman's recorded source
+                    # path now names a replacement. Inspect the mount from the host.
+                    mounted = Path(f"/proc/{pid}/root") / destination.relative_to("/")
+                    if os.path.samefile(source, mounted):
+                        return destination
+                    raise AgentBoxError(f"{unverified}: the running mount refers to a different directory. {retry}")
+            except OSError as exc:
+                raise AgentBoxError(f"{unverified} ({exc}). {retry}") from exc
+    raise AgentBoxError(f"{unverified}. {retry}")
 
 
-def workflow_permission_rules(*, container=False, workflow_mounts=(), report=None):
+def workflow_permission_rules(*, container=False, workflow_box=None, report=None):
     if container:
         try:
-            state = _box_sandbox_state(workflow_mounts)
+            state = _box_sandbox_state(workflow_box)
         except (AgentBoxError, OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
             if report is not None:
                 report.append(f"Antigravity workflow file permissions omitted: {exc}")
@@ -263,13 +274,13 @@ def _custom_statusline(value, enabled):
 
 
 def reconcile_settings(root, *, workflow_permissions=None, statusline=None, container=False,
-                       workflow_mounts=(), revoke_workflow_files=False, report=None, uninstall=False):
+                       workflow_box=None, revoke_workflow_files=False, report=None, uninstall=False):
     statusline = False if uninstall else claude_settings.statusline_intent(statusline)
     if workflow_permissions is None and statusline is None and not revoke_workflow_files:
         return False
     path = paths.agy_settings_path(root)
     marker = paths.agy_permissions_marker_path(root)
-    wanted = (workflow_permission_rules(container=container, workflow_mounts=workflow_mounts, report=report)
+    wanted = (workflow_permission_rules(container=container, workflow_box=workflow_box, report=report)
               if workflow_permissions else ())
     with _locked(root, path, workflow_permissions is True or statusline is True) as locked:
         if not locked:
@@ -286,6 +297,10 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
                 if workflow_permissions is None:
                     wanted = [rule for rule in owned_rules if rule in allowed
                               and not rule.startswith(_WORKFLOW_FILE_RULES)]
+                    if report is not None and any(rule in allowed and rule.startswith(_WORKFLOW_FILE_RULES)
+                                                  for rule in owned_rules):
+                        report.append(f"Antigravity workflow file permissions omitted in {path}: cannot verify "
+                                      "the running workspace box. Stop and relaunch it to apply the workflow bind")
                 result, owned_rules = _replace_owned(allowed, owned_rules, wanted, str, str)
                 if result != allowed:
                     if result:
@@ -447,11 +462,21 @@ def check_profile(root=None):
     root = paths.CONTAINER_AGY_ROOT if root is None else root
     warnings, errors = [], []
     config = effective_config(include_project=False)
-    for name, path in (("settings", paths.agy_settings_path(root)), ("hooks", paths.agy_hooks_path(root)),
-                       ("MCP", paths.agy_mcp_path(root)), ("skills", paths.agy_skills_config_path(root))):
+    for name, path, marker in (
+        ("settings", paths.agy_settings_path(root), paths.agy_permissions_marker_path(root)),
+        ("hooks", paths.agy_hooks_path(root), paths.agy_hooks_marker_path(root)),
+        ("MCP", paths.agy_mcp_path(root), None),
+        ("skills", paths.agy_skills_config_path(root), paths.agy_skills_marker_path(root)),
+    ):
         try:
-            _check_directory(root, path)
-            content, _, _ = read_mcp_registry(path) if name == "MCP" else _read(path)
+            with _locked(root, path, create=False) as locked:
+                if not locked:
+                    continue
+                if marker is None:
+                    content, _, _, _ = agy_bridge._read_registry(path, settle=False)
+                else:
+                    content, original, _ = _read(path)
+                    _ownership(marker, path, original, settle=False)
             if name == "settings":
                 _permissions(content, path)
                 statusline = content.get("statusLine")
@@ -473,7 +498,7 @@ def check_profile(root=None):
                         errors.append(f"Customized or disabled {key} hook in {path}")
             elif name == "MCP":
                 servers = content.get("mcpServers", {})
-                if not isinstance(servers, dict) or any(not isinstance(server, dict) for server in servers.values()):
+                if any(not isinstance(server, dict) for server in servers.values()):
                     errors.append(f"Invalid mcpServers in {path}: expected named objects")
                 else:
                     for key in agy_bridge.server_names():

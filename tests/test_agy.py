@@ -329,7 +329,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertFalse(paths.agy_settings_path(self.state).exists())
             self.assertEqual(runtime.prepare_agy_box_profile(spec), [])
             apply.assert_called_once_with(saved, agy_workspace=self.state, agy_skills_dir=skills,
-                                          agy_workflow_mounts=container["Mounts"], agy_workflow_only=False)
+                                          agy_workflow_box=container, agy_workflow_only=False)
             container["Mounts"].pop()
             self.assertIn("Cannot verify Antigravity's mounted skills", runtime.prepare_agy_box_profile(spec)[0])
             with mock.patch.object(runtime, "inspect_workspace_container", return_value=None):

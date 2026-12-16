@@ -5019,7 +5019,7 @@ def prepare_agy_box_profile(spec):
             # The receipt identifies the box, but the configured bind source
             # can change while that same box is running.
             report = apply_config(saved, agy_workspace=root, agy_skills_dir=skills,
-                                  agy_workflow_mounts=container.get("Mounts", []), agy_workflow_only=ready)
+                                  agy_workflow_box=container, agy_workflow_only=ready)
             if not ready:
                 mark_agy_box_setup(root, identifier)
             return report
@@ -5064,7 +5064,7 @@ def running_agy_box_profiles(workspaces, errors):
                 and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
             try:
                 if (skills := mounted_agy_skills(container, root)) is not None:
-                    profiles[root] = (identifier, skills, container.get("Mounts", []))
+                    profiles[root] = (identifier, skills, container)
             except (AgentBoxError, OSError, ValueError) as exc:
                 errors.append(str(exc))
     return profiles
@@ -5091,7 +5091,7 @@ def _allow_agy_apply(saved_host=False):
 
 def apply_config(config: Config, *, session=False, saved_host=False, desktop_first_use=False, desktop_only=False,
                  desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None,
-                 agy_workflow_mounts=(), agy_workflow_only=False) -> list[str]:
+                 agy_workflow_box=None, agy_workflow_only=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -5121,7 +5121,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
-    def reconcile_agy(root, *, container, skills_dir, mounts=(), revoke_only=False, workflow_only=False):
+    def reconcile_agy(root, *, container, skills_dir, workflow_box=None, revoke_only=False, workflow_only=False):
         saved = getattr(config, "_project_base", config)
         selected = saved.agents.agy
         workflow_permissions = selected.workflow_permissions
@@ -5148,7 +5148,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
         reconcile(agy_settings.reconcile_settings, paths.agy_settings_path(root),
                   workflow_permissions or statusline or os.path.lexists(paths.agy_permissions_marker_path(root)),
                   workflow_permissions=workflow_permissions, statusline=statusline, container=container,
-                  workflow_mounts=mounts, revoke_workflow_files=revoke_only)
+                  workflow_box=workflow_box, revoke_workflow_files=revoke_only)
         if workflow_only:
             return
         reconcile(agy_settings.reconcile_hooks, paths.agy_hooks_path(root),
@@ -5167,7 +5167,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
         if not apply_agy:
             return report
         reconcile_agy(agy_workspace, container=True, skills_dir=agy_skills_dir,
-                      mounts=agy_workflow_mounts, workflow_only=agy_workflow_only)
+                      workflow_box=agy_workflow_box, workflow_only=agy_workflow_only)
         if agy_workflow_only:
             check_agy_errors()
             return report
@@ -5210,8 +5210,8 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
                 if profile is None:
                     reconcile_agy(root, container=True, skills_dir=None, revoke_only=True)
                 else:
-                    _, skills, mounts = profile
-                    reconcile_agy(root, container=True, skills_dir=skills, mounts=mounts)
+                    _, skills, box = profile
+                    reconcile_agy(root, container=True, skills_dir=skills, workflow_box=box)
             report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.

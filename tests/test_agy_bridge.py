@@ -1,5 +1,7 @@
 """A shared Antigravity MCP registry leaves each browser grant with its provider process."""
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_box import agy_bridge, agy_settings, herdr, paths, remote_control
+from agent_box import agy_bridge, agy_settings, cli, herdr, paths, remote_control
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -203,7 +205,10 @@ class AgyBridgeTests(unittest.TestCase):
                     agy_bridge.reconcile_servers(self.root, (self.isolated, self.personal), False)
                 self.assertIn("pending", json.loads(marker.read_text()))
                 self.assertEqual(agy_bridge.recovery_registry(self.root), initial)
-                self.assertTrue(marker.exists())
+                before_check = (self.registry.read_bytes(), marker.read_bytes())
+                with mock.patch("agent_box.config.effective_config", return_value=Config()):
+                    self.assertEqual(agy_settings.check_profile(self.root)[2], [])
+                self.assertEqual((self.registry.read_bytes(), marker.read_bytes()), before_check)
                 self.assertEqual(agy_bridge.cleanup(self.root), [])
                 self.assertFalse(os.path.lexists(marker))
                 self.assertEqual(json.loads(self.registry.read_text()), initial)
@@ -241,6 +246,15 @@ class AgyBridgeTests(unittest.TestCase):
         contents = json.dumps({"mcpServers": {self.isolated: agy_bridge.server_entry(self.isolated)},
                                "custom": "intervening edit"})
         self.registry.write_text(contents)
+        with (mock.patch("agent_box.config.effective_config", return_value=Config()),
+              contextlib.redirect_stderr(io.StringIO()) as err,
+              self.assertRaises(SystemExit) as exit_code):
+            cli.config_command(["check", "agy"])
+        self.assertEqual(exit_code.exception.code, 1)
+        self.assertIn("Interrupted Antigravity update", err.getvalue())
+        self.assertIn(str(marker), err.getvalue())
+        self.assertEqual(self.registry.read_text(), contents)
+        self.assertEqual(marker.read_bytes(), receipt)
         self.assertIn("Interrupted Antigravity update", agy_bridge.cleanup(self.root)[0])
         self.assertEqual(self.registry.read_text(), contents)
         self.assertEqual(marker.read_bytes(), receipt)

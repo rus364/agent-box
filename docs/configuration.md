@@ -78,7 +78,8 @@ another workflow directory or change the XDG or agent-box state directory.
 To select a different workflow directory, set `AGENT_BOX_WORKFLOW_STATE` in the
 host shell before running both `agent-box config apply` and the launcher.
 For workspace boxes, apply and ordinary launches verify an exact writable
-bind from the currently selected directory. A missing, stale or overlapping
+bind from the currently selected directory. Replacing the host directory at
+the same path makes a running bind stale. A missing, stale or overlapping
 mount removes agent-box’s workflow file rules. Command rules and user
 permissions stay in place. Stop and relaunch the box to change its mounts.
 `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
@@ -94,8 +95,9 @@ Disable and uninstall remove unchanged entries that agent-box recorded adding.
 Existing entries stay in place, including hooks and status lines that match the
 agent-box defaults. Run `agent-box config check agy`
 in the target environment to see profile conflicts without launching Antigravity.
-Invalid files and blocked hook or MCP registrations give a nonzero exit
-status. Custom status lines and shared skills locations are advisory.
+Invalid files, blocked hook or MCP registrations, and interrupted ownership
+updates that need intervention give a nonzero exit status. Custom status
+lines and shared skills locations are advisory.
 If a profile uses a redirected directory or a conflicting settings file, repair
 the reported path and retry `agent-box config apply`. An automatic refresh that
 cannot finish leaves the package marker pending and allows unrelated launches.
