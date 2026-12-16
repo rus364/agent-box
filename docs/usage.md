@@ -313,10 +313,11 @@ agent-box --env DATABASE_URL=postgres://localhost/dev codex
 agent-box --env MY_TOKEN claude
 ```
 
-`--env NAME=VALUE` sets a variable. `--env NAME` forwards the value that name
-has in your shell without putting it in the process list; use this form for
-anything secret. Both are repeatable and win over the environment lists stored
-in `agent-box config`.
+`--env NAME=VALUE` sets a variable. Use `--env NAME` for secrets to forward the
+value from your shell without putting it on the command line. Both forms are
+repeatable and win over the environment lists stored in `agent-box config`.
+Podman receives `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`
+by name even when you assign their values explicitly.
 
 With transport forwarding enabled, workspace launches receive both cases
 of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, plus `SSL_CERT_FILE`

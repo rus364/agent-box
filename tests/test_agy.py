@@ -145,6 +145,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.target))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"))
         self.real_launch_config = runtime.launch_config
+        self.real_launch = runtime.launch_in_workspace_container
         for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
                             ("ensure_workspace_image", "sha256:fixture")):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
@@ -750,10 +751,12 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                         self.assertEqual(prefix[-2], "_agy-start")
                         self.assertEqual(set(json.loads(prefix[-1])["browsers"]), expected)
 
-    def test_detached_session_keeps_proxy_changes_in_its_own_handoff(self):
+    def test_detached_session_keeps_credential_changes_in_its_own_handoff(self):
         """A fresh Antigravity pane cannot inherit the previous client's proxy or credentials."""
+        key = "GEMINI_API_KEY"
         self.config.agents.proxy.enabled = True
         self.config.agents.proxy.url = "http://first.example:8080"
+        self.config.box.env.set[key] = "fixture-first-key"
         args = ["agy", "-r", "fixture"]
         with (mock.patch.dict(os.environ, {}, clear=True),
               mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
@@ -762,15 +765,23 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.TmuxSession, "finish", return_value=3)):
             first = self.plan_launch(args, LaunchOptions())
             self.config.agents.proxy.url = "http://second.example:8080"
+            self.config.box.env.set[key] = "fixture-second-key"
             second = self.plan_launch(args, LaunchOptions())
             self.config.agents.proxy.enabled = False
+            del self.config.box.env.set[key]
             third = self.plan_launch(args, LaunchOptions())
-        for call, url in zip((first, second, third), ("http://first.example:8080", "http://second.example:8080", None)):
+        for call, url, credential in (
+            (first, "http://first.example:8080", "fixture-first-key"),
+            (second, "http://second.example:8080", "fixture-second-key"),
+            (third, None, None),
+        ):
             handoff, session, values = call.kwargs["pane_env"]
             self.assertTrue(session.name.startswith("agy-"))
             self.assertIn(session.name, handoff.name)
             self.assertEqual(values.get("HTTPS_PROXY"), url)
+            self.assertEqual(values.get(key), credential)
             self.assertNotIn("HTTPS_PROXY", call.args[3])
+            self.assertFalse(any(item.partition("=")[0] == key for item in call.args[3]))
             self.assertNotIn("--overlay", call.args[2])
             self.assertEqual(call.args[2][-3:], [agy.BINARY, "-r", "fixture"])
 
@@ -991,6 +1002,76 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         with mock.patch.dict(os.environ, {"HOME": str(self.root / "inherited")}, clear=True):
             invocation, _ = runtime.invocation_env(config, "agy")
         self.assertEqual([arg for arg in invocation if arg.startswith("HOME")], [f"HOME={paths.HOST_HOME}"])
+
+    def test_direct_workspace_launch_passes_explicit_api_keys_by_name(self):
+        """Podman must receive the winning credential without exposing it in argv."""
+        key = "GEMINI_API_KEY"
+        prefix = "AGENT_BOX_ENV_GEMINI_API_KEY"
+        self.config.box.env.forward = ["PROJECT_TOKEN"]
+        self.config.box.env.set = {"TZ": "UTC", "ANTHROPIC_API_KEY": "fixture-anthropic-key",
+                                   "ANTHROPIC_AUTH_TOKEN": "fixture-anthropic-token"}
+        runtime.load_config.return_value = self.config
+        self.launch.side_effect = self.real_launch
+        existing = runtime.WorkspaceContainerSpec(
+            name="fixture-box", workspace_id=runtime.workspace_identity(self.workspace),
+            base_config_hash="", extra_mounts_hash="", mounts_explicit=False, create_argv=[],
+            creation_config=self.join_policy(), runtime_state=runtime.workspace_runtime_state(self.workspace),
+            image="sha256:fixture", admitted_id="fixture-id", binds={self.target: (self.state, False)},
+        )
+        process = mock.Mock()
+        process.poll.return_value = process.wait.return_value = 0
+        with (mock.patch.object(runtime, "launch_config", self.real_launch_config),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
+              mock.patch.object(runtime, "protect_mounts"),
+              mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": existing.admitted_id}),
+              mock.patch.object(runtime, "prepare_agy_box_profile", return_value=[]),
+              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"),
+              mock.patch.object(runtime, "release_k3s"),
+              mock.patch.object(runtime, "release_nested_podman"),
+              mock.patch.object(agy, "check_image", return_value={}),
+              mock.patch.object(runtime.subprocess, "run", side_effect=AssertionError("unexpected subprocess")),
+              mock.patch.object(runtime.subprocess, "Popen", return_value=process) as spawn):
+            for args in (["agy", "--print", "hello"], ["shell", "-c", "true"]):
+                for saved, overrides, flags, expected in (
+                    ("fixture-saved", {}, [], "fixture-saved"),
+                    ("fixture-saved", {prefix: "fixture-prefix"}, [], "fixture-prefix"),
+                    ("fixture-saved", {prefix: "fixture-prefix"}, [f"{key}=fixture=flag"], "fixture=flag"),
+                    ("fixture-saved", {prefix: "fixture-prefix"}, [f"{key}="], ""),
+                    ("fixture-saved", {prefix: ""}, [], ""),
+                    ("", {}, [], ""),
+                    ("fixture-saved", {}, [key], "fixture-inherited"),
+                    (None, {}, [], None),
+                ):
+                    with (self.subTest(agent=args[0], saved=saved, overrides=overrides, flags=flags),
+                          mock.patch.dict(os.environ, {key: "fixture-inherited", "PROJECT_TOKEN": "fixture-project",
+                                                       **overrides})):
+                        self.config.box.env.set.pop(key, None)
+                        if saved is not None:
+                            self.config.box.env.set[key] = saved
+                        options = LaunchOptions(tmux=False, env=[config.parse_env_spec(flag) for flag in flags])
+                        spawn.reset_mock()
+                        self.plan_launch(args, options, status=0)
+                        spawn.assert_called_once()
+                        argv = spawn.call_args.args[0]
+                        client_env = spawn.call_args.kwargs["env"]
+                        self.assertEqual(argv[:2], ["podman", "exec"])
+                        key_flag = f"--env={key}"
+                        self.assertEqual([arg for arg in argv if arg == key_flag or arg.startswith(f"{key_flag}=")],
+                                         [] if expected is None else [key_flag])
+                        self.assertEqual(client_env[key], "fixture-inherited" if expected is None else expected)
+                        self.assertEqual(os.environ[key], "fixture-inherited")
+                        self.assertIn("--env=TZ=UTC", argv)
+                        self.assertIn("--env=PROJECT_TOKEN", argv)
+                        self.assertEqual(client_env["PROJECT_TOKEN"], "fixture-project")
+                        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+                            self.assertIn(f"--env={name}", argv)
+                            self.assertEqual(client_env[name], self.config.box.env.set[name])
+                        private_values = {client_env[name] for name in
+                                          (key, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "PROJECT_TOKEN")}
+                        for value in private_values - {""}:
+                            self.assertNotIn(value, " ".join(argv))
 
     def test_state_and_binary_mount_boundaries(self):
         """Protect private state and the image binary while allowing ordinary binds without managed state."""

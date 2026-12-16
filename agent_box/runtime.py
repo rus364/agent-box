@@ -2052,9 +2052,9 @@ def user_env(config: Config, *, environment=None) -> list[str]:
     exposes to other processes on the host; a name with no value in the
     current environment is skipped rather than defined as empty, because an
     empty variable and an absent one mean different things to most programs.
-    An explicit assignment becomes ``--env=NAME=VALUE`` and does appear in
-    the argv, which is why ``agent-box config`` steers secrets to the other
-    list.
+    An explicit assignment is represented here as ``--env=NAME=VALUE``.
+    The exec renderer moves known credentials into the client environment.
+    Use the forwarding list for arbitrary secrets.
 
     An explicit assignment wins over a forward of the same name: it is the
     more specific statement, and letting the shell silently override a value
@@ -3912,9 +3912,10 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     if agent == "agy":
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "HOME"]
         forwarded.append(f"--env=HOME={HOST_HOME}")
+    named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV, AGY_API_KEY_ENV)
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
-        if sep and name in AGENT_PROXY_VARIABLES:
+        if sep and name in named_assignments:
             env[name] = value
             forwarded[index] = f"--env={name}"
     if proxy and not tmux:
