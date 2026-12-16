@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
@@ -1091,7 +1092,7 @@ def agent_tree_mounts() -> list[tuple[Path, Path, bool]]:
             continue
         try:
             host_target = link.resolve(strict=True)
-        except OSError:
+        except (OSError, RuntimeError):
             warn(f"broken agent symlink: {link}")
             continue
         if agents in host_target.parents or host_target == agents:
@@ -4920,16 +4921,53 @@ def mounted_agy_skills(container, root):
         raise AgentBoxError("Overlapping Antigravity profile mounts. Stop the box and choose narrower mounts")
     values = [entry.partition("=")[2] for entry in container.get("Config", {}).get("Env", [])
               if entry.startswith("AGENT_BOX_AGENTS_DIR=")]
-    if not values:
-        return paths.DEFAULT_AGENTS_DIR / "skills"
-    skills = Path(values[-1]) / "skills"
-    covering = [m for m in mounts if m.get("Destination") and skills.is_relative_to(Path(m["Destination"]))]
-    mount = max(covering, key=lambda m: len(Path(m["Destination"]).parts), default={})
-    if (len(values) != 1 or not skills.is_absolute() or skills.resolve() != skills
-            or (skills.exists() and not skills.is_dir())
-            or mount.get("Type") != "bind" or mount["Destination"] != mount.get("Source")):
-        raise AgentBoxError(f"Cannot verify Antigravity's mounted skills directory {skills}. "
-                            "Stop and relaunch the box with the intended shared skills tree")
+    skills = (Path(values[0]) if values else paths.DEFAULT_AGENTS_DIR) / "skills"
+    invalid = f"Cannot verify Antigravity's mounted skills directory {skills}"
+    retry = "Stop and relaunch the box with the intended shared skills tree"
+    if len(values) > 1 or not skills.is_absolute() or ".." in skills.parts:
+        raise AgentBoxError(f"{invalid}. {retry}")
+
+    mounted = {Path(m["Destination"]): m for m in mounts if m.get("Destination")}
+    if not values and not any(skills.is_relative_to(path) for path in mounted):
+        return skills  # Native discovery can run before agent-box has a shared tree.
+
+    def shared(path):
+        mount = next((mounted[p] for p in (path, *path.parents) if p in mounted), {})
+        return mount.get("Type") == "bind" and mount["Destination"] == mount.get("Source")
+
+    # Checking only the resolved target would miss an intermediate symlink
+    # that the box cannot read, or a mount hiding the link itself.
+    current = Path(skills.anchor)
+    remaining = deque(skills.parts[1:])
+    followed = 0
+    try:
+        while remaining:
+            part = remaining.popleft()
+            if part == "..":
+                current = current.parent
+                continue
+            current /= part
+            try:
+                mode = current.lstat().st_mode
+            except FileNotFoundError:
+                if not followed and not remaining and shared(current):
+                    return skills
+                raise
+            if stat.S_ISLNK(mode):
+                if followed == 40:
+                    raise ValueError(f"symlink loop or chain longer than 40 at {current}")
+                if current in mounted or not shared(current):
+                    raise ValueError(f"unverified symlink mount at {current}")
+                followed += 1
+                target = current.readlink()
+                current = Path(target.anchor) if target.is_absolute() else current.parent
+                remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+            elif not stat.S_ISDIR(mode):
+                raise ValueError(f"{current} is not a directory")
+        if not shared(current):
+            raise ValueError(f"{current} has no matching bind mount")
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"{invalid} ({exc}). {retry}") from exc
     return skills
 
 
@@ -5004,7 +5042,11 @@ def running_agy_box_profiles(workspaces, errors):
     return profiles
 
 
-def apply_config(config: Config, *, session=False, desktop_first_use=False, desktop_only=False,
+def _allow_agy_apply(saved_host=False):
+    return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
+
+
+def apply_config(config: Config, *, session=False, saved_host=False, desktop_first_use=False, desktop_only=False,
                  desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
@@ -5020,7 +5062,8 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     lock; unchanged launches and rendered sessions never reapply host settings.
 
     ``session`` refreshes the shipped skills and agent profiles. Antigravity
-    profile reconciliation uses the saved settings from a host terminal.
+    profile reconciliation uses the saved settings from a host terminal or an
+    explicit host menu save that reloads them under the package-apply lock.
     The native Codex daemon is reconciled only when the saved opt-in is enabled.
 
     Returns the human-facing lines describing what happened, so every caller
@@ -5028,7 +5071,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     """
     report: list[str] = []
     agy_errors: list[str] = []
-    apply_agy = not session and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box()
+    apply_agy = not session and _allow_agy_apply(saved_host)
     if mcode_session is not None:
         return mcode_bridge.reconcile(*mcode_session)
     if desktop_first_use or desktop_only:
@@ -5099,7 +5142,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
             f"shared skills linked into {CLAUDE_HOME / 'skills'}: "
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
-        report.extend(apply_desktop_settings(config, agy_errors=agy_errors))
+        report.extend(apply_desktop_settings(config, saved_host=saved_host, agy_errors=agy_errors))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
         if apply_agy:
             reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False, skills_dir=AGENT_SKILLS_DIR)
@@ -5120,7 +5163,7 @@ def apply_config(config: Config, *, session=False, desktop_first_use=False, desk
     return report
 
 
-def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, agy_errors=None):
+def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, saved_host=False, agy_errors=None):
     from .paths import herdr_programs
 
     enabled = config.host.herdr_desktop
@@ -5166,7 +5209,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
-            if not os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
+            if _allow_agy_apply(saved_host):
                 for root in (paths.CONTAINER_AGY_ROOT, *agy_settings.workspace_states(STATE_ROOT)):
                     report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
@@ -5841,8 +5884,8 @@ def remote_control_command(command: list[str], agent: str, config: Config, *, co
     if not getattr(config.agents, agent).remote_control:
         return command
     launcher = helper(container)
-    # Only the ordinary local fallback receives the host-verified directories.
-    local = ["--local-handoffs", *map(str, fallback_roots)] if fallback_roots else []
+    # Codex adds these directories only when it falls back to a local session.
+    local = ["--local-handoffs", *map(str, fallback_roots)] if agent == "codex" and fallback_roots else []
     desktop = ["--herdr-fallback"] if herdr_desktop and agent == "codex" else []
     wait = ["--wait-for-connection"] if wait_for_connection and agent == "codex" else []
     return [*launcher, "_session", agent, *desktop, *wait, *local, *command]

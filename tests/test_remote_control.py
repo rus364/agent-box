@@ -61,6 +61,34 @@ class RemoteControlTests(unittest.TestCase):
         with mock.patch.object(runtime.sys.stdin, 'isatty', return_value=False):
             self.assertFalse(runtime.remote_control_invocation('codex', []))
 
+    def test_session_fallback_only_consumes_checkout_handoffs_for_codex(self):
+        """Antigravity already has its native Git grant, while Codex grants handoffs only on fallback."""
+        config = Config()
+        config.agents.agy.remote_control = config.agents.codex.remote_control = True
+        git_dir = Path("/fixture/main/.git")
+        handoffs = (Path("/fixture/workflow/workspaces/checkout"), Path("/fixture/workflow/plan-sync/checkout"))
+        for container in (False, True):
+            for provider, roots, native in (("agy", (git_dir,), ["agy", "--add-dir", str(git_dir), "prompt"]),
+                                            ("codex", handoffs, ["codex", "prompt"])):
+                with (self.subTest(provider=provider, container=container),
+                      mock.patch.object(rc, "codex_commands", side_effect=rc.Unavailable("fixture fallback")),
+                      mock.patch.object(rc, "agy_preflight", side_effect=rc.Unavailable("fixture fallback")) as preflight,
+                      mock.patch.object(rc, "wait_for_client", return_value=19) as client,
+                      mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(io.StringIO())):
+                    command = runtime.remote_control_command(native, provider, config, container=container,
+                                                             fallback_roots=roots)
+                    session = runtime.helper_arguments(command, container=container)
+                    self.assertEqual(session[0], "_session")
+                    self.assertEqual(rc.main(session[1:]), 19)
+                    if provider == "agy":
+                        preflight.assert_called_once_with(native[0])
+                        client.assert_called_once_with(native)
+                    else:
+                        namespace = {"AGENT_BOX_WORKFLOW_STATE": "/fixture/workflow",
+                                     "AGENT_BOX_HANDOFF_DIR": str(handoffs[0])}
+                        client.assert_called_once_with(["codex", "--add-dir", str(handoffs[0]),
+                                                        "--add-dir", str(handoffs[1]), "prompt"], env=namespace)
+
     def test_agy_native_remote_control_preserves_prompt_and_explicit_flag(self):
         """The launch flag belongs before the separator and only on eligible new sessions."""
         command = ["agy", "prompt", "--", "--resume"]

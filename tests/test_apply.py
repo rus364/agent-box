@@ -14,6 +14,7 @@ from unittest import mock
 
 from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
+from agent_box.config_menu import EditResult
 from agent_box.errors import AgentBoxError, SharedFileConflict
 from agent_box.workspace import Workspace
 
@@ -174,24 +175,44 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertEqual(_tree(root), before)
         self.assertFalse(paths.agy_settings_path(root).exists())
 
-    def test_stale_host_and_box_apply_cannot_restore_revoked_antigravity_permissions(self):
-        """Even when a stale host pane sees the saved file, it cannot write Antigravity settings."""
+    def test_host_menu_revokes_antigravity_grants_even_with_a_current_marker_and_stale_snapshot(self):
+        """A saved revoke is immediate and snapshots cannot restore its grants in either profile."""
         saved = self._fully_enabled()
         saved.agents.agy.workflow_permissions = saved.agents.agy.statusline = True
         saved._agy_state_mounted = True
         host = paths.CONTAINER_AGY_ROOT
         box = paths.agy_state_root(self.state, "0123456789abcdef")
         box.mkdir(parents=True)
-        with mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"):
-            runtime.apply_config(saved)
+        owned_settings = {"permissions": {"allow": ["command(custom)"]}}
+        owned_hooks = {"mine": {"enabled": False}}
         for root in (host, box):
-            self.assertIn("statusLine", json.loads(paths.agy_settings_path(root).read_bytes()))
+            for path, data in ((paths.agy_settings_path(root), owned_settings),
+                               (paths.agy_hooks_path(root), owned_hooks)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(data))
+        config_module.save_config(saved)
+        with mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"):
+            self.assertIn("applied updated agent-box package", upgrades.reconcile())
+        marker = upgrades.APPLIED_PACKAGE.read_bytes()
+        for root in (host, box):
+            self.assertIn("statusLine", json.loads(paths.agy_settings_path(root).read_text()))
+            runtime.herdr.reconcile_agy_hooks(True, root)
+            hooks = json.loads(paths.agy_hooks_path(root).read_text())
+            self.assertIn(agy_settings.NOTIFY_KEY, hooks)
+            self.assertIn(agy_settings.HERDR_KEY, hooks)
         directory = self.root / "snapshot"
         runtime.sync_tracker_runtime(saved, directory, policy=True)
-        config_module.save_config(Config())
-        cli.config_apply()
+        revoked = Config()
+        revoked.host.herdr_desktop = False
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}),
+              mock.patch("agent_box.config_menu.edit", return_value=EditResult(revoked)),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            cli.config_interactive()
+        self.assertFalse(config_module.load_config().agents.agy.workflow_permissions)
+        self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), marker)
         for root in (host, box):
-            self.assertEqual(json.loads(paths.agy_settings_path(root).read_bytes()), {})
+            self.assertEqual(json.loads(paths.agy_settings_path(root).read_text()), owned_settings)
+            self.assertEqual(json.loads(paths.agy_hooks_path(root).read_text()), owned_hooks)
         for root, container in ((host, False), (box, True)):
             before = _tree(root)
             with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}),
@@ -201,6 +222,8 @@ class ApplyConfigTests(unittest.TestCase):
                   mock.patch.object(agy_settings, "reconcile_settings", side_effect=AssertionError("shared write"))):
                 cli.config_apply()
             self.assertEqual(_tree(root), before)
+        with mock.patch.object(runtime, "apply_config", side_effect=AssertionError("reapplied unchanged package")):
+            upgrades.before_launch()
 
     def test_linked_antigravity_profile_defers_refresh_and_other_integrations_complete(self):
         """Telegram plus a linked profile leaves package application retryable and unrelated launches available."""

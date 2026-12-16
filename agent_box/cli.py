@@ -871,7 +871,7 @@ def config_interactive(project=False, *, baseline=None) -> None:
     config = result.config
     save_config(config)
     from . import upgrades
-    for line in upgrades.reconcile(force=True):
+    for line in upgrades.reconcile(force=True, from_host_menu=True):
         print(line)
     config_show()
 
@@ -879,10 +879,10 @@ def config_interactive(project=False, *, baseline=None) -> None:
 def config_apply() -> None:
     """``agent-box config apply``: apply the saved file, asking nothing.
 
-    The interactive flow ends by calling exactly this, so a configuration
-    answered in the UI and one edited by hand produce the same host state.
-    Run it after editing config.json by hand or to retry application. Installer
-    upgrades refresh configured integrations on the next host launch.
+    Run it after editing config.json by hand or to retry application. The
+    interactive menu also applies saved settings, including Antigravity changes
+    explicitly saved from a host session. Installer upgrades refresh configured
+    integrations on the next host launch.
 
     Inside a workspace box the saved file is not mounted, so the command
     applies what the rendered session snapshot describes -- the shipped

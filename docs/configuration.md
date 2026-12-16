@@ -78,7 +78,9 @@ Control for eligible sessions. `agents.agy.statusline` installs
 `agent-box statusline` in an available native slot. These settings start off.
 Use `agents.claude.statusline.agy_usage` to show Antigravity quota in the
 shared status line and `usage all`. Apply these integrations from a host terminal
-outside a rendered session. The host also sets up new workspace profiles.
+outside a rendered session, or choose **Save and apply** in the global menu
+from a host session. The menu reloads the saved host file before applying changes
+to the host and workspace profiles. New boxes get their profile from the host.
 Disable and uninstall remove unchanged entries that agent-box recorded adding.
 Existing entries stay in place, including hooks and status lines that match the
 agent-box defaults. Run `agent-box config check agy`

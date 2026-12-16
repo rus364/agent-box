@@ -272,7 +272,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         initial = self.launch.call_args.args[0]
         self.assertFalse(initial.setup_agy)
         self.assertTrue(self.plan_launch(["agy"]).args[0].setup_agy)
-        container, skills = self.agy_container_fixture()
+        container, skills = self.agy_container_fixture(target=self.root / "external-skills")
         running = replace(initial, admitted_id=container["Id"], creation_config=self.join_policy())
         self.config.agents.agy.workflow_permissions = True
         saved = Config()
@@ -299,11 +299,18 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(agy_settings.cleanup_workspace_states(runtime.STATE_ROOT), [])
         self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
 
-    def agy_container_fixture(self):
+    def agy_container_fixture(self, *, target=None):
         self.state.mkdir(parents=True)
         agents = self.root / "mounted-agents"
+        agents.mkdir()
         skills = agents / "skills"
-        skills.mkdir(parents=True)
+        if target is None:
+            skills.mkdir()
+        else:
+            target.mkdir(parents=True)
+            skills.symlink_to(target, target_is_directory=True)
+        with mock.patch.multiple(runtime, AGENTS_DIR=agents, AGENT_SKILLS_DIR=skills):
+            shared = runtime.agent_tree_mounts()
         container = {"Id": "a" * 64, "State": {"Status": "running"}, "Config": {
             "Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
                        runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.state.name,
@@ -311,13 +318,14 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             "Env": [f"AGENT_BOX_AGENTS_DIR={agents}"],
         }, "Mounts": [
             {"Type": "bind", "Destination": str(self.target), "Source": str(self.state), "RW": True},
-            {"Type": "bind", "Destination": str(agents), "Source": str(agents), "RW": False},
+            *({"Type": "bind", "Destination": str(dst), "Source": str(src), "RW": not ro}
+              for src, dst, ro in shared),
         ]}
         return container, skills
 
     def test_global_apply_uses_existing_boxes_mounts_and_revokes_saved_permissions(self):
         """Applying on the host retires owned grants and initializes the mounted custom skill source."""
-        container, skills = self.agy_container_fixture()
+        container, skills = self.agy_container_fixture(target=self.root / "mounted-agents/library")
         agy_settings.reconcile_settings(self.state, statusline=True, container=True)
         with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman"),
               mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
@@ -330,6 +338,48 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(json.loads(paths.agy_skills_config_path(self.state).read_text()),
                          {"entries": [{"path": str(skills)}]})
         self.assertEqual((self.state / agy_settings.WORKSPACE_SETUP).read_text().strip(), container["Id"])
+
+    def test_mounted_agy_skills_checks_the_actual_link_and_target_binds(self):
+        """A valid host target alone cannot justify registering a redirected or dangling box path."""
+        container, skills = self.agy_container_fixture()
+        self.assertEqual(runtime.mounted_agy_skills(container, self.state), skills)
+        container["Mounts"] = [mount for mount in container["Mounts"] if mount["Destination"] != str(skills)]
+        skills.rmdir()
+        target = self.root / "outside" / "dir"
+        target.mkdir(parents=True)
+        target_mount = {"Type": "bind", "Destination": str(target), "Source": str(target), "RW": True}
+        for label, symlink, mounts, allowed in (
+            ("relative target", "../outside/dir", [target_mount], True),
+            ("unmounted target", target, [], False),
+            ("redirected target", target, [dict(target_mount, Source=str(self.root))], False),
+            ("named volume", target, [dict(target_mount, Type="volume")], False),
+            ("broken target", target.parent / "missing", [], False),
+            ("loop", skills, [], False),
+        ):
+            with self.subTest(label=label):
+                skills.symlink_to(symlink, target_is_directory=True)
+                box = dict(container, Mounts=[*container["Mounts"], *mounts])
+                if allowed:
+                    self.assertEqual(runtime.mounted_agy_skills(box, self.state), skills)
+                else:
+                    with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity's mounted skills"):
+                        runtime.mounted_agy_skills(box, self.state)
+                skills.unlink()
+        intermediate = target.parent / "alias"
+        intermediate.symlink_to(target, target_is_directory=True)
+        skills.symlink_to(intermediate, target_is_directory=True)
+        with self.assertRaisesRegex(AgentBoxError, "unverified symlink"):
+            runtime.mounted_agy_skills(dict(container, Mounts=[*container["Mounts"], target_mount]), self.state)
+        container["Config"].pop("Env")
+        skills.unlink()
+        skills.symlink_to(target, target_is_directory=True)
+        with mock.patch.object(paths, "DEFAULT_AGENTS_DIR", skills.parent):
+            box = dict(container, Mounts=[*container["Mounts"], target_mount])
+            self.assertEqual(runtime.mounted_agy_skills(box, self.state), skills)
+            with self.assertRaisesRegex(AgentBoxError, "has no matching bind mount"):
+                runtime.mounted_agy_skills(container, self.state)
+        with mock.patch.object(paths, "DEFAULT_AGENTS_DIR", self.root / "missing-default-agents"):
+            self.assertEqual(runtime.mounted_agy_skills(container, self.state), paths.DEFAULT_AGENTS_DIR / "skills")
 
     def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
         """Normal checkouts and unsafe or unselected paths leave the native argument list intact."""
@@ -360,6 +410,13 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                     self.config.agents.agy.workflow_permissions = opt_in
                     self.assertEqual(runtime.host_main("agy", native, LaunchOptions(tmux=False)), 0)
                     self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", *expected])
+            self.config.agents.agy.remote_control = True
+            with (mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(linked, linked)),
+                  mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+                self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
+                self.assertEqual(runtime.helper_arguments(call.call_args.args[0], container=False),
+                                 ["_session", "agy", "/usr/sbin/agy", "--add-dir", str(common)])
             with mock.patch.object(runtime, "running_box_checkout", return_value=(linked, common / "worktrees/linked", common)):
                 binds = {linked: (linked, False), common: (common, False)}
                 self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, binds=binds, container="fixture"), common)

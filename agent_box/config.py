@@ -1649,7 +1649,7 @@ class Config:
         )
 
 
-def load_config(path: Path | None = None) -> Config:
+def load_config(path: Path | None = None, *, required=False) -> Config:
     """The saved configuration; only a missing file means all defaults.
 
     A file that exists but cannot be read stops here: read as defaults, it
@@ -1660,6 +1660,8 @@ def load_config(path: Path | None = None) -> Config:
     try:
         data = read_json(path)
     except FileNotFoundError:
+        if required:
+            raise
         return Config()
     except (OSError, ValueError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
