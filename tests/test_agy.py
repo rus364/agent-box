@@ -354,7 +354,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
 
     def test_herdr_box_recovery_leaves_removed_native_permission_for_policy_check(self):
-        """Replacing a lost pane must not restore a removed grant before Herdr compares policy."""
+        """Recovery leaves policy intact, and ordinary admission retires ownership of missing grants."""
         container, _ = self.agy_container_fixture()
         self.config.agents.agy.workflow_permissions = True
         profile = paths.agy_settings_path(self.state)
@@ -388,7 +388,9 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
             runtime.prepare_agy_box_profile(ordinary, reconcile=ordinary.setup_agy)
             self.assertEqual(profile.read_bytes(), edited)
-            self.assertEqual(marker.read_bytes(), owned)
+            retained = json.loads(owned)
+            retained["added"].remove("command(git fetch)")
+            self.assertEqual(json.loads(marker.read_bytes()), retained)
 
     def agy_container_fixture(self, *, target=None):
         self.state.mkdir(parents=True)

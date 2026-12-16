@@ -45,7 +45,7 @@ class AgyUsageTests(unittest.TestCase):
                 {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1},
             ]},
             {"name": "Claude and GPT models", "buckets": [
-                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_in_seconds": 600},
                 {"id": "3p-weekly", "window": "weekly", "remaining_fraction": third_party,
                  "reset_time": "2026-12-22T07:06:47Z"},
             ]},
@@ -58,12 +58,15 @@ class AgyUsageTests(unittest.TestCase):
             self.assertEqual(snapshot["source"], "live")
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 cli.usage_command(["agy"])
-            self.assertTrue(out.getvalue().startswith("Gemini 29/100 · 1h0m/— / Third-party 100/33 · —/"))
+            self.assertTrue(out.getvalue().startswith("Gemini 29/100 · 1h0m/— / Third-party 100/33 · 10m/"))
             self.assertEqual([w["models"] for w in snapshot["windows"]], [[], [], ["3p"], ["3p"]])
             self.assertEqual(snapshot["windows"][1], {
                 "seconds": 604800, "remaining": 100, "reset_at": None, "models": [], "unstarted": True,
             })
             self.assertEqual(snapshot["windows"][0]["remaining"], 29)
+            self.assertEqual(snapshot["windows"][2], {
+                "seconds": 18000, "remaining": 100, "reset_at": now + 600, "models": ["3p"],
+            })
             self.assertLess(snapshot["windows"][3]["remaining"], 34)
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 cli.usage_command(["agy", "--json"])
@@ -77,6 +80,7 @@ class AgyUsageTests(unittest.TestCase):
         self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
         stored = json.loads(cache.read_text())
         self.assertEqual(set(stored), {"quota", "observed_at"})
+        self.assertEqual(stored["quota"]["3p-5h"]["reset_time"], now + 600)
         self.assertEqual(stored["quota"]["3p-weekly"]["remaining_fraction"], third_party)
         self.assertNotIn(data["identity"], cache.read_text())
         self.assertNotIn(self.token.read_text(), cache.read_text())
@@ -88,17 +92,27 @@ class AgyUsageTests(unittest.TestCase):
                                       "total_input_tokens": 20000},
                    "quota": {"gemini-5h": {"remaining_fraction": 0.29, "reset_in_seconds": 3600},
                              "gemini-weekly": {"remaining_fraction": 1, "reset_in_seconds": 0},
-                             "3p-5h": {"remaining_fraction": math.nextafter(0.34, 0), "reset_in_seconds": 3600}}}
+                             "3p-5h": {"remaining_fraction": math.nextafter(0.34, 0), "reset_in_seconds": 3600},
+                             "3p-weekly": {"remaining_fraction": 1, "reset_in_seconds": 1800}}}
         self.token.write_text("different oauth token")
         with (mock.patch.object(statusline, "format_prompt", return_value="prompt"),
               mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(agy_usage=True)),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
             self.assertEqual(statusline.render(json.dumps(payload)),
-                             "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— / Third-party 33/— · 1h0m/—")
+                             "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— / Third-party 33/100 · 1h0m/30m")
             cached = usage._agy_snapshot(no_cache=False, allow_refresh=False)
             self.assertEqual(cached["source"], "unavailable")
         self.assertFalse(self.cache.exists())
+
+    def test_full_window_uses_absolute_reset_ahead_of_relative_reset(self):
+        """The absolute deadline controls expiry even when a full pool reports a relative timer."""
+        for relative in (0, 600):
+            with self.subTest(relative=relative):
+                quota = {"gemini-5h": {"remaining_fraction": 1, "reset_time": 1200, "reset_in_seconds": relative}}
+                window, = usage.agy_usage_windows({"quota": quota}, 1000)
+                self.assertEqual(window["reset_at"], 1200)
+                self.assertNotIn("unstarted", window)
 
     def test_quota_normalization_preserves_the_side_of_a_whole_percent(self):
         """Scaling cannot promote a partial percentage or move an exact reserve threshold."""

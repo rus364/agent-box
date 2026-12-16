@@ -191,7 +191,8 @@ def _replace_owned(entries, owned, wanted, make_entry, key, *, add_missing=True)
             index = len(result) - 1 - result[::-1].index(make_entry(value))
             del result[index]
     if not add_missing:
-        return result, [value for value in owned if value in wanted]
+        # An identical re-add after an observed deletion belongs to the user.
+        return result, [value for value in owned if value in wanted and make_entry(value) in result]
     additions = []
     for value in wanted:
         item = make_entry(value)

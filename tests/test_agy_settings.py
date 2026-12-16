@@ -267,6 +267,49 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.read(profile), {"permissions": {}, "statusLine": current["statusLine"]})
         self.assertFalse(marker.exists())
 
+    def test_ready_box_preserves_user_readded_command_and_file_rules(self):
+        """Observed deletions release rule ownership while other grants and slots remain owned."""
+        self.workflow.mkdir()
+        self.enterContext(mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", self.workflow))
+        box = self.workflow_box(self.workflow)
+        removed = ["command(git log)", f"read_file({self.workflow})"]
+        for uninstall in (False, True):
+            with self.subTest(uninstall=uninstall):
+                profile = self.write(paths.agy_settings_path(), {"permissions": {"allow": []}, "statusLine": None})
+                marker = paths.agy_permissions_marker_path()
+                settings.reconcile_settings(self.root, workflow_permissions=True, statusline=True,
+                                            container=True, workflow_box=box)
+                expected = self.read(marker)
+                edited = self.read(profile)
+                for rule in removed:
+                    edited["permissions"]["allow"].remove(rule)
+                    expected["added"].remove(rule)
+                before = self.write(profile, edited).read_bytes()
+
+                self.assertFalse(settings.reconcile_settings(self.root, workflow_permissions=True,
+                                                             container=True, workflow_box=box, add_workflow_rules=False))
+                self.assertEqual(profile.read_bytes(), before)
+                self.assertEqual(self.read(marker), expected)
+                edited["permissions"]["allow"].extend(removed)
+                self.write(profile, edited)
+                if uninstall:
+                    self.assertEqual(settings.cleanup(self.root), [])
+                else:
+                    settings.reconcile_settings(self.root, workflow_permissions=False, statusline=False,
+                                                container=True, workflow_box=box, add_workflow_rules=False)
+                self.assertEqual(self.read(profile), {"permissions": {"allow": removed}, "statusLine": None})
+                self.assertFalse(marker.exists())
+
+    def test_ready_box_retires_ownership_after_all_managed_rules_disappear(self):
+        """An empty permission slot stays in the user's file after its receipt is retired."""
+        profile = self.write(paths.agy_settings_path(), {"permissions": {}})
+        marker = paths.agy_permissions_marker_path()
+        settings.reconcile_settings(self.root, workflow_permissions=True)
+        before = self.write(profile, {"permissions": {"allow": []}}).read_bytes()
+        self.assertFalse(settings.reconcile_settings(self.root, workflow_permissions=True, add_workflow_rules=False))
+        self.assertEqual(profile.read_bytes(), before)
+        self.assertFalse(marker.exists())
+
     def test_apply_recaptures_empty_slots_after_user_removes_managed_settings(self):
         """A fresh installation uses the updated empty shape even if an old record still exists."""
         profile = self.write(paths.agy_settings_path(), {"permissions": {}, "statusLine": None})

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from agent_box import agy_bridge, agy_settings, herdr, herdr_pane, host_k3s, notify, paths, runtime
+from agent_box import agy, agy_bridge, agy_settings, herdr, herdr_pane, host_k3s, notify, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import HerdrStateUnavailable
 from agent_box.launch_options import LaunchOptions
@@ -88,25 +88,36 @@ class AgyHerdrTests(unittest.TestCase):
                     save.assert_not_called()
 
     def test_oauth_uses_file_evidence_or_verified_login_status(self):
-        """Unverified authentication only permits live reattachment and no credential enters a receipt."""
+        """Recovery requires native OAuth evidence when a Gemini key is absent or unused."""
+        settings = {"modelProvider": "gemini"}
+        key_env = {"GEMINI_API_KEY": "private-key"}
         for filename in paths.agy_oauth_paths(self.home):
             filename.parent.mkdir(parents=True, exist_ok=True)
             filename.write_text("private-token")
             with mock.patch.object(herdr.subprocess, "run") as probe:
                 account = herdr.native_account("agy", self.home, {})
+                for environment, provider in (({}, settings), ({"GEMINI_API_KEY": ""}, settings), (key_env, {})):
+                    self.assertEqual(herdr.native_account("agy", self.home, environment, settings=provider), account)
+                keyed = herdr.native_account("agy", self.home, key_env, settings=settings)
+                self.assertEqual(keyed[0], "gemini")
+                self.assertNotIn("private-key", repr(keyed))
             self.assertEqual(account[0], "oauth-files")
             self.assertNotIn("private-token", repr(account))
             probe.assert_not_called()
             filename.unlink()
         result = subprocess.CompletedProcess([], 0, b"Signed in as fixture@example.invalid (Google OAuth).\n", b"")
-        with mock.patch.object(herdr.subprocess, "run", return_value=result) as probe:
-            account = herdr.native_account("agy", self.home, {})
+        self._json(paths.agy_settings_path(), settings)
+        with (mock.patch.object(agy, "in_managed_workspace", return_value=False),
+              mock.patch.object(agy, "executable", return_value="/test/agy"),
+              mock.patch.object(herdr.subprocess, "run", return_value=result) as probe):
+            account = herdr.native_account("agy", self.home, {}, settings=settings)
             self.assertEqual(account[0], "oauth-status")
             self.assertNotIn("fixture@example.invalid", repr(account))
-            self.assertEqual(probe.call_args.args[0][1:], ["login", "--status"])
+            self.assertEqual(probe.call_args.args[0], ["/test/agy", "login", "--status"])
             self.assertEqual(probe.call_args.kwargs["timeout"], 5)
             self.assertEqual(probe.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
             self.assertIsNone(herdr.native_account("agy", self.home, {"HOME": "/unverified-home"}))
+            self.assertIsNotNone(herdr.provider_settings("agy", self.cwd, {}))
             result.stdout = b"Sign in first."
             self.assertIsNone(herdr.provider_settings("agy", self.cwd, {}))
 
@@ -117,7 +128,8 @@ class AgyHerdrTests(unittest.TestCase):
         self._json(path, {"modelProvider": "gemini"})
         unconfirmed = herdr.provider_settings("agy", self.cwd, env)
         self.assertIsNotNone(unconfirmed)
-        self.assertIsNone(herdr.provider_settings("agy", self.cwd, {}))
+        with mock.patch.object(agy, "oauth_status_fingerprint", return_value=None):
+            self.assertIsNone(herdr.provider_settings("agy", self.cwd, {}))
         self.assertNotEqual(unconfirmed, herdr.provider_settings("agy", self.cwd, {"GEMINI_API_KEY": "different"}))
         self._json(path, {"modelProvider": "gemini", "trustedWorkspaces": {str(self.cwd.parent): True}})
         confirmed = herdr.provider_settings("agy", self.cwd, env, confirmed=True)

@@ -1539,9 +1539,9 @@ def native_account(agent, home, environment, *, settings=None):
 def agy_native_account(home, environment, settings):
     if environment.get("HOME", str(paths.HOST_HOME)) != str(paths.HOST_HOME):
         return None
-    if settings.get("modelProvider") == "gemini":
-        key = environment.get("GEMINI_API_KEY")
-        return ["gemini", hashlib.sha256(key.encode()).hexdigest()] if key else None
+    key = environment.get("GEMINI_API_KEY")
+    if settings.get("modelProvider") == "gemini" and key:
+        return ["gemini", hashlib.sha256(key.encode()).hexdigest()]
     tokens = agy.oauth_file_fingerprints(home)
     if tokens:
         return ["oauth-files", tokens]

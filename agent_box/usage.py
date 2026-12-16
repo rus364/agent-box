@@ -463,10 +463,13 @@ def _agy_quota_observations(data, observed_at):
         else:
             continue
         reset_time = bucket.get("reset_time")
-        unstarted = fraction >= 1 and reset_time in (None, "")
-        reset = None if unstarted else parse_epoch(reset_time)
-        if not unstarted and reset is None and finite(bucket.get("reset_in_seconds")):
-            reset = observed_at + bucket["reset_in_seconds"]
+        reset_seconds = bucket.get("reset_in_seconds")
+        has_relative_reset = finite(reset_seconds)
+        unstarted = (fraction >= 1 and reset_time in (None, "")
+                     and not (has_relative_reset and reset_seconds > 0))
+        reset = parse_epoch(reset_time)
+        if reset is None and not unstarted and has_relative_reset:
+            reset = observed_at + reset_seconds
         if reset is None and not unstarted:
             continue
         window = {"seconds": 18000 if label == "5h" else 604800,
