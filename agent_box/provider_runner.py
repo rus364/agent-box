@@ -125,7 +125,7 @@ SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 _SEVERITY = r"\[(" + "|".join(SEVERITIES) + r")\]"
 _LOG_LEVEL = re.compile(r"(?<=[ \t])" + _SEVERITY + r"(?=[ \t]+\S)")
 _BULLET = r"(?:[-*+]|[0-9]{1,9}[.)])[ \t]+"
-COVERAGE_LINE = re.compile(r"^[#*_`]*Coverage[*_`]*[ \t]*:[ \t]*\S", re.I)
+COVERAGE_LINE = re.compile(r"^[#*_]*Coverage[*_]*[ \t]*:[ \t]*\S", re.I)
 _LINE_SPEC = r":[1-9][0-9]*(?:[-–][1-9][0-9]*)?"
 _SPAN_1 = r"(?P<_q1>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q1)(?!\x60))[^\r\n])+?" + _LINE_SPEC + r"[ \t]*(?P=_q1)(?!\x60)"
 _SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?P=_q2)(?!\x60)" + _LINE_SPEC
@@ -553,7 +553,7 @@ def coverage_lines(text):
         return []
     result = []
     for index in candidates:
-        probe = [COVERAGE_LINE.sub("ok ", line, count=1) if (i != index and i in candidates) else line
+        probe = [re.sub(r"(?i)Coverage", "Ok", line, count=1) if (i != index and i in candidates) else line
                  for i, line in enumerate(lines)]
         if standalone_controls("\n".join(probe), COVERAGE_LINE):
             result.append(lines[index])

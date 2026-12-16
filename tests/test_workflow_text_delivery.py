@@ -676,7 +676,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=kept):
             result = self.run_workflow("review-result", "1", "--reconcile")
         self.assertIn(coverage, result["report"])
-        self.assertEqual(result["coverage"], {"reported": True, "count": 1})
+        self.assertEqual(result["coverage"], {"reported": True, "count": 1, "summary": coverage})
 
         # Indented code examples and missing disclosures surface unreported coverage, and long Coverage: lines stay bounded inline.
         for text in ("Verdict: PASS\n\n    Coverage: 82%\n", "Verdict: PASS\nAll clear.\n"):
@@ -687,7 +687,10 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         long_cov = "Coverage: " + "a" * 6000
         with patch.object(workflow, "run", return_value=answer(f"Verdict: PASS\n{long_cov}\n")):
             paged = self.run_workflow("review", "1", "--managed")
-        self.assertEqual(paged["coverage"], {"reported": True, "count": 1})
+        self.assertEqual(paged["coverage"]["reported"], True)
+        self.assertEqual(paged["coverage"]["count"], 1)
+        self.assertTrue(paged["coverage"]["truncated"])
+        self.assertLessEqual(len(paged["coverage"]["summary"].encode("utf-8")), 260)
         self.assertIn("report_text", paged)
 
     def test_summary_failure_never_recurses_or_weakens_required_outcomes(self):

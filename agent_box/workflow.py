@@ -792,13 +792,19 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
     streams = review_results.stream_path(WORKFLOW_STATE, repository_key(root), task.id, record["round"])
     from .provider_runner import coverage_lines
     cov = coverage_lines(output["report"]["text"])
+    if cov:
+        joined = " ".join(line.strip() for line in cov)
+        cov_raw = joined.encode("utf-8")
+        cov_summary = cov_raw[:256].decode("utf-8", "ignore") + ("..." if len(cov_raw) > 256 else "")
+        coverage_info = {"reported": True, "count": len(cov), "summary": cov_summary,
+                         **({"truncated": True} if len(cov_raw) > 256 else {})}
+    else:
+        coverage_info = {"reported": False, "warning": "Reviewer did not include a Coverage: disclosure"}
     result = {"task": task.id, "round": record["round"], "scope": descriptor["scope"],
               "verdict": output["report"]["verdict"],
               "findings": {severity: count for severity in reversed(SEVERITIES)
                            if (count := sum(item["severity"] == severity for item in findings))},
-              **({"coverage": ({"reported": True, "count": len(cov)} if cov
-                               else {"reported": False, "warning": "Reviewer did not include a Coverage: disclosure"})}
-                 if cov or not descriptor.get("cloud") else {}),
+              **({"coverage": coverage_info} if cov or not descriptor.get("cloud") else {}),
               "result_path": str(path), "route": output["route"],
               **({"stream_path": str(streams)} if streams.is_dir() else {}),
               **({"raw_streams": "temporary"} if output.get("diagnostics", {}).get("raw_streams") == "temporary" else {}),
