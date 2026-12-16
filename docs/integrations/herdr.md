@@ -252,8 +252,11 @@ In-flight commands and unsubmitted input belong to the lost process.
   regular file, the next verified Desktop launch checks it again.
 - For manual recovery, open the original folder and use `agent-box attach` or
   `agent-box --host attach` to find a live session. If the agent ended, use
-  the original mode with `codex resume`, `claude --resume`, `mcode --session` or `agy --conversation ID` to open the
-  conversation. If agent-box settings are unreadable, manual attachment can
+  the original mode with `codex resume`, `claude --resume` or `mcode --session`.
+  For Antigravity, run `agent-box agy conversations list` in the original
+  account and open the selected ID with `agent-box agy --conversation ID`.
+  Put `--host` before `agy` in both commands for a host conversation.
+  If agent-box settings are unreadable, manual attachment can
   still open the live pane with its previous Desktop owner. An unreadable
   recovery record also leaves ownership with the previous terminal. A moved worktree
   or changed launch policy requires manual selection. Restore the original

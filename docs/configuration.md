@@ -72,6 +72,11 @@ any existing `--add-dir` options. A session using `--settings` retains its
 own policy. If verification fails, the CLI keeps its existing sandbox access.
 The workflow directory must be dedicated to agent-box. Apply rejects broad paths,
 symlinks and path characters that can change the meaning of a permission rule.
+With workflow permissions enabled, host Antigravity sessions use the launcher’s
+`AGENT_BOX_WORKFLOW_STATE` even when saved session variables or `--env` specify
+another workflow directory or change the XDG or agent-box state directory.
+To select a different workflow directory, set `AGENT_BOX_WORKFLOW_STATE` in the
+host shell before running both `agent-box config apply` and the launcher.
 `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
 to workspace sessions. `agents.agy.remote_control` requests native Remote
 Control for eligible sessions. `agents.agy.statusline` installs

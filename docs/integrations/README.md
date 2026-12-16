@@ -18,7 +18,7 @@ Switching agents? The [MiniMax Code matrix](minimax.md) compares MiniMax with Cl
 | [Agent browser](browser.md) | off | An isolated browser container per agent session, including host mode |
 | [Web links and CLI callbacks](links.md) | host access off | Display CLI links and optionally route localhost callbacks, including Antigravity sign-in |
 | [k3s cluster](k3s.md) | off | A per-project Kubernetes cluster in a rootless sidecar next to the box |
-| [Host audio](audio.md) | off | The host microphone and speakers in the box, including Antigravity `mic-serve` |
+| [Host audio](audio.md) | off | The host microphone and speakers in the box. See also [Antigravity’s remote microphone](audio.md#antigravity-remote-microphone) |
 | [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into interactive container agent terminals |
 | [Telegram](telegram.md) | off | Anthropic’s official channel for control and one-way notices from the supported CLIs |
 | [Herdr Desktop](herdr.md) | automatic in Desktop | Launch an agent on the host or in Podman, see when it needs input and return to a live pane |

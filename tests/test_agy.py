@@ -346,9 +346,13 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         else:
             target.mkdir(parents=True)
             skills.symlink_to(target, target_is_directory=True)
+        return self.agy_container(agents), skills
+
+    def agy_container(self, agents, *, canonical_sources=False):
+        skills = agents / "skills"
         with mock.patch.multiple(runtime, AGENTS_DIR=agents, AGENT_SKILLS_DIR=skills):
             shared = runtime.agent_tree_mounts()
-        container = {"Id": "a" * 64, "State": {"Status": "running"}, "Config": {
+        return {"Id": "a" * 64, "State": {"Status": "running"}, "Config": {
             "Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
                        runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.state.name,
                        runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
@@ -356,10 +360,10 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             "Env": [f"AGENT_BOX_AGENTS_DIR={agents}"],
         }, "Mounts": [
             {"Type": "bind", "Destination": str(self.target), "Source": str(self.state), "RW": True},
-            *({"Type": "bind", "Destination": str(dst), "Source": str(src), "RW": not ro}
+            *({"Type": "bind", "Destination": str(dst),
+               "Source": str(src.resolve() if canonical_sources else src), "RW": not ro}
               for src, dst, ro in shared),
         ]}
-        return container, skills
 
     def test_global_apply_uses_existing_boxes_mounts_and_revokes_saved_permissions(self):
         """Applying on the host retires owned grants and initializes the mounted custom skill source."""
@@ -419,6 +423,31 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         with mock.patch.object(paths, "DEFAULT_AGENTS_DIR", self.root / "missing-default-agents"):
             self.assertEqual(runtime.mounted_agy_skills(container, self.state), paths.DEFAULT_AGENTS_DIR / "skills")
 
+    def test_mounted_agy_skills_accepts_a_bound_agents_alias(self):
+        """Podman can mount the selected tree at its logical path using its canonical source."""
+        self.state.mkdir(parents=True)
+        actual = self.root / "actual" / "agents"
+        (actual / "skills").mkdir(parents=True)
+        alias = self.root / "agents-alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        parent_alias = self.root / "parent-alias"
+        parent_alias.symlink_to(actual.parent, target_is_directory=True)
+        for agents in (alias, parent_alias / "agents"):
+            for canonical in (False, True):
+                with self.subTest(agents=agents, canonical=canonical):
+                    container = self.agy_container(agents, canonical_sources=canonical)
+                    self.assertEqual(runtime.mounted_agy_skills(container, self.state), agents / "skills")
+                    container["Mounts"][-1]["Source"] = str(actual.parent)
+                    with self.assertRaisesRegex(AgentBoxError, "has no matching bind mount"):
+                        runtime.mounted_agy_skills(container, self.state)
+        container = self.agy_container(alias)
+        for target in (self.root / "missing", alias):
+            with self.subTest(target=target):
+                alias.unlink()
+                alias.symlink_to(target, target_is_directory=True)
+                with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity's mounted skills"):
+                    runtime.mounted_agy_skills(container, self.state)
+
     def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
         """Normal checkouts and unsafe or unselected paths leave the native argument list intact."""
         primary = self.root / "primary"
@@ -455,6 +484,8 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
                 self.assertEqual(runtime.helper_arguments(call.call_args.args[0], container=False),
                                  ["_session", "agy", "/usr/sbin/agy", "--add-dir", str(common)])
+                self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"],
+                                 str(runtime.WORKFLOW_STATE))
             with mock.patch.object(runtime, "running_box_checkout", return_value=(linked, common / "worktrees/linked", common)):
                 binds = {linked: (linked, False), common: (common, False)}
                 self.assertEqual(runtime.agy_workflow_git(self.config, linked, env, binds=binds, container="fixture"), common)
@@ -674,6 +705,44 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.host_main(None, ["update"], options), 17)
         self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", "update"])
         self.assertEqual(call.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
+
+    def test_host_workflow_permissions_pin_the_same_state_used_by_native_rules(self):
+        """A session environment override cannot send workflow tools outside the allowed directory."""
+        workflow_var = "AGENT_BOX_WORKFLOW_STATE"
+        saved = {workflow_var: str(self.root / "saved"), "XDG_DATA_HOME": str(self.root / "xdg")}
+        explicit = {workflow_var: str(self.root / "explicit"), "AGENT_BOX_STATE_DIR": str(self.root / "other")}
+        self.config.box.env.set = saved
+        with (mock.patch.object(runtime, "launch_config", side_effect=self.real_launch_config),
+              mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.dict(os.environ, {workflow_var: str(runtime.WORKFLOW_STATE)}, clear=True),
+              mock.patch.object(paths, "WORKFLOW_STATE", runtime.WORKFLOW_STATE),
+              mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/agy"),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            agy_settings.reconcile_settings(self.target, workflow_permissions=True)
+            permissions = paths.agy_settings_path(self.target).read_bytes()
+            allowed = json.loads(permissions)["permissions"]["allow"]
+            for enabled, args, overrides in (
+                (True, [], {}),
+                (True, ["--print", "prompt"], explicit),
+                (True, ["acp"], {"AGENT_BOX_STATE_DIR": explicit["AGENT_BOX_STATE_DIR"]}),
+                (True, ["login", "--status"], explicit),
+                (True, ["conversations", "list"], explicit),
+                (False, [], explicit),
+            ):
+                with self.subTest(enabled=enabled, args=args, overrides=overrides):
+                    self.config.agents.agy.workflow_permissions = enabled
+                    runtime.host_main("agy", args, LaunchOptions(tmux=False, env=list(overrides.items())))
+                    env = call.call_args.kwargs["env"]
+                    state = paths.state_roots(env)[2]
+                    if enabled and agy.interactive(args, batch=True):
+                        self.assertIn(f"read_file({state})", allowed)
+                        self.assertIn(f"write_file({state})", allowed)
+                    else:
+                        self.assertEqual(str(state), explicit[workflow_var])
+                    self.assertEqual(env["XDG_DATA_HOME"], saved["XDG_DATA_HOME"])
+                    self.assertEqual(paths.agy_settings_path(self.target).read_bytes(), permissions)
 
     def test_box_route_uses_passwd_home_before_provider_preflight(self):
         """The observer must receive the same home as the image's Antigravity shim."""

@@ -331,6 +331,8 @@ def mcode_selection(environment, mounts):
 
 
 def resume_hint(host, workspace, agent, record):
+    if agent == "agy":
+        return launcher_hint(host, workspace, agent, "conversations", "list")
     flags, selection = [], []
     if agent == "mcode":
         from .launch_options import FLAGS
@@ -375,6 +377,9 @@ def manual_recovery_action(host, workspace, agent, api_provider="", *, record=No
         hint = resume_hint(host, workspace, agent, record or {})
     except AgentBoxError:
         return "repeat the original MiniMax account, mount and access restrictions with mcode --session"
+    if agent == "agy":
+        resume = launcher_hint(host, workspace, agent, RESUME_SELECTOR[agent], "ID")
+        return f"run {hint} in the original account, then use {resume} with the original conversation ID"
     return f"use {hint} and select the original conversation"
 
 
@@ -1814,6 +1819,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             if previous and bot != previous["telegram"]:
                 raise manual("the original Telegram channel is unavailable or changed")
             route_names = set(config.box.env.forward) | set(config.box.env.set)
+            if agent == "agy" and config.agents.agy.workflow_permissions:
+                route_names.add("AGENT_BOX_WORKFLOW_STATE")
             # Only the collector knows the box defaults that Podman adds to the provider environment.
             route = None if container else route_identity(route_env or {}, route_names)
             if previous and not container and route != previous["route"]:

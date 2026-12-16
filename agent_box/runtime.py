@@ -4932,9 +4932,15 @@ def mounted_agy_skills(container, root):
     if not values and not any(skills.is_relative_to(path) for path in mounted):
         return skills  # Native discovery can run before agent-box has a shared tree.
 
-    def shared(path):
-        mount = next((mounted[p] for p in (path, *path.parents) if p in mounted), {})
-        return mount.get("Type") == "bind" and mount["Destination"] == mount.get("Source")
+    def backing_path(path):
+        target = next((p for p in (path, *path.parents) if p in mounted), None)
+        if target is None:
+            return None
+        mount = mounted[target]
+        resolved = target.resolve(strict=True)
+        if mount.get("Type") != "bind" or mount.get("Source") not in (str(target), str(resolved)):
+            raise ValueError(f"{target} has no matching bind mount")
+        return resolved / path.relative_to(target)
 
     # Checking only the resolved target would miss an intermediate symlink
     # that the box cannot read, or a mount hiding the link itself.
@@ -4948,26 +4954,31 @@ def mounted_agy_skills(container, root):
                 current = current.parent
                 continue
             current /= part
+            source = backing_path(current)
+            if source is None and any(path.is_relative_to(current) for path in mounted):
+                # Podman supplies the mount point's unmounted parents. Host
+                # symlinks in those parents do not exist in the box.
+                continue
             try:
-                mode = current.lstat().st_mode
+                mode = (source or current).lstat().st_mode
             except FileNotFoundError:
-                if not followed and not remaining and shared(current):
+                if not followed and not remaining and source is not None:
                     return skills
                 raise
             if stat.S_ISLNK(mode):
                 if followed == 40:
                     raise ValueError(f"symlink loop or chain longer than 40 at {current}")
-                if current in mounted or not shared(current):
+                if source is None:
                     raise ValueError(f"unverified symlink mount at {current}")
                 followed += 1
-                target = current.readlink()
+                target = source.readlink()
                 current = Path(target.anchor) if target.is_absolute() else current.parent
                 remaining.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
             elif not stat.S_ISDIR(mode):
                 raise ValueError(f"{current} is not a directory")
-        if not shared(current):
+        if backing_path(current) is None:
             raise ValueError(f"{current} has no matching bind mount")
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise AgentBoxError(f"{invalid} ({exc}). {retry}") from exc
     return skills
 
@@ -5716,6 +5727,9 @@ def _host_main(
         env.update(config.box.env.set)
         if agent == "agy":
             env = agy.native_environment(env)
+            if not nested and config.agents.agy.workflow_permissions and agy.interactive(rest, batch=True):
+                # Match the workflow directory allowed by the host profile.
+                env["AGENT_BOX_WORKFLOW_STATE"] = str(WORKFLOW_STATE)
         if "PATH" in config.box.env.set:
             env["PATH"] = coordinator_path(env)
         if agent in ("codex", "claude", "agy") and env.pop(mcode.BROKER, None):

@@ -2,7 +2,7 @@
 
 Off by default and global only. When enabled, workspace boxes get the host's
 sound server, so an agent CLI inside the box can use the microphone and
-speakers — today, Claude Code's voice dictation (`/voice`). Inside the box the
+speakers. Claude Code uses this for voice dictation (`/voice`). Inside the box the
 ALSA default device goes through the image's PulseAudio plugin to the host's
 socket at `/run/user/<uid>/pulse/native`, served by PipeWire or PulseAudio.
 
@@ -40,3 +40,11 @@ runs and the project's own code can all:
 The PulseAudio protocol does not separate these, so there is no
 microphone-only mode. `/dev/snd` is never passed through. Leave the switch off
 unless you use voice in the box.
+
+## Antigravity remote microphone
+
+Antigravity CLI 1.5.30 provides `agy mic-serve` to serve this machine’s
+microphone to a CLI on another host. It listens on loopback
+(`127.0.0.1:4713`) by default. See `agy mic-serve --help` on the microphone
+host. The **Audio** switch above shares the sound server with local workspace
+processes and does not start the remote microphone server.

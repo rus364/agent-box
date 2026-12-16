@@ -161,6 +161,19 @@ class AgyHerdrTests(unittest.TestCase):
             self.assertFalse(herdr.agy_selector(args), args)
         self.assertEqual(herdr.RESUME_SELECTOR["agy"], "--conversation")
 
+    def test_manual_recovery_lists_conversations_in_the_original_mode(self):
+        """Without verified recovery evidence the hint uses a native listing and asks for its ID."""
+        workspace = str(self.cwd.parent)
+        with mock.patch.object(paths, "public_launcher", return_value="/test/agent-box"):
+            for host in (False, True):
+                with self.subTest(host=host):
+                    notice = herdr.direct_notice("agy", host, workspace=workspace, args=["--resume", CONVERSATION])
+                    prefix = f"agent-box {'--host ' if host else ''}--workspace {workspace} agy"
+                    self.assertIn(f"{prefix} conversations list", notice)
+                    self.assertIn(f"{prefix} --conversation ID", notice)
+                    self.assertIn("original account", notice)
+                    self.assertNotIn(CONVERSATION, notice)
+
     def test_box_recovery_requires_the_private_state_and_rechecks_confirmed_policy(self):
         """An exact replacement passes the original state flag and refuses policy drift before starting."""
         workspace = Workspace(self.cwd.parent, self.cwd)

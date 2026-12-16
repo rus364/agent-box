@@ -9,7 +9,7 @@ agent-box codex exec "inspect this repository"
 agent-box mcode login --region global --no-browser
 agent-box mcode exec --output-format json "inspect this repository"
 agent-box mcode --profile work --continue
-agent-box agy --resume
+agent-box agy
 agent-box shell                            # a shell in this project's box
 agent-box doctor                           # check the box and its integrations
 ```
@@ -100,7 +100,8 @@ even when you supply it through `--api-key-env NAME`.
 agent-box agy login --no-browser
 agent-box --links agy login
 agent-box agy login --status
-agent-box agy --resume
+agent-box agy conversations list
+agent-box agy --conversation ID
 agent-box agy --print --output-format json "inspect this repository"
 ```
 
@@ -110,6 +111,10 @@ a loopback callback, use `--links` before `agy` to opt in to the
 On a bare host, `agent-box --host agy` uses the installed CLI and its native
 account. From a managed box, that command uses the bundled CLI and the same
 workspace account as `agent-box agy`.
+
+To resume a conversation, use its ID from `conversations list`. Run both
+commands from the original worktree and account, with `--host` before `agy`
+for a host conversation.
 
 A new box started with `agy` mounts this workspace's private state at
 `~/.gemini`, except for help and version requests. The directory contains
