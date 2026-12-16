@@ -1218,6 +1218,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     network = config.box.network.to_dict()
     isolated_network = container and config.box.network.mode != "host"
     private_paths = session_private_paths(config) if policy else []
+    # Nested Antigravity needs grant names without restoring host environment settings.
+    env_forward = list(dict.fromkeys([*getattr(config, "_env_forward", ()), *config.box.env.forward]))
     config = getattr(config, "_project_base", config)
     directory = TRACKER_RUNTIME_DIR if directory is None else directory
     if not policy and not (config.tracker.enabled or config.workflow.enabled):
@@ -1268,8 +1270,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
                 "network": network,
                 "podman": config.box.podman.to_dict(),
                 "persistent_cache": config.box.persistent_cache,
-                "audio": config.box.audio, "links": config.box.links.to_dict(),
-                "env": {"forward": list(config.box.env.forward)}},
+                "audio": config.box.audio, "links": config.box.links.to_dict()},
         "container": container,
         # Re-applied over the project configuration inside the session.
         "launch": launch,
@@ -1285,6 +1286,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["cluster_policy"] = copy.deepcopy(cluster_policy)
     if agy_state is not None:
         rendered["agy_state"] = agy_state
+    if env_forward:
+        rendered["env_forward"] = env_forward
     atomic_write_json(directory / "config.json", rendered, 0o600)
 
 
@@ -5403,7 +5406,7 @@ def _host_main(
         notifications = session_notifications(config, agent, rest, host_env=env)
         if bundled_agy:
             # Credentials inherited from another agent need an explicit grant.
-            forwarded = set(config.box.env.forward)
+            forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))
             for key in PROVIDER_API_KEY_ENV:
                 if key not in forwarded:
                     env.pop(key, None)

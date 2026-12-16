@@ -335,17 +335,23 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.config.box.env.set = {"SECRET_VAR": "secret-val"}
             snapshot = runtime.session_runtime(self.config, runtime_state=runtime_state)
             rendered = snapshot.read_text()
-            self.assertEqual(json.loads(rendered)["box"]["env"], {"forward": ["ANTHROPIC_API_KEY"]})
+            payload = json.loads(rendered)
+            self.assertNotIn("env", payload["box"])
+            self.assertEqual(payload["env_forward"], ["ANTHROPIC_API_KEY"])
             self.assertNotIn("secret-val", rendered)
+            self.assertNotIn(variables["ANTHROPIC_API_KEY"], rendered)
 
             os.environ["AGENT_BOX_RUNTIME_CONFIG"] = str(snapshot)
             effective = config.effective_config()
             self.assertTrue(effective.box.persistent_cache)
+            self.assertEqual(effective.box.env.forward, [])
             self.assertEqual(effective.box.env.set, {})
             self.assertEqual(runtime.host_main("agy", args), 0)
             env = call.call_args.kwargs["env"]
             self.assertEqual(env["ANTHROPIC_API_KEY"], variables["ANTHROPIC_API_KEY"])
             self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
+            nested = json.loads(Path(env["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+            self.assertEqual(nested["env_forward"], ["ANTHROPIC_API_KEY"])
 
     def test_nested_host_requires_state_admission_from_the_session_snapshot(self):
         """A native account bind cannot authorize logout, even with a writable mount."""

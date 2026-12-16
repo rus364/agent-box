@@ -1715,6 +1715,7 @@ def effective_config(base=None, *, include_project=True) -> Config:
     box_policy = getattr(base, "_box_policy", None)
     cluster_policy = getattr(base, "_cluster_policy", None)
     agy_state = getattr(base, "_agy_state_mounted", None)
+    env_forward = getattr(base, "_env_forward", None)
     if base is None:
         if not runtime_file:
             base = load_config()
@@ -1761,6 +1762,10 @@ def effective_config(base=None, *, include_project=True) -> Config:
             agy_state = rendered.get("agy_state")
             if isinstance(agy_state, bool):
                 base._agy_state_mounted = agy_state
+            if isinstance(rendered.get("env_forward"), list) and all(
+                    isinstance(item, str) for item in rendered["env_forward"]):
+                env_forward = tuple(rendered["env_forward"])
+                base._env_forward = env_forward
             if box_policy is not None:
                 apply_box_policy(base, box_policy)
     import copy
@@ -1787,6 +1792,8 @@ def effective_config(base=None, *, include_project=True) -> Config:
         result._cluster_policy = cluster_policy
     if isinstance(agy_state, bool):
         result._agy_state_mounted = agy_state
+    if env_forward is not None:
+        result._env_forward = env_forward
     return launch_options.apply(result, launch) if launch else result
 
 
