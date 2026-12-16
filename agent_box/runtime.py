@@ -5011,10 +5011,17 @@ def prepare_agy_box_profile(spec):
             if skills is None:
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
             receipt, _ = read_shared_file(root / agy_settings.WORKSPACE_SETUP)
-            if receipt == f"{identifier}\n".encode():
+            ready = receipt == f"{identifier}\n".encode()
+            saved = load_config()
+            if ready and not saved.agents.agy.workflow_permissions and not os.path.lexists(
+                    paths.agy_permissions_marker_path(root)):
                 return []
-            report = apply_config(load_config(), agy_workspace=root, agy_skills_dir=skills)
-            mark_agy_box_setup(root, identifier)
+            # The receipt identifies the box, but the configured bind source
+            # can change while that same box is running.
+            report = apply_config(saved, agy_workspace=root, agy_skills_dir=skills,
+                                  agy_workflow_mounts=container.get("Mounts", []), agy_workflow_only=ready)
+            if not ready:
+                mark_agy_box_setup(root, identifier)
             return report
     except (AgentBoxError, OSError, ValueError) as exc:
         if spec.check_agy:
@@ -5057,7 +5064,7 @@ def running_agy_box_profiles(workspaces, errors):
                 and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
             try:
                 if (skills := mounted_agy_skills(container, root)) is not None:
-                    profiles[root] = (identifier, skills)
+                    profiles[root] = (identifier, skills, container.get("Mounts", []))
             except (AgentBoxError, OSError, ValueError) as exc:
                 errors.append(str(exc))
     return profiles
@@ -5083,7 +5090,8 @@ def _allow_agy_apply(saved_host=False):
 
 
 def apply_config(config: Config, *, session=False, saved_host=False, desktop_first_use=False, desktop_only=False,
-                 desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None) -> list[str]:
+                 desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None,
+                 agy_workflow_mounts=(), agy_workflow_only=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -5113,7 +5121,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
-    def reconcile_agy(root, *, container, skills_dir, revoke_only=False):
+    def reconcile_agy(root, *, container, skills_dir, mounts=(), revoke_only=False, workflow_only=False):
         saved = getattr(config, "_project_base", config)
         selected = saved.agents.agy
         workflow_permissions = selected.workflow_permissions
@@ -5123,6 +5131,8 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             workflow_permissions = None if workflow_permissions else False
             statusline = None if statusline else False
             notify = None if notify else False
+        if workflow_only:
+            statusline = None
 
         def reconcile(operation, path, needed, **options):
             try:
@@ -5137,7 +5147,10 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
 
         reconcile(agy_settings.reconcile_settings, paths.agy_settings_path(root),
                   workflow_permissions or statusline or os.path.lexists(paths.agy_permissions_marker_path(root)),
-                  workflow_permissions=workflow_permissions, statusline=statusline, container=container)
+                  workflow_permissions=workflow_permissions, statusline=statusline, container=container,
+                  workflow_mounts=mounts, revoke_workflow_files=revoke_only)
+        if workflow_only:
+            return
         reconcile(agy_settings.reconcile_hooks, paths.agy_hooks_path(root),
                   notify or os.path.lexists(paths.agy_hooks_marker_path(root)), notify=notify)
         if skills_dir is not None:
@@ -5153,7 +5166,11 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     if agy_workspace is not None:
         if not apply_agy:
             return report
-        reconcile_agy(agy_workspace, container=True, skills_dir=agy_skills_dir)
+        reconcile_agy(agy_workspace, container=True, skills_dir=agy_skills_dir,
+                      mounts=agy_workflow_mounts, workflow_only=agy_workflow_only)
+        if agy_workflow_only:
+            check_agy_errors()
+            return report
         saved = getattr(config, "_project_base", config)
         if not saved.host.herdr_desktop or herdr.remembered_registrations(CODEX_HOME, CLAUDE_HOME):
             report.extend(herdr.reconcile_agy_hooks(saved.host.herdr_desktop, agy_workspace, cleanup_errors=agy_errors))
@@ -5190,7 +5207,11 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
         if apply_agy:
             reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False, skills_dir=AGENT_SKILLS_DIR)
             for root, profile in profiles.items():
-                reconcile_agy(root, container=True, skills_dir=profile[1] if profile else None, revoke_only=profile is None)
+                if profile is None:
+                    reconcile_agy(root, container=True, skills_dir=None, revoke_only=True)
+                else:
+                    _, skills, mounts = profile
+                    reconcile_agy(root, container=True, skills_dir=skills, mounts=mounts)
             report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.

@@ -100,9 +100,9 @@ class AgyBridgeTests(unittest.TestCase):
             self._finish(personal)
             pending = agy_bridge.pending_registration(self.registry)
             deadline = time.monotonic() + 5
-            while pending.is_symlink() and time.monotonic() < deadline:
+            while os.path.lexists(pending) and time.monotonic() < deadline:
                 time.sleep(0.025)
-        self.assertFalse(pending.is_symlink())
+        self.assertFalse(os.path.lexists(pending))
         self.assertEqual(json.loads(self.registry.read_text()), {"mcpServers": {}})
         self.assertEqual(self.registry.stat().st_mode, mode)
 
@@ -110,12 +110,12 @@ class AgyBridgeTests(unittest.TestCase):
         """Native truncation leaves nothing to remove except the abandoned receipt."""
         self.registry.parent.mkdir()
         (self.registry.parent / agy_bridge.LOCK).touch()
-        self.registry.touch()
+        agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
+        self.registry.write_bytes(b"")
         pending = agy_bridge.pending_registration(self.registry)
-        pending.symlink_to(self.registry.name)
         before = self.registry.stat()
         self.assertEqual(agy_bridge.cleanup(self.root), [])
-        self.assertFalse(pending.is_symlink())
+        self.assertFalse(os.path.lexists(pending))
         self.assertEqual(self.registry.read_bytes(), b"")
         self.assertEqual(self.registry.stat().st_ctime_ns, before.st_ctime_ns)
 
@@ -123,8 +123,9 @@ class AgyBridgeTests(unittest.TestCase):
         """A broken user edit blocks registration and keeps its cleanup receipt for a retry."""
         self.registry.parent.mkdir()
         (self.registry.parent / agy_bridge.LOCK).touch()
+        agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
         pending = agy_bridge.pending_registration(self.registry)
-        pending.symlink_to(self.registry.name)
+        receipt = pending.read_bytes()
         for contents in (b" \n", b"{"):
             with self.subTest(contents=contents):
                 self.registry.write_bytes(contents)
@@ -132,7 +133,7 @@ class AgyBridgeTests(unittest.TestCase):
                     agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
                 self.assertIn(f"preserved {self.registry}", agy_bridge.cleanup(self.root)[0])
                 self.assertEqual(self.registry.read_bytes(), contents)
-                self.assertTrue(pending.is_symlink())
+                self.assertEqual(pending.read_bytes(), receipt)
 
     def test_cleanup_leaves_conflicting_and_edited_entries(self):
         """An occupied name or an extra key belongs to the user, including after uninstall."""
@@ -143,7 +144,7 @@ class AgyBridgeTests(unittest.TestCase):
         self.registry.write_text(json.dumps({"mcpServers": {self.isolated: {"command": "/mine"}}}))
         report = agy_bridge.reconcile_servers(self.root, (self.isolated, self.personal), False)
         self.assertIn("preserved existing " + self.isolated, report[0])
-        self.assertTrue(agy_bridge.owned_server(owned, self.personal))
+        self.assertTrue(agy_bridge.matches_server(owned, self.personal))
         with mock.patch("agent_box.config.effective_config", return_value=Config()):
             _, _, errors = agy_settings.check_profile(self.root)
         self.assertTrue(any(self.isolated in error for error in errors))
@@ -153,7 +154,96 @@ class AgyBridgeTests(unittest.TestCase):
         self.registry.write_text(json.dumps(data))
         self.assertEqual(agy_bridge.cleanup(self.root), [])
         self.assertEqual(json.loads(self.registry.read_text()), data)
-        self.assertFalse(agy_bridge.pending_registration(self.registry).is_symlink())
+        self.assertFalse(os.path.lexists(agy_bridge.pending_registration(self.registry)))
+
+    def test_identical_preexisting_browser_survives_overlapping_sessions(self):
+        """A working, user-owned client does not become launcher-owned when a sibling registers."""
+        self.registry.parent.mkdir()
+        existing = {self.personal: agy_bridge.server_entry(self.personal), "other": {"command": "/mine"}}
+        self.registry.write_text(json.dumps({"mcpServers": existing, "custom": True}))
+        personal = self._provider(self.personal)
+        pending = agy_bridge.pending_registration(self.registry)
+        self.assertFalse(os.path.lexists(pending))
+        isolated = self._provider(self.isolated)
+        try:
+            self.assertEqual(self._tools(personal, self.personal), [self.personal])
+            self.assertEqual(self._tools(isolated, self.isolated), [self.isolated])
+            self.assertEqual(json.loads(pending.read_text())["added"],
+                             {self.isolated: agy_bridge.server_entry(self.isolated)})
+            self._finish(isolated)
+            self.assertEqual(agy_bridge.cleanup(self.root), [])
+            self.assertEqual(self._tools(personal, self.personal), [self.personal])
+        finally:
+            self._finish(personal)
+        deadline = time.monotonic() + 5
+        while os.path.lexists(pending) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        self.assertFalse(os.path.lexists(pending))
+        self.assertEqual(json.loads(self.registry.read_text()), {"mcpServers": existing, "custom": True})
+
+    def test_interrupted_mcp_exchange_resolves_whether_publication_happened(self):
+        """Both sides of registry publication retain identical preexisting definitions."""
+        self.registry.parent.mkdir()
+        (self.registry.parent / agy_bridge.LOCK).touch()
+        initial = {"mcpServers": {self.personal: agy_bridge.server_entry(self.personal)}, "custom": 1}
+        self.registry.write_text(json.dumps(initial))
+        marker = agy_bridge.pending_registration(self.registry)
+        write = agy_settings.write_shared_text
+        for published in (False, True):
+            with self.subTest(published=published):
+                before = self.registry.read_bytes()
+
+                def interrupted(*args, **kwargs):
+                    if published:
+                        write(*args, **kwargs)
+                    raise KeyboardInterrupt
+
+                with (mock.patch.object(agy_settings, "write_shared_text", side_effect=interrupted),
+                      self.assertRaises(KeyboardInterrupt)):
+                    agy_bridge.reconcile_servers(self.root, (self.isolated, self.personal), False)
+                self.assertIn("pending", json.loads(marker.read_text()))
+                self.assertEqual(agy_bridge.recovery_registry(self.root), initial)
+                self.assertTrue(marker.exists())
+                self.assertEqual(agy_bridge.cleanup(self.root), [])
+                self.assertFalse(os.path.lexists(marker))
+                self.assertEqual(json.loads(self.registry.read_text()), initial)
+                if not published:
+                    self.assertEqual(self.registry.read_bytes(), before)
+
+    def test_cleanup_preserves_an_edited_command_that_still_matches_client_format(self):
+        """An edited client definition survives even if it still looks like an agent-box command."""
+        self.registry.parent.mkdir()
+        (self.registry.parent / agy_bridge.LOCK).touch()
+        python, *args = agy_bridge.client_command("--agy-client", self.isolated, source="# edited")
+        edited = {"command": python, "args": args, "disabled": False}
+        self.assertTrue(agy_bridge.matches_server(edited, self.isolated))
+        numeric_flag = {**agy_bridge.server_entry(self.isolated), "disabled": 0}
+        for entry in (edited, numeric_flag):
+            with self.subTest(entry_type=type(entry["disabled"])):
+                agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
+                self.assertTrue(agy_bridge.pending_registration(self.registry).is_file())
+                data = {"mcpServers": {self.isolated: entry}}
+                self.registry.write_text(json.dumps(data))
+                self.assertEqual(agy_bridge.recovery_registry(self.root), data)
+                self.assertEqual(agy_bridge.cleanup(self.root), [])
+                self.assertEqual(self.registry.read_text(), json.dumps(data))
+                self.registry.unlink()
+
+    def test_intervening_edit_leaves_interrupted_ownership_unsettled(self):
+        """An identical server added after interruption must not be attributed to the launcher."""
+        self.registry.parent.mkdir()
+        (self.registry.parent / agy_bridge.LOCK).touch()
+        with (mock.patch.object(agy_settings, "write_shared_text", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
+        marker = agy_bridge.pending_registration(self.registry)
+        receipt = marker.read_bytes()
+        contents = json.dumps({"mcpServers": {self.isolated: agy_bridge.server_entry(self.isolated)},
+                               "custom": "intervening edit"})
+        self.registry.write_text(contents)
+        self.assertIn("Interrupted Antigravity update", agy_bridge.cleanup(self.root)[0])
+        self.assertEqual(self.registry.read_text(), contents)
+        self.assertEqual(marker.read_bytes(), receipt)
 
     def test_no_grant_or_info_does_not_wrap_provider(self):
         """Native management commands work before a profile or registry exists."""

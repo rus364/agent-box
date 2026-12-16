@@ -124,12 +124,17 @@ class AgyHerdrTests(unittest.TestCase):
         self.assertNotEqual(unconfirmed, confirmed)
         self._json(path, {"modelProvider": "gemini", "trustedWorkspaces": {
             str(self.cwd.parent): True, str(self.root / "sibling"): False}})
-        browsers = agy_bridge.server_names()
-        self._json(paths.agy_mcp_path(), {"mcpServers": {name: agy_bridge.server_entry(name) for name in browsers}})
-        self.assertEqual(herdr.provider_settings("agy", self.cwd, env), unconfirmed)
-        self.assertEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), confirmed)
+        isolated, personal = agy_bridge.server_names()
+        self._json(paths.agy_mcp_path(), {"mcpServers": {personal: agy_bridge.server_entry(personal)}})
+        persistent = herdr.provider_settings("agy", self.cwd, env, confirmed=True)
+        self.assertNotEqual(persistent, confirmed)
+        (paths.agy_config_dir() / agy_bridge.LOCK).touch()
+        agy_bridge.reconcile_servers(self.home, (isolated, personal), False)
+        self.assertEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), persistent)
+        self.assertEqual(agy_bridge.cleanup(self.home), [])
+        self.assertEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), persistent)
         self._json(self.cwd.parent / ".agents" / "skills.json", {"entries": [{"path": "/skills"}]})
-        self.assertNotEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), confirmed)
+        self.assertNotEqual(herdr.provider_settings("agy", self.cwd, env, confirmed=True), persistent)
 
     def test_empty_mcp_registry_keeps_recovery_policy_valid(self):
         """Only the native MCP placeholder equals a missing file for recovery purposes."""

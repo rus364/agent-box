@@ -73,9 +73,14 @@ class AgyNotifyTests(unittest.TestCase):
                 self.transcript.write_text(f"{previous}\n{tail}\n")
                 self.hook()
         self.transcript.write_text(previous)
+        self.report.assert_not_called()
+        self.assertEqual(self.send.call_count, 4)
+
+    def test_canceled_stop_acknowledges_without_sending_any_notification(self):
+        """Canceling a turn never sends a completion or replays its previous reply."""
         self.hook(terminationReason="USER_CANCELED")
         self.report.assert_not_called()
-        self.assertEqual(self.send.call_count, 5)
+        self.send.assert_not_called()
 
     def test_child_and_disabled_launches_acknowledge_without_notifying(self):
         """Subagents and explicitly silent sessions never notify Telegram."""

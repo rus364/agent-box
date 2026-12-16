@@ -186,7 +186,10 @@ class UninstallTests(UninstallTestCase):
             agy_settings.reconcile_skills(root, self.shared)
             agy_settings.reconcile_hooks(root, notify=True, herdr_desktop=True)
             (paths.agy_config_dir(root) / agy_bridge.LOCK).touch()
-            agy_bridge.reconcile_servers(root, (runtime.BROWSER_MCP_SERVER_NAME,), False)
+            isolated, personal_browser = agy_bridge.server_names()
+            preexisting_servers = {personal_browser: agy_bridge.server_entry(personal_browser)}
+            paths.agy_mcp_path(root).write_text(json.dumps({"mcpServers": preexisting_servers}))
+            agy_bridge.reconcile_servers(root, (isolated, personal_browser), False)
         linked = workspace.with_name("fedcba9876543210")
         personal = self.root / "personal"
         agy_settings.reconcile_hooks(personal, notify=True)
@@ -217,8 +220,8 @@ class UninstallTests(UninstallTestCase):
             self.assertFalse(paths.agy_permissions_marker_path(root).exists())
             self.assertFalse(paths.agy_skills_marker_path(root).exists())
             registry = paths.agy_mcp_path(root)
-            self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {}})
-            self.assertFalse(agy_bridge.pending_registration(registry).is_symlink())
+            self.assertEqual(json.loads(registry.read_text()), {"mcpServers": preexisting_servers})
+            self.assertFalse(os.path.lexists(agy_bridge.pending_registration(registry)))
         personal_hooks = paths.agy_hooks_path(personal)
         self.assertEqual(personal_hooks.read_bytes(), snapshots[personal_hooks])
 

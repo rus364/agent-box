@@ -19,6 +19,7 @@ NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec ag
 _STATUSLINE = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
 _STATUSLINE_KEY = "statusLine"
 WORKSPACE_SETUP = ".agent-box-workspace-setup"
+_WORKFLOW_FILE_RULES = ("read_file(", "write_file(")
 
 
 def _literal_sandbox_path(path):
@@ -53,17 +54,43 @@ def _sandbox_state():
     return state
 
 
-def workflow_permission_rules(*, container=False):
-    state = _sandbox_state()
+def _box_sandbox_state(mounts):
+    # Inspect records the box's bind even when the host path at the same
+    # destination means something else or is a symlink.
+    destination = paths.CONTAINER_WORKFLOW_STATE
+    if not _literal_sandbox_path(destination):
+        raise AgentBoxError(f"Unsafe Antigravity workflow destination {destination}")
+    overlapping = []
+    for mount in mounts:
+        target = Path(os.path.normpath(mount["Destination"]))
+        if target.is_relative_to(destination) or destination.is_relative_to(target):
+            overlapping.append(mount)
+    if len(overlapping) == 1:
+        mount = overlapping[0]
+        if (mount.get("Type") == "bind" and mount.get("Destination") == str(destination)
+                and mount.get("RW") is True and mount.get("Source") == str(paths.WORKFLOW_STATE)):
+            source = _sandbox_state()
+            if source.is_dir() and os.access(source, os.W_OK | os.X_OK):
+                return destination
+    raise AgentBoxError(f"Cannot verify a writable Antigravity workflow bind from {paths.WORKFLOW_STATE} "
+                        f"to {destination}. Stop and relaunch the box with the intended workflow directory")
+
+
+def workflow_permission_rules(*, container=False, workflow_mounts=(), report=None):
     if container:
-        # The mount destination is interpreted in the box's filesystem.
-        state = paths.CONTAINER_WORKFLOW_STATE
-        if not _literal_sandbox_path(state):
-            raise AgentBoxError(f"Unsafe Antigravity workflow destination {state!s}")
+        try:
+            state = _box_sandbox_state(workflow_mounts)
+        except (AgentBoxError, OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+            if report is not None:
+                report.append(f"Antigravity workflow file permissions omitted: {exc}")
+            state = None
+    else:
+        state = _sandbox_state()
     # Global locks and atomic updates of balance.json need the workflow root.
+    file_rules = (f"read_file({state})", f"write_file({state})") if state is not None else ()
     return (
         "command(agent-box tracker)", "command(agent-box workflow)",
-        f"read_file({state})", f"write_file({state})",
+        *file_rules,
         *(f"command(git {operation})" for operation in (
             "status", "diff", "log", "branch", "checkout", "switch", "add", "commit",
             "rev-parse", "show", "merge", "fetch",
@@ -180,26 +207,29 @@ def _write_marker(path, added, original, info):
         retire_shared_file(path, original, info)
 
 
-def _ownership(path, primary, contents):
+def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True):
     marker, original, info = _read(path)
     if original is None:
-        return [], original, info
-    added = _string_list(marker.get("added"), path, "added")
+        return [] if empty is None else empty, original, info
+    added = validate(marker.get("added"), path, "added")
     if "pending" in marker:
         pending = marker["pending"]
         if not isinstance(pending, dict) or not {"before", "after", "added"} <= pending.keys():
             raise AgentBoxError(f"Invalid pending ownership update in {path}")
         current = _digest(contents)
         if current == pending["after"]:
-            added = _string_list(pending["added"], path, "pending.added")
+            added = validate(pending["added"], path, "pending.added")
         elif current != pending["before"]:
             raise AgentBoxError(f"Interrupted Antigravity update in {path}. Compare ownership with {primary} before retrying.")
-        _write_marker(path, added, original, info)
-        _, original, info = _read(path)
+        if settle:
+            _write_marker(path, added, original, info)
+            _, original, info = _read(path)
     return added, original, info
 
 
-def _publish(path, data, changed, original, info, marker_path=None, ownership=None, added=None):
+def _publish(path, data, changed, original, info, marker_path=None, ownership=None, added=None, *,
+             validate=_string_list, temporary=False):
+    write_options = {"temporary": True} if temporary else {}
     if ownership is not None:
         owned, marker, marker_info = ownership
         if owned != added:
@@ -210,19 +240,19 @@ def _publish(path, data, changed, original, info, marker_path=None, ownership=No
                 pending = {"before": _digest(original), "after": _digest(rendered.encode()), "added": added}
                 write_shared_json(marker_path, {"added": owned, "pending": pending}, marker, marker_info)
                 try:
-                    write_shared_text(path, rendered, original, info)
+                    write_shared_text(path, rendered, original, info, **write_options)
                 except Exception:
                     # A failed exchange can leave either version in place.
                     # Settle a known version and preserve evidence on ambiguity.
                     current, _ = read_shared_file(path)
                     if _digest(current) in (pending["before"], pending["after"]):
-                        _ownership(marker_path, path, current)
+                        _ownership(marker_path, path, current, validate=validate)
                     raise
-                _ownership(marker_path, path, rendered.encode())
+                _ownership(marker_path, path, rendered.encode(), validate=validate)
                 return True
             _write_marker(marker_path, added, marker, marker_info)
     if changed:
-        write_shared_text(path, _style(data, original), original, info)
+        write_shared_text(path, _style(data, original), original, info, **write_options)
     return changed
 
 
@@ -233,13 +263,14 @@ def _custom_statusline(value, enabled):
 
 
 def reconcile_settings(root, *, workflow_permissions=None, statusline=None, container=False,
-                       report=None, uninstall=False):
+                       workflow_mounts=(), revoke_workflow_files=False, report=None, uninstall=False):
     statusline = False if uninstall else claude_settings.statusline_intent(statusline)
-    if workflow_permissions is None and statusline is None:
+    if workflow_permissions is None and statusline is None and not revoke_workflow_files:
         return False
     path = paths.agy_settings_path(root)
     marker = paths.agy_permissions_marker_path(root)
-    wanted = workflow_permission_rules(container=container) if workflow_permissions else ()
+    wanted = (workflow_permission_rules(container=container, workflow_mounts=workflow_mounts, report=report)
+              if workflow_permissions else ())
     with _locked(root, path, workflow_permissions is True or statusline is True) as locked:
         if not locked:
             return False
@@ -248,10 +279,13 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
         ownership = _ownership(marker, path, original)
         added = list(ownership[0])
         owned_rules = [value for value in added if value != _STATUSLINE_KEY]
-        if workflow_permissions is not None:
+        if workflow_permissions is not None or revoke_workflow_files:
             if workflow_permissions or owned_rules:
                 permissions = _permissions(data, path)
                 allowed = permissions.get("allow", [])
+                if workflow_permissions is None:
+                    wanted = [rule for rule in owned_rules if rule in allowed
+                              and not rule.startswith(_WORKFLOW_FILE_RULES)]
                 result, owned_rules = _replace_owned(allowed, owned_rules, wanted, str, str)
                 if result != allowed:
                     if result:
@@ -443,7 +477,7 @@ def check_profile(root=None):
                     errors.append(f"Invalid mcpServers in {path}: expected named objects")
                 else:
                     for key in agy_bridge.server_names():
-                        if key in servers and not agy_bridge.owned_server(servers[key], key):
+                        if key in servers and not agy_bridge.matches_server(servers[key], key):
                             errors.append(f"Existing Antigravity MCP server {key} in {path}")
             else:
                 _skill_entries(content, path)

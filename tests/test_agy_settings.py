@@ -73,7 +73,9 @@ class AgySettingsTests(unittest.TestCase):
             for container, state in ((False, self.workflow), (True, destination)):
                 with self.subTest(container=container):
                     root = self.root.with_name("box-profile") if container else self.root
-                    self.assertTrue(settings.reconcile_settings(root, workflow_permissions=True, container=container))
+                    self.assertTrue(settings.reconcile_settings(
+                        root, workflow_permissions=True, container=container,
+                        workflow_mounts=[self.workflow_bind(destination)]))
                     allowed = self.read(paths.agy_settings_path(root))["permissions"]["allow"]
                     self.assertEqual([rule for rule in allowed if rule.startswith(("read_file(", "write_file("))],
                                      [f"read_file({state})", f"write_file({state})"])
@@ -81,10 +83,13 @@ class AgySettingsTests(unittest.TestCase):
     def test_box_destination_must_not_inject_sandbox_rule_syntax(self):
         """A literal box state path must not match other sandbox locations."""
         destination = self.workflow.with_name("box-workflow*")
-        with (mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", destination),
-              self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow destination")):
-            settings.reconcile_settings(self.root, workflow_permissions=True, container=True)
-        self.assertFalse(self.root.exists())
+        with mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", destination):
+            report = []
+            settings.reconcile_settings(self.root, workflow_permissions=True, container=True,
+                                        workflow_mounts=[self.workflow_bind(destination)], report=report)
+            self.assertIn("Unsafe Antigravity workflow destination", report[0])
+            allowed = self.read(paths.agy_settings_path())["permissions"]["allow"]
+            self.assertFalse(any(rule.startswith(("read_file(", "write_file(")) for rule in allowed))
 
     def test_unsafe_workflow_roots_cannot_grant_sandbox_access(self):
         """Broad, redirected and globbed paths must leave the native settings untouched."""
@@ -97,12 +102,19 @@ class AgySettingsTests(unittest.TestCase):
         with mock.patch.object(paths, "CONTAINER_WORKFLOW_STATE", destination):
             for state in (Path("/"), Path("/tmp"), paths.HOST_HOME, paths.XDG_CONFIG_HOME / "workflow",
                           self.workflow.with_name("workflow*)"), linked, broad):
-                for container in (False, True):
-                    with (self.subTest(state=state, container=container),
-                          mock.patch.object(paths, "WORKFLOW_STATE", state),
-                          self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow directory")):
-                        settings.reconcile_settings(self.root, workflow_permissions=True, container=container)
-                    self.assertFalse(self.root.exists())
+                with (self.subTest(state=state), mock.patch.object(paths, "WORKFLOW_STATE", state),
+                      self.assertRaisesRegex(AgentBoxError, "Unsafe Antigravity workflow directory")):
+                    settings.reconcile_settings(self.root, workflow_permissions=True)
+                self.assertFalse(self.root.exists())
+                with (self.subTest(state=state, container=True), mock.patch.object(paths, "WORKFLOW_STATE", state)):
+                    report = []
+                    box = self.root.with_name("box-profile")
+                    settings.reconcile_settings(
+                        box, workflow_permissions=True, container=True,
+                        workflow_mounts=[self.workflow_bind(destination, source=state)], report=report)
+                    self.assertIn("Unsafe Antigravity workflow directory", report[0])
+                    allowed = self.read(paths.agy_settings_path(box))["permissions"]["allow"]
+                    self.assertFalse(any(rule.startswith(("read_file(", "write_file(")) for rule in allowed))
 
     def test_disabled_never_creates_files_and_malformed_settings_stay_intact(self):
         """A remove-only call has no directory side effects and invalid JSON stays available to repair."""
@@ -136,16 +148,24 @@ class AgySettingsTests(unittest.TestCase):
 
     def test_concurrent_apply_cannot_duplicate_grants_or_lose_the_owner(self):
         """Two consenting sessions share one settings file and remove the same owned entries."""
+        self.workflow.mkdir()
+        mounts = [self.workflow_bind(paths.CONTAINER_WORKFLOW_STATE)]
+
         def apply(_):
-            return settings.reconcile_settings(self.root, workflow_permissions=True, container=True)
+            return settings.reconcile_settings(self.root, workflow_permissions=True, container=True,
+                                               workflow_mounts=mounts)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertCountEqual(executor.map(apply, range(2)), [True, False])
-        wanted = list(settings.workflow_permission_rules(container=True))
+        wanted = list(settings.workflow_permission_rules(container=True, workflow_mounts=mounts))
         self.assertIn(f"read_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
         self.assertIn(f"write_file({paths.CONTAINER_WORKFLOW_STATE})", wanted)
         self.assertEqual(self.read(paths.agy_permissions_marker_path()), {"added": wanted})
         self.assertEqual(self.read(paths.agy_settings_path()), {"permissions": {"allow": wanted}})
+
+    def workflow_bind(self, destination, *, source=None):
+        return {"Type": "bind", "Source": str(self.workflow if source is None else source),
+                "Destination": str(destination), "RW": True}
 
     def test_status_line_slot_honors_user_configuration_and_apply_override(self):
         """An opt-out environment cannot remove a working status line during apply."""

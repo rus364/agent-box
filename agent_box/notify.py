@@ -747,7 +747,8 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
         return
     try:
         obj = parse_payload(sys.stdin.read() if stdin_text is None else stdin_text)
-        if obj.get("hookEventName") != "Stop" or not load_credentials():
+        if (obj.get("hookEventName") != "Stop" or obj.get("terminationReason") == "USER_CANCELED"
+                or not load_credentials()):
             return
         if obj.get("rootConversationId") and obj["rootConversationId"] != obj.get("conversationId"):
             return

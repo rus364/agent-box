@@ -40,11 +40,14 @@ Antigravity uses a temporary MCP entry in `~/.gemini/config/mcp_config.json`
 for each requested browser. The registry is shared by concurrent sessions.
 Its local client checks the parent PID and presents an empty tool list to any
 session without that browser grant. Isolated and personal browser grants are
-checked independently. Existing servers with either name are kept and
-reported. The last observer removes unchanged entries. After an interrupted
-launch, `agent-box config apply`, uninstall or the next browser-enabled
-launch can clean up an abandoned registration. Close edits to the registry
-before restarting integrated sessions.
+checked independently. Existing servers with either name are kept, including
+those identical to an agent-box client. The last observer removes only
+unchanged entries the launcher recorded adding. After an interrupted launch,
+`agent-box config apply`, uninstall or the next browser-enabled launch can
+clean up an abandoned registration. If an intervening edit makes the
+interrupted write ambiguous, agent-box preserves the registry and reports the
+ownership record for inspection. Close edits to the registry before
+restarting integrated sessions.
 
 ## What it does and does not touch
 

@@ -85,7 +85,7 @@ class ApplyConfigTests(unittest.TestCase):
         return config
 
     @contextlib.contextmanager
-    def inspect_agy_box(self, workspace, *, running=True, current=True, available=True):
+    def inspect_agy_box(self, workspace, *, running=True, current=True, available=True, mounts=()):
         container = {
             "Id": "a" * 64, "State": {"Status": "running" if running else "exited"},
             "Config": {"Labels": {
@@ -95,13 +95,18 @@ class ApplyConfigTests(unittest.TestCase):
                 runtime.WORKSPACE_RUNTIME_LABEL: runtime.runtime_bundle.identity(runtime.PACKAGE_ROOT) if current else "old",
             }},
             "Mounts": [{"Type": "bind", "Destination": str(paths.CONTAINER_AGY_ROOT),
-                        "Source": str(workspace), "RW": True}],
+                        "Source": str(workspace), "RW": True}, *mounts],
         }
         with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman" if available else None),
               mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
               mock.patch.object(runtime.subprocess, "run", return_value=runtime.subprocess.CompletedProcess(
                   [], 0, json.dumps([container]).encode(), b""))):
             yield container
+
+    @staticmethod
+    def workflow_bind(source, **overrides):
+        return {"Type": "bind", "Destination": str(paths.CONTAINER_WORKFLOW_STATE),
+                "Source": str(source), "RW": True, **overrides}
 
     def test_apply_updates_host_and_current_workspace_antigravity_policy(self):
         """A package refresh reconciles settings using each verified environment's workflow state path."""
@@ -110,16 +115,105 @@ class ApplyConfigTests(unittest.TestCase):
         config.agents.agy.statusline = True
         workspace = paths.agy_state_root(self.state, "0123456789abcdef")
         workspace.mkdir(parents=True)
-        with (mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"),
-              self.inspect_agy_box(workspace)):
+        source = self.state / "workflow"
+        source.mkdir(parents=True)
+        with (mock.patch.object(paths, "WORKFLOW_STATE", source),
+              self.inspect_agy_box(workspace, mounts=[self.workflow_bind(source)])):
             runtime.apply_config(config)
-        for profile, workflow in ((paths.CONTAINER_AGY_ROOT, self.state / "workflow"),
+        for profile, workflow in ((paths.CONTAINER_AGY_ROOT, source),
                                   (workspace, paths.CONTAINER_WORKFLOW_STATE)):
             native = json.loads(paths.agy_settings_path(profile).read_text())
             self.assertIn(f"read_file({workflow})", native["permissions"]["allow"])
             self.assertIn(f"write_file({workflow})", native["permissions"]["allow"])
             self.assertEqual(native["statusLine"]["command"], "agent-box statusline")
             self.assertIn(agy_settings.NOTIFY_KEY, json.loads(paths.agy_hooks_path(profile).read_text()))
+
+    def test_workspace_apply_and_fast_setup_remove_stale_workflow_file_permissions(self):
+        """An unchanged receipt cannot reauthorize a bind after the configured source moves."""
+        config = self._fully_enabled()
+        config.agents.agy.workflow_permissions = config.agents.agy.statusline = True
+        config_module.save_config(config)
+        checkout = self.root / "checkout"
+        state = runtime.workspace_runtime_state(Workspace(checkout, checkout))
+        profile = paths.agy_state_root(self.state, state.root.name)
+        settings = paths.agy_settings_path(profile)
+        source, replacement = self.state / "workflow-a", self.state / "workflow-b"
+        destination = paths.CONTAINER_WORKFLOW_STATE
+        for directory in (settings.parent, source, replacement):
+            directory.mkdir(parents=True)
+        user_rule = f"read_file({destination})"
+        settings.write_text(json.dumps({"permissions": {"allow": [user_rule]}}))
+        owned_file_rule = f"write_file({destination})"
+
+        def allowed():
+            return json.loads(settings.read_text())["permissions"]["allow"]
+
+        def prepare():
+            return runtime.prepare_agy_box_profile(spec)
+
+        with (self.inspect_agy_box(profile, mounts=[self.workflow_bind(source)]) as container,
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(upgrades, "in_session", return_value=False)):
+            spec = runtime.WorkspaceContainerSpec(
+                name="fixture", workspace_id=state.root.name, admitted_id=container["Id"], check_agy=True,
+                base_config_hash="", extra_mounts_hash="", mounts_explicit=False, create_argv=[],
+                creation_config=config, runtime_state=state,
+            )
+            for reconcile in (lambda: runtime.apply_config(config), upgrades.reconcile, prepare):
+                with self.subTest(reconcile=reconcile):
+                    with mock.patch.object(paths, "WORKFLOW_STATE", source):
+                        runtime.apply_config(config)
+                    self.assertIn(owned_file_rule, allowed())
+                    with mock.patch.object(paths, "WORKFLOW_STATE", replacement):
+                        self.assertTrue(any("Stop and relaunch" in line for line in reconcile()))
+                        self.assertNotIn(owned_file_rule, allowed())
+                        self.assertNotIn(f"write_file({replacement})", allowed())
+                        self.assertIn(user_rule, allowed())
+                        self.assertIn("command(agent-box workflow)", allowed())
+                        self.assertIn("statusLine", json.loads(settings.read_text()))
+                        prepare()
+                        self.assertNotIn(owned_file_rule, allowed())
+
+            with mock.patch.object(paths, "WORKFLOW_STATE", replacement):
+                container["Mounts"][-1] = self.workflow_bind(replacement)
+                prepare()
+                self.assertIn(owned_file_rule, allowed())
+                with mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None):
+                    runtime.apply_config(config)
+                self.assertNotIn(owned_file_rule, allowed())
+                self.assertIn("command(agent-box workflow)", allowed())
+                prepare()
+                self.assertIn(owned_file_rule, allowed())
+                config.agents.agy.workflow_permissions = False
+                config_module.save_config(config)
+                prepare()
+                self.assertEqual(allowed(), [user_rule])
+
+    def test_workspace_workflow_permissions_require_one_exact_writable_bind(self):
+        """An absent, read-only, redirected or obscured mount leaves command permissions available."""
+        config = self._fully_enabled()
+        config.agents.agy.workflow_permissions = True
+        profile = paths.agy_state_root(self.state, "0123456789abcdef")
+        profile.mkdir(parents=True)
+        source = self.state / "workflow"
+        source.mkdir(parents=True)
+        alias = source.with_name("alias")
+        alias.symlink_to(source)
+        destination = paths.CONTAINER_WORKFLOW_STATE
+        mount = self.workflow_bind(source)
+        for mounts in (
+                [], [self.workflow_bind(source, RW=False)], [self.workflow_bind(source, Type="volume")],
+                [self.workflow_bind(alias)], [mount, mount],
+                [mount, self.workflow_bind(source, Destination=str(destination.parent))],
+                [mount, self.workflow_bind(source, Destination=str(destination / "texts"), Type="tmpfs")]):
+            with (self.subTest(mounts=mounts), mock.patch.object(paths, "WORKFLOW_STATE", source),
+                  self.inspect_agy_box(profile, mounts=mounts)):
+                report = runtime.apply_config(config)
+                settings = json.loads(paths.agy_settings_path(profile).read_text())
+                allowed = settings["permissions"]["allow"]
+                self.assertFalse(any(rule.startswith(("read_file(", "write_file(")) for rule in allowed))
+                self.assertIn("command(agent-box tracker)", allowed)
+                self.assertTrue(any("Stop and relaunch" in line for line in report))
 
     def test_apply_defers_new_workspace_settings_and_hooks_until_current_admission(self):
         """A stale, stopped or uninspectable box can revoke owned grants without acquiring new ones."""
@@ -128,6 +222,9 @@ class ApplyConfigTests(unittest.TestCase):
         config_module.save_config(config)
         settings = {"permissions": {"allow": ["command(custom)"]}}
         hooks = {"mine": {"enabled": False}}
+        source = self.state / "workflow"
+        source.mkdir(parents=True)
+        self.enterContext(mock.patch.object(paths, "WORKFLOW_STATE", source))
         for index, inspection in enumerate(({"current": False}, {"running": False}, {"available": False})):
             with self.subTest(inspection=inspection):
                 checkout = self.root / str(index)
@@ -137,7 +234,8 @@ class ApplyConfigTests(unittest.TestCase):
                 for path, data in ((paths.agy_settings_path(root), settings), (paths.agy_hooks_path(root), hooks)):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(data))
-                agy_settings.reconcile_settings(root, workflow_permissions=True, container=True)
+                agy_settings.reconcile_settings(root, workflow_permissions=True, container=True,
+                                                workflow_mounts=[self.workflow_bind(source)])
                 marker = root / agy_settings.WORKSPACE_SETUP
                 runtime.mark_agy_box_setup(root, "a" * 64)
                 with (self.inspect_agy_box(root, **inspection),
@@ -182,7 +280,7 @@ class ApplyConfigTests(unittest.TestCase):
         for root in (paths.CONTAINER_AGY_ROOT, workspace):
             registry = paths.agy_mcp_path(root)
             self.assertEqual(json.loads(registry.read_text()), {"mcpServers": {"mine": {"command": "/mine"}}})
-            self.assertFalse(agy_bridge.pending_registration(registry).is_symlink())
+            self.assertFalse(agy_bridge.pending_registration(registry).exists())
 
     def test_disabled_antigravity_settings_damage_does_not_block_other_integrations(self):
         """Unused native files are preserved and diagnosed during package refresh."""
@@ -259,8 +357,10 @@ class ApplyConfigTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(json.dumps(data))
         config_module.save_config(saved)
-        with (mock.patch.object(paths, "WORKFLOW_STATE", self.state / "workflow"),
-              self.inspect_agy_box(box)):
+        source = self.state / "workflow"
+        source.mkdir(parents=True)
+        with (mock.patch.object(paths, "WORKFLOW_STATE", source),
+              self.inspect_agy_box(box, mounts=[self.workflow_bind(source)])):
             self.assertIn("applied updated agent-box package", upgrades.reconcile())
         marker = upgrades.APPLIED_PACKAGE.read_bytes()
         for root in (host, box):

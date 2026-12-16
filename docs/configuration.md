@@ -77,6 +77,10 @@ With workflow permissions enabled, host Antigravity sessions use the launcher’
 another workflow directory or change the XDG or agent-box state directory.
 To select a different workflow directory, set `AGENT_BOX_WORKFLOW_STATE` in the
 host shell before running both `agent-box config apply` and the launcher.
+For workspace boxes, apply and ordinary launches verify an exact writable
+bind from the currently selected directory. A missing, stale or overlapping
+mount removes agent-box’s workflow file rules. Command rules and user
+permissions stay in place. Stop and relaunch the box to change its mounts.
 `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
 to workspace sessions. `agents.agy.remote_control` requests native Remote
 Control for eligible sessions. `agents.agy.statusline` installs

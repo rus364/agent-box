@@ -1,7 +1,6 @@
 
 """Keep Antigravity's shared MCP registrations scoped to a provider PID."""
 from contextlib import ExitStack, contextmanager, suppress
-import errno
 import fcntl
 import hashlib
 import json
@@ -13,7 +12,7 @@ import stat
 import subprocess
 import sys
 
-from . import agy, atomicio, browser_client, host_k3s, notify, paths, personal_browser, pidfd
+from . import agy, agy_settings, browser_client, host_k3s, notify, paths, personal_browser, pidfd
 from .errors import AgentBoxError
 
 LOCK = ".agent-box-agy.lock"
@@ -45,7 +44,7 @@ def server_entry(name):
     return {"command": python, "args": args, "disabled": False}
 
 
-def owned_server(entry, name):
+def matches_server(entry, name):
     return (name in server_names() and isinstance(entry, dict) and entry.keys() == {"command", "args", "disabled"}
             and entry["disabled"] is False and isinstance(entry["args"], list)
             and owned_client([entry["command"], *entry["args"]], "--agy-client", name))
@@ -55,50 +54,75 @@ def pending_registration(path):
     return path.with_name(f".agent-box-{path.name}.pending")
 
 
-def _pending(path):
-    try:
-        return os.readlink(pending_registration(path)) == path.name
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        if exc.errno != errno.EINVAL:
-            raise
-        return False
+def _server_definitions(value, path, key):
+    if not isinstance(value, dict) or any(not matches_server(entry, name) for name, entry in value.items()):
+        raise AgentBoxError(f"Invalid {key} in {path}: expected recorded Antigravity browser entries")
+    return value
+
+
+def _read_registry(path, *, settle):
+    data, original, info = agy_settings.read_mcp_registry(path)
+    if not isinstance(data.get("mcpServers", {}), dict):
+        raise ValueError(f"Invalid mcpServers in {path}: expected named objects")
+    ownership = agy_settings._ownership(pending_registration(path), path, original,
+                                        validate=_server_definitions, empty={}, settle=settle)
+    return data, original, info, ownership
+
+
+def _unchanged(servers, recorded):
+    # Python equates JSON false and zero. Require the native client types
+    # before comparing against the exact recorded definition.
+    return {name: entry for name, entry in recorded.items()
+            if matches_server(servers.get(name), name) and servers[name] == entry}
+
+
+def recovery_registry(root):
+    """Keep user entries in the recovery policy, including matching browser clients."""
+    path = paths.agy_mcp_path(root)
+    with agy_settings._locked(root, path, create=False) as locked:
+        if not locked:
+            return {}
+        data, _, _, (recorded, _, _) = _read_registry(path, settle=False)
+        servers = data.pop("mcpServers", {})
+        for name in _unchanged(servers, recorded):
+            del servers[name]
+        if servers:
+            data["mcpServers"] = servers
+        return data
 
 
 def reconcile_servers(root, names, retiring, *, check=False):
-    return _reconcile(paths.agy_mcp_path(root), names, retiring, check=check)
+    path = paths.agy_mcp_path(root)
+    with agy_settings._locked(root, path, create=False) as locked:
+        return _reconcile(path, names, retiring, check=check) if locked else []
 
 
 def _reconcile(path, names, retiring, *, check=False):
-    from .agy_settings import _style, read_mcp_registry
-
-    pending = _pending(path)
-    if not names and not pending:
+    marker = pending_registration(path)
+    if not names and not os.path.lexists(marker):
         return []
-    data, original, info = read_mcp_registry(path)
-    if not isinstance(data.get("mcpServers", {}), dict):
-        raise ValueError(f"Invalid mcpServers in {path}: expected named objects")
+    data, original, info, ownership = _read_registry(path, settle=not check)
     servers = data.get("mcpServers", {}).copy()
+    added = _unchanged(servers, ownership[0])
+    if retiring:
+        for name in added:
+            del servers[name]
+        added.clear()
     report = []
     for name in server_names():
-        if retiring and pending and owned_server(servers.get(name), name):
-            del servers[name]
         if name in names:
             if name not in servers:
-                servers[name] = server_entry(name)
-            elif not owned_server(servers[name], name):
+                servers[name] = added[name] = server_entry(name)
+            elif not matches_server(servers[name], name):
                 report.append(f"Antigravity: preserved existing {name} in {path}. Cannot register this browser.")
     if check:
         return report
-    if servers != data.get("mcpServers", {}):
-        if names and not pending:
-            # Publish the cleanup receipt first so a killed box can be repaired.
-            pending_registration(path).symlink_to(path.name)
+    changed = servers != data.get("mcpServers", {})
+    if changed:
         data["mcpServers"] = servers
-        atomicio.write_shared_text(path, _style(data, original), original, info, temporary=True)
-    if retiring and pending and not names:
-        atomicio.retire_shared_symlink(pending_registration(path), lambda target: target == path.name)
+    agy_settings._publish(path, data, changed, original, info, marker, ownership, added,
+                          validate=_server_definitions, temporary=True)
+    if retiring and changed and not names:
         report.append(f"retired temporary Antigravity browser registrations in {path}")
     return report
 
@@ -147,7 +171,7 @@ def cleanup(root, *, report=None):
     directory = paths.agy_config_dir(root)
     path = paths.agy_mcp_path(root)
     try:
-        if root.is_symlink() or directory.is_symlink() or not _pending(path):
+        if root.is_symlink() or directory.is_symlink() or not os.path.lexists(pending_registration(path)):
             return []
         folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:

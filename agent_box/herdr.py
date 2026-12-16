@@ -1565,7 +1565,7 @@ def agy_settings_policy(cwd, environment, *, confirmed):
             if path.is_relative_to(home):
                 agy_settings._check_directory(home, path)
             if path == registry:
-                data, _, _ = agy_settings.read_mcp_registry(path)
+                data = agy_bridge.recovery_registry(home)
             else:
                 original, _ = read_shared_file(path)
                 data = {} if original is None else parse_shared_json(original)
@@ -1588,13 +1588,6 @@ def agy_settings_policy(cwd, environment, *, confirmed):
                         return None
                     if current:
                         data["trustedWorkspaces"] = current
-            if path == registry:
-                servers = data.pop("mcpServers", {})
-                if not isinstance(servers, dict):
-                    return None
-                remaining = {key: value for key, value in servers.items() if not agy_bridge.owned_server(value, key)}
-                if remaining:
-                    data["mcpServers"] = remaining
             if data:
                 selection.append([str(path), data])
     except (AgentBoxError, OSError, ValueError):

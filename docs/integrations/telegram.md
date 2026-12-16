@@ -85,7 +85,7 @@ to prompts in the terminal. Phone control is unavailable with MiniMax Code
 0.8.8 on Linux.
 
 Antigravity uses the `agent-box notify agy` command from its native `Stop`
-hook. Interactive terminal status reports also send one notice per blocked
+hook. Canceled turns are silent. Interactive terminal status reports also send one notice per blocked
 episode. Herdr Desktop forwards the same OSC 7501 status to Desktop.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 
