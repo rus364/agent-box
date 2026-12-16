@@ -245,7 +245,7 @@ RUN --mount=type=cache,id=agent-box-apt,target=/var/cache/apt,sharing=locked \
 #
 # Therefore:
 #   - reuse an existing GID;
-#   - rename an existing UID;
+#   - reconcile an existing user's login, home, shell and GID;
 #   - create the user/group normally when UID/GID are free.
 #
 
@@ -281,13 +281,13 @@ RUN set -eux; \
     existing_user="$(getent passwd "${USER_UID}" | cut -d: -f1 || true)"; \
     if [ -n "${existing_user}" ]; then \
         if [ "${existing_user}" != "${USER_NAME}" ]; then \
-            usermod \
-                --login "${USER_NAME}" \
-                --home "${USER_HOME}" \
-                --shell /bin/bash \
-                "${existing_user}"; \
+            usermod --login "${USER_NAME}" "${existing_user}"; \
         fi; \
-        usermod --gid "${USER_GID}" "${USER_NAME}"; \
+        usermod \
+            --home "${USER_HOME}" \
+            --shell /bin/bash \
+            --gid "${USER_GID}" \
+            "${USER_NAME}"; \
     else \
         useradd \
             --uid "${USER_UID}" \

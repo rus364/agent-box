@@ -166,6 +166,34 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(joined.admitted_id, "fixture")
             self.assertEqual(self.plan_launch(["shell"]).args[0].binds, joined.binds)
 
+    def test_redirected_state_allows_shell_only_launches(self):
+        """A redirected Antigravity state directory blocks its use while shell-only boxes still work."""
+        without = self.plan_launch(["shell"]).args[0]
+        self.state.mkdir(parents=True)
+        redirected = self.root / "redirected-agy"
+        self.state.rename(redirected)
+        self.state.symlink_to(redirected, target_is_directory=True)
+
+        existing = replace(without, admitted_id="fixture", creation_config=self.join_policy())
+        for spec, message in (
+            (None, f"cannot verify workspace agy directory: {self.state}"),
+            (existing, agy.STATE_UNAVAILABLE),
+        ):
+            with self.subTest(joining=spec is not None), mock.patch.object(
+                runtime, "existing_workspace_spec", return_value=spec,
+            ):
+                shell = self.plan_launch(["shell"]).args[0]
+                self.assertNotIn(self.target, shell.binds)
+                self.assertEqual(shell.admitted_id, spec.admitted_id if spec is not None else "")
+                self.launch.reset_mock()
+                for argv in (["agy", "login"], ["--agy-state", "shell"]):
+                    with self.subTest(argv=argv):
+                        options, args = launch_options.parse(argv)
+                        with self.assertRaises(AgentBoxError) as error:
+                            runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
+                        self.assertEqual(str(error.exception), message)
+                        self.launch.assert_not_called()
+
     def test_join_snapshots_and_doctor_flags_require_the_managed_bind(self):
         """A shell join keeps the box's state grant, while a native account bind grants nothing."""
         self.target.mkdir(parents=True)

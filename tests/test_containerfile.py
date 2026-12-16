@@ -55,6 +55,38 @@ class IdentityArgsTests(unittest.TestCase):
         creation = text.index("existing_group=")
         self.assertLess(validation, creation, "validation must run before useradd/usermod")
 
+    def test_existing_user_gets_the_host_passwd_home(self):
+        """A matching Ubuntu login still needs the host home for passwd-based state lookup."""
+        layer = next(section for section in containerfile_text().split("\n\n")
+                     if section.startswith("RUN ") and "existing_user=" in section)
+        stubs = """
+getent() {
+    case "$1:$2" in
+        group:1000) printf '%s\\n' 'ubuntu:x:1000:' ;;
+        passwd:1000) printf '%s\\n' 'ubuntu:x:1000:1000::/home/ubuntu:/bin/bash' ;;
+        *) return 1 ;;
+    esac
+}
+usermod() { printf '%s\\n' "$@"; }
+groupmod() { return 1; }
+groupadd() { return 1; }
+useradd() { return 1; }
+mkdir() { :; }
+chown() { :; }
+install() { :; }
+"""
+        result = subprocess.run(
+            ["/bin/sh", "-c", stubs + layer.removeprefix("RUN ")],
+            env={"PATH": os.defpath, "USER_NAME": "ubuntu", "USER_UID": "1000",
+                 "USER_GID": "1000", "USER_HOME": "/var/home/ubuntu"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["--home", "/var/home/ubuntu", "--shell", "/bin/bash", "--gid", "1000", "ubuntu"],
+        )
+
     def test_runtime_command_still_passes_every_required_arg(self):
         from agent_box import runtime
         source = Path(runtime.__file__).read_text()

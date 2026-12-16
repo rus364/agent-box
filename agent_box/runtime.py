@@ -4253,8 +4253,13 @@ def _runtime_main(
         agy.check_bundled_command(rest)
     requested_agy = options.agy_state or (agent == "agy" and not agy.invocation(rest).info)
     config._agy_state = requested_agy
-    expected_agy = (agy_state_root(STATE_ROOT, runtime_state.root.name), False)
-    has_agy_state = existing.binds.get(paths.CONTAINER_AGY_ROOT) == expected_agy if existing is not None else requested_agy
+    if existing is not None:
+        has_agy_state = (
+            paths.CONTAINER_AGY_ROOT in existing.binds
+            and existing.binds[paths.CONTAINER_AGY_ROOT] == (agy_state_root(STATE_ROOT, runtime_state.root.name), False)
+        )
+    else:
+        has_agy_state = requested_agy
     config._agy_state_mounted = has_agy_state
     admits_mcode = mcode_runtime_admitted(config, agent)
     admits_agy = agy_runtime_admitted(config, agent)
