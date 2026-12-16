@@ -45,9 +45,32 @@ def server_entry(name):
 
 
 def matches_server(entry, name):
+    """Recognize recorded client format even when the client can no longer run."""
     return (name in server_names() and isinstance(entry, dict) and entry.keys() == {"command", "args", "disabled"}
             and entry["disabled"] is False and isinstance(entry["args"], list)
             and owned_client([entry["command"], *entry["args"]], "--agy-client", name))
+
+
+def _usable_interpreter(path):
+    try:
+        return (os.path.isabs(path) and os.access(path, os.X_OK)
+                and os.path.samefile(path, "/proc/self/exe"))
+    except (OSError, ValueError):
+        return False
+
+
+def server_conflict(entry, name, path):
+    preserved = f"Antigravity: preserved existing {name} in {path}. Cannot register this browser."
+    if not matches_server(entry, name):
+        return preserved
+    if entry["args"][3].partition("\n")[2] != CLIENT:
+        return f"{preserved} The embedded client differs from the current agent-box browser client."
+    interpreter = entry["command"]
+    # A process-specific alias can resolve to Python here and to agy at exec.
+    if (interpreter not in (sys.executable, os.path.realpath(sys.executable))
+            or not _usable_interpreter(interpreter)):
+        return f"{preserved} The command does not resolve to the current agent-box Python interpreter."
+    return None
 
 
 def pending_registration(path):
@@ -113,8 +136,8 @@ def _reconcile(path, names, retiring, *, check=False):
         if name in names:
             if name not in servers:
                 servers[name] = added[name] = server_entry(name)
-            elif not matches_server(servers[name], name):
-                report.append(f"Antigravity: preserved existing {name} in {path}. Cannot register this browser.")
+            elif problem := server_conflict(servers[name], name, path):
+                report.append(problem)
     if check:
         return report
     changed = servers != data.get("mcpServers", {})
@@ -304,7 +327,7 @@ def _start_observer(folder, lock, browsers):
 
 @contextmanager
 def _registration(root, browsers):
-    if not os.path.isabs(sys.executable) or not os.path.samefile(sys.executable, "/proc/self/exe"):
+    if not _usable_interpreter(sys.executable):
         raise ValueError("cannot relaunch the agent-box Python interpreter")
     directory = paths.agy_config_dir(root)
     if root.is_symlink():

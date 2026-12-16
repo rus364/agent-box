@@ -183,6 +183,46 @@ class AgyBridgeTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(pending))
         self.assertEqual(json.loads(self.registry.read_text()), {"mcpServers": existing, "custom": True})
 
+    def test_unowned_browser_with_valid_digest_still_requires_a_compatible_client(self):
+        """Checks and registration diagnose stale commands without executing or replacing them."""
+        self.registry.parent.mkdir()
+        for override, expected in (({"interpreter": str(self.root / "missing-python")}, "Python interpreter"),
+                                   ({"interpreter": "/proc/self/exe"}, "Python interpreter"),
+                                   ({"source": "# edited"}, "embedded client differs")):
+            with self.subTest(override=override):
+                python, *args = agy_bridge.client_command("--agy-client", self.isolated, **override)
+                self.registry.write_text(json.dumps({"mcpServers": {
+                    self.isolated: {"command": python, "args": args, "disabled": False},
+                }}))
+                before = self.registry.read_bytes()
+                with (mock.patch("agent_box.config.effective_config", return_value=Config()),
+                      mock.patch.object(agy_bridge, "_start_observer"),
+                      mock.patch.object(subprocess, "Popen", side_effect=AssertionError("executed a stored command"))):
+                    with contextlib.redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as exit_code:
+                        cli.config_command(["check", "agy"])
+                    self.assertEqual(exit_code.exception.code, 1)
+                    self.assertIn(expected, error.getvalue())
+                    self.assertIn(str(self.registry), error.getvalue())
+                    with agy_bridge._registration(self.root, {self.isolated: ["fixture"]}) as report:
+                        self.assertIn(expected, report[0])
+                        self.assertIn(str(self.registry), report[0])
+                self.assertEqual(self.registry.read_bytes(), before)
+                self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
+
+    def test_cleanup_retires_a_recorded_client_after_its_interpreter_disappears(self):
+        """Install changes cannot strand an unchanged owned definition in the shared profile."""
+        self.registry.parent.mkdir()
+        (self.registry.parent / agy_bridge.LOCK).touch()
+        interpreter = self.root / "old-python"
+        interpreter.symlink_to(sys.executable)
+        with mock.patch.object(sys, "executable", str(interpreter)):
+            agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
+        interpreter.unlink()
+        self.assertTrue(agy_bridge.pending_registration(self.registry).is_file())
+        self.assertEqual(agy_bridge.cleanup(self.root), [])
+        self.assertFalse(agy_bridge.pending_registration(self.registry).exists())
+        self.assertEqual(json.loads(self.registry.read_bytes()), {"mcpServers": {}})
+
     def test_interrupted_mcp_exchange_resolves_whether_publication_happened(self):
         """Both sides of registry publication retain identical preexisting definitions."""
         self.registry.parent.mkdir()

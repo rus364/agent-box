@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import TestCase, mock
 
 from agent_box import (
-    agy, agy_settings, cli, config, launch_options, mcode, migrations, paths, project_config, runtime, upgrades,
+    agy, agy_settings, cli, config, herdr, launch_options, mcode, migrations, paths, project_config, runtime, upgrades,
 )
 from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
 from agent_box.errors import AgentBoxError
@@ -352,6 +352,42 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertIn("Cannot verify the workspace box", runtime.prepare_agy_box_profile(spec)[0])
         self.assertEqual(agy_settings.cleanup_workspace_states(runtime.STATE_ROOT), [])
         self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
+
+    def test_herdr_box_recovery_leaves_removed_native_permission_for_policy_check(self):
+        """Replacing a lost pane must not restore a removed grant before Herdr compares policy."""
+        container, _ = self.agy_container_fixture()
+        self.config.agents.agy.workflow_permissions = True
+        profile = paths.agy_settings_path(self.state)
+        marker = paths.agy_permissions_marker_path(self.state)
+        args = ["agy", "--conversation", "12345678-abcd-1234-abcd-123456789012"]
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "load_config", return_value=self.config),
+              mock.patch.object(config, "load_config", return_value=self.config),
+              mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(upgrades, "apply_lock", side_effect=contextlib.nullcontext)):
+            ordinary = self.plan_launch(args).args[0]
+            self.assertTrue(ordinary.setup_agy)
+            runtime.prepare_agy_box_profile(ordinary, reconcile=ordinary.setup_agy)
+            original = profile.read_bytes()
+            owned = marker.read_bytes()
+            policy = json.loads(original)
+            policy["permissions"]["allow"].remove("command(git fetch)")
+            profile.write_text(json.dumps(policy))
+            edited = profile.read_bytes()
+
+            with (mock.patch.object(herdr, "recovering", return_value=True),
+                  mock.patch.object(herdr, "require_recovery_terminal"),
+                  mock.patch.object(runtime, "apply_config", wraps=runtime.apply_config) as apply):
+                replacement = self.plan_launch(args).args[0]
+                self.assertTrue(replacement.requires_agy_profile)
+                self.assertTrue(replacement.agy_conversation)
+                runtime.prepare_agy_box_profile(replacement, reconcile=replacement.setup_agy)
+                apply.assert_not_called()
+            self.assertEqual(profile.read_bytes(), edited)
+            self.assertEqual(marker.read_bytes(), owned)
+
+            runtime.prepare_agy_box_profile(ordinary, reconcile=ordinary.setup_agy)
+            self.assertEqual(json.loads(profile.read_bytes()), json.loads(original))
 
     def agy_container_fixture(self, *, target=None):
         self.state.mkdir(parents=True)

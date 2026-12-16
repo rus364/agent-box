@@ -4515,7 +4515,9 @@ def _runtime_main(
                                             cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
         else:
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
-        setup_agy = apply_integrations and has_agy_state and agent != "doctor" and not (agy_call and agy_call.read_only)
+        # Herdr must compare the original native policy before setup can change it.
+        setup_agy = (apply_integrations and not herdr.recovering() and has_agy_state
+                     and agent != "doctor" and not (agy_call and agy_call.read_only))
         if setup_agy or requested_agy:
             spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy,
                            agy_conversation=bool(agy_call and agy_call.conversation))

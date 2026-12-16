@@ -84,9 +84,10 @@ root conversation. After a crash, Herdr resumes the confirmed ID with
 `agy --conversation ID` in the original worktree and account. Resume aliases
 `--resume` and `-r` and the latest-conversation selectors `--continue` and
 `-c` can also record the exact selected ID. Box recovery uses the original
-private Antigravity state. If the account, workspace trust or settings
-change, use manual recovery. A refreshed OAuth credential can require
-manual recovery. Antigravity launches always use the system account’s
+private Antigravity state and checks its current settings without reapplying
+them. If the account, workspace trust or native settings (including permissions)
+change, use manual recovery. A refreshed OAuth credential can require manual
+recovery. Antigravity launches always use the system account’s
 passwd home. Herdr checks it before accepting account evidence and
 rechecks linked-worktree Git access during cold recovery. Remote Control
 and other session-only flags retain live reattachment.

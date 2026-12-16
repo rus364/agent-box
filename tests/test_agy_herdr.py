@@ -236,6 +236,10 @@ class AgyHerdrTests(unittest.TestCase):
         def replace(args, package, restored_options):
             self.assertEqual(args, ["agy", "--conversation", CONVERSATION])
             self.assertTrue(restored_options.agy_state)
+            with (mock.patch.object(herdr, "native_policy", return_value="c" * 64),
+                  self.assertRaisesRegex(HerdrStateUnavailable, "native provider settings changed")):
+                herdr.start_record("e" * 32, "agy", workspace, config, restored_options,
+                                   args[1:], "", created_ms=23, spec=spec)
             # The initial policy still matches. The confirmed trust differs.
             with self.assertRaisesRegex(HerdrStateUnavailable, "confirmed Antigravity"):
                 herdr.start_record("e" * 32, "agy", workspace, config, restored_options,

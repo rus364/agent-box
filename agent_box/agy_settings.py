@@ -553,8 +553,8 @@ def check_profile(root=None):
                     errors.append(f"Invalid mcpServers in {path}: expected named objects")
                 else:
                     for key in agy_bridge.server_names():
-                        if key in servers and not agy_bridge.matches_server(servers[key], key):
-                            errors.append(f"Existing Antigravity MCP server {key} in {path}")
+                        if key in servers and (problem := agy_bridge.server_conflict(servers[key], key, path)):
+                            errors.append(problem)
             else:
                 _skill_entries(content, path)
         except (AgentBoxError, OSError, RecursionError, ValueError) as exc:

@@ -41,7 +41,10 @@ for each requested browser. The registry is shared by concurrent sessions.
 Its local client checks the parent PID and presents an empty tool list to any
 session without that browser grant. Isolated and personal browser grants are
 checked independently. Existing servers with either name are kept, including
-those identical to an agent-box client. The last observer removes only
+those identical to an agent-box client. `agent-box config check agy` and
+browser-enabled launches report a conflict when a reserved name points to a
+different embedded client or an interpreter agent-box cannot verify. The checks
+read the stored command without running it. The last observer removes only
 unchanged entries the launcher recorded adding. After an interrupted launch,
 `agent-box config apply`, uninstall or the next browser-enabled launch can
 clean up an abandoned registration. If an intervening edit makes the
