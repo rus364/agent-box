@@ -140,7 +140,7 @@ _AFTER_LINK = re.compile(r"(?:[*_~:)\x60]|</\w+>)*\s+")
 _HEADING_MARKS = re.compile(r"(?:[\s*_~>#:.,]|<[a-zA-Z][\w-]*" + OPEN_TAG_END + r"|</[\w-]+\s*>)*")
 _PROBLEM = re.compile(r"[—–-]\s+")
 _COORDINATE = re.compile(r"(?::|#L)[0-9]")
-_LOCATION_BREAK = re.compile(r"\s[—–-]\s+|(?::|#L)[0-9]+(?=[:\s])")
+_LOCATION_BREAK = re.compile(r"\s[—–-]\s+|(?::|#L)[0-9]+(?:[-–]L?[0-9]+)?(?=[:\s\x60])")
 _SOURCE_END = re.compile(r"(?::|#L)[0-9]+(?:[-–]L?[0-9]+)?[\])>*_~\x60]*\s+[—–-]\s+")
 _LOCATION = re.compile(r"\S+(?::|#L)[0-9]|\[?[^\[\]]*(?::|#L)[0-9]+(?:\]|:\s|\s+[—–-]\s+)")
 _SOURCE_LINK = re.compile(r"[*_`~]*\[[^\]]*" + INLINE_TARGET.pattern, re.X)
@@ -367,8 +367,9 @@ def severity_labels(line):
         yield finding[1]
         # An incomplete first bullet can consume the next one as its
         # location. Only a single code span can quote the entire path.
-        path = finding[2].rsplit(":", 1)[0]
-        if next(code_spans(path), None) == (0, len(path)):
+        location = finding[2]
+        path = location.rsplit(":", 1)[0]
+        if next(code_spans(location), None) == (0, len(location)) or next(code_spans(path), None) == (0, len(path)):
             return
         line = re.sub(r"<[^<>]*>", "", decode_entities(finding[2]))
         end = 0

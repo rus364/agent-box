@@ -201,7 +201,7 @@ class BehaviorDeliveryTests(WorkflowCase):
                 self.assertIn(reviewer_guidance, handoff)
                 self.assertNotIn("Workflow behavior (coordinator)", handoff)
                 for guidance in (
-                    "After the verdict line, note inspected areas and explicitly list any uninspected scope",
+                    "After the verdict line, add a concise Coverage: line naming inspected areas",
                     "CRITICAL — reachable user data loss in a supported workflow",
                     "MEDIUM — a reachable defect in a realistic edge or error path, or a test gap hiding one",
                 ):

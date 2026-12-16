@@ -634,6 +634,19 @@ class ProviderRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.ProviderFailure, "control syntax"):
             runner.redact_report(f"{prefix}`src/a.py:20–25` — bug", set(), {"20"}, set())
 
+    def test_ranged_and_backticked_citations_preserve_severity_boundaries(self):
+        """A range cannot swallow a second severity, and a full backticked citation keeps literal brackets in paths."""
+        from agent_box import provider_runner as runner
+        for separator in ("-", "–"):
+            report = f"Verdict: NEEDS_WORK\n- [LOW] ui.py:12{separator}14 typo. [HIGH] auth.py:31 — missing authorization\n"
+            with self.subTest(separator=separator), self.assertRaisesRegex(runner.ProviderFailure, "malformed finding"):
+                runner.review_report(report)
+        quoted = "Verdict: NEEDS_WORK\n- [HIGH] `notes 2. [HIGH] draft.md:7–9` — problem\n"
+        self.assertEqual(
+            runner.review_report(quoted)["findings"],
+            [{"severity": "HIGH", "location": "`notes 2. [HIGH] draft.md:7–9`"}],
+        )
+
     def test_redaction_cannot_turn_an_example_into_a_control(self):
         """A replacement of the opening delimiter must not expose previously quoted outcomes."""
         from agent_box import provider_runner as runner

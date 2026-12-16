@@ -631,9 +631,12 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                 cached = record.get("report_delivery", {}).get("text", report)
                 if len(cached.encode("utf-8")) > config.workflow.text_max_bytes and reconcile and state is not None:
                     from .text_summary import compact
-                    from .provider_runner import VERDICT_LINE, FINDING
+                    from .provider_runner import FINDING, VERDICT_LINE, marker_lines, report_fences
                     binding.require_task_projects(adapter, [adapter.get(task.id)])
+                    coverage_line = re.compile(r"^[ \t#*_`]*Coverage[*_`]*[ \t]*:", re.I)
+                    fences = report_fences(report, VERDICT_LINE, FINDING) or {}
                     protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
+                    protected.extend(line for line in marker_lines(report, fences) if coverage_line.match(line))
                     text, summary = compact(report, config, root, label="reviewer report", protected=protected)
                     parsed = review_report(text)
                     original = value["output"]["report"]
@@ -2094,8 +2097,8 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         "For every candidate finding, ask \"then what?\" and trace its consequences until they reach a concrete "
         "correctness, user, operational, security or maintainability impact. If the chain depends on implausible "
         "assumptions or cannot reach concrete impact, discard the finding. Prefer leaving correct code unchanged.\n"
-        "After the verdict line, note inspected areas and explicitly list any uninspected scope, caller or check, "
-        "or contract ambiguity outside findings.\n"
+        "After the verdict line, add a concise Coverage: line naming inspected areas and any uninspected scope, "
+        "caller, check or contract ambiguity outside findings.\n"
     )
     prompt += review_language(language)
     from .workflow_behavior import instructions

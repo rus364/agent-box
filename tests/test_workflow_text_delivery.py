@@ -657,6 +657,20 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(self.run_workflow("inspect", "1")["plan_sync"]["last_result"]["report"], result["report"])
         run.assert_not_called()
 
+    def test_oversized_review_summary_preserves_coverage_disclosure(self):
+        """A scout summary must not drop uninspected scope disclosed on a Coverage: line."""
+        finding = "- [HIGH] change.py:1 — Preserve the boundary."
+        coverage = "Coverage: inspected change.py; uninspected: cleanup path."
+        report = f"Verdict: NEEDS_WORK\n{finding}\n{coverage}\n" + "x" * 70000
+        omitted = f"Verdict: NEEDS_WORK\n{finding}\nConfirmed."
+        kept = f"Verdict: NEEDS_WORK\n{finding}\n{coverage}\nConfirmed."
+        with patch.object(workflow, "run", side_effect=[answer(report), omitted]):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+                self.run_workflow("review", "1", "--managed")
+        with patch.object(workflow, "run", return_value=kept):
+            result = self.run_workflow("review-result", "1", "--reconcile")
+        self.assertIn(coverage, result["report"])
+
     def test_summary_failure_never_recurses_or_weakens_required_outcomes(self):
         """An invalid or oversized scout answer stops once, keeping the original available to its owner."""
         source = "x" * 70000 + "\nSync: UPDATED\n"
