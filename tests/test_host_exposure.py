@@ -19,7 +19,7 @@ from agent_box.config import Config
 from agent_box.workspace import Workspace
 
 
-def _argv(config, env=None, gh_token="gho_secrettoken"):
+def _argv(config, env=None, gh_token="gho_secrettoken", agent="claude"):
     """Full podman argv for one run, with `gh auth token` on the host faked."""
     tmp = tempfile.TemporaryDirectory()
     project = Path(tmp.name) / "project"
@@ -44,7 +44,7 @@ def _argv(config, env=None, gh_token="gho_secrettoken"):
              mock.patch.object(runtime.shutil, "which", return_value="/usr/bin/gh"), \
              mock.patch.object(runtime.subprocess, "run",
                                return_value=mock.Mock(returncode=0, stdout=gh_token + "\n")):
-            return runtime.container_argv(Workspace(project, project), [], project, ["claude"], config)
+            return runtime.container_argv(Workspace(project, project), [], project, [agent], config)
     finally:
         tmp.cleanup()
 
@@ -116,6 +116,15 @@ class ProviderEnvTests(unittest.TestCase):
         self.assertIn("--env=ANTHROPIC_API_KEY", argv)
         # By name, never by value: the argv is world-readable through /proc.
         self.assertNotIn("sk-test", " ".join(argv))
+
+    def test_antigravity_receives_common_transport_without_provider_grants(self):
+        """Claude's credential and endpoint switches cannot implicitly grant them to Antigravity."""
+        config = Config()
+        config.agents.host_env.api_keys = True
+        argv = _argv(config, agent="agy", env={"HTTPS_PROXY": "http://proxy:3128",
+                                             "ANTHROPIC_API_KEY": "test", "ANTHROPIC_BASE_URL": "http://private"})
+        self.assertIn("--env=HTTPS_PROXY", argv)
+        self.assertFalse(any(flag.startswith("--env=ANTHROPIC") for flag in argv))
 
     def test_transport_settings_forwarded_by_default(self):
         argv = _argv(Config(), env={"HTTPS_PROXY": "http://proxy:3128"})

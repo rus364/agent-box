@@ -86,7 +86,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_enabled', return_value=False),
               mock.patch.dict(os.environ, {'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'}),
               mock.patch.object(runtime.subprocess, 'call', return_value=0) as launch):
-            for agent in ('codex', 'claude'):
+            for agent in ('codex', 'claude', 'agy'):
                 with self.subTest(agent=agent):
                     self.assertEqual(runtime.host_main(agent, ['--version']), 0)
                     env = launch.call_args.kwargs['env']
@@ -271,6 +271,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
         profiles = runtime.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
         self.existing.binds[runtime.CONTAINER_MCODE_ROOT] = (profiles, False)
+        agy_state = paths.agy_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
+        self.existing.binds[paths.CONTAINER_AGY_ROOT] = (agy_state, False)
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})
         proxy = self.proxy.environment()
         with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
@@ -281,7 +283,8 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_enabled', return_value=False),
               mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
               mock.patch.object(runtime, 'launch_in_workspace_container', return_value=0) as launch):
-            for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('mcode', False), ('mcode', True), ('shell', False)):
+            for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('mcode', False),
+                                     ('mcode', True), ('agy', False), ('agy', True), ('shell', False)):
                 self.proxy.enabled = not inherited
                 source = {**proxy, 'NO_PROXY': '*', 'HTTP_PROXY': 'http://old:80'} if inherited else {}
                 with (self.subTest(agent=agent, inherited=inherited),

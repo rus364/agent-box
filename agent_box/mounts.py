@@ -109,11 +109,21 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
         for source in tuple(sources):
             with suppress(OSError, RuntimeError):
                 sources.add(source.resolve())
+    agy_root = paths.CONTAINER_AGY_ROOT
+    managed_agy = any(Path(destination) == agy_root and (source is None or Path(source) != agy_root)
+                      for destination, (source, _) in binds.items())
+    managed = {paths.CONTAINER_MCODE_ROOT: "MiniMax profile",
+               paths.CONTAINER_LAUNCH_ENV: "launch environment",
+               agy_root: "Antigravity CLI state"}
     for destination, (source, read_only) in binds.items():
         target = Path(destination)
         if any(_is_within(path, target) or _is_within(target, path) for path in reserved_destinations):
             raise MountError(f"mount {target} overlaps private container IPC")
+        if managed_agy and target != agy_root and (_is_within(target, agy_root) or _is_within(agy_root, target)):
+            raise MountError(f"mount {target} overlaps managed Antigravity CLI state")
         if not source:
+            if target == agy_root:
+                raise MountError("invalid managed Antigravity CLI state mount")
             continue
         original = Path(source)
         try:
@@ -123,10 +133,12 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
         # Only the launcher maps a directory to this distinct destination.
         # Explicit mounts, including the browser's, always use identical paths.
         allowed = ()
-        if target in (paths.CONTAINER_MCODE_ROOT, paths.CONTAINER_LAUNCH_ENV):
-            if read_only or original == target or not paths.is_workspace_private_root(original, source, target):
-                purpose = "MiniMax profile" if target == paths.CONTAINER_MCODE_ROOT else "launch environment"
-                raise MountError(f"invalid managed {purpose} mount")
+        if target in managed and (
+            target != agy_root or original != target or _is_within(source, paths.HOST_PRIVATE_STATE_ROOT)
+        ):
+            if (read_only or (target != agy_root and original == target)
+                    or not paths.is_workspace_private_root(original, source, target)):
+                raise MountError(f"invalid managed {managed[target]} mount")
             private = paths.workspace_mount_boundary(target)
             allowed = (private, private.resolve())
         if any(path not in allowed and (_is_within(path, source) or _is_within(source, path)) for path in protected):

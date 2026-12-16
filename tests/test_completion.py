@@ -51,6 +51,8 @@ class CandidateTests(unittest.TestCase):
         offered = set(words("")[1])
         self.assertEqual(offered & completion.HIDDEN, set())
         self.assertIn("completion", offered)
+        self.assertEqual(words("--host ag")[1], ["agy"])
+        self.assertEqual(words("--agy-st")[1], ["--agy-state"])
 
     def test_option_values_come_from_their_choices_never_placeholders(self):
         self.assertEqual(words("--review ")[1], ["off", "auto", "always"])
@@ -65,8 +67,8 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(words("--host --no-push co")[1], ["codex", "config", "completion"])
 
     def test_agent_arguments_complete_as_files(self):
-        """After claude/codex, or a flag that is not agent-box's, the words belong to the agent."""
-        for line in ("claude -", "--host codex exec ", "--model ", "-- claude "):
+        """The launcher leaves completion after an agent name to the selected CLI."""
+        for line in ("claude -", "--host codex exec ", "agy --settings ", "--model ", "-- claude "):
             with self.subTest(line=line):
                 self.assertEqual(words(line), ("files", []))
 

@@ -38,7 +38,7 @@ from . import personal_browser, clipboard, herdr, workflow_state
 from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
-from . import k3s, browser, host_k3s, mcode, mcode_bridge
+from . import agy, browser, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json
@@ -80,6 +80,7 @@ from .paths import (
     host_browser_output_root,
     private_host_launch_root,
     mcode_state_root,
+    agy_state_root,
     workspace_launch_root,
     HOST_RUNTIME_DIR,
     HOST_SESSIONS_ROOT,
@@ -121,7 +122,8 @@ KEEPER_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/keeper.sh"
 #: script whose output belongs on the caller's stdout.
 TMUX_AGENTS = frozenset((*LAUNCH_AGENTS, "shell"))
 BOX_COMMANDS = TMUX_AGENTS | {"doctor"}
-BROWSER_AGENTS = frozenset(LAUNCH_AGENTS)
+BROWSER_AGENTS = frozenset({"claude", "codex", "mcode"})
+NOTIFICATION_AGENTS = frozenset({"claude", "codex", "mcode"})
 CONTAINER_RUNTIME_PATH = (
     f"{HOST_HOME}/.local/share/mise/shims:{HOST_HOME}/.cargo/bin:/usr/local/bin:{HOST_HOME}/.local/bin:"
     "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -952,7 +954,8 @@ def workspace_state_root(workspace_id: str) -> Path:
 def workspace_private_mounts(workspace_id: str) -> dict[Path, Path]:
     """Per-workspace mounts outside the state tree also need shutdown checks."""
     return {CONTAINER_LAUNCH_ENV: workspace_launch_root(STATE_ROOT, workspace_id),
-            CONTAINER_MCODE_ROOT: mcode_state_root(STATE_ROOT, workspace_id)}
+            CONTAINER_MCODE_ROOT: mcode_state_root(STATE_ROOT, workspace_id),
+            paths.CONTAINER_AGY_ROOT: agy_state_root(STATE_ROOT, workspace_id)}
 
 
 def workspace_state_dirs(workspace_id: str) -> list[Path]:
@@ -1014,6 +1017,8 @@ def prepare_container_lifetime_state(
     ensure_state_dirs()
     if getattr(config, "_mcode_state", False):
         mcode_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if getattr(config, "_agy_state", False):
+        agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
@@ -1609,10 +1614,15 @@ def mcode_runtime_admitted(config: Config, agent: str | None = None) -> bool:
     )
 
 
+def agy_runtime_admitted(config: Config, agent: str | None = None) -> bool:
+    selected = config.agents.default if agent is None else agent
+    return selected == "agy" or getattr(config, "_agy_state", False)
+
+
 def workspace_binds(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None, mount_notifications: bool = True,
-    runtime_state: WorkspaceRuntimeState | None = None, *, check_mcode: bool = False,
+    runtime_state: WorkspaceRuntimeState | None = None, *, check_mcode: bool = False, check_agy: bool = False,
 ) -> dict[Path, tuple[Path, bool]]:
     """Choose the effective source and access mode at each bind destination.
 
@@ -1735,6 +1745,8 @@ def workspace_binds(
         binds[PULSE_DIR] = (PULSE_DIR, True)
     if check_mcode:
         mcode.check_image_mounts(binds)
+    if check_agy:
+        agy.check_image_mounts(binds)
     if mount_workspace_runtime_state:
         if any(dst.is_relative_to(CONTAINER_LAUNCH_ENV) or CONTAINER_LAUNCH_ENV.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the private launch environment directory")
@@ -1743,6 +1755,11 @@ def workspace_binds(
         if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
         binds[CONTAINER_MCODE_ROOT] = (mcode_state_root(STATE_ROOT, runtime_state.root.name), False)
+    if mount_workspace_runtime_state and getattr(config, "_agy_state", False):
+        target = paths.CONTAINER_AGY_ROOT
+        if any(dst.is_relative_to(target) or target.is_relative_to(dst) for dst in binds):
+            raise AgentBoxError("A mount overlaps the managed Antigravity CLI state directory")
+        binds[target] = (agy_state_root(STATE_ROOT, runtime_state.root.name), False)
     return binds
 
 
@@ -2374,7 +2391,7 @@ def base_podman_args(
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = legacy_runtime_state(workspace)
     binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications,
-                            check_mcode=mcode_runtime_admitted(config, agent))
+                            check_mcode=mcode_runtime_admitted(config, agent), check_agy=agy_runtime_admitted(config, agent))
     protect_mounts(binds)
     prepare_container_lifetime_state(
         config, mount_notifications=mount_notifications, runtime_state=runtime_state,
@@ -2439,6 +2456,7 @@ class WorkspaceContainerSpec:
     cluster_start: k3s.PreparedCluster | None = field(default=None, repr=False, compare=False)
     joined_cluster: tuple[str, str, int] | None = None
     check_mcode: bool = False
+    check_agy: bool = False
 
 
 def explicit_mounts_hash(mounts):
@@ -2450,16 +2468,18 @@ def explicit_mounts_hash(mounts):
 def workspace_container_spec(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path, config: Config,
     kvm: bool = True, *, image: str = "", scoped_handoffs=True, binds=None,
-    cluster_start: k3s.PreparedCluster | None = None, check_mcode: bool | None = None,
+    cluster_start: k3s.PreparedCluster | None = None, check_mcode: bool | None = None, check_agy: bool | None = None,
 ) -> WorkspaceContainerSpec:
     """Plan the immutable box and carry the current launch's mount admission policy."""
     image = image or IMAGE
     runtime_state = workspace_runtime_state(workspace)
     if check_mcode is None:
         check_mcode = mcode_runtime_admitted(config)
+    if check_agy is None:
+        check_agy = agy_runtime_admitted(config)
     if binds is None:
         binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state,
-                                check_mcode=check_mcode)
+                                check_mcode=check_mcode, check_agy=check_agy)
     lifetime = container_lifetime_args(
         workspace, extra_mounts, script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm, binds=binds,
     )
@@ -2515,6 +2535,7 @@ def workspace_container_spec(
         browser_mounts=plan_mounts(extra_mounts),
         binds=binds,
         check_mcode=check_mcode,
+        check_agy=check_agy,
         workflow_seed=box_workflow_seed(binds, workspace, config, scoped_handoffs=scoped_handoffs),
         create_argv=[
             "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
@@ -2667,10 +2688,12 @@ def protect_mounts(binds):
         raise AgentBoxError(str(exc)) from exc
 
 
-def protect_container_mounts(container, *, check_mcode: bool = False):
+def protect_container_mounts(container, *, check_mcode: bool = False, check_agy: bool = False):
     binds = inspected_bind_mounts(container)
     if check_mcode:
         mcode.check_image_mounts(binds)
+    if check_agy:
+        agy.check_image_mounts(binds)
     protect_mounts(binds)
 
 
@@ -3050,7 +3073,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         current = _wait_for_exiting_keeper(spec.name, current)
     require_workspace_launchable(current)
     if current and current.get("State", {}).get("Status") == "running":
-        protect_container_mounts(current, check_mcode=spec.check_mcode)
+        protect_container_mounts(current, check_mcode=spec.check_mcode, check_agy=spec.check_agy)
     if spec.admitted_id:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
@@ -3109,6 +3132,8 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         # applied first; a disposable new box starts empty as well.
         if spec.check_mcode:
             mcode.check_image_mounts(spec.binds)
+        if spec.check_agy:
+            agy.check_image_mounts(spec.binds)
         protect_mounts(spec.binds)
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
@@ -3140,8 +3165,8 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
                 raise AgentBoxError(detail)
             _confirm_creation_policy(winner, spec)
             running = winner.get("State", {}).get("Status") == "running"
-            if running or spec.check_mcode:
-                protect_container_mounts(winner, check_mcode=spec.check_mcode)
+            if running or spec.check_mcode or spec.check_agy:
+                protect_container_mounts(winner, check_mcode=spec.check_mcode, check_agy=spec.check_agy)
             if running:
                 return
     started = subprocess.run(["podman", "start", spec.name], text=True, capture_output=True)
@@ -3437,7 +3462,6 @@ def workspace_has_box_state(root: Path) -> bool:
 
 def uninstall_workspace_mounts():
     """Account and launch mounts survive consumption of the last handoff."""
-    from .paths import is_workspace_private_root
     for target, root in workspace_private_mounts("").items():
         try:
             directories = list(root.iterdir())
@@ -3446,8 +3470,8 @@ def uninstall_workspace_mounts():
         for directory in directories:
             if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
                 continue
-            if not is_workspace_private_root(directory, directory.resolve(), target):
-                kind = "launch" if target == CONTAINER_LAUNCH_ENV else target.name
+            if not paths.is_workspace_private_root(directory, directory.resolve(), target):
+                kind = "launch" if target == CONTAINER_LAUNCH_ENV else paths.workspace_private_kind(target)
                 raise AgentBoxError(f"cannot verify workspace {kind} directory: {directory}")
             yield directory, target
 
@@ -3746,7 +3770,7 @@ def session_notifications(config, agent, rest, *, host_env=None):
     """Choose one complete grant before any literal session environment overrides."""
     env = os.environ if host_env is None else host_env
     off = notify_module.NOTIFY_OFF_ENV
-    if (agent not in LAUNCH_AGENTS or getattr(config, "_launch", {}).get("notify") is False
+    if (agent not in NOTIFICATION_AGENTS or getattr(config, "_launch", {}).get("notify") is False
             or config.box.env.set.get(off, env.get(off))):
         return {}
     session = (is_claude_session_invocation(rest) if agent == "claude"
@@ -3791,7 +3815,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
         forwarded.extend(user_env(config, environment=env))
-    if agent in ("codex", "claude"):
+    if agent in ("codex", "claude", "agy"):
         env.pop(mcode.BROKER, None)
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != mcode.BROKER]
     for index, item in enumerate(forwarded):
@@ -3846,6 +3870,26 @@ else
   mcode_version="blocked (${mcode_mount_error:-could not verify workspace mounts})"
 fi
 printf "%-20s %s\n" "mcode:" "$mcode_version"
+agy_report=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+try:
+    from agent_box import agy
+    from agent_box.errors import AgentBoxError
+except ImportError:
+    print("missing runtime support (run agent-box update and restart the box)")
+    sys.exit(0)
+
+try:
+    agy.check_local_image_mounts()
+    version, _ = agy.probe_image()
+    print(version, "(persistent workspace state)" if agy.state_mounted() else "(no workspace state)")
+except AgentBoxError as exc:
+    print(exc)
+PY
+)
+printf "%-20s %s\n" "agy:" "$agy_report"
 printf "%-20s %s\n" "bun:" "$(bun --version)"
 printf "%-20s %s\n" "python:" "$(python --version 2>&1)"
 printf "%-20s %s\n" "uv:" "$(uv --version)"
@@ -4199,8 +4243,19 @@ def _runtime_main(
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
     config._mcode_state = requested_profiles
+    if agent == "agy":
+        agy.check_bundled_command(rest)
+    requested_agy = options.agy_state or (agent == "agy" and not agy.invocation(rest).info)
+    config._agy_state = requested_agy
     admits_mcode = mcode_runtime_admitted(config, agent)
+    admits_agy = agy_runtime_admitted(config, agent)
     if existing is not None:
+        if admits_agy:
+            agy.check_image_mounts(existing.binds)
+        if requested_agy:
+            state = agy_state_root(STATE_ROOT, runtime_state.root.name)
+            if existing.binds.get(paths.CONTAINER_AGY_ROOT) != (state, False):
+                raise AgentBoxError(agy.STATE_UNAVAILABLE)
         if admits_mcode:
             mcode.check_image_mounts(existing.binds)
         if requested_profiles:
@@ -4222,7 +4277,7 @@ def _runtime_main(
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
         binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state,
-                                check_mcode=admits_mcode)
+                                check_mcode=admits_mcode, check_agy=admits_agy)
         protect_mounts(binds)
     else:
         protect_mounts(existing.binds)
@@ -4243,7 +4298,8 @@ def _runtime_main(
     # launch. This layer only reads the choices and prepares runtime state.
 
     # Decided before the channel is claimed, because the claim records it.
-    desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
+    desktop_created = (desktop_launch(config, agent, rest, register=apply_integrations)
+                       if desktop_recovery and agent != "agy" else None)
     # A failed admission can indicate a writable launcher bundle. Retrying
     # must use the ordinary provider path without loading any Desktop helper.
     herdr_terminal = bool(desktop_created)
@@ -4252,12 +4308,12 @@ def _runtime_main(
                                  options=options, environment=(settings | data) if agent == "mcode" else None,
                                  mounts=existing.browser_mounts if existing else extra_mounts))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
-    detachable = options.tmux and (agent != "mcode" or mcode.interactive(rest))
+    detachable = options.tmux and (agent != "mcode" or mcode.interactive(rest)) and (agent != "agy" or agy.interactive(rest))
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, detachable) else None
     if session is None:
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    session_tools = agent != "mcode" or (apply_integrations and mcode.interactive(rest, batch=True))
+    session_tools = agent != "agy" and (agent != "mcode" or (apply_integrations and mcode.interactive(rest, batch=True)))
     browser_dir = browser_session(config, workspace, runtime_state, agent) if session_tools else None
     if browser_dir is not None:
         try:
@@ -4338,6 +4394,8 @@ def _runtime_main(
                                             desktop=bool(herdr_key) and apply_integrations,
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
                                             setup=not apply_integrations)
+        elif agent == "agy":
+            command = [agy.BINARY, *rest]
         elif agent == "codex":
             command = codex_command(rest, config, browser_dir)
             command[1:1] = [arg for override in browser_codex_overrides(
@@ -4350,9 +4408,9 @@ def _runtime_main(
             started_cluster = prepare_k3s(config, workspace, runtime_state)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds,
-                                            cluster_start=started_cluster, check_mcode=admits_mcode)
+                                            cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
         else:
-            spec = replace(existing, check_mcode=admits_mcode)
+            spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
@@ -4454,8 +4512,8 @@ def _runtime_main(
                     source = str(CONTAINER_LAUNCH_ENV / path.name)
                     pane_env = (path, session, route_env)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
-                    # MiniMax already captured a clean baseline in its image probe.
-                    mode = [] if agent == "mcode" else ["--overlay-git" if pane_git else "--overlay"]
+                    # Their image probes provide the baseline instead of the shared tmux server.
+                    mode = [] if agent in {"mcode", "agy"} else ["--overlay-git" if pane_git else "--overlay"]
                     command = ["/usr/bin/python3", "-I", "-S", str(runner), *mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
             return command, invocation, process_env, pane_env
@@ -4469,6 +4527,9 @@ def _runtime_main(
         if agent == "mcode":
             launch_args["image_probe"] = mcode.check_image
             launch_args["tty"] = mcode.use_tty(rest, stderr_terminal=sys.stderr.isatty())
+        elif agent == "agy":
+            launch_args["image_probe"] = agy.check_image
+            launch_args["tty"] = agy.use_tty(rest, stderr_terminal=sys.stderr.isatty())
         if herdr_key:
             def box_started(_process):
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
@@ -4523,7 +4584,7 @@ def _runtime_main(
     channel_module.release_channel()
     if session is not None and crashed:
         rc = herdr.recover_crash(herdr_key, rc)
-    raise SystemExit(rc)
+    raise SystemExit(shell_status(rc))
 
 
 def resolved_workspace(override: str = "") -> Workspace:
@@ -4591,6 +4652,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             agent, separator, _ = session.partition("-")
             if agent == "mcode":
                 mcode.check_image_mounts(inspected_bind_mounts(current))
+            elif agent == "agy":
+                agy.check_image_mounts(inspected_bind_mounts(current))
             ordinary = ordinary_session(session, workspace_runtime_state(workspace).root / "sessions")
             if ordinary:
                 reservation = ordinary.reserve_attachment(attachment)
@@ -5299,7 +5362,18 @@ def _host_main(
     if bundled_mcode:
         mcode.check_bundled_command(rest)
         mcode.check_image()
-    executable = mcode.BINARY if bundled_mcode else shutil.which(agent)
+    bundled_agy = managed and agent == "agy"
+    if bundled_agy:
+        agy.check_bundled_command(rest)
+        agy.check_image()
+        if not agy.invocation(rest).info and not agy.state_mounted():
+            raise AgentBoxError(agy.STATE_UNAVAILABLE)
+    if bundled_mcode:
+        executable = mcode.BINARY
+    elif bundled_agy:
+        executable = agy.BINARY
+    else:
+        executable = shutil.which(agent)
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
     prepare_repository_guidance(config, workspace, agent, rest)
@@ -5316,10 +5390,13 @@ def _host_main(
         # session. ``box.env.forward`` has nothing to do here -- host mode already
         # runs in the very shell those names would have been forwarded from, so
         # the values are present already.
+        if bundled_agy:
+            for key in PROVIDER_API_KEY_ENV:
+                env.pop(key, None)
         env.update(config.box.env.set)
         if "PATH" in config.box.env.set:
             env["PATH"] = coordinator_path(env)
-        if agent in ("codex", "claude") and env.pop(mcode.BROKER, None):
+        if agent in ("codex", "claude", "agy") and env.pop(mcode.BROKER, None):
             # MiniMax's Bash may itself have inherited the outer CLI markers.
             env.pop("CODEX_THREAD_ID", None)
             env.pop("CLAUDECODE", None)
@@ -5427,7 +5504,7 @@ def _host_main(
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
-        desktop_created = desktop_launch(config, agent, rest)
+        desktop_created = desktop_launch(config, agent, rest) if agent != "agy" else None
         herdr_terminal = bool(desktop_created)
         if agent == "mcode":
             command = mcode_bridge.command(command, browsers, notifications=bool(notifications), desktop=herdr_terminal,
@@ -5540,6 +5617,8 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
     flags = rest[:rest.index("--")] if "--" in rest else rest
     if agent == "mcode":
         return mcode.interactive(rest, batch=batch)
+    if agent == "agy":
+        return agy.interactive(rest, batch=batch)
     if agent == "claude":
         command = flags
         if command[:1] == ["--model"]:

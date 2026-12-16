@@ -18,6 +18,26 @@ from agent_box import paths, runtime
 from run_suite import reload_test_paths
 
 
+class AntigravityStatePathTests(unittest.TestCase):
+    def test_private_mount_matches_its_profile_kind_and_workspace(self):
+        """A launch handoff, MiniMax store or redirected workspace cannot serve as Antigravity state."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", root / "private"):
+                state = root / "state"
+                workspace = "0123456789abcdef"
+                account = paths.agy_state_root(state, workspace)
+                other = paths.agy_state_root(root / "other-profile", workspace)
+                profiles = paths.mcode_state_root(state, workspace)
+                self.assertNotEqual(account, other)
+                self.assertEqual(account.parent.name, "agy")
+                self.assertTrue(paths.is_workspace_private_root(account, account.resolve(), paths.CONTAINER_AGY_ROOT))
+                self.assertFalse(paths.is_workspace_private_root(profiles, profiles.resolve(), paths.CONTAINER_AGY_ROOT))
+                account.parent.mkdir(parents=True)
+                account.symlink_to(other, target_is_directory=True)
+                self.assertFalse(paths.is_workspace_private_root(account, account.resolve(), paths.CONTAINER_AGY_ROOT))
+
+
 class EnvPathTests(unittest.TestCase):
     def test_unset_uses_default(self):
         with mock.patch.dict(os.environ, {}, clear=False):

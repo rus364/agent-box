@@ -8,7 +8,7 @@ chosen under **Workspace box → Image tools** in `agent-box config`
 
 | Always | Included |
 | --- | --- |
-| Agents | Claude Code, Codex CLI, MiniMax Code |
+| Agents | Claude Code, Codex CLI, MiniMax Code, Antigravity CLI |
 | Languages | Python, uv, Node.js 22, Bun, mise |
 | Source control | git, git-lfs, gh, glab |
 | Shell tooling | tmux, jq, ripgrep, fd, fzf, just, build essentials, network utilities |
@@ -84,6 +84,14 @@ To adopt a new pin, run `agent-box build` and
 restart the workspace after saving active sessions. Check `agent-box doctor`
 for the installed version. See [MiniMax Code](usage.md#minimax-code) for sign-in.
 
+The Antigravity CLI layer fetches the official Linux release manifest over HTTPS
+for amd64 or arm64 and verifies the artifact against the manifest's SHA-512.
+The image owns the payload in `/opt/agent-box-agy` and the `/usr/local/bin/agy`
+wrapper. The wrapper disables self-updates and enables file-backed OAuth in
+the workspace. Run `agent-box doctor` to check the installed version and state
+mount. Workspace launches require `agy` 1.5.30 or later. See
+[Antigravity CLI sign-in](usage.md#antigravity-cli).
+
 ## Building and refreshing
 
 ```bash
@@ -93,7 +101,7 @@ agent-box rebuild    # pull the base image and rebuild without layer cache
 ```
 
 - `build` and `update` reuse the local base image. `update` refreshes Codex,
-  Claude, Node.js 22 and npm, mise, uv, Bun and the enabled Kubernetes tools.
+  Claude, Antigravity CLI, Node.js 22 and npm, mise, uv, Bun and the enabled Kubernetes tools.
 - Pinned jscpd sit above the refresh boundary and are
   reused while their inputs are unchanged.
 - Ubuntu packages, including security fixes, are refreshed only by `rebuild`.

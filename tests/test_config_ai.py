@@ -52,7 +52,7 @@ class ConfigAiTests(unittest.TestCase):
 
     def test_the_session_starts_in_the_box_with_the_skill_and_applies_nothing(self):
         """Launching is not applying: config ai must neither install skills nor apply configuration."""
-        for agent in ("codex", "claude", "mcode"):
+        for agent in ("codex", "claude", "mcode", "agy"):
             self.run_ai(agent)
             args, script_dir, _ = self.launch.call_args.args
             self.assertEqual(args[0], agent)
@@ -150,7 +150,7 @@ class ConfigAiTests(unittest.TestCase):
         self.assertEqual({word for word, _ in config(["set", ""])[1]}, {"--project", "--global", "--dry-run", "--reset"})
         self.assertNotIn(("--dry-run", ""), config(["set", "--dry-run", ""])[1])
         self.assertEqual({word for word, _ in config(["proposal", ""])[1]}, {"apply", "discard"})
-        self.assertEqual({word for word, _ in config(["ai", ""])[1]}, {"claude", "codex", "mcode"})
+        self.assertEqual({word for word, _ in config(["ai", ""])[1]}, {"claude", "codex", "mcode", "agy"})
         self.assertIn(("ai", ""), config([""])[1])
 
 

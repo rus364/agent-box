@@ -40,12 +40,14 @@ def reload_test_paths():
 
     private_root, lock_root = paths.HOST_PRIVATE_STATE_ROOT, paths.HOST_LOCK_ROOT
     profiles_home = paths.MCODE_PROFILES_HOME
+    agy_root = paths.CONTAINER_AGY_ROOT
     try:
         return importlib.reload(paths)
     finally:
         paths.HOST_PRIVATE_STATE_ROOT = private_root
         paths.HOST_LOCK_ROOT = lock_root
         paths.MCODE_PROFILES_HOME = profiles_home
+        paths.CONTAINER_AGY_ROOT = agy_root
 
 
 def isolate_fixed_paths():
@@ -57,6 +59,7 @@ def isolate_fixed_paths():
     paths.HOST_PRIVATE_STATE_ROOT = directory / "private-host-state"
     paths.HOST_LOCK_ROOT = directory / "host-locks"
     paths.MCODE_PROFILES_HOME = directory
+    paths.CONTAINER_AGY_ROOT = directory / ".gemini"
     # Fixtures may create a handoff before running the launcher's first admission.
     paths.HOST_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
 

@@ -517,6 +517,35 @@ RUN --mount=type=cache,id=agent-box-npm,target=/root/.npm \
     done; \
     test "$(mcode --version)" = "$version"
 
+# Refresh from the Linux release manifest and verify the payload before installation.
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in amd64|arm64) ;; *) echo "Unsupported architecture for agy: $arch" >&2; exit 1 ;; esac; \
+    temp="$(mktemp -d)"; \
+    trap 'rm -rf "$temp"' EXIT; \
+    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+        "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_$arch.json" \
+        -o "$temp/manifest.json"; \
+    agy_version="$(jq -er '.version | strings | select(length > 0)' "$temp/manifest.json")"; \
+    agy_url="$(jq -er '.url | strings | select(startswith("https://"))' "$temp/manifest.json")"; \
+    agy_sha="$(jq -er '.sha512 | strings | select(test("^[[:xdigit:]]{128}$"))' "$temp/manifest.json")"; \
+    curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "$agy_url" -o "$temp/artifact"; \
+    printf '%s  %s\n' "$agy_sha" "$temp/artifact" | sha512sum --check --strict -; \
+    case "${agy_url%%\?*}" in \
+        *.tar.gz) tar -xOzf "$temp/artifact" antigravity > "$temp/agy" ;; \
+        *) mv "$temp/artifact" "$temp/agy" ;; \
+    esac; \
+    install -d -m 0755 /opt/agent-box-agy; \
+    install -m 0755 "$temp/agy" /opt/agent-box-agy/agy; \
+    printf '%s\n' '#!/bin/sh' 'set -eu' \
+        '# Keep the CLI in the mounted state even when a launch overrides HOME.' \
+        'HOME="$(/usr/bin/getent passwd "$(/usr/bin/id -u)" | /usr/bin/cut -d: -f6)"' \
+        'case "$HOME" in /*) ;; *) echo "agy: no absolute home in passwd" >&2; exit 1 ;; esac' \
+        'export HOME AGY_CLI_DISABLE_AUTO_UPDATE=1 AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1' \
+        'exec /opt/agent-box-agy/agy "$@"' > /usr/local/bin/agy; \
+    chmod 0755 /usr/local/bin/agy; \
+    test "$(agy --version)" = "$agy_version"
+
 # An empty file-capability set clears ambient privileges on exec of bwrap
 # alone. Dropping them from Codex itself breaks nested Podman's ID helpers.
 # Keep the bundled binary intact so Codex's digest verification still applies.
@@ -661,6 +690,7 @@ RUN set -eux; \
     bun --version; \
     codex --version; \
     claude --version; \
+    agy --version; \
     mise --version; \
     git --version; \
     git-lfs --version; \

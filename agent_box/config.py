@@ -186,7 +186,7 @@ class CodexConfig:
 
 
 # A launchable CLI can precede its API adapter and workflow role support.
-AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Code"}
+AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Code", "agy": "Antigravity CLI"}
 LAUNCH_AGENTS = tuple(AGENT_LABELS)
 EXTERNAL_AGENTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
 

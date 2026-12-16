@@ -97,8 +97,8 @@
   breakdown by model.
 
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
-  Claude Code, Codex and MiniMax Code in workspace and host mode. Existing sessions keep
-  their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-claude-codex-and-minimax-code)
+  Claude Code, Codex, MiniMax Code and Antigravity CLI in workspace and host mode.
+  Existing sessions keep their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-agent-clis)
 - Review results identify the answering reviewer in `route`.
   `final_review.candidate_at_launch` replaces `final_review.round_reviewer`.
 - Apply standing transfer permissions consistently to workflow delegates.

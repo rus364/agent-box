@@ -260,9 +260,10 @@ class RemovalTests(WorkspacesTestCase):
     def test_missing_podman_keeps_box_mounts_and_recovery_until_shutdown_can_be_verified(self):
         """A shell without Podman cannot establish that a box stopped using its files."""
         profile = runtime.mcode_state_root(runtime.STATE_ROOT, STATE_ONLY) / "profile"
+        account = runtime.agy_state_root(runtime.STATE_ROOT, STATE_ONLY) / "fixture-token"
         handoff = runtime.workspace_launch_root(runtime.STATE_ROOT, STATE_ONLY) / "pending.env.json"
         with mock.patch.object(workspaces.shutil, "which", return_value=None):
-            for path in (profile, handoff):
+            for path in (profile, account, handoff):
                 path.parent.mkdir(parents=True)
                 path.touch()
                 for command in (["rm", STATE_ONLY], ["prune"]):
@@ -277,7 +278,7 @@ class RemovalTests(WorkspacesTestCase):
 
     def test_redirected_private_parents_cannot_delete_a_different_profiles_workspace(self):
         """rmtree skips a final symlink but follows symlinks earlier in the path."""
-        for directory in (runtime.mcode_state_root, runtime.workspace_launch_root):
+        for directory in (runtime.mcode_state_root, runtime.agy_state_root, runtime.workspace_launch_root):
             local = directory(runtime.STATE_ROOT, STATE_ONLY)
             other = directory(self.tmp / "other-state", STATE_ONLY)
             other.mkdir(parents=True)

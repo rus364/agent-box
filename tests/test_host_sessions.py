@@ -115,11 +115,12 @@ class HostLaunchDecisionTests(IsolatedRuntimeTest):
             ('claude', ['--effort', 'low', 'import', 'codex', '--yes=digest']),
             ('codex', ['exec', 'hello']), ('codex', ['--model', 'foo', 'exec', 'hello']),
             ('codex', ['mcp', 'list']), ('codex', ['--help']),
+            ('agy', ['acp']), ('agy', ['-p', 'login']), ('agy', ['login', '--no-browser']),
         ):
             with self.subTest(agent=agent, argv=argv):
                 self.assertFalse(runtime.host_interactive_invocation(agent, argv))
         for agent, argv in (('claude', []), ('codex', []), ('codex', ['--model', 'exec']),
-                            ('codex', ['resume']), ('claude', ['--', '-p'])):
+                            ('codex', ['resume']), ('claude', ['--', '-p']), ('agy', ['-r', 'session'])):
             self.assertTrue(runtime.host_interactive_invocation(agent, argv))
 
     def test_missing_tmux_preserves_arguments_and_native_permissions(self):

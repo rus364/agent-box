@@ -1,0 +1,333 @@
+"""Antigravity launch classification, image admission and workspace state."""
+
+import os
+import shlex
+import signal
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+from unittest import TestCase, mock
+
+from agent_box import agy, cli, launch_options, mcode, paths, project_config, runtime, upgrades
+from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
+from agent_box.errors import AgentBoxError
+from agent_box.launch_options import LaunchOptions
+from agent_box.mounts import MountError, check_mount_boundaries
+from agent_box.workspace import Workspace
+from test_runtime import IsolatedRuntimeTest
+
+
+class InvocationTests(TestCase):
+    def test_classification_preserves_positional_prompts_and_flag_values(self):
+        """Options can follow a prompt, while the first positional token decides subcommand dispatch."""
+        for args, expected in (
+            ([], (None, False, False, False, False)),
+            (["-r", "--help"], (None, False, False, False, False)),
+            (["--model=update", "--settings", "login", "--continue"], (None, False, False, False, False)),
+            (["--", "--help"], (None, False, False, False, False)),
+            (["--", "--version"], (None, False, False, False, False)),
+            (["-p", "login", "--help"], (None, True, True, False, False)),
+            (["-p", "hello", "--output-format", "json"], (None, False, True, True, False)),
+            (["hello", "--version"], (None, True, False, False, False)),
+            (["hello", "-h"], (None, True, False, False, False)),
+            (["hello", "login"], (None, False, False, False, False)),
+            (["hello", "--json"], (None, False, False, True, False)),
+            (["--print", "--output-format=json", "--", "update"], (None, False, True, True, False)),
+            (["--prompt", "--output-format", "stream-json", "models"], (None, False, True, True, False)),
+            (["conversations", "--json"], ("conversations", False, False, True, False)),
+            (["update", "--settings", "--help"], ("update", False, False, False, False)),
+            (["login", "--no-browser"], ("login", False, False, False, False)),
+            (["mcp", "list", "--help"], ("mcp", True, False, False, False)),
+            (["acp", "extra", "--login"], ("acp", False, False, False, False)),
+            (["acp", "--dir", "--login"], ("acp", False, False, False, False)),
+            (["acp", "--login"], ("acp", False, False, False, True)),
+            (["help", "update"], ("help", True, False, False, False)),
+            (["--version"], (None, True, False, False, False)),
+            (["-h"], (None, True, False, False, False)),
+            (["-V"], (None, False, False, False, False)),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(agy.invocation(args), expected)
+        for flag in ("-p", "--print", "--prompt"):
+            with self.subTest(flag=flag):
+                self.assertTrue(agy.invocation(["hello", flag]).batch)
+
+    def test_tty_and_cluster_ownership_follow_different_requirements(self):
+        """Machine output needs separate streams even when a workload owns local resources."""
+        for args, detachable, workload, tty in (
+            (["--resume=fixture"], True, True, True),
+            (["-p", "prompt"], False, True, False),
+            (["-p", "hello", "--output-format", "json"], False, True, False),
+            (["hello", "login"], True, True, True),
+            (["--print", "--output-format", "stream-json", "prompt"], False, True, False),
+            (["--json"], False, False, False),
+            (["models", "--json"], False, False, False),
+            (["acp"], False, True, False),
+            (["acp", "--login"], False, False, True),
+            (["login", "--no-browser"], False, False, True),
+            (["help"], False, False, True),
+            (["--version"], False, False, True),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(agy.interactive(args), detachable)
+                self.assertEqual(agy.interactive(args, batch=True), workload)
+                self.assertEqual(agy.use_tty(args, stderr_terminal=True), tty)
+        self.assertTrue(agy.use_tty(["--resume", "fixture"], stderr_terminal=False))
+        self.assertFalse(agy.use_tty(["--help"], stderr_terminal=False))
+
+    def test_image_install_commands_get_an_actionable_diagnostic(self):
+        """Image maintenance uses the launcher while informational invocations still pass through."""
+        for command in ("update", "install"):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(AgentBoxError, "agent-box update.*agent-box build"):
+                    agy.check_bundled_command([command])
+                agy.check_bundled_command([command, "--help"])
+                agy.check_bundled_command(["--print", command])
+
+    def test_launch_registry_stops_at_the_launch_boundary(self):
+        """Default and explicit launch selection must leave workflow and external vendors unchanged."""
+        self.assertEqual(Config.from_dict({"agents": {"default": "agy"}}).agents.default, "agy")
+        self.assertNotIn("agy", EXTERNAL_AGENTS)
+        self.assertNotIn("agy", AGENT_PROVIDERS)
+        with (mock.patch.object(cli.sys, "argv", ["agent-box", "--host", "agy", "login", "--no-browser"]),
+              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(upgrades, "before_launch"),
+              mock.patch.object(runtime, "host_main", return_value=19) as launch,
+              self.assertRaises(SystemExit) as result):
+            cli.main()
+        self.assertEqual(result.exception.code, 19)
+        self.assertEqual(launch.call_args.args[:2], ("agy", ["login", "--no-browser"]))
+
+
+class WorkspaceLaunchTests(IsolatedRuntimeTest):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self._state_tmp.name)
+        project = self.root / "workspace"
+        cwd = project / "subdir"
+        cwd.mkdir(parents=True)
+        self.workspace = Workspace(project, cwd)
+        self.config = Config()
+        self.target = self.root / "home" / ".gemini"
+        self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.target))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "private"))
+        for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
+                            ("ensure_workspace_image", "sha256:fixture")):
+            self.enterContext(mock.patch.object(runtime, name, return_value=value))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))
+        self.state = paths.agy_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
+
+    @staticmethod
+    def join_policy():
+        policy = Config()
+        policy._box_policy = None
+        return policy
+
+    def plan_launch(self, args, options=None, status=3):
+        with self.assertRaises(SystemExit) as result:
+            runtime.runtime_main(args, runtime.PACKAGE_ROOT, options or LaunchOptions(tmux=False))
+        self.assertEqual(result.exception.code, status)
+        return self.launch.call_args
+
+    def test_default_and_explicit_dispatch_keep_state_and_subdirectory(self):
+        """The package binary receives exact arguments with worktree-relative paths preserved."""
+        self.config.agents.default = "agy"
+        self.launch.return_value = -signal.SIGTERM
+        args = ["--print", "--settings", "./cfg.json", "--", "--literal"]
+        with mock.patch.object(runtime.sys.stderr, "isatty", return_value=True):
+            for argv in (args, ["agy", *args]):
+                spec, workspace, command, *_ = self.plan_launch(argv, status=143).args
+                self.assertEqual(command, [agy.BINARY, *args])
+                self.assertEqual(workspace.container_cwd, self.workspace.cwd)
+                self.assertEqual(spec.binds[self.target], (self.state, False))
+                self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, spec.binds)
+                self.assertFalse(self.launch.call_args.kwargs["tty"])
+                self.assertIs(self.launch.call_args.kwargs["image_probe"], agy.check_image)
+
+    def test_state_opt_in_and_immutable_box_join(self):
+        """Only creation can grant workspace state and informational launches can join either box."""
+        without, *_ = self.plan_launch(["shell"]).args
+        self.assertNotIn(self.target, without.binds)
+        with mock.patch.object(runtime, "existing_workspace_spec",
+                               return_value=replace(without, creation_config=self.join_policy())):
+            with self.assertRaisesRegex(AgentBoxError, "state.*agent-box stop"):
+                runtime.runtime_main(["agy", "login"], runtime.PACKAGE_ROOT)
+            self.assertNotIn(self.target, self.plan_launch(["agy", "--version"]).args[0].binds)
+            with self.assertRaisesRegex(AgentBoxError, "state.*agent-box stop"):
+                runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT, LaunchOptions(agy_state=True))
+        options, args = launch_options.parse(["--agy-state", "shell"])
+        with_state = self.plan_launch(args, options).args[0]
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=replace(with_state, admitted_id="fixture", creation_config=self.join_policy())):
+            joined = self.plan_launch(["agy", "login", "--no-browser"]).args[0]
+            self.assertEqual(joined.binds[self.target], (self.state, False))
+            self.assertEqual(joined.admitted_id, "fixture")
+            self.assertEqual(self.plan_launch(["shell"]).args[0].binds, joined.binds)
+
+    def test_state_survives_lifetime_preparation_and_keeps_a_private_mode(self):
+        """Preparing a replacement box must reuse the existing login and conversation directory."""
+        runtime_state = runtime.workspace_runtime_state(self.workspace)
+        self.config._agy_state = True
+        with (mock.patch.object(runtime, "ensure_state_dirs"),
+              mock.patch.object(runtime, "seed_git_config"),
+              mock.patch.object(runtime, "seed_state_dir")):
+            runtime.prepare_container_lifetime_state(self.config, mount_notifications=False, runtime_state=runtime_state)
+            self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+            account = self.state / "antigravity-cli"
+            account.mkdir()
+            token = account / "antigravity-oauth-token"
+            token.write_text("fixture")
+            runtime.prepare_container_lifetime_state(self.config, mount_notifications=False, runtime_state=runtime_state)
+        self.assertEqual(token.read_text(), "fixture")
+
+    def test_inherited_provider_credentials_and_integrations_are_not_granted(self):
+        """An Antigravity exec gets only explicitly selected or common transport environment."""
+        self.config.agents.host_env.api_keys = True
+        self.config.host.notifications.enabled = True
+        self.config.host.notifications.telegram_token = "123:fixture"
+        self.config.host.notifications.telegram_chat_id = "123"
+        self.config.box.env.set[mcode.BROKER] = "configured-broker"
+        values = {"HTTPS_PROXY": "http://proxy:8080", "ANTHROPIC_API_KEY": "fixture",
+                  "ANTHROPIC_BASE_URL": "https://internal.example", mcode.BROKER: "parent-broker",
+                  **dict.fromkeys(runtime.notify_module.BOT_KEYS, "fixture")}
+        with (mock.patch.dict(os.environ, values, clear=True),
+              mock.patch.object(runtime, "browser_session") as browser,
+              mock.patch.object(runtime.personal_browser, "prepare") as personal):
+            _, _, _, flags, env = self.plan_launch(["agy", "-p", "hello"]).args
+        browser.assert_not_called()
+        personal.assert_not_called()
+        self.assertIn("HTTPS_PROXY", flags)
+        self.assertEqual(env["HTTPS_PROXY"], values["HTTPS_PROXY"])
+        self.assertFalse(any(flag.startswith("ANTHROPIC_") for flag in flags))
+        self.assertNotIn(mcode.BROKER, env)
+        self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(env))
+
+    def test_detached_session_keeps_proxy_changes_in_its_own_handoff(self):
+        """A fresh Antigravity pane cannot inherit the previous client's proxy or credentials."""
+        self.config.agents.proxy.enabled = True
+        self.config.agents.proxy.url = "http://first.example:8080"
+        args = ["agy", "-r", "fixture"]
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=3)):
+            first = self.plan_launch(args, LaunchOptions())
+            self.config.agents.proxy.url = "http://second.example:8080"
+            second = self.plan_launch(args, LaunchOptions())
+            self.config.agents.proxy.enabled = False
+            third = self.plan_launch(args, LaunchOptions())
+        for call, url in zip((first, second, third), ("http://first.example:8080", "http://second.example:8080", None)):
+            handoff, session, values = call.kwargs["pane_env"]
+            self.assertTrue(session.name.startswith("agy-"))
+            self.assertIn(session.name, handoff.name)
+            self.assertEqual(values.get("HTTPS_PROXY"), url)
+            self.assertNotIn("HTTPS_PROXY", call.args[3])
+            self.assertNotIn("--overlay", call.args[2])
+            self.assertEqual(call.args[2][-3:], [agy.BINARY, "-r", "fixture"])
+
+    def test_nested_host_uses_bundled_binary_and_opted_in_account(self):
+        """Nested host mode cannot bypass image and state admission by finding another CLI on PATH."""
+        args = ["conversations", "--json"]
+        variables = {"ANTHROPIC_API_KEY": "fixture", mcode.BROKER: "parent-broker",
+                     **dict.fromkeys(runtime.notify_module.BOT_KEYS, "fixture")}
+        with (mock.patch.dict(os.environ, variables, clear=True),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
+              mock.patch.object(agy, "check_image") as probe,
+              mock.patch.object(agy, "state_mounted", return_value=False) as mounted,
+              mock.patch.object(runtime.subprocess, "call", return_value=-signal.SIGINT) as call):
+            with self.assertRaisesRegex(AgentBoxError, "state.*agent-box stop"):
+                runtime.host_main("agy", args)
+            call.assert_not_called()
+            self.assertEqual(runtime.host_main("agy", ["--version"]), 130)
+            mounted.return_value = True
+            self.assertEqual(runtime.host_main("agy", args), 130)
+            self.assertEqual(call.call_args.args[0], [agy.BINARY, *args])
+            self.assertEqual(call.call_args.kwargs["cwd"], str(self.workspace.cwd))
+            for key in variables:
+                self.assertNotIn(key, call.call_args.kwargs["env"])
+            self.assertEqual(probe.call_count, 3)
+
+    def test_bare_host_uses_native_default_and_inherits_native_environment(self):
+        """Host launch uses the installed CLI and leaves its own account and installer available."""
+        self.config.agents.default = "agy"
+        with (mock.patch.dict(os.environ, {"HOME": str(self.root / "native")}, clear=True),
+              mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/agy"),
+              mock.patch.object(runtime.subprocess, "call", return_value=17) as call):
+            self.assertEqual(runtime.host_main(None, ["update"]), 17)
+        self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", "update"])
+        self.assertEqual(call.call_args.kwargs["env"]["HOME"], str(self.root / "native"))
+
+    def test_state_and_binary_mount_boundaries(self):
+        """Protect private state and the image binary while allowing ordinary binds without managed state."""
+        safe = {self.target: (self.state, False)}
+        kwargs = {"protected_sources": [paths.HOST_PRIVATE_STATE_ROOT], "reserved_destinations": []}
+        check_mount_boundaries(safe, **kwargs)
+        check_mount_boundaries({self.target: (self.target, False)}, **kwargs)
+        for source, read_only in ((self.state, True), (None, False), (self.root / "other", False)):
+            with self.subTest(source=source, read_only=read_only):
+                with self.assertRaisesRegex(MountError, "invalid managed Antigravity CLI state mount"):
+                    check_mount_boundaries({self.target: (source, read_only)}, **kwargs)
+        for target in (self.target / "child", self.target.parent):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(MountError, "overlaps managed Antigravity CLI state"):
+                    check_mount_boundaries({**safe, target: (self.root, False)}, **kwargs)
+        with self.assertRaisesRegex(MountError, "overlaps private host state"):
+            check_mount_boundaries({self.root / "alias": (self.state, False)}, **kwargs)
+        tmp = Path("/tmp")
+        with mock.patch.object(paths, "CONTAINER_AGY_ROOT", tmp / "home" / ".gemini"):
+            check_mount_boundaries({tmp: (tmp, False)}, protected_sources=[Path("/state/private-host-state")],
+                                   reserved_destinations=[])
+        for target in (agy.BINARY, "/usr/local/bin", agy.INSTALL_ROOT, agy.INSTALL_ROOT / "agy"):
+            with self.subTest(target=target), self.assertRaisesRegex(AgentBoxError, "bundled Antigravity"):
+                agy.check_image_mounts([target])
+
+    def test_mountinfo_and_doctor_use_the_workspace_mount_namespace(self):
+        """An escaped destination is recognized and overlays block diagnostic execution."""
+        target = self.root / "test home" / ".gemini"
+        mountinfo = self.root / "mountinfo"
+        escaped = str(target).replace(" ", r"\040")
+        mountinfo.write_text(f"2 1 1:2 / / rw - ext4 /dev/fixture rw\n3 2 1:2 / {escaped} rw - ext4 /dev/fixture rw\n")
+        with mock.patch.object(paths, "CONTAINER_AGY_ROOT", target):
+            self.assertTrue(agy.state_mounted(mountinfo))
+        mountinfo.write_text("2 1 1:2 / /usr/local/bin rw - ext4 /dev/fixture rw\n")
+        lines = runtime.DOCTOR_SCRIPT.splitlines()
+        start = next(i for i, line in enumerate(lines) if '"mcode:"' in line) + 1
+        end = next(i for i, line in enumerate(lines) if '"agy:"' in line) + 1
+        script = ("\n".join(lines[start:end])
+                  .replace(shlex.quote(str(runtime.CONTAINER_LAUNCHER_ROOT)),
+                           shlex.quote(str(runtime.PACKAGE_ROOT.parent)))
+                  .replace("agy.check_local_image_mounts()", f"agy.check_local_image_mounts(agy.Path({str(mountinfo)!r}))"))
+        report = subprocess.check_output(["bash", "-c", script], text=True)
+        self.assertIn("agy:", report)
+        self.assertIn("overlaps the bundled Antigravity CLI runtime", report)
+
+    def test_version_probe_rejects_missing_and_old_wrappers(self):
+        """A stale image cannot silently fall back to the host installer."""
+        executable = self.root / "agy"
+        with mock.patch.object(agy, "BINARY", str(executable)):
+            with self.assertRaisesRegex(AgentBoxError, "missing.*agent-box update"):
+                agy.check_image()
+            executable.write_text('#!/bin/sh\nprintf "1.5.29\\n"\n')
+            executable.chmod(0o755)
+            with self.assertRaisesRegex(AgentBoxError, r"1\.5\.29 is older than 1\.5\.30.*agent-box stop"):
+                agy.check_image()
+            executable.write_text('#!/bin/sh\nprintf "1.5.30\\n"\n')
+            self.assertEqual(agy.check_image()["PATH"], os.defpath)
+
+    def test_keeper_only_retires_agent_box_handoffs(self):
+        """Aborted Antigravity launch records should be retired without deleting unrelated files."""
+        directory = self.root / "launch-env"
+        directory.mkdir()
+        stale = directory / "agy-0123456789ab.123.1.env.json"
+        owned_elsewhere = directory / "agy-user.env.json"
+        for path in (stale, owned_elsewhere):
+            path.touch()
+        lines = (runtime.PACKAGE_ROOT / "keeper.sh").read_text().splitlines()
+        start = next(i for i, line in enumerate(lines) if "/var/lib/agent-box/launch-env/*.env.json" in line)
+        script = ("\n".join(lines[start:start + 4])
+                  .replace("/var/lib/agent-box/launch-env", shlex.quote(str(directory))))
+        subprocess.run(["bash", "-c", script + "\n:"], check=True)
+        self.assertFalse(stale.exists())
+        self.assertTrue(owned_elsewhere.exists())

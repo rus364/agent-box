@@ -70,6 +70,7 @@ OPTIONS = (
     Option("cloud-profiles", ACCESS, "Cloud CLI profiles chosen in agent-box config", form="pair", container=True),
     Option("k3s", ACCESS, "This project's shared k3s cluster (host or container)", form="pair"),
     Option("mcode-state", ACCESS, "Share this workspace's MiniMax profiles with the new box", container=True, session=False),
+    Option("agy-state", ACCESS, "Mount workspace Antigravity CLI state for this new box", container=True, session=False),
     Option("links", ACCESS, "Host web-link broker and temporary localhost callback forwarding", form="pair", container=True),
     Option("api-keys", ACCESS, "Provider API key variables", form="pair", container=True),
     Option("personal-browser", ACCESS, "Connect to the desktop browser through its Playwright extension", form="pair"),
@@ -99,11 +100,13 @@ class LaunchOptions:
     publish: list[str] | None = None
     host_ports: list[str] | None = None
     mcode_state: bool = False
+    agy_state: bool = False
 
     def given(self):
         """The options used, for refusing those that cannot apply where they were given."""
         used = {"host": self.host, "workspace": self.workspace, "mount": self.mounts,
-                "env": self.env, "tmux": not self.tmux, "kvm": not self.kvm, "mcode-state": self.mcode_state}
+                "env": self.env, "tmux": not self.tmux, "kvm": not self.kvm,
+                "mcode-state": self.mcode_state, "agy-state": self.agy_state}
         names = [name for name, value in used.items() if value] + list(self.overrides)
         names += [name for name, value in (("network", self.network), ("publish", self.publish),
                                            ("host-port", self.host_ports)) if value is not None]

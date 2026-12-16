@@ -30,7 +30,7 @@ class TmuxDecisionTests(unittest.TestCase):
 
     def test_interactive_agent_session_is_detachable(self):
         with self._tty():
-            for agent in ("claude", "codex", "shell"):
+            for agent in ("claude", "codex", "agy", "shell"):
                 self.assertTrue(runtime.tmux_enabled(agent), agent)
 
     def test_diagnostic_command_is_never_wrapped(self):
@@ -59,7 +59,7 @@ class TmuxSessionCommandTests(unittest.TestCase):
         """A stale PATH or BASH_ENV must not run before the selected session."""
         startup = self.state.root / "startup"
         startup.write_text("exit 77")
-        for agent in ("claude", "codex", "mcode", "shell"):
+        for agent in ("claude", "codex", "mcode", "agy", "shell"):
             session = runtime.tmux_session(agent, self.state)
             argv = session.wrap(["/bin/sh", "-c", "exit 23"])
             subprocess.run(argv[argv.index("--") + 1:], check=True,
@@ -433,7 +433,7 @@ class AttachAndStopTests(unittest.TestCase):
     def test_ordinary_attach_reports_the_recorded_agent_exit(self):
         """A clean tmux client exit cannot hide a failed detached provider."""
         state = runtime.workspace_runtime_state(self.workspace)
-        for agent in ("mcode", "codex", "claude", "shell"):
+        for agent in ("mcode", "codex", "claude", "agy", "shell"):
             session = runtime.tmux_session(agent, state)
             def takeover():
                 session.status_path.write_text("42\n")

@@ -336,6 +336,7 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 
 CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
+CONTAINER_AGY_ROOT = HOST_HOME / ".gemini"
 MCODE_PROFILES_HOME = HOST_HOME
 CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
 
@@ -439,6 +440,14 @@ def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(host_private_state(state_root), "mcode", workspace_id)
 
 
+def agy_state_root(state_root: Path, workspace_id: str) -> Path:
+    return _private_workspace_path(host_private_state(state_root), "agy", workspace_id)
+
+
+def workspace_private_kind(destination: Path) -> str:
+    return "agy" if destination == CONTAINER_AGY_ROOT else destination.name
+
+
 def workspace_mount_boundary(destination: Path) -> Path:
     return HOST_LOCK_ROOT if destination == CONTAINER_LAUNCH_ENV else HOST_PRIVATE_STATE_ROOT
 
@@ -449,7 +458,7 @@ def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -
     if not source.is_relative_to(root):
         return False
     relative = source.relative_to(root)
-    return (bool(re.fullmatch(r"[0-9a-f]{64}/" + re.escape(destination.name) + r"/[0-9a-f]{16}", str(relative)))
+    return (bool(re.fullmatch(r"[0-9a-f]{64}/" + re.escape(workspace_private_kind(destination)) + r"/[0-9a-f]{16}", str(relative)))
             and _unredirected_private_path(root, source, resolved))
 
 
@@ -582,7 +591,7 @@ def integration_private_paths(environ, *, overrides_only=False):
 def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
     if not overrides_only:
-        yield DEFAULT_CLAUDE_SIDECAR
+        yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT)
     for name in ("CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"):
         if value := environ.get(name):
             yield expand_user(value)

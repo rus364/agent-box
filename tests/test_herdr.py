@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import atomicio, herdr, paths, remote_control, runtime
-from agent_box.config import Config, LAUNCH_AGENTS
+from agent_box.config import Config
+from agent_box.sessions import DESKTOP_RECOVERY_AGENTS
 from agent_box.errors import AgentBoxError
 
 
@@ -46,7 +47,7 @@ class HerdrTests(unittest.TestCase):
                          ["agent-box", "--host", "codex"])
         self.assertEqual(data["programs"]["agent-box-claude-host-2"]["run"], ["agent-box", "--host", "claude"])
         self.assertEqual(data["programs"]["agent-box-claude-box"]["run"], ["agent-box", "claude"])
-        for agent in LAUNCH_AGENTS:
+        for agent in DESKTOP_RECOVERY_AGENTS:
             for mode, flags in (("host", ["--host"]), ("box", [])):
                 if agent == "claude" and mode == "host":
                     continue  # The existing user entry forces a suffixed key above.
@@ -791,7 +792,7 @@ class HerdrTests(unittest.TestCase):
         for first_use in (True, False):
             report = runtime.apply_desktop_settings(cfg, first_use=first_use)
             self.assertIn(f"preserved linked {settings}", "\n".join(report))
-            self.assertEqual(len(json.loads(self.path.read_bytes())["programs"]), 2 * len(LAUNCH_AGENTS))
+            self.assertEqual(len(json.loads(self.path.read_bytes())["programs"]), 2 * len(DESKTOP_RECOVERY_AGENTS))
             self.assertTrue(herdr.profile_ready(marker, codex, claude))
         installed = json.loads((codex / "hooks.json").read_bytes())["hooks"]
         self.assertEqual(installed["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
@@ -1575,7 +1576,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"HERDR_APP_HOME": str(self.root / "app")}))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(workspaces, "collect", side_effect=AssertionError))
-        for agent in LAUNCH_AGENTS:
+        for agent in DESKTOP_RECOVERY_AGENTS:
             with self.subTest(agent=agent):
                 scope, receipt = self.abandoned_host(agent)
                 other = self.register_scope(dict(agent=agent, workspace="1" * 16, host=True), "a" * 32)

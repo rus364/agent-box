@@ -9,13 +9,14 @@ agent-box codex exec "inspect this repository"
 agent-box mcode login --region global --no-browser
 agent-box mcode exec --output-format json "inspect this repository"
 agent-box mcode --profile work --continue
+agent-box agy --resume
 agent-box shell                            # a shell in this project's box
 agent-box doctor                           # check the box and its integrations
 ```
 
-A bare `agent-box` starts Claude. Choose Claude Code, Codex CLI or MiniMax Code
-under **Agents → Default agent** in `agent-box config` (`agents.default`, global).
-An explicit `claude`, `codex` or `mcode` always wins. The default agent
+A bare `agent-box` starts Claude. Choose Claude Code, Codex CLI, MiniMax Code or
+Antigravity CLI under **Agents → Default agent** in `agent-box config` (`agents.default`, global).
+An explicit `claude`, `codex`, `mcode` or `agy` always wins. The default agent
 receives only options: a prompt needs the agent named, and a word that is not
 a command is refused rather than sent as a prompt.
 
@@ -93,10 +94,40 @@ in a disposable profile, run `agent-box ext NAME mcode`. The native
 `mcode provider add` command can persist a literal key in the selected profile
 even when you supply it through `--api-key-env NAME`.
 
+### Antigravity CLI
+
+```bash
+agent-box agy login --no-browser
+agent-box agy login --status
+agent-box agy --resume
+agent-box agy --print --output-format json "inspect this repository"
+```
+
+Follow the sign-in instructions printed by the CLI. For browser login with
+a loopback callback, use the [web-link integration](integrations/links.md#local-workstation).
+On a bare host, `agent-box --host agy` uses the installed CLI and its native
+account. From a managed box, that command uses the bundled CLI and the same
+workspace account as `agent-box agy`.
+
+A new box started with `agy` mounts this workspace's private state at
+`~/.gemini`, except for help and version requests. The directory contains
+settings and conversations under `antigravity-cli/` and `config/`, including
+the file-backed token at `antigravity-cli/antigravity-oauth-token`. This state survives
+`agent-box stop` and is scoped to the workspace and agent-box state profile.
+Keep all sessions sharing the box within the same trust boundary because
+every process in the box can read that mount. To start with a different agent
+or shell, use `agent-box --agy-state shell` or put `--agy-state` before the
+agent name. To add state after a box was started without it, save active
+sessions, stop the box and relaunch. Help and version work without the mount.
+
+Interactive and resume sessions can detach. Print, JSON and ACP protocol
+commands run directly with separate stdout and stderr. Use
+`agent-box update` and restart the box to refresh the bundled CLI.
+
 ## The workspace box
 
 The first command in a project creates its box from the current settings and
-flags. Later `claude`, `codex`, `mcode`, `shell` (including `shell -c ...`) and
+flags. Later `claude`, `codex`, `mcode`, `agy`, `shell` (including `shell -c ...`) and
 `doctor` commands for the same workspace join that box with `podman exec`,
 without repeating its creation flags. The box keeps its image, mounts,
 devices, k3s cluster and shared access choices; each new process uses its own
@@ -189,7 +220,7 @@ that profile; otherwise it runs managed; see [workflow routing](integrations/wor
 
 ## Detach and reattach
 
-Interactive `claude`, `codex`, `mcode` and `shell` sessions run under tmux inside the
+Interactive `claude`, `codex`, `mcode`, `agy` and `shell` sessions run under tmux inside the
 box, so closing the terminal detaches instead of killing the session. Detach on
 purpose with `Ctrl-\ d` and come back with:
 
@@ -238,21 +269,21 @@ Containers keep their own `/tmp`; it is not automatically shared with the
 host or sidecars. Explicit mounts also reach the session's browser, preserving
 their access mode. They do not propagate to the k3s sidecar or its pods.
 
-## HTTP proxy for Claude, Codex and MiniMax Code
+## HTTP proxy for agent CLIs
 
 In `agent-box config`, open **Agents → HTTP proxy**. Set an `http://host:port`
 endpoint that supports CONNECT, enter optional Basic credentials separately,
 then enable the setting. Use **Bypass proxy for** to list hosts that should
 remain directly reachable. The default list covers localhost and loopback.
 
-The setting applies to new Claude, Codex and MiniMax Code processes in workspace
-boxes and with `--host`, including managed workflow launches. Both cases of `HTTP_PROXY`,
+The setting applies to new Claude, Codex, MiniMax and Antigravity processes in
+workspace boxes and with `--host`. Managed workflow launches also use it. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
 external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.
 From `agent-box shell`, use `agent-box --host claude`, `agent-box --host codex`
-or `agent-box --host mcode` to launch in the current workspace. See the
-[MiniMax profile mount requirements](#minimax-code). These commands and managed
+`agent-box --host mcode` or `agent-box --host agy` to launch in the current workspace.
+See the mount requirements for [MiniMax](#minimax-code) and [Antigravity](#antigravity-cli). These commands and managed
 `agent-box workflow` launches read a private file that the workspace clears
 on shutdown. Starting another box from that shell requires nested Podman.
 To proxy other shell commands, set the standard proxy variables in the caller
@@ -278,10 +309,10 @@ With transport forwarding enabled, workspace launches receive both cases
 of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, plus `SSL_CERT_FILE`
 and `NODE_EXTRA_CA_CERTS`. New boxes keep the creator's proxy settings out
 of the container defaults. Stop and relaunch an older box to clear those
-defaults. Direct and detachable MiniMax launches use the current values.
+defaults. Direct and detachable launches use the current values.
 
 Enabling `agents.host_env.api_keys` for Claude and Codex leaves Anthropic
-credentials out of MiniMax launches. Use `--env NAME`
+credentials out of MiniMax and Antigravity launches. Use `--env NAME`
 or the saved forwarding list to explicitly share a variable. Processes
 running in the same workspace box still share one trust boundary.
 
@@ -301,6 +332,7 @@ whole host environment.
 ```bash
 agent-box --host              # the default agent
 agent-box --host claude
+agent-box --host agy          # use the installed Antigravity CLI and host account
 agent-box --host attach       # return to a host session in this project
 agent-box --host stop         # end this project's agent-box host sessions
 ```

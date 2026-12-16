@@ -101,7 +101,7 @@ HELP = {
     "agents.host_env": "Control which provider-related environment variables are forwarded from the host.",
     "agents.host_env.api_keys": "Forward Anthropic credentials by name to Claude, Codex, shell and doctor. Disabled by default.",
     "agents.host_env.transport": "Forward proxy and CA settings. Claude, Codex, shell and doctor also receive Anthropic endpoint, Bedrock and Vertex settings. Proxy URLs may contain credentials.",
-    "agents.proxy": "HTTP proxy shared by Claude, Codex and MiniMax Code, on the host and in a workspace.",
+    "agents.proxy": "HTTP proxy shared by Claude, Codex, MiniMax Code and Antigravity CLI, on the host and in a workspace.",
     "agents.proxy.enabled": "Set the proxy environment for new agent processes. Direct networking remains available.",
     "agents.proxy.url": "HTTP CONNECT proxy URL, for example http://proxy.lan:8082. Enter credentials separately.",
     "agents.proxy.username": "Optional HTTP Basic username.",

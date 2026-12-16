@@ -10,6 +10,10 @@ keeps every value it sets explicitly, even one equal to the global setting. The 
 configuration dataclasses in `agent_box/config.py`; there is no separate JSON
 template.
 
+The global `agents.default` setting accepts `claude`, `codex`, `mcode` or `agy`.
+Use `--agy-state` when creating a box with another agent or shell that will
+also run Antigravity. See [workspace sign-in and persistence](usage.md#antigravity-cli).
+
 ```bash
 agent-box config            # global menu: save and apply
 agent-box config --project  # the same menu for .agent-box.json

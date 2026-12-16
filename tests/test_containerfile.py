@@ -9,6 +9,7 @@ mounted, and the mismatch only surfaced later as confusing runtime failures.
 The build must fail immediately and say what to pass instead.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -217,6 +218,72 @@ class GitLabCliTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(installed.exists())
+
+
+class AntigravityCliTests(unittest.TestCase):
+    def test_release_manifest_selects_architecture_and_verifies_payload(self):
+        """Only verified Linux artifacts may reach the image-owned install prefix."""
+        section = containerfile_text().split("# Refresh from the Linux release manifest", 1)[1]
+        instruction = section.split("\n\n", 1)[0].split("RUN ", 1)[1].replace("\\\n", "")
+        for arch, archive, checksum in (("amd64", True, "valid"), ("arm64", False, "valid"),
+                                        ("arm64", True, "corrupt"), ("amd64", False, "missing"),
+                                        ("s390x", False, "valid")):
+            with self.subTest(arch=arch, archive=archive, checksum=checksum), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                commands = root / "bin"
+                commands.mkdir()
+                payload = root / "antigravity"
+                payload.write_text(
+                    '#!/bin/sh\n'
+                    '[ "$HOME" = "$FIXTURE_HOME" ] || exit 11\n'
+                    '[ "$AGY_CLI_DISABLE_AUTO_UPDATE:$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1:1" ] || exit 12\n'
+                    '[ "$1" = --version ] || exit 13\n'
+                    'echo 1.5.30\n'
+                )
+                artifact = root / "artifact"
+                if archive:
+                    with tarfile.open(artifact, "w:gz") as tar:
+                        tar.add(payload, arcname="antigravity")
+                else:
+                    shutil.copyfile(payload, artifact)
+                suffix = ".tar.gz" if archive else ""
+                manifest = {"version": "1.5.30", "url": f"https://fixture.example/download{suffix}?release=1"}
+                if checksum != "missing":
+                    manifest["sha512"] = (hashlib.sha512(artifact.read_bytes()).hexdigest()
+                                          if checksum == "valid" else "0" * 128)
+                (root / "manifest").write_text(json.dumps(manifest))
+                stubs = {
+                    "dpkg": f"#!/bin/sh\necho {arch}\n",
+                    "jq": (f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                           "value = json.loads(pathlib.Path(sys.argv[3]).read_bytes()).get(sys.argv[2].split()[0][1:])\n"
+                           "if not value:\n    sys.exit(1)\n"
+                           "print(value)\n"),
+                    "curl": (
+                        '#!/bin/sh\nwhile [ "$1" != "-o" ]; do url=$1; shift; done\n'
+                        f'case "$url" in */manifests/linux_{arch}.json) file=manifest;;\n'
+                        'https://fixture.example/download*) file=artifact;; *) exit 14;; esac\n'
+                        'cp "$AGY_FIXTURES/$file" "$2"\n'
+                    ),
+                    "getent": '#!/bin/sh\nprintf "fixture:x:1000:1000:fixture:%s:/bin/sh\\n" "$FIXTURE_HOME"\n',
+                }
+                for name, body in stubs.items():
+                    target = commands / name
+                    target.write_text(body)
+                    target.chmod(0o755)
+                wrapper = commands / "agy"
+                script = (instruction.replace("/usr/local/bin/agy", str(wrapper))
+                          .replace("/opt/agent-box-agy", str(root / "opt"))
+                          .replace("/usr/bin/getent", str(commands / "getent")))
+                env = {**os.environ, "PATH": str(commands) + os.pathsep + os.defpath, "TMPDIR": tmp,
+                       "HOME": "/poisoned", "AGY_FIXTURES": tmp, "FIXTURE_HOME": str(root / "home")}
+                result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+                if arch in {"amd64", "arm64"} and checksum == "valid":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(wrapper.is_file())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(wrapper.exists())
+                    self.assertFalse((root / "opt" / "agy").exists())
 
 
 class BrowserToolingTests(unittest.TestCase):

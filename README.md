@@ -2,7 +2,7 @@
 
 # agent-box
 
-**Run Claude Code, Codex CLI and MiniMax Code in isolated, reusable Podman workspaces.**
+**Run Claude Code, Codex CLI, MiniMax Code and Antigravity CLI in isolated Podman workspaces.**
 
 One project. One shared container. Your agents, shell, tools, state, and detachable sessions stay together without giving the container your whole host.
 
@@ -26,15 +26,14 @@ One project. One shared container. Your agents, shell, tools, state, and detacha
 
 AI coding agents are useful, but running them directly on your workstation
 gives them the same files, credentials, tools and processes that you have.
-agent-box runs Claude Code, Codex CLI and MiniMax Code inside a rootless
-Podman container while keeping the workflow close to local development.
+agent-box runs agents inside a reusable rootless Podman container while keeping the workflow close to local development.
 
 - **Workspace isolation** — only the project root and the mounts you ask for are exposed.
-- **One box per project** — all three agents and `agent-box shell` can share a compatible container.
+- **One box per project** — agents and `agent-box shell` can share a compatible container.
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
-- **Persistent agent state** — logins, settings and history stay in the host's `~/.claude` and `~/.codex` or in workspace-specific MiniMax profiles.
+- **Persistent agent state** — logins, settings and history stay in the host's `~/.claude` and `~/.codex` or in workspace-specific MiniMax and Antigravity state.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
-- **Herdr Desktop** — Run your usual command in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when an agent needs input and reconnect to the session, on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md) and [MiniMax verification status](docs/integrations/minimax.md#what-has-been-checked).
+- **Herdr Desktop** — Run Claude, Codex or MiniMax in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when an agent needs input and reconnect to the session, on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md) and [MiniMax verification status](docs/integrations/minimax.md#what-has-been-checked).
 - **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
 
 > [!IMPORTANT]
@@ -66,13 +65,13 @@ agent-box config
 The distribution is `agent-box-tool`; the command stays `agent-box`.
 [pipx, public Git and editable installs](docs/installation.md) are also supported.
 
-3. Log in to Claude or Codex on the host, or use [MiniMax device login](docs/usage.md#minimax-code) in the workspace.
+3. Log in to Claude or Codex on the host. For MiniMax or Antigravity, follow the workspace sign-in steps in the [usage guide](docs/usage.md#starting-agents).
 4. Start a session in your project. The workspace image is built automatically
    the first time, which takes a few minutes once.
 
 ```bash
 cd ~/code/my-project
-agent-box claude          # or agent-box codex, agent-box mcode
+agent-box claude          # or agent-box codex, agent-box mcode, agent-box agy
 ```
 
 Shell completion, updating and uninstalling are covered in
@@ -103,15 +102,17 @@ flowchart LR
     Box --> Claude["Claude Code"]
     Box --> Codex["Codex CLI"]
     Box --> MiniMax["MiniMax Code"]
+    Box --> Antigravity["Antigravity CLI"]
     Box --> Shell["Shell"]
 
     Claude --> Tmux["tmux sessions"]
     Codex --> Tmux
     MiniMax --> Tmux
+    Antigravity --> Tmux
     Shell --> Tmux
 
     State["~/.claude / ~/.codex"] -. host-backed state .-> Box
-    Profiles["MiniMax workspace profiles"] -. optional mount .-> Box
+    Profiles["MiniMax and Antigravity workspace state"] -. optional mounts .-> Box
     Project["Project root\nsame absolute path"] -. explicit bind mount .-> Box
 ```
 
@@ -121,8 +122,8 @@ workload left exits and is removed. The box mounts the Git top level of the
 current directory and your agent state; any other host path, credential or
 device only when you enable it.
 
-**Host mode.** `--host` runs your installed `claude`, `codex` or `mcode` directly, with
-your own environment and credentials. All three CLIs support the optional
+**Host mode.** `--host` runs your installed `claude`, `codex`, `mcode` or `agy` directly with
+your own environment and credentials. Claude, Codex and MiniMax support the optional
 [isolated browser](docs/integrations/browser.md) and [workflow model routing](docs/integrations/workflow.md#models-and-routing)
 in both modes. MiniMax Code runs [managed roles](docs/integrations/minimax.md#managed-workflow-roles)
 for workers, scouts, reviewers and Plan sync. A MiniMax coordinator needs

@@ -44,7 +44,7 @@ while :; do
       # The launcher may have detached before the last shell exited.
       for path in /var/lib/agent-box/launch-env/*.env.json; do
         [[ ${path##*/} =~ ^[0-9a-f]{32}\.env\.json$ ]] && rm -f -- "$path"
-        [[ ${path##*/} =~ ^(claude|codex|mcode|shell)-([0-9]+|[0-9a-f]{12})\.[0-9]+\.[0-9]+\.env\.json$ ]] && rm -f -- "$path"
+        [[ ${path##*/} =~ ^(claude|codex|mcode|agy|shell)-([0-9]+|[0-9a-f]{12})\.[0-9]+\.[0-9]+\.env\.json$ ]] && rm -f -- "$path"
       done
       exit 0
     fi

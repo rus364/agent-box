@@ -160,6 +160,8 @@ def _programs():
     from .config import AGENT_LABELS
     icons = {"claude": "claude", "codex": "codex"}
     for provider, label in AGENT_LABELS.items():
+        if provider not in DESKTOP_RECOVERY_AGENTS:
+            continue
         for mode in ("host", "box"):
             yield f"agent-box-{provider}-{mode}", {
                 "agent-box-owned": True,
