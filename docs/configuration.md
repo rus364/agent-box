@@ -82,6 +82,10 @@ bind from the currently selected directory. Replacing the host directory at
 the same path makes a running bind stale. A missing, stale or overlapping
 mount removes agent-box’s workflow file rules. Command rules and user
 permissions stay in place. Stop and relaunch the box to change its mounts.
+If you replace the box’s private Antigravity profile directory while the box
+runs, the box still uses the original directory. Agent-box defers profile
+updates until it can verify the mount. Stop and relaunch the box to apply
+new permissions or finish revoking existing ones.
 `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions`
 to workspace sessions. `agents.agy.remote_control` requests native Remote
 Control for eligible sessions. `agents.agy.statusline` installs

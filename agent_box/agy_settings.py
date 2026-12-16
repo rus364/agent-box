@@ -12,6 +12,7 @@ import stat
 from . import claude_settings, paths
 from .atomicio import parse_shared_json, read_shared_file, retire_shared_file, write_shared_json, write_shared_text
 from .errors import AgentBoxError
+from .mounts import verify_mounted_object
 
 NOTIFY_KEY = "agent-box-notify"
 HERDR_KEY = "agent-box-herdr"
@@ -72,17 +73,12 @@ def _box_sandbox_state(box):
         mount = overlapping[0]
         if (mount.get("Type") == "bind" and mount.get("Destination") == str(destination)
                 and mount.get("RW") is True and mount.get("Source") == str(paths.WORKFLOW_STATE)):
-            pid = box.get("State", {}).get("Pid")
             try:
                 source = _sandbox_state()
-                if type(pid) is int and pid > 0 and source.is_dir() and os.access(source, os.W_OK | os.X_OK):
-                    # A bind pins its directory even when Podman's recorded source
-                    # path now names a replacement. Inspect the mount from the host.
-                    mounted = Path(f"/proc/{pid}/root") / destination.relative_to("/")
-                    if os.path.samefile(source, mounted):
-                        return destination
-                    raise AgentBoxError(f"{unverified}: the running mount refers to a different directory. {retry}")
-            except OSError as exc:
+                if source.is_dir() and os.access(source, os.W_OK | os.X_OK):
+                    verify_mounted_object(box, source, destination)
+                    return destination
+            except (OSError, ValueError) as exc:
                 raise AgentBoxError(f"{unverified} ({exc}). {retry}") from exc
     raise AgentBoxError(f"{unverified}. {retry}")
 

@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -38,6 +39,7 @@ class Invocation(NamedTuple):
     json: bool
     acp_login: bool
     listing: bool = False
+    no_browser: bool = False
 
     @property
     def read_only(self):
@@ -48,7 +50,7 @@ def invocation(args):
     """Classify the launch without consuming the CLI's arguments."""
     command = subcommand = output_format = None
     info = batch = json_output = acp_login = positional = False
-    login_status = False
+    login_status = no_browser = False
     options = iter(args)
     for arg in options:
         if arg == "--":
@@ -78,13 +80,14 @@ def invocation(args):
             json_output |= name == "json"
             acp_login |= command == "acp" and name == "login"
             login_status |= command == "login" and name == "status"
+            no_browser |= name == "no-browser"
     listing = (
         login_status
         or (command in {"models", "conversations", "agents", "changelog", "usage"} and subcommand in (None, "list"))
         or (command in {"mcp", "plugin", "plugins", "agent"} and subcommand == "list")
     )
     return Invocation(command, info or command == "help", batch,
-                      json_output or output_format in {"json", "stream-json"}, acp_login, listing)
+                      json_output or output_format in {"json", "stream-json"}, acp_login, listing, no_browser)
 
 
 def interactive(args, *, batch=False):
@@ -292,19 +295,25 @@ def login_environment(args, environ):
 
     call = invocation(args)
     socket = environ.get(SOCKET_ENV)
-    if (call.command == "login" and not call.read_only and socket and Path(socket).is_socket()
+    if (call.command == "login" and not (call.read_only or call.no_browser) and socket and Path(socket).is_socket()
             and not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))):
         # agy requires a graphical display even when BROWSER uses the link broker.
         return {**environ, "DISPLAY": ":0"}
     return environ
 
 
-def managed_binary(provider):
-    if provider == "agy":
-        from . import runtime
-        if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
-            return BINARY
-    return provider
+def in_managed_workspace():
+    from . import runtime
+
+    return runtime.inside_box() and runtime.KEEPER_PATH.is_file()
+
+
+def executable(*, bundled):
+    if bundled:
+        return BINARY
+    from .external_launch import builtin_environment
+
+    return shutil.which("agy", path=paths.coordinator_path(builtin_environment(os.environ)))
 
 
 def version_command():
@@ -336,6 +345,6 @@ def probe_image(container=None, cwd=None):
 
 
 def check_image(container=None, cwd=None):
-    if container is None and managed_binary("agy") == BINARY:
+    if container is None and in_managed_workspace():
         check_local_image_mounts()
     return probe_image(container, cwd)[1]

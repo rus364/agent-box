@@ -422,12 +422,13 @@ def codex_args(command, *, env=None, cwd=None, probe_prefix=()):
 _replacing = ContextVar("herdr_replacing", default=None)
 
 RUN_ENV = "AGENT_BOX_HERDR_RUN"
+AGY_EXECUTABLE_ENV = "AGENT_BOX_HERDR_AGY_EXECUTABLE"
 BOX_HOOK_ENV = "AGENT_BOX_HERDR_BOX_HOOK"
 ROOT_PID_ENV = "AGENT_BOX_HERDR_PROVIDER_PID"
 HELPERS_ENV = "AGENT_BOX_HERDR_HELPERS"
 HOST_ADMISSION_ENV = "AGENT_BOX_HERDR_HOST_ADMISSION"
 IDENTITY_ENV = {RUN_ENV, BOX_HOOK_ENV, ROOT_PID_ENV}
-PRIVATE_ENV = CORE_ENV | IDENTITY_ENV | {HELPERS_ENV, HOST_ADMISSION_ENV}
+PRIVATE_ENV = CORE_ENV | IDENTITY_ENV | {HELPERS_ENV, HOST_ADMISSION_ENV, AGY_EXECUTABLE_ENV}
 TOKEN = "OSC7577_TOKEN"
 IDENTITY_HOOK_AGENTS = frozenset({"claude", "codex", "agy"})
 IDENTITY_COMMAND = (
@@ -1544,7 +1545,14 @@ def agy_native_account(home, environment, settings):
     tokens = agy.oauth_file_fingerprints(home)
     if tokens:
         return ["oauth-files", tokens]
-    status = agy.oauth_status_fingerprint(agy.managed_binary("agy"), environment)
+    if agy.in_managed_workspace():
+        executable = agy.BINARY
+    else:
+        # The root hook inherits the pane's PATH after the launch overlay.
+        executable = environment.get(AGY_EXECUTABLE_ENV, "")
+        if not os.path.isabs(executable):
+            executable = agy.executable(bundled=False)
+    status = agy.oauth_status_fingerprint(executable, environment) if executable else None
     return ["oauth-status", status] if status else None
 
 

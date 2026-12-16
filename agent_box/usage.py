@@ -504,9 +504,9 @@ def _agy_snapshot(no_cache, allow_refresh):
     cached_windows, observed = [], 0
     identity = None
     try:
-        executable = agy.managed_binary("agy")
+        bundled = agy.in_managed_workspace()
         config = runtime_config_base()
-        if executable == agy.BINARY and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
+        if bundled and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
         env = agy.native_environment(os.environ | config.box.env.overlay().set)
         if agy.api_key_billing(env):
@@ -531,6 +531,9 @@ def _agy_snapshot(no_cache, allow_refresh):
         if not allow_refresh:
             cached_windows = []
             raise AgentBoxError("No fresh cached Antigravity usage")
+        executable = agy.executable(bundled=bundled)
+        if not executable:
+            raise AgentBoxError("'agy' not found on PATH")
         with separate_agent_proxy() as inherited:
             env = agy.native_environment(os.environ | config.box.env.overlay().set
                                          | agent_proxy_environment(config, inherited))

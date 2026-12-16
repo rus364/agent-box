@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -102,9 +103,13 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertEqual(argv, ["/test/podman", "--remote=false", "container", "inspect", "fixture"])
             return runtime.subprocess.CompletedProcess(argv, 0, json.dumps([container]).encode(), b"")
 
+        mounted = Path(f"/proc/{os.getpid()}/root") / paths.CONTAINER_AGY_ROOT.relative_to("/")
+        samefile = os.path.samefile
         with (mock.patch.object(runtime.host_podman, "mount_inspector", return_value="/test/podman" if available else None),
               mock.patch.object(runtime, "managed_container_names", return_value=["fixture"]),
-              mock.patch.object(runtime.subprocess, "run", side_effect=inspect)):
+              mock.patch.object(runtime.subprocess, "run", side_effect=inspect),
+              mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
+                                samefile(source, workspace if target == mounted else target))):
             yield container
 
     @staticmethod
@@ -205,13 +210,14 @@ class ApplyConfigTests(unittest.TestCase):
                             self.assertNotIn(owned_file_rule, allowed())
 
             with mock.patch.object(paths, "WORKFLOW_STATE", source):
-                for unverified in (mock.patch.dict(container["State"], {"Pid": None}),
-                                   self.mounted_workflow(self.root / "inaccessible")):
-                    runtime.apply_config(config)
+                runtime.apply_config(config)
+                with mock.patch.dict(container["State"], {"Pid": None}):
+                    with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                        prepare()
                     self.assertIn(owned_file_rule, allowed())
-                    with unverified:
-                        self.assertTrue(any("Stop and relaunch" in line for line in prepare()))
-                        self.assertNotIn(owned_file_rule, allowed())
+                with self.mounted_workflow(self.root / "inaccessible"):
+                    self.assertTrue(any("Stop and relaunch" in line for line in prepare()))
+                    self.assertNotIn(owned_file_rule, allowed())
 
             with mock.patch.object(paths, "WORKFLOW_STATE", replacement), self.mounted_workflow(replacement):
                 container["Mounts"][-1] = self.workflow_bind(replacement)
@@ -254,6 +260,67 @@ class ApplyConfigTests(unittest.TestCase):
                 self.assertFalse(any(rule.startswith(("read_file(", "write_file(")) for rule in allowed))
                 self.assertIn("command(agent-box tracker)", allowed)
                 self.assertTrue(any("Stop and relaunch" in line for line in report))
+
+    def test_replaced_antigravity_profile_requires_relaunch_before_apply_or_launch(self):
+        """A stale private bind cannot receive grants or revocations through its replacement path."""
+        saved = self._fully_enabled()
+        saved.agents.agy.statusline = True
+        config_module.save_config(saved)
+        state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
+        root = paths.agy_state_root(self.state, state.root.name)
+        marker = root / agy_settings.WORKSPACE_SETUP
+        root.mkdir(parents=True)
+        mounted = Path(f"/proc/{os.getpid()}/root") / paths.CONTAINER_AGY_ROOT.relative_to("/")
+        samefile = os.path.samefile
+        with (self.inspect_agy_box(root) as container,
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(upgrades, "in_session", return_value=False)):
+            upgrades.reconcile()
+            self.assertEqual(marker.read_text(), f'{container["Id"]}\n')
+            applied = upgrades.APPLIED_PACKAGE.read_bytes()
+            before = _tree(root)
+            old = root.rename(root.with_name("old"))
+            with mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
+                                   samefile(source, old if target == mounted else target)):
+                revoked = Config()
+                revoked.host.herdr_desktop = False
+                config_module.save_config(revoked)
+                spec = runtime.WorkspaceContainerSpec(
+                    "fixture", state.root.name, "", "", False, [], revoked, state,
+                    admitted_id=container["Id"], requires_agy_profile=True,
+                )
+                with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                    upgrades.reconcile(force=True)
+                self.assertFalse(root.exists())
+                root.mkdir()
+                (root / "user-file").write_text("replacement")
+                runtime.mark_agy_box_setup(root, "b" * 64)
+                replacement = _tree(root)
+                for case, change in (
+                    ("replacement", contextlib.nullcontext()),
+                    ("unavailable PID", mock.patch.dict(container["State"], {"Pid": None})),
+                    ("different source", mock.patch.dict(container["Mounts"][0], {"Source": str(old)})),
+                ):
+                    with self.subTest(case=case), change:
+                        with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                            upgrades.reconcile(force=True)
+                        for reconcile in (True, False):
+                            with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                                runtime.prepare_agy_box_profile(spec, reconcile=reconcile)
+                        unrelated = runtime.prepare_agy_box_profile(replace(spec, requires_agy_profile=False))
+                        self.assertTrue(any("Stop and relaunch" in line for line in unrelated))
+                        self.assertEqual(_tree(root), replacement)
+                        self.assertEqual(_tree(old), before)
+                        self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), applied)
+                with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                    runtime.apply_config(revoked, desktop_only=True)
+                with (mock.patch.object(runtime.herdr, "remembered_registrations", return_value={self.root: ()}),
+                      mock.patch.object(runtime.herdr, "refresh_registrations") as register):
+                    with self.assertRaisesRegex(AgentBoxError, "Stop and relaunch"):
+                        runtime.apply_config(saved, desktop_only=True)
+                    register.assert_not_called()
+                self.assertEqual(_tree(root), replacement)
+                self.assertEqual(_tree(old), before)
 
     def test_apply_defers_new_workspace_settings_and_hooks_until_current_admission(self):
         """A stale, stopped or uninspectable box can revoke owned grants without acquiring new ones."""
@@ -351,7 +418,7 @@ class ApplyConfigTests(unittest.TestCase):
 
         container = {
             "Id": "a" * 64,
-            "State": {"Status": "running"},
+            "State": {"Status": "running", "Pid": os.getpid()},
             "Config": {"Labels": {
                 runtime.WORKSPACE_CONTAINER_LABEL: "true",
                 runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: state.root.name,
@@ -365,9 +432,13 @@ class ApplyConfigTests(unittest.TestCase):
             base_config_hash="", extra_mounts_hash="", mounts_explicit=False, create_argv=[],
             creation_config=launch, runtime_state=state, admitted_id=container["Id"], setup_agy=True,
         )
+        mounted = Path(f"/proc/{os.getpid()}/root") / paths.CONTAINER_AGY_ROOT.relative_to("/")
+        samefile = os.path.samefile
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
               mock.patch.object(runtime, "inside_box", return_value=False),
-              mock.patch.object(upgrades, "in_session", return_value=False)):
+              mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(os.path, "samefile", side_effect=lambda src, dst:
+                                samefile(src, root if dst == mounted else dst))):
             runtime.prepare_agy_box_profile(spec)
         hooks = paths.agy_hooks_path(root)
         self.assertIn(agy_settings.NOTIFY_KEY, json.loads(hooks.read_text()))

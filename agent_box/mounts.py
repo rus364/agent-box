@@ -1,7 +1,6 @@
-"""Bind-mount planning: parsing ``--mount`` and resolving overlaps.
+"""Bind-mount planning and inspection.
 
-Kept as pure logic (no subprocess, no filesystem side effects beyond
-``Path.resolve()``) so mount planning can be unit-tested deterministically.
+Planning has no subprocesses or filesystem writes.
 Its one dependency is ``paths.expand_user``, so that ``~`` in a ``--mount``
 value resolves against the passwd home like every other host path here.
 
@@ -16,6 +15,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 from . import paths
@@ -99,6 +99,16 @@ def inspected_bind_mounts(container):
     return {item["Destination"]: (item.get("Source") if item.get("Type") in {"bind", "volume"} else None,
                                   item.get("RW") is False)
             for item in container.get("Mounts", []) if item.get("Destination")}
+
+
+def verify_mounted_object(container, source, destination):
+    """Inspect records name a source path, but a bind pins the original inode."""
+    pid = container.get("State", {}).get("Pid")
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("the running box PID is unavailable")
+    mounted = Path(f"/proc/{pid}/root") / destination.relative_to("/")
+    if not os.path.samefile(source, mounted):
+        raise ValueError("the running mount refers to a different directory")
 
 
 def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, protected_writable_sources=()):

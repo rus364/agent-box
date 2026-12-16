@@ -52,7 +52,10 @@ from .errors import (AgentBoxError, AgyRefreshError, HerdrApplyError, HerdrState
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
-from .mounts import MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts
+from .mounts import (
+    MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
+    verify_mounted_object,
+)
 from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
     AGENT_SKILLS_DIR,
@@ -2506,6 +2509,7 @@ class WorkspaceContainerSpec:
     check_mcode: bool = False
     check_agy: bool = False
     setup_agy: bool = False
+    requires_agy_profile: bool = False
 
 
 def explicit_mounts_hash(mounts):
@@ -3728,8 +3732,8 @@ def launch_in_workspace_container(
             with mount_admission_lock():
                 ensure_workspace_container(spec)
             cleanup.push(finish_launch)
-            if spec.setup_agy:
-                for line in prepare_agy_box_profile(spec):
+            if spec.setup_agy or spec.requires_agy_profile:
+                for line in prepare_agy_box_profile(spec, reconcile=spec.setup_agy):
                     warn(line)
             if clipboard_input:
                 target = None
@@ -4479,8 +4483,8 @@ def _runtime_main(
                                             cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
         else:
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
-        if apply_integrations and has_agy_state and agent != "doctor" and not (agy_call and agy_call.read_only):
-            spec = replace(spec, setup_agy=True)
+        setup_agy = apply_integrations and has_agy_state and agent != "doctor" and not (agy_call and agy_call.read_only)
+        spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy)
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
@@ -4907,19 +4911,36 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     return recovery
 
 
+def verify_agy_box_profile(container, root):
+    """Check that writes to the host profile can reach the running box."""
+    destination = paths.CONTAINER_AGY_ROOT
+    overlaps = [(Path(os.path.normpath(m["Destination"])), m)
+                for m in container.get("Mounts", []) if m.get("Destination")]
+    if not any(path == destination and m.get("Source") != str(destination) for path, m in overlaps):
+        return False
+    try:
+        hits = [m for path, m in overlaps if path.is_relative_to(destination) or destination.is_relative_to(path)]
+        if len(hits) != 1:
+            raise ValueError("overlapping profile mounts")
+        mount = hits[0]
+        if mount.get("Destination") != str(destination) or mount.get("Type") != "bind" or mount.get("RW") is not True:
+            raise ValueError("the profile needs an exact writable bind mount")
+        if mount.get("Source") != str(root):
+            raise ValueError("the bind source is not this workspace's private profile")
+        if not root.is_dir() or not paths.is_workspace_private_root(root, root.resolve(strict=True), destination):
+            raise ValueError("the private profile directory is missing or redirected")
+        verify_mounted_object(container, root, destination)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot verify the mounted Antigravity profile {root} ({exc}). "
+                            "Stop and relaunch the box to apply or revoke integrations") from exc
+    return True
+
+
 def mounted_agy_skills(container, root):
     """Use the shared tree selected by this container's lifetime environment."""
-    destination = str(paths.CONTAINER_AGY_ROOT)
-    mounts = container.get("Mounts", [])
-    if not any(m.get("Type") == "bind" and m.get("Destination") == destination
-               and m.get("Source") == str(root) and m.get("RW") is True for m in mounts):
+    if not verify_agy_box_profile(container, root):
         return None
-    binds = inspected_bind_mounts(container)
-    agy.check_image_mounts(binds)
-    if any(path != paths.CONTAINER_AGY_ROOT
-           and (path.is_relative_to(paths.CONTAINER_AGY_ROOT) or paths.CONTAINER_AGY_ROOT.is_relative_to(path))
-           for path in map(Path, binds)):
-        raise AgentBoxError("Overlapping Antigravity profile mounts. Stop the box and choose narrower mounts")
+    agy.check_image_mounts(inspected_bind_mounts(container))
     values = [entry.partition("=")[2] for entry in container.get("Config", {}).get("Env", [])
               if entry.startswith("AGENT_BOX_AGENTS_DIR=")]
     skills = (Path(values[0]) if values else paths.DEFAULT_AGENTS_DIR) / "skills"
@@ -4928,7 +4949,8 @@ def mounted_agy_skills(container, root):
     if len(values) > 1 or not skills.is_absolute() or ".." in skills.parts:
         raise AgentBoxError(f"{invalid}. {retry}")
 
-    mounted = {Path(m["Destination"]): m for m in mounts if m.get("Destination")}
+    mounted = {Path(m["Destination"]): m for m in container.get("Mounts", []) if m.get("Destination")}
+    verified_binds = set()
     if not values and not any(skills.is_relative_to(path) for path in mounted):
         return skills  # Native discovery can run before agent-box has a shared tree.
 
@@ -4940,6 +4962,9 @@ def mounted_agy_skills(container, root):
         resolved = target.resolve(strict=True)
         if mount.get("Type") != "bind" or mount.get("Source") not in (str(target), str(resolved)):
             raise ValueError(f"{target} has no matching bind mount")
+        if target not in verified_binds:
+            verify_mounted_object(container, resolved, target)
+            verified_binds.add(target)
         return resolved / path.relative_to(target)
 
     # Checking only the resolved target would miss an intermediate symlink
@@ -4993,10 +5018,11 @@ def mark_agy_box_setup(root, container_id):
         write_shared_text(marker, wanted, old, info)
 
 
-def prepare_agy_box_profile(spec):
+def prepare_agy_box_profile(spec, *, reconcile=True):
     from . import upgrades
 
-    if upgrades.in_session() or inside_box():
+    reconcile = reconcile and not upgrades.in_session() and not inside_box()
+    if not reconcile and not spec.requires_agy_profile:
         return []
     try:
         root = agy_state_root(STATE_ROOT, spec.workspace_id)
@@ -5006,6 +5032,10 @@ def prepare_agy_box_profile(spec):
                 or container.get("State", {}).get("Status") != "running"
                 or not re.fullmatch(r"[0-9a-f]{64}", identifier)):
             raise AgentBoxError("Cannot verify the workspace box before preparing Antigravity integrations")
+        if not reconcile:
+            if not verify_agy_box_profile(container, root):
+                raise AgentBoxError(agy.STATE_UNAVAILABLE)
+            return []
         with upgrades.apply_lock():
             skills = mounted_agy_skills(container, root)
             if skills is None:
@@ -5024,56 +5054,67 @@ def prepare_agy_box_profile(spec):
                 mark_agy_box_setup(root, identifier)
             return report
     except (AgentBoxError, OSError, ValueError) as exc:
-        if spec.check_agy:
+        if spec.check_agy or spec.requires_agy_profile:
             raise AgentBoxError(str(exc)) from exc
         return [str(exc)]
 
 
-def running_agy_box_profiles(workspaces, errors):
+def running_agy_box_profiles(profile_dir, errors):
     """Find workspace profiles that can receive the current runtime's integrations."""
-    executable = host_podman.mount_inspector() if workspaces else None
+    executable = host_podman.mount_inspector() if profile_dir.parent.is_dir() else None
     if not executable:
-        return {}
+        return {}, set()
     try:
         names = managed_container_names(local=True, executable=executable, timeout=5)
         if not names:
-            return {}
+            return {}, set()
         result = subprocess.run([executable, "--remote=false", "container", "inspect", *names],
                                 env=host_podman.local_environment(), capture_output=True, timeout=5)
         if result.returncode:
-            return {}
+            return {}, set()
         containers = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
+        return {}, set()
     if not isinstance(containers, list):
-        return {}
+        return {}, set()
     profiles = {}
+    unverified = set()
     identity = runtime_bundle.identity(PACKAGE_ROOT)
     for container in containers:
         try:
             labels = container["Config"]["Labels"]
             workspace_id = labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL)
-            root = workspaces.get(workspace_id)
             identifier = container["Id"]
             status = container["State"]["Status"]
         except (AttributeError, KeyError, TypeError):
             continue
-        if (root is not None and _container_belongs_to_workspace(container, workspace_id)
-                and status == "running"
-                and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
-                and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
+        if (isinstance(workspace_id, str) and re.fullmatch(r"[0-9a-f]{16}", workspace_id)
+                and _container_belongs_to_workspace(container, workspace_id)
+                and not workspace_box_recreatable(container)):
+            root = profile_dir / workspace_id
             try:
-                if (skills := mounted_agy_skills(container, root)) is not None:
-                    profiles[root] = (identifier, skills, container)
+                if (status == "running" and labels.get(WORKSPACE_RUNTIME_LABEL) == identity
+                        and isinstance(identifier, str) and re.fullmatch(r"[0-9a-f]{64}", identifier)):
+                    if (skills := mounted_agy_skills(container, root)) is not None:
+                        profiles[root] = (identifier, skills, container)
+                else:
+                    verify_agy_box_profile(container, root)
             except (AgentBoxError, OSError, ValueError) as exc:
+                unverified.add(root)
                 errors.append(str(exc))
-    return profiles
+    return profiles, unverified
 
 
 def agy_box_apply_targets(errors):
-    workspaces = {root.name: root for root in agy_settings.workspace_states(STATE_ROOT)}
-    profiles = running_agy_box_profiles(workspaces, errors)
-    for root in workspaces.values():
+    try:
+        directory = agy_state_root(STATE_ROOT, "")
+        existing = list(agy_settings.workspace_states(STATE_ROOT))
+    except (AgentBoxError, OSError, ValueError) as exc:
+        errors.append(f"{exc}. Stop any boxes using the profile before retrying apply")
+        return {}
+    profiles, unverified = running_agy_box_profiles(directory, errors)
+    workspaces = dict.fromkeys(root for root in existing if root not in unverified)
+    for root in workspaces:
         if root in profiles:
             continue
         # The next ordinary launch must read the saved choices even if it
@@ -5082,7 +5123,7 @@ def agy_box_apply_targets(errors):
             agy_settings.clear_workspace_setup(root)
         except (AgentBoxError, OSError, ValueError) as exc:
             errors.append(f"Could not defer Antigravity profile setup for {root} ({exc})")
-    return dict.fromkeys(workspaces.values()) | profiles
+    return workspaces | profiles
 
 
 def _allow_agy_apply(saved_host=False):
@@ -5213,7 +5254,8 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
                     _, skills, box = profile
                     reconcile_agy(root, container=True, skills_dir=skills, workflow_box=box)
             report.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
-            report.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=report))
+            for root in profiles:
+                report.extend(agy_bridge.cleanup(root, report=report))
     # Finish unrelated integrations before a profile conflict defers the update.
     # Shared agent homes always use the saved lists, never one project's overlay.
     from . import agent_profiles
@@ -5272,21 +5314,24 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 report.append(f"reconciled {settings}"
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
+            agy_mount_errors = []
             if _allow_agy_apply(saved_host):
                 if agy_profiles is None:
-                    agy_profiles = agy_box_apply_targets(errors)
+                    agy_profiles = agy_box_apply_targets(agy_mount_errors)
                 report.extend(herdr.reconcile_agy_hooks(enabled, paths.CONTAINER_AGY_ROOT, cleanup_errors=agy_errors))
                 for root, profile in agy_profiles.items():
                     if not enabled or profile is not None:
                         report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
             if enabled:
-                report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
-                                                         blocked_hooks, errors=errors))
+                if not agy_mount_errors:
+                    report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
+                                                             blocked_hooks, errors=errors))
             else:
                 app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
                 report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=errors))
             report.extend(hooks)
+            errors.extend(agy_mount_errors)
         if errors:
             raise AgentBoxError("; ".join(errors))
     except HerdrApplyError:
@@ -5723,8 +5768,8 @@ def _host_main(
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
     if bundled_mcode:
         executable = mcode.BINARY
-    elif bundled_agy:
-        executable = agy.BINARY
+    elif agent == "agy":
+        executable = agy.executable(bundled=bundled_agy)
     else:
         executable = shutil.which(agent)
     if not executable:
@@ -5753,6 +5798,8 @@ def _host_main(
                 env["AGENT_BOX_WORKFLOW_STATE"] = str(WORKFLOW_STATE)
         if "PATH" in config.box.env.set:
             env["PATH"] = coordinator_path(env)
+        if bundled_agy and config.box.links.enabled:
+            env = agy.login_environment(rest, env)
         if agent in ("codex", "claude", "agy") and env.pop(mcode.BROKER, None):
             # MiniMax's Bash may itself have inherited the outer CLI markers.
             env.pop("CODEX_THREAD_ID", None)
@@ -5900,6 +5947,8 @@ def _host_main(
                 if herdr_terminal:
                     key = uuid.uuid4().hex
                     desktop_env = env | {herdr.RUN_ENV: f"{agent}/{key}"}
+                    if agent == "agy":
+                        desktop_env[herdr.AGY_EXECUTABLE_ENV] = executable
                     desktop_command = [*helper(False), "_herdr-pane", agent, *command]
                     with ExitStack() as rollback:
                         def prepare_recovery():

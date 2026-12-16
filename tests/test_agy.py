@@ -38,7 +38,7 @@ class InvocationTests(TestCase):
             (["--prompt", "--output-format", "stream-json", "models"], (None, False, True, True, False)),
             (["conversations", "--json"], ("conversations", False, False, True, False, True)),
             (["update", "--settings", "--help"], ("update", False, False, False, False)),
-            (["login", "--no-browser"], ("login", False, False, False, False)),
+            (["login", "--no-browser"], ("login", False, False, False, False, False, True)),
             (["login", "--status"], ("login", False, False, False, False, True)),
             (["mcp", "list", "--help"], ("mcp", True, False, False, False, True)),
             (["mcp", "list"], ("mcp", False, False, False, False, True)),
@@ -146,6 +146,10 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
         self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))
         self.state = paths.agy_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
+        mounted = Path(f"/proc/{os.getpid()}/root") / self.target.relative_to("/")
+        samefile = os.path.samefile
+        self.enterContext(mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
+                                          samefile(source, self.state if target == mounted else target)))
 
     @staticmethod
     def join_policy():
@@ -201,6 +205,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(agy.login_environment(["login"], {SOCKET_ENV: endpoint})["DISPLAY"], ":0")
             self.assertNotIn("DISPLAY", agy.login_environment(["models"], {SOCKET_ENV: endpoint}))
             self.assertNotIn("DISPLAY", agy.login_environment(["login", "--status"], {SOCKET_ENV: endpoint}))
+            self.assertNotIn("DISPLAY", agy.login_environment(["login", "--no-browser"], {SOCKET_ENV: endpoint}))
             for display in ("DISPLAY", "WAYLAND_DISPLAY"):
                 env = {SOCKET_ENV: endpoint, display: "existing-display"}
                 self.assertIs(agy.login_environment(["login"], env), env)
@@ -353,7 +358,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         skills = agents / "skills"
         with mock.patch.multiple(runtime, AGENTS_DIR=agents, AGENT_SKILLS_DIR=skills):
             shared = runtime.agent_tree_mounts()
-        return {"Id": "a" * 64, "State": {"Status": "running"}, "Config": {
+        return {"Id": "a" * 64, "State": {"Status": "running", "Pid": os.getpid()}, "Config": {
             "Labels": {runtime.WORKSPACE_CONTAINER_LABEL: "true",
                        runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.state.name,
                        runtime.WORKSPACE_CONTAINER_SCHEMA_LABEL: runtime.WORKSPACE_CONTAINER_SCHEMA,
@@ -448,6 +453,20 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 alias.symlink_to(target, target_is_directory=True)
                 with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity's mounted skills"):
                     runtime.mounted_agy_skills(container, self.state)
+
+    def test_mounted_agy_skills_rejects_a_replaced_bind_source(self):
+        """A symlink validated against the replacement tree may lead elsewhere in the running box."""
+        container, skills = self.agy_container_fixture(target=self.root / "symlink-target")
+        agents = skills.parent
+        original = agents.rename(agents.with_name("original"))
+        agents.mkdir()
+        skills.symlink_to(self.root / "symlink-target")
+        mounted = Path(f"/proc/{os.getpid()}/root") / agents.relative_to("/")
+        samefile = os.path.samefile
+        with mock.patch.object(os.path, "samefile", side_effect=lambda source, target:
+                               samefile(source, original if target == mounted else target)):
+            with self.assertRaisesRegex(AgentBoxError, "mounted skills.*different directory"):
+                runtime.mounted_agy_skills(container, self.state)
 
     def test_linked_worktree_workflow_launch_adds_only_verified_common_git(self):
         """Normal checkouts and unsafe or unselected paths leave the native argument list intact."""
@@ -657,6 +676,33 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
             nested = json.loads(Path(env["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
             self.assertEqual(nested["env_forward"], ["ANTHROPIC_API_KEY"])
+
+    def test_nested_host_login_receives_display_only_with_the_link_broker_enabled(self):
+        """Pass the broker display to the bundled CLI while preserving headless and read-only calls."""
+        from agent_box.links import SOCKET_ENV
+
+        self.config._agy_state_mounted = True
+        endpoint = str(self.root / "links.sock")
+        with (socket.socket(socket.AF_UNIX) as listener,
+              mock.patch.dict(os.environ, {SOCKET_ENV: endpoint, "ANTHROPIC_API_KEY": "inherited"}, clear=True),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
+              mock.patch.object(agy, "check_image"),
+              mock.patch.object(agy, "state_mounted", return_value=True),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            listener.bind(endpoint)
+            for enabled, args, display in (
+                (False, ["login"], None), (True, ["login"], ":0"),
+                (True, ["login", "--no-browser"], None), (True, ["login", "--status"], None),
+                (True, ["login", "--help"], None), (True, ["models"], None),
+            ):
+                with self.subTest(enabled=enabled, args=args):
+                    self.config.box.links.enabled = enabled
+                    self.assertEqual(runtime.host_main("agy", args), 0)
+                    self.assertEqual(call.call_args.args[0], [agy.BINARY, *args])
+                    environment = call.call_args.kwargs["env"]
+                    self.assertEqual(environment.get("DISPLAY"), display)
+                    self.assertNotIn("ANTHROPIC_API_KEY", environment)
 
     def test_nested_host_requires_state_admission_from_the_session_snapshot(self):
         """A native account bind cannot authorize logout, even with a writable mount."""

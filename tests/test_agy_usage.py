@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_box import agy, cli, paths, runtime, statusline, usage
+from agent_box import agy, cli, herdr, paths, runtime, statusline, usage
 from agent_box.config import AGENT_PROXY_FILE, Config, StatuslineConfig
 
 
@@ -20,7 +20,9 @@ class AgyUsageTests(unittest.TestCase):
         self.cache = self.root / "cache"
         self.enterContext(mock.patch.object(paths, "AGY_USAGE_CACHE_DIR", self.cache))
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "profile"))
-        self.enterContext(mock.patch.object(agy, "managed_binary", return_value="/test/agy"))
+        self.resolver = agy.executable
+        self.enterContext(mock.patch.object(agy, "executable", return_value="/test/agy"))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(runtime, "runtime_config_base", return_value=Config()))
         self.enterContext(mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True))
         self.token = paths.agy_oauth_paths()[0]
@@ -146,6 +148,47 @@ class AgyUsageTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
             self.assertIn("API-key billing has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
+
+    def test_live_usage_and_recovery_status_select_the_same_executable_as_launch(self):
+        """A child PATH overlay cannot choose the CLI that supplies quota or OAuth identity."""
+        self.token.unlink()
+        host_bin, overlay_bin = self.root / "host-bin", self.root / "overlay-bin"
+        for directory in (host_bin, overlay_bin):
+            directory.mkdir()
+            (directory / "agy").touch(mode=0o700)
+        config = Config()
+        config.box.env.set["PATH"] = str(overlay_bin)
+        config._agy_state_mounted = True
+        keeper = self.root / "keeper"
+        keeper.touch()
+        account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
+        for bundled, executable in ((False, str(host_bin / "agy")), (True, agy.BINARY)):
+            with (self.subTest(bundled=bundled),
+                  mock.patch.dict(os.environ, {"PATH": str(host_bin)}),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=config),
+                  mock.patch.object(runtime, "inside_box", return_value=bundled),
+                  mock.patch.object(runtime, "KEEPER_PATH", keeper),
+                  mock.patch.object(agy, "state_mounted", return_value=True),
+                  mock.patch.object(agy, "executable", wraps=self.resolver) as resolve,
+                  mock.patch.object(usage.subprocess, "run", side_effect=[
+                      account, self.quota_result(), account, account,
+                  ]) as run):
+                self.assertFalse(usage.usage_snapshot("agy", allow_refresh=False)["fresh"])
+                resolve.assert_not_called()
+                run.assert_not_called()
+                self.assertTrue(usage.usage_snapshot("agy")["fresh"])
+                self.assertTrue(herdr.agy_native_account(paths.CONTAINER_AGY_ROOT, config.box.env.set, {}))
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    [executable, "login", "--status"], [executable, "usage", "--json"],
+                    [executable, "login", "--status"], [executable, "login", "--status"],
+                ])
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs["env"]["PATH"], str(overlay_bin))
+        with (mock.patch.dict(os.environ, {"PATH": str(overlay_bin)}),
+              mock.patch.object(usage.subprocess, "run", return_value=account) as run):
+            environment = os.environ | {herdr.AGY_EXECUTABLE_ENV: str(host_bin / "agy")}
+            self.assertTrue(herdr.agy_native_account(paths.CONTAINER_AGY_ROOT, environment, {}))
+            self.assertEqual(run.call_args.args[0], [str(host_bin / "agy"), "login", "--status"])
 
     def test_usage_resolves_proxy_only_for_live_queries(self):
         """The live lookup uses the saved proxy or a shell's rendered proxy handoff."""
