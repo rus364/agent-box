@@ -37,9 +37,9 @@ to `false` in that profile's `config.yaml`. This keeps the custom profile
 links and the other native sources. Agent-box leaves that setting alone.
 
 Antigravity CLI reads `~/.agents/skills` and repository `AGENTS.md`
-natively. With a custom `AGENT_BOX_AGENTS_DIR`, saving or applying agent-box
-settings adds the selected skill directory to Antigravity’s
-`~/.gemini/config/skills.json`. Existing entries are preserved. Agent-box
+natively. With a custom `AGENT_BOX_AGENTS_DIR`, applying agent-box settings from
+a host terminal outside a rendered session adds the selected skill directory to
+Antigravity’s `~/.gemini/config/skills.json`. Existing entries are preserved. Agent-box
 removes its own unchanged entry when you return to the default tree or
 uninstall. Native discovery still applies. Workspace boxes retain the skill
 tree selected when the box was created.
