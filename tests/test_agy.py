@@ -304,10 +304,11 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(probe.call_count, 3)
 
     def test_nested_host_forwards_only_requested_provider_credentials(self):
-        """A nested Antigravity launch needs an explicit grant to use inherited provider credentials."""
+        """A saved name or launch flag grants access to an inherited credential."""
         variables = {"ANTHROPIC_API_KEY": "fixture-key", "ANTHROPIC_AUTH_TOKEN": "fixture-token"}
+        project = {"box": {"persistent_cache": True}}
         with (mock.patch.dict(os.environ, variables, clear=True),
-              mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(project_config, "load", return_value=project),
               mock.patch.object(runtime, "launch_config", self.real_launch_config),
               mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
@@ -326,6 +327,22 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             options, _ = launch_options.parse(["--env", "ANTHROPIC_API_KEY"])
             self.assertEqual(runtime.host_main("agy", args, options), 0)
             self.assertEqual(call.call_args.args[0], [agy.BINARY, *args])
+            env = call.call_args.kwargs["env"]
+            self.assertEqual(env["ANTHROPIC_API_KEY"], variables["ANTHROPIC_API_KEY"])
+            self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
+
+            self.config.box.env.forward = ["ANTHROPIC_API_KEY"]
+            self.config.box.env.set = {"SECRET_VAR": "secret-val"}
+            snapshot = runtime.session_runtime(self.config, runtime_state=runtime_state)
+            rendered = snapshot.read_text()
+            self.assertEqual(json.loads(rendered)["box"]["env"], {"forward": ["ANTHROPIC_API_KEY"]})
+            self.assertNotIn("secret-val", rendered)
+
+            os.environ["AGENT_BOX_RUNTIME_CONFIG"] = str(snapshot)
+            effective = config.effective_config()
+            self.assertTrue(effective.box.persistent_cache)
+            self.assertEqual(effective.box.env.set, {})
+            self.assertEqual(runtime.host_main("agy", args), 0)
             env = call.call_args.kwargs["env"]
             self.assertEqual(env["ANTHROPIC_API_KEY"], variables["ANTHROPIC_API_KEY"])
             self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)

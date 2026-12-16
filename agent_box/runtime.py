@@ -1268,7 +1268,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
                 "network": network,
                 "podman": config.box.podman.to_dict(),
                 "persistent_cache": config.box.persistent_cache,
-                "audio": config.box.audio, "links": config.box.links.to_dict()},
+                "audio": config.box.audio, "links": config.box.links.to_dict(),
+                "env": {"forward": list(config.box.env.forward)}},
         "container": container,
         # Re-applied over the project configuration inside the session.
         "launch": launch,
