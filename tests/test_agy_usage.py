@@ -143,15 +143,16 @@ class AgyUsageTests(unittest.TestCase):
     def test_live_usage_probes_require_a_grant_for_inherited_provider_keys_in_boxes(self):
         """Login and quota subprocesses observe the same credential grants as bundled launches."""
         self.token.unlink()
-        key, token = "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"
-        inherited = {key: "parent-key", token: "parent-token"}
+        key, token, gemini = "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY"
+        inherited = {key: "parent-key", token: "parent-token", gemini: "parent-gemini"}
         account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
         for case, bundled, forward, rendered, saved, overrides, expected in (
             ("isolated by default", True, [], (), {}, {}, {}),
-            ("saved forwarding", True, [key], (), {}, {}, {key: "parent-key"}),
-            ("rendered forwarding", True, [], (token,), {}, {}, {token: "parent-token"}),
-            ("explicit assignments", True, [], (), {key: "saved-key", token: "saved-token"},
-             {"AGENT_BOX_ENV_ANTHROPIC_AUTH_TOKEN": "override-token"}, {key: "saved-key", token: "override-token"}),
+            ("saved forwarding", True, [key, gemini], (), {}, {}, {key: "parent-key", gemini: "parent-gemini"}),
+            ("rendered forwarding", True, [], (token, gemini), {}, {}, {token: "parent-token", gemini: "parent-gemini"}),
+            ("explicit assignments", True, [], (), {key: "saved-key", token: "saved-token", gemini: "saved-gemini"},
+             {"AGENT_BOX_ENV_GEMINI_API_KEY": "override-gemini"},
+             {key: "saved-key", token: "saved-token", gemini: "override-gemini"}),
             ("native host", False, [], (), {}, {}, inherited),
         ):
             config = Config()
@@ -181,6 +182,23 @@ class AgyUsageTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
             self.assertIn("API-key billing has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
+
+    def test_box_subscription_billing_uses_only_the_forwarded_gemini_key(self):
+        """An inherited key cannot block live OAuth quota or its cache without an explicit grant."""
+        paths.agy_settings_path().write_text('{"modelProvider": "gemini"}')
+        config = Config()
+        config._agy_state_mounted = True
+        with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
+              mock.patch.object(runtime, "runtime_config_base", return_value=config),
+              mock.patch.object(agy, "in_managed_workspace", return_value=True),
+              mock.patch.object(agy, "state_mounted", return_value=True),
+              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run):
+            self.assertEqual(usage.usage_snapshot("agy")["source"], "live")
+            self.assertNotIn("GEMINI_API_KEY", run.call_args.kwargs["env"])
+            self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["source"], "cache")
+            config._env_forward = ("GEMINI_API_KEY",)
+            self.assertIn("API-key billing", usage.usage_snapshot("agy")["error"])
+            run.assert_called_once()
 
     def test_live_usage_and_recovery_status_select_the_same_executable_as_launch(self):
         """A child PATH overlay cannot choose the CLI that supplies quota or OAuth identity."""

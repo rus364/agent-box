@@ -121,6 +121,43 @@ class AgyBridgeTests(unittest.TestCase):
         self.assertEqual(self.registry.read_bytes(), b"")
         self.assertEqual(self.registry.stat().st_ctime_ns, before.st_ctime_ns)
 
+    def test_redirected_profile_with_mcp_receipt_reports_cleanup_until_restored(self):
+        """Unowned registries are left alone and recorded registrations survive a directory redirect."""
+        self.registry.parent.mkdir()
+        (self.registry.parent / agy_bridge.LOCK).touch()
+        user_entries = {"mcpServers": {"mine": {"command": "/mine"}}}
+        self.registry.write_text(json.dumps(user_entries))
+        marker = agy_bridge.pending_registration(self.registry)
+        for directory in (self.root, self.registry.parent):
+            with self.subTest(directory=directory):
+                moved = directory.rename(directory.with_name(directory.name + "-moved"))
+                directory.symlink_to(moved, target_is_directory=True)
+                try:
+                    self.assertEqual(agy_bridge.cleanup(self.root), [])
+                    self.assertEqual(json.loads(self.registry.read_text()), user_entries)
+                finally:
+                    directory.unlink()
+                    moved.rename(directory)
+
+                agy_bridge.reconcile_servers(self.root, (self.isolated,), False)
+                original = self.registry.read_bytes(), marker.read_bytes()
+                moved = directory.rename(moved)
+                directory.symlink_to(moved, target_is_directory=True)
+                try:
+                    errors = agy_bridge.cleanup(self.root)
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn("browser cleanup pending", errors[0])
+                    self.assertIn(str(marker), errors[0])
+                    self.assertEqual((self.registry.read_bytes(), marker.read_bytes()), original)
+                    self.assertEqual(directory.readlink(), moved)
+                finally:
+                    directory.unlink()
+                    moved.rename(directory)
+
+                self.assertEqual(agy_bridge.cleanup(self.root), [])
+                self.assertEqual(json.loads(self.registry.read_text()), user_entries)
+                self.assertFalse(marker.exists())
+
     def test_registration_and_retirement_preserve_malformed_nonempty_registry(self):
         """A broken user edit blocks registration and keeps its cleanup receipt for a retry."""
         self.registry.parent.mkdir()

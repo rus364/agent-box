@@ -88,6 +88,12 @@ bind from the currently selected directory. Replacing the host directory at
 the same path makes a running bind stale. A missing, stale or overlapping
 mount removes agent-box’s workflow file rules. Command rules and user
 permissions stay in place. Stop and relaunch the box to change its mounts.
+After initial workspace setup, ordinary launches only revoke managed workflow
+grants that exceed the saved policy or the verified mount. A command or file
+grant removed in Antigravity stays removed on ordinary launches. To restore
+the saved grants after editing permissions or restoring a verified bind in a
+running box, run `agent-box config apply` from the host. A package refresh also
+reapplies the saved grants.
 When a host launch skips reconciliation, such as guided setup or a launch
 from a rendered host session, it checks the private profile against the
 saved host choice and the running box’s bind before starting an Antigravity
@@ -117,6 +123,8 @@ lines and shared skills locations are advisory.
 If a profile uses a redirected directory or a conflicting settings file, repair
 the reported path and retry `agent-box config apply`. An automatic refresh that
 cannot finish leaves the package marker pending and allows unrelated launches.
+If browser cleanup is pending behind a symlink, restore the original profile
+or configuration directory at the reported location and retry apply or uninstall.
 
 **Model lists.** Worker, scout, sync and reviewer models are ordered
 candidate lists: add, reorder, change effort or speed, or remove a candidate.
@@ -340,6 +348,8 @@ that box initializes its private profile using the skills tree already mounted.
 Antigravity help, version and listing commands leave that setup pending.
 Host `config apply`, package refresh and Herdr registration add integrations
 only to active boxes whose runtime and private profile mount can be verified.
+If the skills bind of a configured box could not be verified, retry host
+`config apply` after restoring the mount to refresh its custom skills source.
 Agent-box can also revoke disabled integrations after confirming the box has
 stopped or been removed. An Antigravity workspace profile directory or a
 retained workspace box policy triggers a local Podman inventory check. A live

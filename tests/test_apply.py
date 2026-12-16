@@ -229,6 +229,8 @@ class ApplyConfigTests(unittest.TestCase):
             with mock.patch.object(paths, "WORKFLOW_STATE", replacement), self.mounted_workflow(replacement):
                 container["Mounts"][-1] = self.workflow_bind(replacement)
                 prepare()
+                self.assertNotIn(owned_file_rule, allowed())
+                runtime.apply_config(config)
                 self.assertIn(owned_file_rule, allowed())
                 with mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None):
                     with self.assertRaisesRegex(AgentBoxError, "Cannot verify Antigravity workspace profiles"):
@@ -241,6 +243,40 @@ class ApplyConfigTests(unittest.TestCase):
                 config_module.save_config(config)
                 prepare()
                 self.assertEqual(allowed(), [user_rule])
+
+    def test_ready_box_preserves_individually_removed_workflow_permissions_until_apply(self):
+        """Admission by either agent leaves revoked command and file grants absent on an unchanged bind."""
+        config = self._fully_enabled()
+        config.agents.agy.workflow_permissions = True
+        config_module.save_config(config)
+        state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
+        profile = paths.agy_state_root(self.state, state.root.name)
+        settings = paths.agy_settings_path(profile)
+        source = self.state / "workflow"
+        profile.mkdir(parents=True)
+        source.mkdir(parents=True)
+        removed = {"command(git fetch)", f"write_file({paths.CONTAINER_WORKFLOW_STATE})"}
+        with (self.inspect_agy_box(profile, mounts=[self.workflow_bind(source)]) as container,
+              self.mounted_workflow(source), mock.patch.object(paths, "WORKFLOW_STATE", source),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container)):
+            spec = runtime.WorkspaceContainerSpec(
+                "fixture", state.root.name, "", "", False, [], config, state, admitted_id=container["Id"],
+                setup_agy=True, requires_agy_profile=True, agy_conversation=True,
+            )
+            runtime.prepare_agy_box_profile(spec)
+            data = json.loads(settings.read_text())
+            allowed = data["permissions"]["allow"]
+            self.assertLessEqual(removed, set(allowed))
+            data["permissions"]["allow"] = [rule for rule in allowed if rule not in removed]
+            settings.write_text(json.dumps(data))
+            before = _tree(profile)
+            edited_at = settings.stat().st_ctime_ns
+            for launch in (spec, replace(spec, requires_agy_profile=False, agy_conversation=False)):
+                self.assertEqual(runtime.prepare_agy_box_profile(launch), [])
+                self.assertEqual(_tree(profile), before)
+                self.assertEqual(settings.stat().st_ctime_ns, edited_at)
+            runtime.apply_config(config)
+            self.assertEqual(set(json.loads(settings.read_text())["permissions"]["allow"]), set(allowed))
 
     def test_nonwriting_box_conversations_verify_active_workflow_grants(self):
         """Guided setup and rendered host launches refuse stale grants without editing the private profile."""
@@ -380,6 +416,11 @@ class ApplyConfigTests(unittest.TestCase):
                     self.assertIn(agy_settings.HERDR_KEY, hooks.read_text())
                     self.assertIn({"path": str(skills)}, json.loads(skills_config.read_text())["entries"])
                     skills_config.write_text(json.dumps(user_skills))
+                    ordinary = caller in ("ordinary admission", "another provider")
+                    if ordinary:
+                        manually_edited = json.loads(settings.read_text())
+                        manually_edited["permissions"]["allow"].remove("command(git fetch)")
+                        settings.write_text(json.dumps(manually_edited))
 
                     revoked = Config()
                     revoked.host.herdr_desktop = False
@@ -403,13 +444,14 @@ class ApplyConfigTests(unittest.TestCase):
                                     allowed = native["permissions"]["allow"]
                                     self.assertIn("command(custom)", allowed)
                                     self.assertIn("command(agent-box workflow)", allowed)
+                                    self.assertEqual("command(git fetch)" in allowed, not ordinary)
                                     self.assertFalse(any(rule.startswith(("read_file(", "write_file("))
                                                          for rule in allowed))
                                 else:
                                     self.assertEqual(native, user_settings)
                                 self.assertEqual(json.loads(hooks.read_text()), user_hooks)
                                 self.assertEqual(json.loads(skills_config.read_text()), user_skills)
-                                self.assertFalse(marker.exists())
+                                self.assertEqual(marker.read_text(), f'{container["Id"]}\n')
                                 if caller == "package refresh":
                                     self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
                     finally:
@@ -418,6 +460,8 @@ class ApplyConfigTests(unittest.TestCase):
 
                     runtime.prepare_agy_box_profile(spec)
                     self.assertEqual(marker.read_text(), f'{container["Id"]}\n')
+                    self.assertEqual(json.loads(skills_config.read_text()), user_skills)
+                    runtime.apply_config(revoked)
                     self.assertEqual(json.loads(skills_config.read_text()),
                                      {"entries": [*user_skills["entries"], {"path": str(skills)}]})
                     self.assertEqual(json.loads(settings.read_text()), user_settings)

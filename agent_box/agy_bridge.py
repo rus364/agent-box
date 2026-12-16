@@ -193,15 +193,20 @@ def _display(message, folder, directory):
 def cleanup(root, *, report=None):
     directory = paths.agy_config_dir(root)
     path = paths.agy_mcp_path(root)
+    marker = pending_registration(path)
     try:
-        if root.is_symlink() or directory.is_symlink() or not os.path.lexists(pending_registration(path)):
+        if not os.path.lexists(marker):
             return []
+        agy_settings._check_directory(root, path)
         folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return []
+    except AgentBoxError as exc:
+        return [f"Antigravity browser cleanup pending at {marker}. {exc}"]
     except OSError as exc:
         return [f"Antigravity: preserved {path} ({exc})"]
     try:
+        agy_settings._check_directory(root, path)
         if not os.path.samestat(os.fstat(folder), directory.lstat()):
             raise ValueError("the configuration directory changed")
         lines = _retire(folder)

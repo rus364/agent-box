@@ -345,7 +345,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertFalse(paths.agy_settings_path(self.state).exists())
             self.assertEqual(runtime.prepare_agy_box_profile(spec), [])
             apply.assert_called_once_with(saved, agy_workspace=self.state, agy_skills_dir=skills,
-                                          agy_workflow_box=container, agy_workflow_only=False)
+                                          agy_workflow_box=container, agy_workspace_ready=False)
             container["Mounts"].pop()
             self.assertIn("Cannot verify Antigravity's mounted skills", runtime.prepare_agy_box_profile(spec)[0])
             with mock.patch.object(runtime, "inspect_workspace_container", return_value=None):
@@ -387,7 +387,8 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(marker.read_bytes(), owned)
 
             runtime.prepare_agy_box_profile(ordinary, reconcile=ordinary.setup_agy)
-            self.assertEqual(json.loads(profile.read_bytes()), json.loads(original))
+            self.assertEqual(profile.read_bytes(), edited)
+            self.assertEqual(marker.read_bytes(), owned)
 
     def agy_container_fixture(self, *, target=None):
         self.state.mkdir(parents=True)
@@ -686,12 +687,15 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.config.host.notifications.telegram_chat_id = "123"
         self.config.box.env.set[mcode.BROKER] = "configured-broker"
         values = {"HTTPS_PROXY": "http://proxy:8080", "ANTHROPIC_API_KEY": "fixture",
-                  "ANTHROPIC_BASE_URL": "https://internal.example", mcode.BROKER: "parent-broker",
+                  "GEMINI_API_KEY": "fixture-gemini", "ANTHROPIC_BASE_URL": "https://internal.example",
+                  mcode.BROKER: "parent-broker",
                   **dict.fromkeys(runtime.notify_module.BOT_KEYS, "inherited")}
         configured = runtime.notify_module.bot_environment(self.config.host.notifications)
         with (mock.patch.dict(os.environ, values, clear=True),
               mock.patch.object(runtime, "browser_session") as browser,
               mock.patch.object(runtime.personal_browser, "prepare") as personal):
+            for agent in ("claude", "codex", "shell", "doctor"):
+                self.assertNotIn("--env=GEMINI_API_KEY", runtime.provider_env(self.config, agent))
             for enabled, suppressed in ((False, False), (True, True), (True, False)):
                 with self.subTest(enabled=enabled, suppressed=suppressed):
                     self.config.host.notifications.enabled = enabled
@@ -704,6 +708,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                     self.assertIn("HTTPS_PROXY", flags)
                     self.assertEqual(env["HTTPS_PROXY"], values["HTTPS_PROXY"])
                     self.assertFalse(any(flag.startswith("ANTHROPIC_") for flag in flags))
+                    self.assertNotIn("GEMINI_API_KEY", flags)
                     self.assertNotIn(mcode.BROKER, env)
                     self.assertNotIn(mcode.BROKER, flags)
                     actual = {key: env[key] for key in configured if key in env}
@@ -793,7 +798,8 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_nested_host_forwards_only_requested_provider_credentials(self):
         """A saved name or launch flag grants access to an inherited credential."""
-        variables = {"ANTHROPIC_API_KEY": "fixture-key", "ANTHROPIC_AUTH_TOKEN": "fixture-token"}
+        variables = {"ANTHROPIC_API_KEY": "fixture-key", "ANTHROPIC_AUTH_TOKEN": "fixture-token",
+                     "GEMINI_API_KEY": "fixture-gemini"}
         project = {"box": {"persistent_cache": True}}
         with (mock.patch.dict(os.environ, variables, clear=True),
               mock.patch.object(project_config, "load", return_value=project),
@@ -812,20 +818,21 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.host_main("agy", args), 0)
             self.assertTrue(variables.keys().isdisjoint(call.call_args.kwargs["env"]))
 
-            options, _ = launch_options.parse(["--env", "ANTHROPIC_API_KEY"])
+            options, _ = launch_options.parse(["--env", "ANTHROPIC_API_KEY", "--env", "GEMINI_API_KEY"])
             self.assertEqual(runtime.host_main("agy", args, options), 0)
             self.assertEqual(call.call_args.args[0], [agy.BINARY, *args])
             env = call.call_args.kwargs["env"]
             self.assertEqual(env["ANTHROPIC_API_KEY"], variables["ANTHROPIC_API_KEY"])
+            self.assertEqual(env["GEMINI_API_KEY"], variables["GEMINI_API_KEY"])
             self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
 
-            self.config.box.env.forward = ["ANTHROPIC_API_KEY"]
+            self.config.box.env.forward = ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"]
             self.config.box.env.set = {"SECRET_VAR": "secret-val"}
             snapshot = runtime.session_runtime(self.config, runtime_state=runtime_state)
             rendered = snapshot.read_text()
             payload = json.loads(rendered)
             self.assertNotIn("env", payload["box"])
-            self.assertEqual(payload["env_forward"], ["ANTHROPIC_API_KEY"])
+            self.assertEqual(payload["env_forward"], ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
             self.assertNotIn("secret-val", rendered)
             self.assertNotIn(variables["ANTHROPIC_API_KEY"], rendered)
 
@@ -837,9 +844,13 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.host_main("agy", args), 0)
             env = call.call_args.kwargs["env"]
             self.assertEqual(env["ANTHROPIC_API_KEY"], variables["ANTHROPIC_API_KEY"])
+            self.assertEqual(env["GEMINI_API_KEY"], variables["GEMINI_API_KEY"])
             self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
             nested = json.loads(Path(env["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
-            self.assertEqual(nested["env_forward"], ["ANTHROPIC_API_KEY"])
+            self.assertEqual(nested["env_forward"], ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
+            with mock.patch.dict(os.environ, {"AGENT_BOX_ENV_GEMINI_API_KEY": "override"}):
+                self.assertEqual(runtime.host_main("agy", args), 0)
+                self.assertEqual(call.call_args.kwargs["env"]["GEMINI_API_KEY"], "override")
 
     def test_nested_host_login_receives_display_only_with_the_link_broker_enabled(self):
         """Pass the broker display to the bundled CLI while preserving headless and read-only calls."""
@@ -906,16 +917,18 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
     def test_host_uses_passwd_home_even_with_a_user_overlay(self):
         """Profile rendering and the native provider must always see the same account."""
         self.config.agents.default = "agy"
+        inherited = {"HOME": str(self.root / "inherited"), "GEMINI_API_KEY": "fixture-gemini"}
         with (mock.patch.object(runtime, "launch_config", side_effect=self.real_launch_config),
               mock.patch.object(runtime, "load_config", return_value=self.config),
               mock.patch.object(project_config, "load", return_value={}),
-              mock.patch.dict(os.environ, {"HOME": str(self.root / "inherited")}, clear=True),
+              mock.patch.dict(os.environ, inherited, clear=True),
               mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/agy"),
               mock.patch.object(runtime.subprocess, "call", return_value=17) as call):
             options = LaunchOptions(env=[("HOME", str(self.root / "explicit"))])
             self.assertEqual(runtime.host_main(None, ["update"], options), 17)
         self.assertEqual(call.call_args.args[0], ["/usr/sbin/agy", "update"])
         self.assertEqual(call.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
+        self.assertEqual(call.call_args.kwargs["env"]["GEMINI_API_KEY"], inherited["GEMINI_API_KEY"])
 
     def test_host_workflow_permissions_pin_the_same_state_used_by_native_rules(self):
         """A session environment override cannot send workflow tools outside the allowed directory."""

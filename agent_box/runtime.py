@@ -2015,10 +2015,10 @@ PROVIDER_TRANSPORT_ENV = (
 )
 
 
-def strip_unforwarded_provider_credentials(config, environment):
-    """Credentials inherited from another agent in a workspace need an explicit grant."""
+def strip_unforwarded_agy_credentials(config, environment):
+    """Bundled Antigravity needs an explicit grant for inherited API keys."""
     forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))
-    for key in PROVIDER_API_KEY_ENV:
+    for key in (*PROVIDER_API_KEY_ENV, "GEMINI_API_KEY"):
         if key not in forwarded:
             environment.pop(key, None)
 
@@ -5102,26 +5102,20 @@ def prepare_agy_box_profile(spec, *, reconcile=True):
             profile = inspect_agy_box_profile(container, root)
             if profile is None:
                 raise AgentBoxError(agy.STATE_UNAVAILABLE)
-            errors = []
-            ready = False
-            if profile.skills_error:
-                errors.append(profile.skills_error)
-                defer_agy_box_setup(root, errors)
-            else:
-                receipt, _ = agy_settings.read_workspace_setup(root)
-                ready = receipt == f"{identifier}\n".encode()
+            receipt, _ = agy_settings.read_workspace_setup(root)
+            ready = receipt == f"{identifier}\n".encode()
             saved = load_config()
-            if ready and not saved.agents.agy.workflow_permissions and not os.path.lexists(
+            if ready and not profile.skills_error and not os.path.lexists(
                     paths.agy_permissions_marker_path(root)):
                 return []
-            # The receipt identifies the box, but the configured bind source
-            # can change while that same box is running.
+            # Recheck the bind on a ready box so stale grants are removed
+            # without reinstating rules the user deleted.
             report = apply_config(saved, agy_workspace=root, agy_skills_dir=profile.skills,
-                                  agy_workflow_box=container, agy_workflow_only=ready)
-            if errors:
+                                  agy_workflow_box=container, agy_workspace_ready=ready)
+            if profile.skills_error:
                 if spec.check_agy or spec.requires_agy_profile:
-                    raise AgentBoxError("; ".join(errors))
-                return [*errors, *report]
+                    raise AgentBoxError(profile.skills_error)
+                return [profile.skills_error, *report]
             if not ready:
                 mark_agy_box_setup(root, identifier)
             return report
@@ -5235,12 +5229,10 @@ def agy_box_apply_targets(errors):
         workspaces.pop(root, None)
     for root, profile in workspaces.items():
         if profile is not None:
-            if not profile.skills_error:
-                continue
-            errors.append(profile.skills_error)
-        # The next ordinary launch must read the saved choices even if it
-        # joins a box that had already completed setup before this apply.
-        defer_agy_box_setup(root, errors)
+            if profile.skills_error:
+                errors.append(profile.skills_error)
+        else:
+            defer_agy_box_setup(root, errors)
     return workspaces
 
 
@@ -5250,7 +5242,7 @@ def _allow_agy_apply(saved_host=False):
 
 def apply_config(config: Config, *, session=False, saved_host=False, desktop_first_use=False, desktop_only=False,
                  desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None,
-                 agy_workflow_box=None, agy_workflow_only=False) -> list[str]:
+                 agy_workflow_box=None, agy_workspace_ready=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -5275,12 +5267,13 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     report: list[str] = []
     agy_errors: list[str] = []
     apply_agy = not session and _allow_agy_apply(saved_host)
+    agy_workflow_only = agy_workspace_ready and agy_skills_dir is not None
     if mcode_session is not None:
         return mcode_bridge.reconcile(*mcode_session)
     if desktop_first_use or desktop_only:
         return apply_desktop_settings(config, first_use=desktop_first_use, app_dir=desktop_app_dir, hooks_only=True)
 
-    def reconcile_agy(root, *, container, skills_dir, workflow_box=None, revoke_only=False, workflow_only=False):
+    def reconcile_agy(root, *, container, skills_dir, workflow_box=None, revoke_only=False):
         saved = getattr(config, "_project_base", config)
         selected = saved.agents.agy
         workflow_permissions = selected.workflow_permissions
@@ -5290,7 +5283,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             workflow_permissions = None if workflow_permissions else False
             statusline = None if statusline else False
             notify = None if notify else False
-        if workflow_only:
+        if agy_workflow_only:
             statusline = None
 
         def reconcile(operation, path, needed, **options):
@@ -5307,8 +5300,9 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
         reconcile(agy_settings.reconcile_settings, paths.agy_settings_path(root),
                   workflow_permissions or statusline or os.path.lexists(paths.agy_permissions_marker_path(root)),
                   workflow_permissions=workflow_permissions, statusline=statusline, container=container,
-                  workflow_box=workflow_box, revoke_workflow_files=revoke_only)
-        if workflow_only:
+                  workflow_box=workflow_box, revoke_workflow_files=revoke_only,
+                  add_workflow_rules=not agy_workspace_ready)
+        if agy_workflow_only:
             return
         reconcile(agy_settings.reconcile_hooks, paths.agy_hooks_path(root),
                   notify or os.path.lexists(paths.agy_hooks_marker_path(root)), notify=notify)
@@ -5326,7 +5320,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
         if not apply_agy:
             return report
         reconcile_agy(agy_workspace, container=True, skills_dir=agy_skills_dir,
-                      workflow_box=agy_workflow_box, workflow_only=agy_workflow_only)
+                      workflow_box=agy_workflow_box)
         if agy_workflow_only:
             check_agy_errors()
             return report
@@ -5909,7 +5903,7 @@ def _host_main(
         proxy = agent_proxy_environment(config, inherited_proxy)
         notifications = session_notifications(config, agent, rest, host_env=env)
         if bundled_agy:
-            strip_unforwarded_provider_credentials(config, env)
+            strip_unforwarded_agy_credentials(config, env)
         env.update(config.box.env.set)
         if agent == "agy":
             env = agy.native_environment(env)

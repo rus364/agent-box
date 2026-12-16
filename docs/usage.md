@@ -328,6 +328,9 @@ Enabling `agents.host_env.api_keys` for Claude and Codex leaves Anthropic
 credentials out of MiniMax and Antigravity launches. Use `--env NAME`
 or the saved forwarding list to explicitly share a variable. Processes
 running in the same workspace box still share one trust boundary.
+Antigravity launched from inside a managed workspace box also requires explicit
+forwarding of an inherited `GEMINI_API_KEY`. Host Antigravity uses its ordinary
+environment.
 
 The same request works as a shell prefix:
 
@@ -440,7 +443,9 @@ Antigravity usage reads the native Google OAuth subscription through
 account. Live usage and its login checks use the same agent proxy settings
 as a regular launch, including a workspace shell’s proxy handoff.
 Plain and JSON output identify Gemini and third-party pools when
-returned. Gemini API-key billing has no subscription quota. A short-lived
+returned. Gemini API-key billing has no subscription quota. In a managed
+workspace box, both billing detection and quota probes use `GEMINI_API_KEY`
+only with an explicit environment grant. A short-lived
 quota cache is tied to the current file-backed login. For other credential
 stores, explicit usage checks the native Google OAuth login before and after
 the request and keeps the result in memory. Status redraws display quota from

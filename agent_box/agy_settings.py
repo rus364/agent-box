@@ -173,13 +173,15 @@ def _skill_entries(data, path):
     return entries
 
 
-def _replace_owned(entries, owned, wanted, make_entry, key):
+def _replace_owned(entries, owned, wanted, make_entry, key, *, add_missing=True):
     result = list(entries)
     for value in owned:
         if value not in wanted and make_entry(value) in result:
             # We append, so keep an earlier copy when a user now has duplicates.
             index = len(result) - 1 - result[::-1].index(make_entry(value))
             del result[index]
+    if not add_missing:
+        return result, [value for value in owned if value in wanted]
     additions = []
     for value in wanted:
         item = make_entry(value)
@@ -324,7 +326,8 @@ def _custom_statusline(value, enabled):
 
 
 def reconcile_settings(root, *, workflow_permissions=None, statusline=None, container=False,
-                       workflow_box=None, revoke_workflow_files=False, report=None, uninstall=False):
+                       workflow_box=None, revoke_workflow_files=False, add_workflow_rules=True,
+                       report=None, uninstall=False):
     statusline = False if uninstall else claude_settings.statusline_intent(statusline)
     if workflow_permissions is None and statusline is None and not revoke_workflow_files:
         return False
@@ -332,7 +335,7 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
     marker = paths.agy_permissions_marker_path(root)
     wanted = (workflow_permission_rules(container=container, workflow_box=workflow_box, report=report)
               if workflow_permissions else ())
-    with _locked(root, path, workflow_permissions is True or statusline is True) as locked:
+    with _locked(root, path, (workflow_permissions is True and add_workflow_rules) or statusline is True) as locked:
         if not locked:
             return False
         data, original, info = _read(path)
@@ -351,7 +354,8 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
                                                   for rule in owned_rules):
                         report.append(f"Antigravity workflow file permissions omitted in {path}: cannot verify "
                                       "the running workspace box. Stop and relaunch it to apply the workflow bind")
-                result, owned_rules = _replace_owned(allowed, owned_rules, wanted, str, str)
+                result, owned_rules = _replace_owned(allowed, owned_rules, wanted, str, str,
+                                                     add_missing=add_workflow_rules)
                 if result != allowed:
                     if result:
                         permissions["allow"] = result
