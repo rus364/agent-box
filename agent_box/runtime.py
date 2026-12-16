@@ -4484,7 +4484,8 @@ def _runtime_main(
         else:
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
         setup_agy = apply_integrations and has_agy_state and agent != "doctor" and not (agy_call and agy_call.read_only)
-        spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy)
+        if setup_agy or requested_agy:
+            spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy)
         if herdr_terminal:
             herdr.validate_shape(spec)
         git_env = box_git_environment(config) if scoped_git or pane_git else {}

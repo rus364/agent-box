@@ -79,10 +79,10 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.assertEqual(endpoint['effective'], '<redacted>')
 
     def test_native_agents_receive_matching_values_by_process(self):
-        """Both native entry points should override conflicting inherited settings."""
+        """Native agent launches must override conflicting inherited proxy settings."""
         with (mock.patch.object(runtime, 'resolve_workspace', return_value=self.workspace),
               mock.patch.object(runtime, 'launch_config', return_value=self.config),
-              mock.patch.object(runtime.shutil, 'which', side_effect=lambda name: f'/bin/{name}'),
+              mock.patch.object(runtime.shutil, 'which', side_effect=lambda name, *, path=None: f'/bin/{name}'),
               mock.patch.object(runtime, 'tmux_enabled', return_value=False),
               mock.patch.dict(os.environ, {'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'}),
               mock.patch.object(runtime.subprocess, 'call', return_value=0) as launch):
@@ -458,7 +458,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_workspace_admission_failure_never_publishes_pane_credentials(self):
         """A failed broker reattach leaves the running box without a new secret file."""
         self.config.box.links.enabled = True
-        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False, requires_agy_profile=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
@@ -485,7 +485,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_workspace_spawn_failure_removes_unconsumed_pane_credentials(self):
         """A Podman spawn error means no detached pane can consume the handoff."""
-        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False, requires_agy_profile=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
@@ -514,7 +514,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_interrupted_workspace_checks_exec_and_pane_before_retiring_credentials(self):
         """A Podman exec still starting a pane needs its handoff after the launcher is interrupted."""
-        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False, requires_agy_profile=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
@@ -547,7 +547,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
     def test_failed_workspace_exec_removes_handoff_after_confirmed_container_removal(self):
         """The idle cleanup can confirm removal after an ambiguous Podman client exit."""
-        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False)
+        spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False, requires_agy_profile=False)
         spec.name = 'box'
         spec.runtime_state = runtime.workspace_runtime_state(self.workspace)
         session = runtime.TmuxSession('codex-123', self.root / 'codex-123.status')
