@@ -245,13 +245,14 @@ class ApplyConfigTests(unittest.TestCase):
                 self.assertEqual(allowed(), [user_rule])
 
     def test_ready_box_preserves_individually_removed_workflow_permissions_until_apply(self):
-        """Admission by either agent leaves revoked command and file grants absent on an unchanged bind."""
+        """Ready admission drops ownership of revoked grants while keeping the native settings intact."""
         config = self._fully_enabled()
         config.agents.agy.workflow_permissions = True
         config_module.save_config(config)
         state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
         profile = paths.agy_state_root(self.state, state.root.name)
         settings = paths.agy_settings_path(profile)
+        receipt = paths.agy_permissions_marker_path(profile)
         source = self.state / "workflow"
         profile.mkdir(parents=True)
         source.mkdir(parents=True)
@@ -269,12 +270,23 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertLessEqual(removed, set(allowed))
             data["permissions"]["allow"] = [rule for rule in allowed if rule not in removed]
             settings.write_text(json.dumps(data))
-            before = _tree(profile)
+            expected_tree = _tree(profile)
+            original_receipt = json.loads(receipt.read_text())
+            self.assertLessEqual(removed, set(original_receipt["added"]))
             edited_at = settings.stat().st_ctime_ns
+            self.assertEqual(runtime.prepare_agy_box_profile(spec), [])
+            self.assertEqual(json.loads(receipt.read_text()), {
+                "added": [rule for rule in original_receipt["added"] if rule not in removed],
+            })
+            expected_tree[str(receipt.relative_to(profile))] = ("file", receipt.read_bytes())
+            self.assertEqual(_tree(profile), expected_tree)
+            self.assertEqual(settings.stat().st_ctime_ns, edited_at)
+            receipt_updated_at = receipt.stat().st_ctime_ns
             for launch in (spec, replace(spec, requires_agy_profile=False, agy_conversation=False)):
                 self.assertEqual(runtime.prepare_agy_box_profile(launch), [])
-                self.assertEqual(_tree(profile), before)
+                self.assertEqual(_tree(profile), expected_tree)
                 self.assertEqual(settings.stat().st_ctime_ns, edited_at)
+                self.assertEqual(receipt.stat().st_ctime_ns, receipt_updated_at)
             runtime.apply_config(config)
             self.assertEqual(set(json.loads(settings.read_text())["permissions"]["allow"]), set(allowed))
 

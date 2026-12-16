@@ -11,8 +11,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_box import agy, cli, herdr, paths, runtime, statusline, usage
+from agent_box import agy, cli, config as config_module, herdr, launch_options, paths, project_config, runtime, statusline, usage
 from agent_box.config import AGENT_PROXY_FILE, Config, StatuslineConfig
+from agent_box.workspace import Workspace
 
 
 class AgyUsageTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class AgyUsageTests(unittest.TestCase):
         self.resolver = agy.executable
         self.enterContext(mock.patch.object(agy, "executable", return_value="/test/agy"))
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
-        self.enterContext(mock.patch.object(runtime, "runtime_config_base", return_value=Config()))
+        self.enterContext(mock.patch.object(config_module, "CONFIG_FILE", self.root / "config.json"))
         self.enterContext(mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True))
         self.token = paths.agy_oauth_paths()[0]
         self.token.parent.mkdir(parents=True)
@@ -236,6 +237,62 @@ class AgyUsageTests(unittest.TestCase):
             config._env_forward = ("GEMINI_API_KEY",)
             self.assertIn("API-key billing", usage.usage_snapshot("agy")["error"])
             run.assert_called_once()
+
+    def test_box_usage_preserves_explicit_gemini_assignments_across_session_snapshots(self):
+        """Native API-key billing must remain visible to usage after the launch overlay is discarded."""
+        gemini, forwarded = "GEMINI_API_KEY", "ANTHROPIC_AUTH_TOKEN"
+        paths.agy_settings_path().write_text('{"modelProvider": "gemini"}')
+        saved = Config()
+        saved.box.env.forward = [forwarded]
+        saved.box.env.set = {gemini: "fixture-saved-key", "ANTHROPIC_API_KEY": "fixture-anthropic-key",
+                             "UNRELATED_FIXTURE_SECRET": "fixture-private-value"}
+        config_module.save_config(saved)
+        binding = self.root / ".agent-box.json"
+        project_config.save(binding, {"box": {"persistent_cache": True}})
+        workspace = runtime.workspace_runtime_state(Workspace(self.root, self.root))
+        with (mock.patch.object(project_config, "project_path", return_value=binding),
+              mock.patch.object(runtime, "POLICY_RUNTIME_DIR", self.root / "policy"),
+              mock.patch.object(agy, "state_mounted", return_value=True),
+              mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
+            for prefix, flags, expected in (
+                ({}, [], "fixture-saved-key"),
+                ({f"AGENT_BOX_ENV_{gemini}": "fixture-overlay-key"}, [], "fixture-overlay-key"),
+                ({f"AGENT_BOX_ENV_{gemini}": "fixture-overlay-key"},
+                 ["--env", f"{gemini}=fixture-flag-key"], "fixture-flag-key"),
+            ):
+                with self.subTest(key_source=expected), mock.patch.dict(os.environ, {forwarded: "fixture-forwarded", **prefix}):
+                    options, _ = launch_options.parse(flags)
+                    config = runtime.launch_config(options)
+                    self.assertTrue(config.box.persistent_cache)
+                    self.assertFalse(config._project_base.box.persistent_cache)
+                    config._agy_state_mounted = True
+                    assignments, inherited = runtime.invocation_env(config, "agy")
+                    child_env = {}
+                    for item in assignments:
+                        name, separator, value = item.partition("=")
+                        child_env[name] = value if separator else inherited[name]
+                    self.assertEqual(child_env[gemini], expected)
+                    snapshot = runtime.session_runtime(config, runtime_state=workspace)
+                    with (mock.patch.dict(os.environ, child_env, clear=True),
+                          mock.patch.object(runtime, "inside_box", return_value=True),
+                          mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh")):
+                        os.environ["AGENT_BOX_RUNTIME_CONFIG"] = str(snapshot)
+                        nested = runtime.session_runtime(runtime.launch_config(), container=False)
+                        for path in (snapshot, nested):
+                            os.environ["AGENT_BOX_RUNTIME_CONFIG"] = str(path)
+                            with contextlib.redirect_stdout(io.StringIO()) as out:
+                                cli.usage_command(["agy", "--json"])
+                            self.assertEqual(json.loads(out.getvalue())["error"],
+                                             "agy: API-key billing has no Antigravity subscription quota")
+                            contents = path.read_text()
+                            rendered = json.loads(contents)
+                            self.assertNotIn("env", rendered["box"])
+                            self.assertEqual(rendered["env_forward"], [forwarded, gemini])
+                            for value in (*saved.box.env.set.values(), expected, "fixture-forwarded"):
+                                self.assertNotIn(value, contents)
+                            loaded = runtime.runtime_config_base()
+                            self.assertEqual(loaded.box.env.forward, [])
+                            self.assertEqual(loaded.box.env.set, {})
 
     def test_live_usage_and_recovery_status_select_the_same_executable_as_launch(self):
         """A child PATH overlay cannot choose the CLI that supplies quota or OAuth identity."""

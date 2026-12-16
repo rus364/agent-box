@@ -1224,7 +1224,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     isolated_network = container and config.box.network.mode != "host"
     private_paths = session_private_paths(config) if policy else []
     # Nested Antigravity needs grant names without restoring host environment settings.
-    env_forward = list(dict.fromkeys([*getattr(config, "_env_forward", ()), *config.box.env.forward]))
+    env_forward = [*getattr(config, "_env_forward", ()), *config.box.env.forward]
+    if config.box.env.set.get(AGY_API_KEY_ENV):
+        env_forward.append(AGY_API_KEY_ENV)
     config = getattr(config, "_project_base", config)
     directory = TRACKER_RUNTIME_DIR if directory is None else directory
     if not policy and not (config.tracker.enabled or config.workflow.enabled):
@@ -1293,7 +1295,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     if agy_state is not None:
         rendered["agy_state"] = agy_state
     if env_forward:
-        rendered["env_forward"] = env_forward
+        rendered["env_forward"] = list(dict.fromkeys(env_forward))
     atomic_write_json(directory / "config.json", rendered, 0o600)
 
 
@@ -2006,6 +2008,7 @@ def github_env(config: Config) -> list[str]:
 #: Codex authenticate through the mounted ~/.claude / ~/.codex directories,
 #: so a container normally needs none of these.
 PROVIDER_API_KEY_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+AGY_API_KEY_ENV = "GEMINI_API_KEY"
 #: Endpoint and plumbing settings -- where requests go and how. Without them
 #: a container behind a proxy or on a third-party endpoint cannot reach the
 #: network at all, so these default on.
@@ -2018,7 +2021,7 @@ PROVIDER_TRANSPORT_ENV = (
 def strip_unforwarded_agy_credentials(config, environment):
     """Bundled Antigravity needs an explicit grant for inherited API keys."""
     forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))
-    for key in (*PROVIDER_API_KEY_ENV, "GEMINI_API_KEY"):
+    for key in (*PROVIDER_API_KEY_ENV, AGY_API_KEY_ENV):
         if key not in forwarded:
             environment.pop(key, None)
 
