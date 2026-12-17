@@ -1260,10 +1260,19 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         self.assertNotIn("fixture-", str(command))
                         self.assertEqual({k: env[k] for k in notify.BOT_KEYS if k in env}, expected)
                         if agent == "mcode" and args != ["--version"]:
-                            settings = json.loads(command[command.index("_mcode-start") + 1])
-                            with mock.patch.dict(os.environ, env, clear=True):
-                                events = runtime.mcode_bridge.session_events(settings, os.getpid())
-                            self.assertEqual(events, runtime.mcode_bridge.NOTICE_EVENTS if expected else ())
+                            bridge = runtime.mcode_bridge
+                            start = command.index("_mcode-start")
+                            with (mock.patch.dict(os.environ, env, clear=True),
+                                  mock.patch("sys.stdin.isatty", return_value=True),
+                                  mock.patch("sys.stdout.isatty", return_value=True),
+                                  mock.patch.object(bridge, "selected_directory", return_value=directory / "profile"),
+                                  mock.patch.object(bridge, "scout_models", return_value=None),
+                                  mock.patch.object(bridge, "registrations",
+                                                    side_effect=SystemExit("registration intercepted")) as register,
+                                  self.assertRaisesRegex(SystemExit, "registration intercepted")):
+                                bridge.start(command[start + 1], command[start + 2:])
+                            events = ("Stop",) if args == batch else ("Stop", "PermissionRequest")
+                            self.assertEqual(register.call_args.args[2], events if expected else ())
 
     def test_box_information_commands_do_not_receive_notification_credentials(self):
         """Only sessions can deliver events, even when a usable bot is configured."""

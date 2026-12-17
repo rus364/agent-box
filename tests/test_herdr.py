@@ -1920,7 +1920,10 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(herdr, "box_runtime_package", return_value=package))
         box = self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value={
             "Id": "original", "HostConfig": {"IpcMode": "private"},
-            "Config": {"Env": [f"CODEX_HOME={runtime.CODEX_HOME}"]},
+            "Config": {"Env": [
+                f"CODEX_HOME={runtime.CODEX_HOME}",
+                f"CLAUDE_CONFIG_DIR={self.root / 'claude'}",
+            ]},
         }))
         workspace = SimpleNamespace(cwd=self.root, host_root=self.root, container_cwd="/work")
         spec = SimpleNamespace(name="box", admitted_id=None, policy_id="policy", base_config_hash="shape",

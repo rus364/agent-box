@@ -5,10 +5,21 @@
 - Telegram notices report top-level results and foreground prompts. Codex now
   uses a native `Stop` hook. Review and trust the agent-box hook with `/hooks`
   after applying the update. The official Claude Telegram channel integration
-  has been removed. Close old CLI sessions and disable the plugin in Claude
-  if it was installed for this integration. To receive notices, configure
-  **Host → Notifications** and run `agent-box notify test`. Restart any
-  running workspace to adopt the updated launcher. [Setup](docs/integrations/telegram.md#notifications)
+  has been removed. For fresh setup, close old CLI sessions that poll your bot
+  and disable any independently installed pollers, including Claude's optional
+  Telegram plugin, in their own settings. Configure **Host → Notifications**
+  and run `agent-box notify test`. Restart running workspaces to adopt the
+  updated launcher and mask the existing Claude Telegram credential directory.
+  [Setup](docs/integrations/telegram.md#notifications)
+
+- Local interactive Codex uses `--no-daemon` where supported when Telegram
+  notices are configured or the launch opts out. Those conversations are
+  unavailable through the shared daemon's phone connection. For native daemon
+  access, run `codex` directly or use an ordinary agent-box launch with
+  notifications disabled globally and no notification override. Use
+  `agent-box --remote-control codex` to pair through a private app-server
+  with your current notification settings.
+  [Codex Remote Control](docs/integrations/remote-control.md#codex)
 
 - MiniMax limits appear in yellow. Explicit usage queries ask the native CLI
   to renew expired Token Plan logins. Status-line redraws remain read-only

@@ -141,6 +141,46 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                                  for m in extra_mounts]]
         return container, policy
 
+    def test_claude_telegram_credentials_are_masked_for_shared_and_disposable_boxes(self):
+        """Every box must keep the host bot credential hidden, including shell launches."""
+        directory = runtime.CLAUDE_HOME / "channels/telegram"
+        mask = f"--security-opt=mask={directory}"
+        self.assertNotIn(mask, self.spec.create_argv)
+        self.assertFalse(directory.parent.exists())
+        directory.mkdir(parents=True)
+        credential = directory / ".env"
+        credential.write_text("TELEGRAM_BOT_TOKEN=fixture\n")
+
+        spec = runtime.workspace_container_spec(self.workspace, [], self.script_dir, self.config)
+        with (mock.patch.object(runtime, "prepare_container_lifetime_state"),
+              mock.patch.object(runtime, "protect_mounts")):
+            disposable = runtime.container_argv(self.workspace, [], self.script_dir, ["bash"],
+                                                self.config, mount_notifications=False)
+
+        self.assertIn(mask, spec.create_argv)
+        self.assertIn(mask, disposable)
+        self.assertIn(f"type=bind,src={runtime.CLAUDE_HOME},dst={runtime.CLAUDE_HOME}", spec.create_argv)
+        self.assertNotEqual(self.spec.base_config_hash, spec.base_config_hash)
+        self.assertEqual(credential.read_text(), "TELEGRAM_BOT_TOKEN=fixture\n")
+
+    def test_shared_box_join_requires_the_mask_when_the_directory_appears(self):
+        """A box started before host bot setup must be restarted before another client joins."""
+        container, _ = self._live_box()
+        home = runtime.CLAUDE_HOME
+        container["Config"]["Env"] = [f"CLAUDE_CONFIG_DIR={home}"]
+        (home / "channels/telegram").mkdir(parents=True)
+        with (mock.patch.object(runtime, "CLAUDE_HOME", home.with_name("another-profile")),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=container)):
+            admitted = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+            with self.assertRaisesRegex(AgentBoxError, "Claude Telegram credential mask.*agent-box stop"):
+                runtime.ensure_workspace_container(admitted)
+
+        container, _ = self._live_box()
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+              mock.patch.object(runtime, "protect_mounts")):
+            admitted = runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+            runtime.ensure_workspace_container(admitted)
+
     def test_join_refuses_a_running_box_from_a_different_installed_runtime(self):
         """A new install must not combine its protocol with a live old Python bundle."""
         container, _ = self._live_box()

@@ -5,6 +5,12 @@ its provider app or web interface, see [Remote Control](remote-control.md).
 
 ## Notifications
 
+For fresh setup, close any CLI sessions polling the bot and disable independently
+installed bot pollers in their own settings, including Claude's optional Telegram
+plugin. Do this for host and external-provider CLI launches as well. Agent-box
+masks Claude's existing Telegram credential directory when starting a box. Stop
+running boxes before setting up a separate host poller.
+
 1. Under **Host → Notifications** in `agent-box config`, enable them and set
    the bot token and chat ID (`host.notifications.*`).
 2. Save, then run `agent-box notify test` to check bot delivery.
@@ -30,7 +36,7 @@ For interactive Codex launches with configured notifications or an opt-out,
 agent-box uses `--no-daemon` when the installed CLI supports it. The shared
 Codex server can otherwise reuse the first client's environment for later
 Stop hooks. This also applies when a Remote Control launch falls back to the
-local terminal.
+local terminal. See [Codex phone access](remote-control.md#codex) for launch options.
 
 Saving or running `agent-box config apply` registers Claude hooks in
 `~/.claude/settings.json` and the Codex `Stop` hook in `~/.codex/hooks.json`.

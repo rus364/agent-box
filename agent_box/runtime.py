@@ -2405,6 +2405,17 @@ def tool_warnings(config: Config) -> list[str]:
             for group, needer in config.credentials.needed_tools().items() if not config.box.tools.groups[group]]
 
 
+def claude_telegram_mask(home: Path) -> str | None:
+    directory = home / "channels/telegram"
+    if directory.is_dir():
+        if ":" in str(directory):
+            raise AgentBoxError("Claude Telegram credential path cannot be masked because it contains ':'")
+        # Podman masks an existing directory with a read-only tmpfs without
+        # creating a mount point in the writable Claude home.
+        return f"--security-opt=mask={directory}"
+    return None
+
+
 def container_lifetime_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None, mount_notifications: bool = False,
@@ -2455,6 +2466,8 @@ def container_lifetime_args(
         *tracker_host_args(config),
         *k3s_box_args(config, workspace, runtime_state),
     ]
+    if mask := claude_telegram_mask(CLAUDE_HOME):
+        args.append(mask)
     if not config.box.persistent_cache and kubeconfigs.mounts(config, runtime_state.root.name):
         # A writable child keeps kubectl's default cache usable without allowing
         # edits to forwarded credentials or retaining disposable downloads.
@@ -2791,6 +2804,15 @@ def protect_mounts(binds):
 
 
 def protect_container_mounts(container, *, check_mcode: bool = False, check_agy: bool = False):
+    config = container.get("Config", {})
+    home = CLAUDE_HOME
+    if environment := config.get("Env"):
+        home = next((Path(item.partition("=")[2]) for item in environment
+                     if item.startswith("CLAUDE_CONFIG_DIR=")), DEFAULT_CLAUDE_HOME)
+    mask = claude_telegram_mask(home)
+    if mask and mask not in (config.get("CreateCommand") or ()):
+        raise AgentBoxError("running workspace box lacks the Claude Telegram credential mask; "
+                            "end it with agent-box stop and rerun")
     binds = inspected_bind_mounts(container)
     if check_mcode:
         mcode.check_image_mounts(binds)

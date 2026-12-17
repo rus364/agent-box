@@ -49,6 +49,21 @@ setup-token authentication use the ordinary launch. Claude retains its existing 
 
 ## Codex
 
+When Telegram notices are configured, or a launch opts out with `--no-notify`
+or `AGENT_BOX_NOTIFY_OFF=1`, agent-box uses `--no-daemon` for local interactive
+Codex on versions that support it. The shared daemon can reuse notification
+opt-outs and other session environment variables across clients. An isolated
+local conversation is unavailable through the shared daemon's phone connection.
+The same isolation applies when Remote Control falls back to the local CLI.
+
+To use the native daemon's phone connection, run `codex` directly. You can
+also turn off **Host → Notifications** globally and start an ordinary
+`agent-box codex` session with Codex Remote Control off, outside Herdr Desktop,
+without notification flags or a shell or saved `AGENT_BOX_NOTIFY_OFF` setting.
+Use `agent-box --host codex` for the host CLI. For phone access while keeping
+your notification settings, use `agent-box --remote-control codex` or
+`agent-box --host --remote-control codex` to start a private native app-server.
+
 With the saved opt-in, agent-box checks your Codex configuration and ChatGPT
 login, then starts a private app-server for the session. Once the private Unix
 socket is ready, agent-box checks Remote Control for about half a second. If
