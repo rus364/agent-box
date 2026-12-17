@@ -136,10 +136,14 @@ class LaunchOptionDispatchTests(unittest.TestCase):
         for argv, message in ((["confg"], "unknown command 'confg'; did you mean 'config'?"),
                               (["--host", "fix", "it"], "unknown command 'fix'"),
                               (["--no-push", "hello"], "unknown command 'hello'"),
-                              (["ext", "openrouter", "hello"], "agent-box ext openrouter claude|codex|mcode|agy PROMPT")):
+                              (["ext", "openrouter", "hello"], "unknown command 'hello'")):
             with self.subTest(argv=argv):
                 die, calls = self.run_main(argv)
-                self.assertIn(message, die.call_args.args[0])
+                error = die.call_args.args[0]
+                launch = "agent-box ext openrouter" if argv[0] == "ext" else "agent-box"
+                self.assertIn(message, error)
+                self.assertIn(f"{launch} claude|codex|mcode PROMPT", error)
+                self.assertIn(f"{launch} agy --print PROMPT", error)
                 for call in calls:
                     call.assert_not_called()
 

@@ -995,9 +995,12 @@ def unknown_command(args: list[str], known, launch: str) -> str:
     import difflib
     close = difflib.get_close_matches(args[0], sorted(known), n=1)
     hint = f"; did you mean '{close[0]}'?" if close else ""
-    names = "|".join(agent for agent in LAUNCH_AGENTS if agent in known)
+    names = "|".join(agent for agent in LAUNCH_AGENTS if agent in known and agent != "agy")
+    examples = [f"{launch} {names} PROMPT"] if names else []
+    if "agy" in known:
+        examples.append(f"{launch} agy --print PROMPT")
     return (f"unknown command '{args[0]}'{hint}\n"
-            f"A prompt needs the agent named: {launch} {names} PROMPT; see agent-box help")
+            f"A prompt needs the agent named: {' or '.join(examples)}; see agent-box help")
 
 
 def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
