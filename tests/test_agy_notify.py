@@ -191,11 +191,19 @@ class AgyNotifyTests(unittest.TestCase):
         config.host.notifications.telegram_chat_id = "42"
         expected = ("fixture", "42")
         with mock.patch.object(runtime, "inside_box", return_value=False):
-            self.assertEqual(runtime.session_notifications(config, "agy", []), expected)
-            self.assertEqual(runtime.session_notifications(config, "agy", ["-p", "prompt"]), expected)
-            self.assertIsNone(runtime.session_notifications(config, "agy", ["login"]))
+            credentials, proxy = runtime.session_notifications(config, "agy", [])
+            self.assertEqual(credentials, expected)
+            self.assertEqual(proxy, "")
+            credentials, proxy = runtime.session_notifications(config, "agy", ["-p", "prompt"])
+            self.assertEqual(credentials, expected)
+            self.assertEqual(proxy, "")
+            credentials, proxy = runtime.session_notifications(config, "agy", ["login"])
+            self.assertIsNone(credentials)
+            self.assertEqual(proxy, "")
             config._launch = {"notify": False}
-            self.assertIsNone(runtime.session_notifications(config, "agy", [], host_env={}))
+            credentials, proxy = runtime.session_notifications(config, "agy", [], host_env={})
+            self.assertIsNone(credentials)
+            self.assertEqual(proxy, "")
 
 
 class AgyHostNotifyTests(IsolatedRuntimeTest):

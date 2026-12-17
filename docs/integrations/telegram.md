@@ -72,10 +72,19 @@ Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 configuration. The first eligible agent-box launch starts an outbound-only
 host service. Other launches reuse it across host and workspace sessions,
 including Herdr Desktop. A detached tmux session keeps its route until that
-session closes. A direct launch can deliver notices while its launcher is
-running. The service exits after its last registered session ends and its
+session closes. If tmux temporarily fails to answer, the service keeps the route
+for up to a minute while it retries. A confirmed paused box keeps its routes
+until it resumes or closes. A direct launch can deliver notices while its
+launcher is running. The service exits after its last registered session ends and its
 queued notices finish. Standalone host hooks and `agent-box notify test` can
 send from the host configuration.
+
+Each launch and `agent-box notify test` use the host's **Agents → HTTP proxy**
+setting, including its bypass list. With that setting disabled, they use the
+launcher's `HTTPS_PROXY` and `NO_PROXY` (the lowercase variables take
+precedence). The launcher resolves whether to bypass the proxy for
+`api.telegram.org` and gives the service its choice privately. Other sessions
+and workspace environment overrides cannot change it.
 
 A workspace box gets a read-only event socket directory and each eligible
 launch gets its own event grant. The host launcher selects the destination

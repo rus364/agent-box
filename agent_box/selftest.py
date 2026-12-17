@@ -7,10 +7,16 @@ real, comprehensive test suite lives under `tests/` and runs via
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from . import notify, notify_service, usage
 from .config import Config
+from .identity import detect_host_identity
+from .mounts import MountSpec, plan_mounts
+from .paths import expand_user, passwd_home
+from .workspace import resolve_workspace
 
 
 def run_selftest() -> int:
@@ -78,6 +84,34 @@ def _checks() -> int:
                   "keeper.sh", "host_session.py", "tmux.conf", "completion.bash", "completion.zsh",
                   "skills/ab-work/SKILL.md"):
         check((PACKAGE_ROOT / asset).is_file(), True, f"packaged resource {asset}")
+
+    with TemporaryDirectory() as temp:
+        sub = Path(temp) / "sub"
+        sub.mkdir()
+        workspace = resolve_workspace(cwd=sub)
+        check(workspace.host_root, sub.resolve(), "non-git workspace root")
+        check(workspace.container_root, workspace.host_root, "container workspace root")
+        check(workspace.container_cwd, workspace.cwd, "container working directory")
+
+    identity = detect_host_identity()
+    check(identity.uid, os.getuid(), "identity uid")
+    check(identity.home.is_absolute(), True, "absolute identity home")
+    home = passwd_home()
+    saved_home = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = "/poisoned-home"
+        check(passwd_home(), home, "passwd home ignores HOME")
+        check(detect_host_identity().home, home, "identity home ignores HOME")
+        check(expand_user("~"), home, "tilde uses passwd home")
+        check(expand_user("/abs"), Path("/abs"), "absolute path stays absolute")
+    finally:
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+
+    mount = MountSpec(Path("/a"), False)
+    check(plan_mounts([mount, mount]), [mount], "duplicate mount collapses")
 
     check(notify_service.route_environment({notify_service.ROUTE_ENV: "a" * 64}), {},
           "an incomplete notification grant cannot report events")

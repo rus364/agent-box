@@ -200,12 +200,14 @@ def notify_command(args: list[str]) -> None:
         from . import runtime
         if runtime.inside_box():
             die("Run agent-box notify test on the host")
-        credentials = notify_module.configured_credentials(load_config().host.notifications)
         if os.environ.get(notify_module.NOTIFY_OFF_ENV):
             die("Telegram notifications are disabled in this shell")
+        config = load_config()
+        credentials = notify_module.configured_credentials(config.host.notifications)
         if credentials is None:
             die("Telegram notifications are not configured; run 'agent-box config'")
-        if not notify_module.telegram_send("🧪 <b>agent-box</b>\nTest notification", credentials=credentials):
+        proxy = notify_module.telegram_proxy(config.agents.proxy, os.environ)
+        if not notify_module.telegram_send("🧪 <b>agent-box</b>\nTest notification", credentials=credentials, proxy=proxy):
             die("Telegram test failed")
         print("agent-box: test notification sent")
     elif action == "claude":

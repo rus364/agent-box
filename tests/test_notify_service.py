@@ -1,6 +1,6 @@
 """The host broker admits launch targets and accepts only scoped outbound notices."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import http.client
 from io import BytesIO, StringIO
 import json
@@ -9,11 +9,21 @@ from pathlib import Path
 from queue import Queue
 import socket
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest import mock
+from urllib.response import addinfourl
 
-from agent_box import notify, notify_service, paths, runtime, sessions
+from agent_box import cli, notify, notify_service, paths, runtime, sessions
+from agent_box.config import AgentProxyConfig, Config
+from agent_box.errors import AgentBoxError
+from agent_box.workspace import Workspace
+
+
+def telegram_response(stream):
+    response = addinfourl(stream, {}, "", code=200)
+    response.msg = "OK"
+    return response
 
 
 def fixture_route(*, container=False):
@@ -22,7 +32,7 @@ def fixture_route(*, container=False):
 
 
 @contextmanager
-def fixture_notification_launch(origin, credentials):
+def fixture_notification_launch(origin, credentials, *, proxy=""):
     yield fixture_route(container=bool(origin.container)) if credentials else {}
 
 
@@ -45,18 +55,21 @@ class NotificationServiceTests(unittest.TestCase):
             live = {"claude-" + "a" * 12, "agy-" + "b" * 32}
             delivered = Queue()
             probes = Queue()
+            box_probe_fails = Event()
             processes = []
 
-            def sink(origin, agent, kind, detail, credentials):
+            def sink(origin, agent, kind, detail, credentials, *, proxy):
                 delivered.put((origin, agent, kind, detail, credentials))
-                notify.deliver_event(origin, agent, kind, detail, credentials)
+                notify.deliver_event(origin, agent, kind, detail, credentials, proxy=proxy)
 
-            def urlopen(request, **_kwargs):
-                wire.put((request.full_url, json.loads(request.data)))
-                return BytesIO(b'{"ok":true}')
+            def https_open(_handler, request):
+                wire.put((request.host, json.loads(request.data), request.get_header("Proxy-authorization")))
+                return telegram_response(BytesIO(b'{"ok":true}'))
 
             def pane_list(container, **kwargs):
                 probes.put((container, kwargs["desktop"], kwargs["host_root"]))
+                if container and box_probe_fails.is_set():
+                    raise AgentBoxError("temporary tmux failure")
                 return live.copy()
 
             def start(*_args, **_kwargs):
@@ -72,8 +85,16 @@ class NotificationServiceTests(unittest.TestCase):
                                         desktop=True, container="1" * 64, executable="/fixture/podman")
             direct = notify_service.Origin("codex", "trusted-direct", "c" * 16)
 
-            def enter(origin, credentials):
-                context = notify_service.launch(origin, credentials)
+            configured = AgentProxyConfig(True, "http://host-proxy:8888", "test@user", "p: s")
+            ambient = {"HTTPS_PROXY": "http://box-proxy:9999"}
+            proxies = (
+                notify.telegram_proxy(configured, {"NO_PROXY": "*"}),
+                notify.telegram_proxy(AgentProxyConfig(), ambient),
+                notify.telegram_proxy(AgentProxyConfig(), ambient | {"no_proxy": ".telegram.org"}),
+            )
+
+            def enter(origin, credentials, proxy):
+                context = notify_service.launch(origin, credentials, proxy=proxy)
                 self.addCleanup(context.__exit__, None, None, None)
                 return context, context.__enter__()
 
@@ -83,21 +104,27 @@ class NotificationServiceTests(unittest.TestCase):
                   mock.patch.object(runtime, "inside_box", return_value=False),
                   mock.patch.object(notify_service.subprocess, "Popen", side_effect=start) as popen,
                   mock.patch.object(notify_service, "Service", return_value=notify_service.Service(deliver=sink)),
+                  mock.patch.object(notify_service.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"running")),
                   mock.patch.object(sessions, "tmux_sessions", side_effect=pane_list),
-                  mock.patch.object(notify.urllib.request, "urlopen", side_effect=urlopen),
+                  mock.patch.object(notify.urllib.request.HTTPSHandler, "https_open", autospec=True, side_effect=https_open),
+                  mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://bootstrap-proxy", "NO_PROXY": "*"}),
                   ThreadPoolExecutor(max_workers=3) as pool):
-                futures = [pool.submit(enter, origin, credentials) for origin, credentials in
-                           ((host, ("bot-host", "host-chat")), (box, ("bot-box", "box-chat")),
-                            (direct, ("bot-direct", "direct-chat")))]
+                destinations = ((host, ("bot-host", "host-chat")), (box, ("bot-box", "box-chat")),
+                                (direct, ("bot-direct", "direct-chat")))
+                futures = [pool.submit(enter, origin, credentials, proxy)
+                           for (origin, credentials), proxy in zip(destinations, proxies)]
                 (host_ctx, host_route), (box_ctx, box_route), (direct_ctx, direct_route) = (
                     future.result(timeout=6) for future in futures
                 )
                 popen.assert_called_once()
+                self.assertNotIn("HTTPS_PROXY", popen.call_args.kwargs["env"])
+                self.assertNotIn("test%40user", str(popen.call_args))
                 self.assertEqual(len({route[notify_service.ROUTE_ENV] for route in
                                       (host_route, box_route, direct_route)}), 3)
                 for route in (host_route, box_route, direct_route):
                     self.assertTrue(set(route).isdisjoint(notify.BOT_KEYS))
                     self.assertNotIn("chat", str(route))
+                    self.assertNotIn("proxy", str(route))
 
                 # Even a registration-shaped message has no authority on the event socket.
                 with socket.socket(socket.AF_UNIX) as client:
@@ -107,6 +134,7 @@ class NotificationServiceTests(unittest.TestCase):
                     self.assertEqual(client.recv(1), b"")
 
                 host_ctx.__exit__(None, None, None)
+                box_probe_fails.set()
                 box_ctx.__exit__(None, None, None)
                 expected_probes = {(None, False, Path("/fixture/host")), ("1" * 64, True, None)}
                 observed = set()
@@ -128,7 +156,10 @@ class NotificationServiceTests(unittest.TestCase):
                     notify.notify_codex(json.dumps(payload))
                 self.assertEqual([delivered.get(timeout=4)[0] for _ in range(3)], [host, box, direct])
                 requests = [wire.get(timeout=4) for _ in range(3)]
-                self.assertEqual([data["chat_id"] for _, data in requests], ["host-chat", "box-chat", "direct-chat"])
+                self.assertEqual([data["chat_id"] for _, data, _ in requests], ["host-chat", "box-chat", "direct-chat"])
+                self.assertEqual([endpoint for endpoint, _, _ in requests],
+                                 ["host-proxy:8888", "box-proxy:9999", "api.telegram.org"])
+                self.assertEqual([auth for _, _, auth in requests], ["Basic dGVzdEB1c2VyOnA6IHM=", None, None])
                 html = requests[1][1]["text"]
                 markdown = requests[2][1]["rich_message"]["markdown"]
                 self.assertIn("trusted-box", html)
@@ -142,10 +173,13 @@ class NotificationServiceTests(unittest.TestCase):
                 notify_service.submit(direct_route, "codex", "finished", "expired")
                 # Closing one pane leaves the other registered.
                 live.remove(host.target)
+                notify_service.retire_host_target(host)
+                notify_service.submit(host_route, "claude", "failed", "retired target")
                 notify_service.submit(box_route, "agy", "auth", "")
                 self.assertEqual(delivered.get(timeout=4)[0], box)
                 self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "box-chat")
                 live.clear()
+                box_probe_fails.clear()
                 processes[0].join(6)
                 self.assertFalse(processes[0].is_alive())
                 self.assertFalse(notify_service.control_path(root).exists())
@@ -162,19 +196,117 @@ class NotificationServiceTests(unittest.TestCase):
         service.deliveries.put((entry, "claude", "failed", "second error"))
         service.deliveries.put(None)
 
-        short_response = mock.MagicMock(spec=BytesIO)
-        short_response.__enter__.return_value = short_response
-        short_response.read.side_effect = http.client.IncompleteRead(b'{"ok":', 5)
+        class ShortResponse(BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b'{"ok":', 5)
+
         with mock.patch.object(
-            notify.urllib.request, "urlopen", side_effect=[short_response, BytesIO(b'{"ok":true}')],
-        ) as urlopen:
+            notify.urllib.request.HTTPSHandler, "https_open", autospec=True,
+            side_effect=[telegram_response(ShortResponse()), telegram_response(BytesIO(b'{"ok":true}'))],
+        ) as https_open:
             service.send_events()
 
         self.assertEqual(
-            [json.loads(call.args[0].data)["text"].splitlines()[-1]
-             for call in urlopen.call_args_list],
+            [json.loads(call.args[1].data)["text"].splitlines()[-1]
+             for call in https_open.call_args_list],
             ["first error", "second error"],
         )
+
+    def test_target_state_distinguishes_paused_stopped_removed_and_unknown(self):
+        """A failed tmux listing gives no proof of a live pane or a closed container."""
+        origin = notify_service.Origin("claude", "project", "id", "target", container="box", executable="/podman")
+        states = notify_service.TargetState
+        with mock.patch.object(sessions, "tmux_sessions", return_value=[]):
+            self.assertIs(notify_service._target_live(origin, {}), states.CLOSED)
+
+        results = (
+            ((mock.Mock(returncode=0, stdout=b"paused"),), states.PAUSED),
+            ((mock.Mock(returncode=0, stdout=b"exited"),), states.CLOSED),
+            ((mock.Mock(returncode=125), mock.Mock(returncode=1)), states.CLOSED),
+            ((mock.Mock(returncode=125), mock.Mock(returncode=125)), states.UNKNOWN),
+            ((mock.Mock(returncode=0, stdout=b"running"),), states.UNKNOWN),
+        )
+        with mock.patch.object(sessions, "tmux_sessions", side_effect=AgentBoxError("could not list sessions")):
+            for answers, expected in results:
+                with self.subTest(expected=expected), mock.patch.object(
+                    notify_service.subprocess, "run", side_effect=answers,
+                ):
+                    self.assertIs(notify_service._target_live(origin, {}), expected)
+
+    def test_unverified_route_expires(self):
+        """A prolonged probe failure must not keep a detached route indefinitely."""
+        service = notify_service.Service()
+        origin = notify_service.Origin("claude", "project", "id", "target")
+        token = "a" * 64
+        service.registrations[token] = notify_service.Registration(origin, ("bot", "chat"), None)
+        with (mock.patch.object(notify_service, "_target_live", return_value=notify_service.TargetState.UNKNOWN),
+              mock.patch.object(notify_service.time, "monotonic", return_value=0) as now,
+              mock.patch.object(service.stopped, "wait", side_effect=[False, True, False, True])):
+            service.retire_closed()
+            self.assertIn(token, service.registrations)
+            now.return_value = notify_service.TARGET_PROBE_GRACE
+            service.retire_closed()
+            self.assertNotIn(token, service.registrations)
+
+    def test_host_recovery_releases_old_grant_before_reusing_pane_name(self):
+        """Recovery in the same PID releases the old route before opening a replacement."""
+        actions = []
+
+        @contextmanager
+        def registration(origin, _credentials, *, proxy):
+            actions.append("register")
+            yield fixture_route()
+            actions.append("release")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", root / "host"),
+                  mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch.object(paths, "private_host_tmux_socket", return_value=root / "tmux"),
+                  mock.patch.object(runtime, "private_host_launch_root", return_value=root),
+                  mock.patch.object(runtime, "record_workspace_path"),
+                  mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+                  mock.patch.object(runtime, "write_session_environment"),
+                  mock.patch.object(runtime, "retire_finished_handoff"),
+                  mock.patch.object(runtime.shutil, "which", return_value="/bin/bash"),
+                  mock.patch.object(runtime.subprocess, "call", return_value=0),
+                  mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+                  mock.patch.object(runtime.host_k3s, "admission_lock", side_effect=nullcontext),
+                  mock.patch.object(runtime.herdr, "clear_status"),
+                  mock.patch.object(runtime.herdr, "recovering", side_effect=[False, True]),
+                  mock.patch.object(runtime.herdr, "recorded_exit", side_effect=[1, 0]),
+                  mock.patch.object(notify_service, "launch", side_effect=registration),
+                  mock.patch.object(notify_service, "retire_host_target", side_effect=lambda _: actions.append("retire")),
+                  mock.patch.object(runtime.herdr, "recover_crash") as recover):
+                def launch():
+                    return runtime.host_tmux_launch(Workspace(root, root), "claude", ["claude"], {},
+                                                    "/bin/tmux", herdr_key="a" * 32)
+                recover.side_effect = lambda *_: launch()
+                self.assertEqual(launch(), 0)
+        self.assertEqual(actions, ["register", "release", "retire", "register", "release"])
+
+    def test_notify_test_uses_host_proxy_policy(self):
+        """The manual test uses the launcher's transport rule and honors shell opt-outs."""
+        config = Config()
+        config.host.notifications.enabled = True
+        config.host.notifications.telegram_token = "bot-test"
+        config.host.notifications.telegram_chat_id = "123"
+        config.agents.proxy = AgentProxyConfig(True, "http://test-proxy:8888", no_proxy=".telegram.org")
+        with (mock.patch.object(runtime, "inside_box", return_value=False),
+              mock.patch.object(cli, "load_config", return_value=config),
+              mock.patch.object(notify, "telegram_send", return_value=True) as send,
+              mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://ambient-proxy"}, clear=True),
+              mock.patch("builtins.print")):
+            cli.notify_command(["test"])
+            self.assertEqual(send.call_args.kwargs["proxy"], "")
+            config.agents.proxy.enabled = False
+            cli.notify_command(["test"])
+            self.assertEqual(send.call_args.kwargs["proxy"], "http://ambient-proxy")
+            send.reset_mock()
+            os.environ[notify.NOTIFY_OFF_ENV] = "1"
+            with self.assertRaises(SystemExit):
+                cli.notify_command(["test"])
+            send.assert_not_called()
 
     def test_disabled_launch_leaves_no_socket_and_does_not_start_service(self):
         """A missing destination or opt-out requires only the normal launch path."""

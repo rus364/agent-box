@@ -3966,14 +3966,15 @@ def notification_invocation(config, agent, rest, env):
 
 
 def session_notifications(config, agent, rest, *, host_env=None):
-    """Read the host destination for an eligible launch, before any child overlay."""
+    """Select the host destination and transport before any child overlay."""
     env = os.environ if host_env is None else host_env
     if inside_box() or not notification_invocation(config, agent, rest, env):
-        return None
-    # Rendered settings omit the destination, including for nested host launches.
-    settings = (load_config().host.notifications if env.get("AGENT_BOX_RUNTIME_CONFIG")
-                else config.host.notifications)
-    return notify_module.configured_credentials(settings)
+        return None, ""
+    # Rendered settings omit host notification and agent proxy settings.
+    if env.get("AGENT_BOX_RUNTIME_CONFIG"):
+        config = load_config()
+    credentials = notify_module.configured_credentials(config.host.notifications)
+    return credentials, notify_module.telegram_proxy(config.agents.proxy, env) if credentials else ""
 
 
 def notification_origin(workspace, agent, session=None, *, host_root=None, container="", executable=""):
@@ -4505,7 +4506,7 @@ def _runtime_main(
         shell_proxy = (path, proxy)
         proxy = {AGENT_PROXY_FILE: str(CONTAINER_LAUNCH_ENV / path.name)}
     try:
-        credentials = session_notifications(config, agent, rest) if session_tools else None
+        credentials, notification_proxy = session_notifications(config, agent, rest) if session_tools else (None, "")
         notification_env = {}
         codex_no_daemon = agent == "codex" and (
             herdr_terminal or codex_notification_session(config, rest, os.environ, granted=bool(credentials))
@@ -4578,7 +4579,7 @@ def _runtime_main(
             executable = shutil.which("podman")
             origin = notification_origin(workspace, agent, session, container=container_id,
                                          executable=str(Path(executable).resolve()) if executable else "")
-            with notify_service.launch(origin, credentials) as grant:
+            with notify_service.launch(origin, credentials, proxy=notification_proxy) as grant:
                 notification_env.update(grant)
                 yield
 
@@ -5997,7 +5998,7 @@ def _host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env[PRESSURE_REAP_OPT_OUT] = "1"
         proxy = agent_proxy_environment(config, inherited_proxy)
-        credentials = session_notifications(config, agent, rest, host_env=env)
+        credentials, notification_proxy = session_notifications(config, agent, rest, host_env=env)
         inherited_route = (notify_service.route_environment(env)
                            if managed and notification_invocation(config, agent, rest, env) else {})
         notifications = bool(credentials or inherited_route)
@@ -6180,7 +6181,8 @@ def _host_main(
                         try:
                             return host_tmux_launch(workspace, agent, desktop_command, desktop_env, tmux, herdr_key=key,
                                                     before_start=prepare_recovery, on_started=commit_recovery,
-                                                    api_provider=api_provider, notification_credentials=credentials)
+                                                    api_provider=api_provider, notification_credentials=credentials,
+                                                    notification_proxy=notification_proxy)
                         except HerdrStateUnavailable as exc:
                             if herdr.recovering():
                                 raise
@@ -6189,7 +6191,7 @@ def _host_main(
                             env[herdr.HELPERS_ENV] = str(Path(tmux).resolve())
                 try:
                     return host_tmux_launch(workspace, agent, command, env, tmux, api_provider=api_provider,
-                                            notification_credentials=credentials)
+                                            notification_credentials=credentials, notification_proxy=notification_proxy)
                 finally:
                     if herdr_terminal:
                         herdr.clear_status()
@@ -6200,7 +6202,8 @@ def _host_main(
         if reservation:
             command = [sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), "--direct", *command]
         try:
-            with notify_service.launch(notification_origin(workspace, agent), credentials) as grant:
+            origin = notification_origin(workspace, agent)
+            with notify_service.launch(origin, credentials, proxy=notification_proxy) as grant:
                 return shell_status(subprocess.call(command, cwd=str(workspace.cwd), env=env | grant))
         finally:
             if herdr_terminal:
@@ -6306,7 +6309,8 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
-                     on_started=None, api_provider: str | None = None, notification_credentials=None) -> int:
+                     on_started=None, api_provider: str | None = None, notification_credentials=None,
+                     notification_proxy: str = "") -> int:
     from .paths import private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
@@ -6351,7 +6355,12 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     notification = ExitStack()
     try:
         origin = notification_origin(workspace, agent, session, host_root=root, executable=executable)
-        environment = environment | notification.enter_context(notify_service.launch(origin, notification_credentials))
+        if replacing and not inside_box():
+            notify_service.retire_host_target(origin)
+        grant = notification.enter_context(notify_service.launch(
+            origin, notification_credentials, proxy=notification_proxy,
+        ))
+        environment = environment | grant
         if on_started:
             # A successful detached creation is tmux's acknowledgement. Stop can
             # now see and kill the pane even if it runs before the client attaches.
@@ -6403,6 +6412,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         if herdr_key and crashed is None:
             crashed = rc != 0 or name not in tmux_sessions(None, host_root=root, strict=True, desktop=True)
         rc = session.finish(None, rc, host_root=root, workspace_root=str(workspace.host_root), api_provider=api_provider)
+        notification.close()
         return herdr.recover_crash(herdr_key, rc) if crashed else rc
     except OSError:
         if not launch_finished:

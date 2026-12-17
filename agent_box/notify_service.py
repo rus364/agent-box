@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from enum import Enum, auto
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ ROUTE_KEYS = (ROUTE_ENV, SOCKET_ENV)
 SOCKET_NAME = "events.sock"
 EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
+TARGET_PROBE_GRACE = 60
 TOKEN = re.compile(r"[0-9a-f]{64}")
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
 
@@ -45,8 +47,18 @@ class Origin:
 @dataclass
 class Registration:
     origin: Origin
-    credentials: tuple[str, str]
+    credentials: tuple[str, str] = field(repr=False)
     owner: dict | None
+    proxy: str = field(default="", repr=False)
+    unverified_since: float | None = None
+
+
+class TargetState(Enum):
+    # Only LIVE confirms a pane for input.
+    LIVE = auto()
+    CLOSED = auto()
+    PAUSED = auto()
+    UNKNOWN = auto()
 
 
 def route_environment(environment):
@@ -122,14 +134,15 @@ def _register(request):
                         cwd="/", start_new_session=True,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         env={k: v for k, v in host_podman.local_environment().items()
-                             if not k.startswith(("AGENT_BOX_", "LD_", "DYLD_"))},
+                             if not k.startswith(("AGENT_BOX_", "LD_", "DYLD_"))
+                             and not k.lower().endswith("_proxy")},
                     )
             time.sleep(0.025)
         raise AgentBoxError("host notification service did not accept the session")
 
 
 @contextmanager
-def launch(origin, credentials):
+def launch(origin, credentials, *, proxy=""):
     """Hand the pane only its event capability after the host has admitted it."""
     from .runtime import inside_box, warn
 
@@ -139,7 +152,7 @@ def launch(origin, credentials):
     token = secrets.token_hex(32)
     try:
         prepare_event_directory()
-        _register(["register", token, asdict(origin), credentials, host_k3s.identity()])
+        _register(["register", token, asdict(origin), credentials, host_k3s.identity(), proxy])
     except (AgentBoxError, OSError, ValueError):
         warn("Telegram notification service could not start; continuing without notices")
         yield {}
@@ -152,27 +165,45 @@ def launch(origin, credentials):
             _control(paths.HOST_LOCK_ROOT, ["release", token])
 
 
-def _target_live(origin, cache):
+def retire_host_target(origin):
+    """Drop the previous grant before Herdr reuses the name of a lost host pane."""
+    with suppress(OSError, ValueError):
+        _control(paths.HOST_LOCK_ROOT, ["retire-host-target", origin.host_root, origin.target])
+
+
+def _container_target_state(origin):
+    if origin.container and origin.executable:
+        command = [origin.executable, "--remote=false", "container"]
+        options = {"capture_output": True, "timeout": 2, "env": host_podman.local_environment()}
+        with suppress(OSError, subprocess.SubprocessError):
+            result = subprocess.run([*command, "inspect", "--format", "{{.State.Status}}", origin.container], **options)
+            if result.returncode == 0:
+                status = result.stdout.strip()
+                if status in (b"paused", b"pausing"):
+                    return TargetState.PAUSED
+                if status in (b"configured", b"created", b"initialized", b"stopped", b"exited", b"dead", b"removing"):
+                    return TargetState.CLOSED
+            # Podman reserves exit 1 from "container exists" for absence.
+            elif subprocess.run([*command, "exists", origin.container], **options).returncode == 1:
+                return TargetState.CLOSED
+    return TargetState.UNKNOWN
+
+
+def _target_live(origin, cache) -> TargetState:
     root = Path(origin.host_root) if origin.host_root else None
     key = (origin.container, root, origin.desktop, origin.executable)
     if key not in cache:
         try:
             cache[key] = sessions.tmux_sessions(
-                origin.container or None, host_root=root, desktop=origin.desktop,
+                origin.container or None, host_root=root, desktop=origin.desktop, strict=True,
                 executable=origin.executable, local=True,
             )
         except AgentBoxError:
-            cache[key] = ()
-            if origin.container and origin.executable:
-                # A paused container still owns its detached sessions.
-                with suppress(OSError, subprocess.SubprocessError):
-                    result = subprocess.run(
-                        [origin.executable, "--remote=false", "inspect", "--format", "{{.State.Status}}", origin.container],
-                        capture_output=True, timeout=2,
-                    )
-                    if result.returncode == 0 and result.stdout.strip() in (b"paused", b"pausing"):
-                        cache[key] = None
-    return cache[key] is None or origin.target in cache[key]
+            cache[key] = _container_target_state(origin)
+    targets = cache[key]
+    if isinstance(targets, TargetState):
+        return targets
+    return TargetState.LIVE if origin.target in targets else TargetState.CLOSED
 
 
 def _read_event(peer):
@@ -231,7 +262,7 @@ class Service:
             # is event content. The registered origin remains the outer session.
             try:
                 with suppress(OSError, ValueError, RecursionError):
-                    self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials)
+                    self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials, proxy=entry.proxy)
             finally:
                 self.deliveries.task_done()
 
@@ -243,8 +274,17 @@ class Service:
             for token, entry in registrations:
                 if entry.owner and host_k3s.alive(entry.owner):
                     continue
-                if entry.origin.target and _target_live(entry.origin, cache):
-                    continue
+                if entry.origin.target:
+                    state = _target_live(entry.origin, cache)
+                    if state in (TargetState.LIVE, TargetState.PAUSED):
+                        entry.unverified_since = None
+                        continue
+                    if state is TargetState.UNKNOWN:
+                        now = time.monotonic()
+                        if entry.unverified_since is None:
+                            entry.unverified_since = now
+                        if now - entry.unverified_since < TARGET_PROBE_GRACE:
+                            continue
                 with self.lock:
                     if self.registrations.get(token) is entry:
                         self.registrations.pop(token)
@@ -252,13 +292,18 @@ class Service:
     def handle_control(self, peer):
         peer.settimeout(0.25)
         action, token, *args = json.loads(peer.recv(CONTROL_LIMIT))
-        if not TOKEN.fullmatch(token):
-            return
         with self.lock:
-            if action == "register":
-                origin_data, credentials, owner = args
+            if action == "retire-host-target" and len(args) == 1 and token and args[0]:
+                root, target = token, args[0]
+                for key, entry in list(self.registrations.items()):
+                    if not entry.origin.container and entry.origin.host_root == root and entry.origin.target == target:
+                        self.registrations.pop(key)
+            elif not TOKEN.fullmatch(token):
+                return
+            elif action == "register":
+                origin_data, credentials, owner, proxy = args
                 origin = Origin(**origin_data)
-                self.registrations[token] = Registration(origin, tuple(credentials), owner)
+                self.registrations[token] = Registration(origin, tuple(credentials), owner, proxy)
             elif action == "release" and not args:
                 entry = self.registrations.get(token)
                 if entry and entry.origin.target:

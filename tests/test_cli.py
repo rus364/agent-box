@@ -298,7 +298,9 @@ class TelegramCommandTests(unittest.TestCase):
             with unittest.mock.patch("sys.argv", ["agent-box", "notify", "test"]):
                 cli.main()
             send.assert_called_once_with(
-                "🧪 <b>agent-box</b>\nTest notification", credentials=("fixture-token", "fixture-chat"),
+                "🧪 <b>agent-box</b>\nTest notification",
+                credentials=("fixture-token", "fixture-chat"),
+                proxy="",
             )
             self.assertIn("test notification sent", output.getvalue())
 

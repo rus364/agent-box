@@ -1,6 +1,7 @@
 """Outbound Telegram delivery and filters for native agent events."""
 from __future__ import annotations
 
+from base64 import b64encode
 from contextvars import ContextVar
 import html
 import http.client
@@ -10,6 +11,7 @@ import re
 import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ BOT_KEYS = (NOTIFY_TOKEN_ENV, NOTIFY_CHAT_ID_ENV)
 PRIVATE_KEYS = (*BOT_KEYS, *notify_service.ROUTE_KEYS)
 # Managed roles and session overrides use the same suppression flag.
 NOTIFY_OFF_ENV = "AGENT_BOX_NOTIFY_OFF"
+TELEGRAM_HOST = "api.telegram.org"
 # Bot API limits: sendMessage text is 1-4096 characters after entity parsing;
 # sendRichMessage accepts up to 32768 UTF-8 characters in the rich text.
 TELEGRAM_TEXT_LIMIT = 4096
@@ -62,36 +65,77 @@ def load_credentials() -> tuple[str, str] | None:
         return None
 
 
-# Keep the complete rich-text and fallback delivery on the same host destination.
-_delivery_credentials = ContextVar("telegram_delivery_credentials", default=None)
+def telegram_proxy(settings, environment) -> str:
+    """Resolve Telegram's proxy from host settings before handing off the launch."""
+    from .config import AGENT_PROXY_ACTIVE
+
+    selected = settings.environment()
+    if not selected:
+        if environment.get(AGENT_PROXY_ACTIVE) == "1":
+            return ""
+        selected = environment
+    bypass = selected.get("no_proxy", selected.get("NO_PROXY", ""))
+    if urllib.request.proxy_bypass_environment(TELEGRAM_HOST, {"no": bypass}):
+        return ""
+    return selected.get("https_proxy", selected.get("HTTPS_PROXY", ""))
 
 
-def _telegram_post(method: str, body: dict[str, Any], *, credentials=None) -> bool:
+class _TelegramProxyHandler(urllib.request.HTTPSHandler):
+    def __init__(self, proxy: str):
+        super().__init__()
+        self.proxy = urllib.parse.urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+        if not self.proxy.hostname or self.proxy.scheme not in {"http", "https"}:
+            raise ValueError("invalid Telegram proxy")
+
+    def https_open(self, request):
+        # urllib's ProxyHandler would check the service's ambient NO_PROXY again.
+        request.set_proxy(self.proxy.netloc.rsplit("@", 1)[-1], self.proxy.scheme)
+        if self.proxy.username is not None:
+            user = urllib.parse.unquote(self.proxy.username)
+            password = urllib.parse.unquote(self.proxy.password or "")
+            auth = b64encode(f"{user}:{password}".encode()).decode("ascii")
+            request.add_unredirected_header("Proxy-Authorization", f"Basic {auth}")
+        return super().https_open(request)
+
+
+# All parts of a rich report use the same registered destination and proxy.
+_delivery = ContextVar("telegram_delivery", default=(None, None))
+
+
+def _telegram_post(method: str, body: dict[str, Any], *, credentials=None, proxy=None) -> bool:
     """POST one Bot API request. Never raises or exposes the bot token."""
-    credentials = credentials or _delivery_credentials.get() or load_credentials()
+    registered_credentials, registered_proxy = _delivery.get()
+    credentials = credentials or registered_credentials or load_credentials()
+    proxy = registered_proxy if proxy is None else proxy
     if credentials is None:
         return True
     token, chat_id = credentials
-    url = f"https://api.telegram.org/bot{token}/{method}"
+    url = f"https://{TELEGRAM_HOST}/bot{token}/{method}"
     body = json.dumps({**body, "chat_id": chat_id}).encode()
     try:
         request = urllib.request.Request(
             url, data=body, headers={"Content-Type": "application/json"}, method="POST",
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
+        open_request = urllib.request.urlopen
+        if proxy is not None:
+            handlers = [urllib.request.ProxyHandler({})]
+            if proxy:
+                handlers.append(_TelegramProxyHandler(proxy))
+            open_request = urllib.request.build_opener(*handlers).open
+        with open_request(request, timeout=20) as response:
             payload = json.load(response)
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         return False
     return bool(isinstance(payload, dict) and payload.get("ok"))
 
 
-def telegram_send(text: str, *, credentials=None) -> bool:
+def telegram_send(text: str, *, credentials=None, proxy=None) -> bool:
     """POST one regular HTML message to the configured chat."""
     return _telegram_post("sendMessage", {
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    }, credentials=credentials)
+    }, credentials=credentials, proxy=proxy)
 
 
 def _escape_markdown_inline(text: str) -> str:
@@ -522,12 +566,12 @@ def _render_event(agent, project, kind, detail):
         telegram_send(telegram_notice(icon, agent, project, title, detail[:1000]))
 
 
-def deliver_event(origin, agent, kind, detail, credentials):
-    marker = _delivery_credentials.set(credentials)
+def deliver_event(origin, agent, kind, detail, credentials, *, proxy=""):
+    marker = _delivery.set((credentials, proxy))
     try:
         _render_event(agent, origin.project, kind, detail)
     finally:
-        _delivery_credentials.reset(marker)
+        _delivery.reset(marker)
 
 
 def emit(agent, project, kind, detail="", *, environment=None):

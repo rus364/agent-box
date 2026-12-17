@@ -212,8 +212,9 @@ class NotifyLogicTests(unittest.TestCase):
             for agent, args, expected in (("claude", [], True), ("codex", ["exec", "test"], True),
                                           ("claude", ["plugin", "list"], False), ("shell", [], False)):
                 with self.subTest(agent=agent, args=args):
-                    grant = runtime.session_notifications(config, agent, args)
-                    self.assertEqual(grant, ("fixture", "42") if expected else None)
+                    credentials, proxy = runtime.session_notifications(config, agent, args)
+                    self.assertEqual(credentials, ("fixture", "42") if expected else None)
+                    self.assertEqual(proxy, "")
 
     def test_a_reviewer_markdown_report_is_delivered_whole_and_sanitized(self):
         """The reviewer already answers in Markdown: its verdict line and every finding arrive as written."""

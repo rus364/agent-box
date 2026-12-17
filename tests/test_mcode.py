@@ -1439,7 +1439,9 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         if agent == "mcode":
                             self.assertTrue(json.loads(command[command.index("_mcode-start") + 1])["notifications"])
             self.assertEqual(os.environ[off], "1")
-            self.assertFalse(runtime.session_notifications(runtime.launch_config(), "mcode", []))
+            credentials, proxy = runtime.session_notifications(runtime.launch_config(), "mcode", [])
+            self.assertFalse(credentials)
+            self.assertEqual(proxy, "")
 
     def test_notification_routes_are_scoped_to_the_observer_launch(self):
         """Send the event route to the observer without seeding tmux or a login command."""
