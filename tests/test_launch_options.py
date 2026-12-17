@@ -282,17 +282,43 @@ class PinnedRouteTests(unittest.TestCase):
                 spec, = launch_options.parse_spec("--model", f"agy:gemini-test:{effort}")
                 self.assertEqual((spec["provider"], spec["model"], spec["effort"], spec["api_provider"]),
                                  ("agy", "gemini-test", effort, ""))
-        spec, = launch_options.parse_spec("--scout", "agy@lab:gemini-test:max")
-        self.assertEqual((spec["api_provider"], spec["model"], spec["effort"]), ("lab", "gemini-test", "max"))
+        for effort in ("default", "max"):
+            with self.subTest(external_effort=effort):
+                spec, = launch_options.parse_spec("--scout", f"agy@lab:gemini-test:{effort}")
+                self.assertEqual((spec["api_provider"], spec["model"], spec["effort"]), ("lab", "gemini-test", effort))
         for text, message in (
             ("agy@lab:gemini-test:none", "does not support effort none"),
             ("agy@lab:models/gemini-test", "invalid Antigravity model ID"),
+            ("agy@lab:models/gemini-test:hgh", "invalid Antigravity model ID"),
             ("agy:gemini-pro-orchestrator-argon", "Orchestrator models cannot run managed roles"),
             ("agy:gemini-test:ultra", "does not support effort ultra"),
             ("agy:--help", "invalid Antigravity model ID"),
+            ("agy:gemini-test:hgh:default", "invalid Antigravity model ID"),
+            ("agy@lab:gemini-test:hgh:default", "invalid Antigravity model ID"),
         ):
             with self.subTest(text=text), self.assertRaisesRegex(AgentBoxError, message):
                 launch_options.parse_spec("--scout", text)
+
+    def test_agy_unknown_effort_reports_the_selected_routes_supported_levels(self):
+        """Antigravity IDs cannot contain colons, so a typo after a valid ID is an effort error."""
+        for head, levels in (
+            ("agy", "default, none, low, medium, high, xhigh, max"),
+            ("agy@lab", "default, low, medium, high, xhigh, max"),
+        ):
+            with self.subTest(head=head):
+                with self.assertRaises(AgentBoxError) as error:
+                    launch_options.parse_spec("--worker", f"{head}:gemini-test:hgh")
+                self.assertEqual(str(error.exception), f"--worker: {head} does not support effort hgh. Use {levels}")
+
+    def test_other_providers_keep_unrecognized_suffixes_in_model_ids(self):
+        """A suffix can belong to a Codex, Claude or MiniMax model even with an explicit default effort."""
+        for provider in ("codex", "claude", "mcode"):
+            for api in ("", "@lab"):
+                for effort in ("", ":default"):
+                    text = f"{provider}{api}:org/model:hgh{effort}"
+                    with self.subTest(text=text):
+                        spec, = launch_options.parse_spec("--worker", text)
+                        self.assertEqual((spec["model"], spec["effort"]), ("org/model:hgh", "default"))
 
     def pinned(self, **overrides):
         return launch_options.apply(workflow_config(), overrides).workflow

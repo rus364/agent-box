@@ -120,22 +120,22 @@ def spelling(option):
 
 
 def parse_spec(flag, text):
-    """``PROVIDER[@API]:MODEL[:EFFORT]``; a trailing segment is an effort only if it names one."""
+    """Parse ``PROVIDER[@API]:MODEL[:EFFORT]`` without losing colon-bearing model IDs."""
     head, _, rest = text.partition(":")
     provider, at, api = head.partition("@")
     model, colon, effort = rest.rpartition(":")
-    allowed = (API_EFFORTS if api else AGENT_EFFORTS).get(provider, ())
-    if colon and allowed and effort in EFFORTS and effort not in allowed:
-        detail = (f"Use {', '.join(allowed)}" if provider == "agy"
-                  else "If the suffix is part of the model ID, append :default")
-        raise AgentBoxError(f"{flag}: {head} does not support effort {effort}. {detail}")
-    if not colon or effort not in allowed:
+    if not colon or (provider != "agy" and effort not in EFFORTS):
         model, effort = rest, "default"
     if provider not in AGENT_PROVIDERS or not model or (at and not valid_name(api)):
         raise AgentBoxError(f"{flag} expects {SPEC}, for example claude:opus:high")
     if provider == "agy":
         if reason := agy.managed_model_error(model, external=bool(api)):
             raise AgentBoxError(f"{flag}: {reason}")
+    allowed = (API_EFFORTS if api else AGENT_EFFORTS)[provider]
+    if effort not in allowed:
+        detail = (f"Use {', '.join(allowed)}" if provider == "agy"
+                  else "If the suffix is part of the model ID, append :default")
+        raise AgentBoxError(f"{flag}: {head} does not support effort {effort or '(empty)'}. {detail}")
     return [model_entry({"provider": provider, "model": model, "effort": effort, "api_provider": api})]
 
 

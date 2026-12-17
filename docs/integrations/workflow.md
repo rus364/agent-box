@@ -317,7 +317,9 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   A final segment matching a known effort must be supported by the selected
   CLI and connection. For literal model IDs ending in an effort name, append
   `:default`, for example `mcode@lab:org/model:max:default`. Other suffixes
-  such as `:free` remain part of the ID.
+  such as `:free` remain part of the ID for Claude, Codex and MiniMax.
+  Antigravity model IDs cannot contain colons, so any suffix after the
+  model must be a supported effort for the selected connection.
 - **One delegate launch** can select its own model with
   `workflow delegate TASK --role worker|scout --brief FILE --model PROVIDER[@API]:MODEL[:EFFORT]`.
   For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.
