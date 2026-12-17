@@ -69,7 +69,6 @@ class ConfigMenuTests(unittest.TestCase):
             ('agents', 'agy'): ['remote_control', 'bypass_permissions', 'workflow_permissions', 'statusline'],
             ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions'],
             ('agents', 'claude'): ['remote_control', 'bypass_permissions', 'statusline'],
-            ('agents', 'claude', 'statusline'): ['enabled'],
             ('usage',): ['claude_usage', 'codex_usage', 'mcode_usage', 'agy_usage', 'custom_usage', 'command'],
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
@@ -93,7 +92,7 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(config_menu.menu_keys(section, path), keys)
                 hidden = {
                     ("workflow", "review"): {"final_reviewer"}, ("host",): {"herdr_desktop"},
-                    config_menu.USAGE_PATH: set(config_menu.USAGE_FIELDS), ("usage",): {"enabled"},
+                    ("usage",): {"enabled"},
                 }.get(path, set())
                 added = {"usage"} if not path else set()
                 self.assertCountEqual(keys, section.keys() - hidden | added)
@@ -427,18 +426,47 @@ class ConfigMenuTests(unittest.TestCase):
             refresh.assert_called_once_with()
             return result, screen
 
-    def test_cancel_discards_draft_while_save_returns_the_selected_values(self):
+    def test_claude_status_line_checkbox_can_be_saved_or_cancelled(self):
+        """The Claude row has its own help and toggles the saved activation field directly."""
         import curses
         config = Config()
-        keys = [*select("agents"), "\n", *select("claude", ("agents",)), "\n", *select("statusline", ("agents", "claude")), "\n",
-                *select("enabled", ("agents", "claude", "statusline")), " ", "\x1b", "\x1b", "\x1b"]
-        result, _ = self.edit(config, [*keys, "\x1b"])
+        keys = [*select("agents"), "\n", *select("claude", ("agents",)), "\n",
+                *select("statusline", ("agents", "claude"))]
+        back = ["\x1b", "\x1b"]
+        result, _ = self.edit(config, [*keys, " ", *back, curses.KEY_END, "\n"])
         self.assertIsNone(result)
         self.assertTrue(config.agents.claude.statusline.enabled)
 
-        result, _ = self.edit(config, [*keys, curses.KEY_END, curses.KEY_UP, "\n"])
+        result, screen = self.edit(config, [*keys, "?", "\x1b", "\n", *back, curses.KEY_END, curses.KEY_UP, "\n"])
         self.assertFalse(result.config.agents.claude.statusline.enabled)
         self.assertTrue(config.agents.claude.statusline.enabled)
+        drawn = "\n".join(screen.drawn)
+        self.assertRegex(drawn, r"(?m)^  Status line *: \[x\]$")
+        self.assertRegex(drawn, r"(?m)^  Status line *: \[ \]$")
+        self.assertIn("Help: agents.claude.statusline", drawn)
+        self.assertIn("user-owned status lines", drawn)
+
+    def test_claude_status_line_resets_preserve_shared_usage(self):
+        """Resetting activation or its parent menus keeps the separately edited Usage settings."""
+        import curses
+        config = Config()
+        config.agents.agy.statusline = True
+        blocks = config.agents.claude.statusline
+        blocks.enabled = False
+        blocks.claude_usage = blocks.agy_usage = blocks.custom_usage = True
+        blocks.command = "echo balance"
+
+        agents = select("agents")
+        claude = [*agents, "\n", *select("claude", ("agents",))]
+        statusline = [*claude, "\n", *select("statusline", ("agents", "claude"))]
+        resets = [("Status line", statusline, 2, True), ("Claude", claude, 1, True), ("Agents", agents, 0, False)]
+        expected = copy.deepcopy(blocks)
+        expected.enabled = Config().agents.claude.statusline.enabled
+        for label, keys, depth, agy_enabled in resets:
+            with self.subTest(label=label):
+                result, _ = self.edit(config, [*keys, "r", *["\x1b"] * depth, curses.KEY_END, curses.KEY_UP, "\n"])
+                self.assertEqual(result.config.agents.claude.statusline, expected)
+                self.assertEqual(result.config.agents.agy.statusline, agy_enabled)
 
     def test_network_menu_edits_and_resets_the_original_k3s_port_list(self):
         """The shared networking menu must write the sidecar key, never a disconnected duplicate."""

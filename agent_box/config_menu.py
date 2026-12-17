@@ -55,7 +55,7 @@ HELP = {
     "agents.claude": "Claude session settings, including --host, and its status line. Global only.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
     "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
-    "agents.claude.statusline": "Activate the agent-box renderer in Claude. Configure its usage blocks under Usage. Changes apply after Save and apply.",
+    "agents.claude.statusline": "Activate the agent-box renderer in Claude. Existing user-owned status lines stay in place. Configure its usage blocks under Usage. Changes apply after Save and apply.",
     "agents.claude.statusline.enabled": "Keep Claude's status line pointed at agent-box. An existing user-owned status line is never overwritten.",
     "agents.claude.statusline.claude_usage": "Show Claude usage in the status line and `agent-box usage all`. Off skips Claude usage collection, API calls and token refresh for these displays. Explicit `usage claude` still works.",
     "agents.claude.statusline.codex_usage": "Show Codex usage in the status line and `agent-box usage all`. Off skips Codex usage collection and API calls for these displays. Explicit `usage codex` still works.",
@@ -432,8 +432,7 @@ def usage_storage_path(path):
 
 def menu_keys(data, path=(), *, include_storage=False):
     if not include_storage:
-        hidden = {("workflow", "review"): ("final_reviewer",), ("host",): ("herdr_desktop",),
-                  USAGE_PATH: USAGE_FIELDS}
+        hidden = {("workflow", "review"): ("final_reviewer",), ("host",): ("herdr_desktop",)}
         if path == ("usage",):
             return [key for key in USAGE_FIELDS if key in data]
         if path in hidden:
@@ -1378,6 +1377,13 @@ def edit(config, *, project=None):
         stated = "; ".join(fact for fact in facts if fact)
         return f"{model}: " + (stated + "." if stated else "uses the connection's model defaults.")
 
+    def menu_field(data, path, name):
+        full = usage_storage_path((*path, name))
+        if full == USAGE_PATH:
+            data, name = data[name], "enabled"
+            full = (*full, name)
+        return full, data, name
+
     def menu(screen, data, path=()):
         selected, notice = 0, ""
         while True:
@@ -1430,9 +1436,9 @@ def edit(config, *, project=None):
             rows = []
             model_values = menu_model_values(data, path, draft)
             for key, label in zip(keys, labels):
-                full = usage_storage_path((*path, key))
+                full, section, name = menu_field(data, path, key)
                 value = (draft["agents"]["claude"]["statusline"] if full == ("usage",)
-                         else model_values[key] if model_values else data[key])
+                         else model_values[key] if model_values else section[name])
                 if isinstance(value, dict) and not json_field(full):
                     shown = ">"
                 elif isinstance(value, bool):
@@ -1464,12 +1470,13 @@ def edit(config, *, project=None):
             selected = min(selected, len(rows) - 1)
             if selected < len(keys):
                 selected_path = (*path, keys[selected])
+                full, section, name = menu_field(data, path, keys[selected])
                 hint, help_title = help_for(selected_path), ".".join(selected_path)
                 if project_mode:
-                    hint = ("Global only. Edit in agent-box config. " if project_field(usage_storage_path(selected_path)) is None
+                    hint = ("Global only. Edit in agent-box config. " if project_field(full) is None
                             else "R: Inherit global (remove override; follow future global changes). "
                             + ("Copy current global unavailable: no global value for this project identity field. "
-                               if default_value(selected_path, global_values) is None
+                               if default_value(full, global_values) is None
                                else "G: Copy current global (copy and pin current effective global values). ")) + hint
                 elif model_values and keys[selected] not in EXTERNAL_AGENTS:
                     hint = 'Edit to override. R follows the API or connection default. ' + hint
@@ -1513,7 +1520,6 @@ def edit(config, *, project=None):
             elif key in ("\x1b", curses.KEY_LEFT):
                 return None
             elif key in ("r", "R", "g", "G") and selected < len(keys):
-                full = usage_storage_path((*path, keys[selected]))
                 if project_mode and project_field(full) is None:
                     notice = "Global only"
                 elif full == ("usage",) and key in ("r", "R"):
@@ -1521,12 +1527,12 @@ def edit(config, *, project=None):
                     block.update({field: default_value((*USAGE_PATH, field), defaults) for field in USAGE_FIELDS})
                     notice = "Reset to default: usage blocks restored in draft"
                 elif project_mode and key in ("r", "R"):
-                    data[keys[selected]] = remove_override(full)
+                    section[name] = remove_override(full)
                     notice = "Inherit global: override removed; following global values"
                 elif key in ("r", "R") or project_mode:
                     value = default_value(full, global_values if project_mode else defaults)
-                    if model_values and keys[selected] not in EXTERNAL_AGENTS:
-                        data[keys[selected]] = None
+                    if model_values and name not in EXTERNAL_AGENTS:
+                        section[name] = None
                         notice = 'Model override removed'
                     elif value is None:
                         notice = "Copy current global unavailable: no global value for this project identity field"
@@ -1540,7 +1546,7 @@ def edit(config, *, project=None):
                             current = merge(inherited, overrides)
                             for part in full:
                                 current = current[part]
-                            data[keys[selected]] = current
+                            section[name] = current
                         else:
                             if full == ("host",):
                                 value["herdr_desktop"] = data["host"]["herdr_desktop"]
@@ -1551,8 +1557,8 @@ def edit(config, *, project=None):
                                     target = target[part]
                                 target.update({field: current[field] for field in USAGE_FIELDS})
                             if rel and len(rel) == 2 and rel[1] == 'models':
-                                value['discovered'] = data[keys[selected]]['discovered']
-                            data[keys[selected]] = value
+                                value['discovered'] = section[name]['discovered']
+                            section[name] = value
                         notice = ("Copy current global: current values copied as explicit project overrides" if project_mode
                                   else "Reset to default: built-in program values restored in draft")
             elif key in (" ", "\n", "\r", curses.KEY_RIGHT):
@@ -1701,22 +1707,20 @@ def edit(config, *, project=None):
                         else:
                             return EditResult(result, project=overrides)
                     continue
-                name = keys[selected]
-                full = usage_storage_path((*path, name))
                 if full == ("usage",):
                     menu(screen, draft["agents"]["claude"]["statusline"], full)
                     continue
-                value = data[name]
+                value = section[name]
                 if model_values:
                     value = model_values[name]
                 if project_mode and project_field(full) is None:
                     notice = "Global only: edit in agent-box config"
                     continue
                 accepted = False
-                options = value_choices(full, data, draft)
+                options = value_choices(full, section, draft)
                 if isinstance(value, bool):
-                    data[name] = not value
-                    if full == ("workflow", "review", "final_review") and data[name] and not data["final_reviewer"]["model"]:
+                    section[name] = not value
+                    if full == ("workflow", "review", "final_review") and section[name] and not data["final_reviewer"]["model"]:
                         models = data["models"] or next((items for items in data["tiers"].values() if items), [])
                         if models:
                             data["final_reviewer"] = model_entry(models[min(1, len(models) - 1)])
@@ -1748,17 +1752,17 @@ def edit(config, *, project=None):
                     picked = check(screen, options, ".".join(full), value, details,
                                    "\n\n".join([help_for(full), *problems]), marks)
                     if picked is not None:
-                        data[name], notice = picked, "Draft updated; save to keep changes"
+                        section[name], notice = picked, "Draft updated; save to keep changes"
                         accepted = True
                 elif list_vocabulary(full) and isinstance(value, list):
                     vocabulary = list_vocabulary(full)
                     picked = check(screen, vocabulary, ".".join(full), value, option_help(full, vocabulary), help_for(full))
                     if picked is not None:
-                        data[name], notice = picked, "Draft updated; save to keep changes"
+                        section[name], notice = picked, "Draft updated; save to keep changes"
                         accepted = True
                 elif options:
                     if key == " ":
-                        data[name] = options[(options.index(value) + 1) % len(options)] if value in options else options[0]
+                        section[name] = options[(options.index(value) + 1) % len(options)] if value in options else options[0]
                         accepted = True
                     else:
                         empty_label = ("Not selected" if full == ("tracker", "provider") else
@@ -1766,7 +1770,7 @@ def edit(config, *, project=None):
                         picked = choose(screen, [option or empty_label for option in options], ".".join(full), options.index(value) if value in options else 0, help_for(full),
                                         details=option_help(full, options))
                         if picked is not None:
-                            data[name] = options[picked]
+                            section[name] = options[picked]
                             accepted = True
                 elif isinstance(value, dict) and not json_field(full):
                     menu(screen, value, full)
@@ -1780,12 +1784,12 @@ def edit(config, *, project=None):
                             parsed = parse_value(changed, value)
                             if full[:2] == ("box", "env"):
                                 parsed = env_entries(name, parsed)
-                            data[name], notice = parsed, "Draft updated; save to keep changes"
+                            section[name], notice = parsed, "Draft updated; save to keep changes"
                             accepted = True
                         except (ValueError, json.JSONDecodeError) as exc:
                             notice = str(exc)
                 if project_mode and accepted:
-                    record(full, data[name])
+                    record(full, section[name])
 
     def start(screen):
         nonlocal global_only_color
