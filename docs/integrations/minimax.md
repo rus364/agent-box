@@ -246,7 +246,8 @@ For key billing, use `minimaxModelSource: minimax_api_key` and a string
 and single-entry inline mappings such as `minimax_api: {apiKey: "${TEAM_KEY}"}`.
 Quote environment references in inline YAML. Unsupported billing formats
 require a configuration correction before the role can start.
-Sign in again if the Token Plan login expires. Managed runs never copy the
+Run `agent-box usage mcode` to let MiniMax Code renew an expired file login.
+Use `mcode login` if sign-in is required. Managed runs never copy the
 refresh token. Only Token Plan contributes subscription reserve windows.
 [Named connections](external-providers.md#launch) use their own endpoint and key.
 If a built-in MiniMax role or fallback can run in a box, pass

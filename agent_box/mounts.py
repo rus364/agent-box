@@ -111,6 +111,23 @@ def verify_mounted_object(container, source, destination):
         raise ValueError("the running mount refers to a different directory")
 
 
+def shielded_read_only(target: Path | None, source: Path, protected_path: Path, read_only_binds) -> bool:
+    """A narrower read-only bind over the same host subtree keeps a nested path non-writable."""
+    if target is None or protected_path == source or not _is_within(protected_path, source):
+        return False
+    for ro_target, ro_source in read_only_binds:
+        if ro_target == target or not _is_within(ro_target, target) or not _is_within(protected_path, ro_source):
+            continue
+        try:
+            rel_dst = ro_target.relative_to(target)
+            rel_src = ro_source.relative_to(source)
+        except ValueError:
+            continue
+        if rel_dst == rel_src:
+            return True
+    return False
+
+
 def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, protected_writable_sources=()):
     """Check both directions of a bind overlap, including resolved aliases."""
     protected = set(protected_sources)
@@ -125,6 +142,7 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
     managed = {paths.CONTAINER_MCODE_ROOT: "MiniMax profile",
                paths.CONTAINER_LAUNCH_ENV: "launch environment",
                agy_root: "Antigravity CLI state"}
+    resolved_entries = []
     for destination, (source, read_only) in binds.items():
         target = Path(destination)
         if any(_is_within(path, target) or _is_within(target, path) for path in reserved_destinations):
@@ -137,9 +155,12 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             continue
         original = Path(source)
         try:
-            source = original.resolve()
+            resolved = original.resolve()
         except (OSError, RuntimeError) as exc:
             raise MountError(f"could not verify mount source {source}: {exc}") from exc
+        resolved_entries.append((target, original, resolved, read_only))
+    read_only_binds = [(target, resolved) for target, _, resolved, read_only in resolved_entries if read_only]
+    for target, original, source, read_only in resolved_entries:
         # Only the launcher maps a directory to this distinct destination.
         # Explicit mounts, including the browser's, always use identical paths.
         allowed = ()
@@ -155,7 +176,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             raise MountError(f"workspace mount {source} overlaps private host state; choose a narrower project or mount")
         if not read_only:
             for path in executable:
-                if _is_within(path, source) or _is_within(source, path):
+                if (_is_within(path, source) or _is_within(source, path)) and not shielded_read_only(
+                        target, source, path, read_only_binds):
                     raise RecoveryOverlap(source, path)
 
 
