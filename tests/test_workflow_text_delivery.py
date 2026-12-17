@@ -199,8 +199,11 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         oversized = "x" * 65536 + "\nSync: UPDATED\n"
         self.config.workflow.scout.models = []
         with patch.object(workflow, "run", return_value=oversized):
-            with self.assertRaisesRegex(AgentBoxError, "task writes may have completed.*TEXT_LIMIT_EXCEEDED"):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED") as refusal:
                 self.run_workflow("sync", "1")
+        for detail in ("Tracker writes may have completed", "plan_sync.last_result",
+                       "agent-box workflow sync 1 --reconcile FILE"):
+            self.assertIn(detail, str(refusal.exception))
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(saved["status"], "ERROR")
         self.assertEqual(saved["report"], oversized)

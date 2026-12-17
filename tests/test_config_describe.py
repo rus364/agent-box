@@ -48,7 +48,7 @@ class ConfigDescribeTests(unittest.TestCase):
         is walked too; otherwise that whole schema would escape the check.
         """
         def check(value, path=()):
-            for key in config_menu.menu_keys(value, path):
+            for key in config_menu.menu_keys(value, path, include_storage=True):
                 full = (*path, key)
                 self.assertEqual(fields[".".join(full)]["help"], config_menu.help_for(full))
                 if isinstance(value[key], dict) and not config_menu.json_field(full):

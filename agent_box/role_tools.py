@@ -320,6 +320,10 @@ def uses_scope(route, role, assignment=None):
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 
 
+PAGE_MAX_LINES = 2000
+PAGE_RANGE_HELP = f"Use start >= 1, limit 1..{PAGE_MAX_LINES}, and offset >= 0."
+
+
 def tools(role):
     def tool(name, description, required, **fields):
         read_only = name in ("inspect_path", "history")
@@ -327,13 +331,15 @@ def tools(role):
                     annotations=dict(readOnlyHint=read_only, destructiveHint=not read_only, openWorldHint=name == "tracker"),
                     inputSchema=dict(
             type="object", required=required, additionalProperties=False,
-            properties={k: {"type": v} for k, v in fields.items()}))
+            properties={k: {"type": v} if isinstance(v, str) else v for k, v in fields.items()}))
     # MiniMax classifies a field named "path" as a native write even for
     # read-only MCP tools. The server resolves each entry under its own grants.
     result = [tool("inspect_path", "List a directory or read numbered UTF-8 lines. Use . for the project root and relative paths for "
                    "source, ignoring the CLI working directory. For evidence pages pass only the supplied absolute entry. "
-                   "Start at line 1. Resume with start and character offset.",
-                   ["entry"], entry="string", start="integer", limit="integer", offset="integer")]
+                   "Start at line 1. Resume with start and character offset. " + PAGE_RANGE_HELP,
+                   ["entry"], entry="string", start=dict(type="integer", minimum=1),
+                   limit=dict(type="integer", minimum=1, maximum=PAGE_MAX_LINES),
+                   offset=dict(type="integer", minimum=0))]
     if role == "worker":
         result.append(tool("save_file", "Create or replace a project text file. Preserve original line endings when editing. Parent directories may be new.",
                            ["entry", "text"], entry="string", text="string", executable="boolean"))
@@ -371,6 +377,8 @@ DIAGNOSTIC_MESSAGES = {
     "source_encoding": "Cannot read source as UTF-8",
     "source_permission": "Cannot establish source access (permission denied)",
     "unreadable_navigation": "Review navigation evidence is missing, changed, or invalid",
+    "path_outside_scope": "File operation is outside the assigned scope",
+    "tool_outside_scope": "Operation is outside the role",
     "tool_error": "Operation failed or outside scope",
 }
 DIAGNOSTIC_TOOLS = ("inspect_path", "history", "tracker", "save_file", "remove_file", "move_file")
@@ -923,6 +931,10 @@ class InvalidSliceError(Exception):
     pass
 
 
+class InvalidPageRange(ValueError):
+    pass
+
+
 @contextlib.contextmanager
 def navigation_access():
     try:
@@ -949,14 +961,14 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     write = name != "inspect_path"
     base = next((base for base in ([root] if write else [root, *paths]) if target.is_relative_to(base)), None)
     if base is None:
-        raise ValueError
+        raise ScopeRejection("path_outside_scope")
     parts = target.relative_to(base).parts
     if ".." in parts or ".git" in parts or write and not parts:
-        raise ValueError
+        raise ScopeRejection("path_outside_scope")
     leaf = parts[-1] if parts else "."
     in_nav = not write and base in paths and parts[:1] == (NAV_DIR,)
     if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
-        raise ValueError
+        raise ScopeRejection("path_outside_scope")
     if in_nav and (len(parts) != 2 or len(leaf) > 64 or not NAV_PAGE_PATTERN.fullmatch(leaf)):
         if len(parts) == 2 and leaf.endswith(".txt"):
             selector = ascii(leaf[:48])[1:-1] + ("..." if len(leaf) > 48 else "")
@@ -966,7 +978,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise ValueError
     if write and (".agent-box.json" in parts or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):
-        raise ValueError
+        raise ScopeRejection("path_outside_scope")
     # The same entry can have another spelling on a case-insensitive mount.
     # Compare identities before descending into a directory or changing a leaf.
     excluded = private_identities(protected)
@@ -1102,7 +1114,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     text, _, source = _read_page(lines, args)
                 except ValueError as exc:
                     raise InvalidSliceError(
-                        "Invalid navigation slice arguments: start >= 1, 1 <= limit <= 2000, offset >= 0"
+                        f"Invalid navigation slice arguments: start >= 1, 1 <= limit <= {PAGE_MAX_LINES}, offset >= 0"
                     ) from exc
                 if text == "":
                     total_lines = page_text.count("\n")
@@ -1194,8 +1206,8 @@ def _page_selection(args):
     start, count = args.get("start", 1), args.get("limit", 200)
     offset = args.get("offset", 0)
     if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
-            or type(count) is not int or not 1 <= count <= 2000):
-        raise ValueError
+            or type(count) is not int or not 1 <= count <= PAGE_MAX_LINES):
+        raise InvalidPageRange
     return start, count, offset
 
 
@@ -1332,7 +1344,7 @@ def serve(config, work_fds=()):
                 failed.with_name("tool-called").touch()
                 name, args = params["name"], params["arguments"]
                 if name not in [tool["name"] for tool in catalog]:
-                    raise ValueError
+                    raise ScopeRejection("tool_outside_scope")
                 if name == "tracker":
                     text = tracker(root, config, args, work_fds)
                 elif name == "history":
@@ -1379,6 +1391,14 @@ def serve(config, work_fds=()):
                     result = {"content": [{"type": "text", "text": message}]}
                 else:
                     result = refuse(code)
+            except InvalidPageRange:
+                if role == "worker" and name == "inspect_path":
+                    # Range validation follows source access checks. A paging hint
+                    # delivers no evidence and keeps any earlier denial in force.
+                    message = "Invalid read range. " + PAGE_RANGE_HELP + " Retry the read with a valid range."
+                    result = {"content": [{"type": "text", "text": message}]}
+                else:
+                    result = refuse("tool_error")
             except InvalidSliceError as exc:
                 result = {"content": [{"type": "text", "text": str(exc)}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):

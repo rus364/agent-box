@@ -1135,6 +1135,50 @@ if fixture["pause"]:
                 self.assertEqual((base / "description").read_bytes(), body.encode())
                 self.assertEqual((base / "journal").read_bytes(), journal.encode())
 
+    def test_codex_events_distinguish_failed_and_unfinished_scope_operations(self):
+        """The Codex final answer omits the status of its scoped calls."""
+        tracker = {"type": "mcp_tool_call", "server": "scope", "tool": "tracker", "id": "first",
+                   "arguments": {"task": "private-test-id"}}
+        history = dict(tracker, tool="history", id="second")
+        rows = [{"type": "item.started", "item": tracker},
+                {"type": "item.started", "item": history},
+                {"type": "item.completed", "item": dict(tracker, status="failed")},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "Sync: UPDATED"}}]
+        stream = io.BytesIO("".join(json.dumps(row) + "\n" for row in rows).encode())
+        diagnostic = provider_runner.codex_usage(stream)
+        self.assertTrue(diagnostic["scope_failed"])
+        self.assertEqual(diagnostic["provider_tool_issues"], [
+            {"category": "operation_failed", "tool": "tracker"},
+            {"category": "operation_incomplete", "tool": "history"},
+        ])
+        self.assertNotIn("private-test-id", repr(diagnostic))
+
+    def test_success_report_after_confirmed_write_and_denial_requires_reconciliation(self):
+        """An exit-zero report after a denied call retains exactly one confirmed journal."""
+        base = Path(self.directory.name) / "partial-confirmation"
+        body, journal = "Changed requirement", "Verified change"
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("tracker", dict(action="update", task="1", text=body, revision="r1")),
+                 ("tracker", dict(action="get", task="1", canonical_id=True)),
+                 ("tracker", dict(action="comment", task="1", text=journal)),
+                 ("unexpected-private-name", dict(argument="private-arguments"))]
+        with self.claude_sync_fixture(base, calls, "Sync: UPDATED", denied=(4,)) as launches:
+            with self.assertRaisesRegex(AgentBoxError, "tool_outside_scope"):
+                self.run_workflow("sync", "1")
+            saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(saved["status"], "ERROR")
+            self.assertEqual(saved["confirmed_updates"], [{"task": "1", "comment": "73"}])
+            self.assertEqual(saved["tool_diagnostics"][0]["code"], "tool_outside_scope")
+            self.assertNotIn("private-arguments", repr(saved))
+            self.assertNotIn("unexpected-private-name", repr(saved))
+            self.assertEqual((base / "description").read_text(), body)
+            self.assertEqual((base / "journal").read_text(), journal)
+            self.report.write_text("Confirmed description and journal after rereading.\nSync: UPDATED\n")
+            result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+            self.assertEqual(result["status"], "UPDATED")
+            self.assertEqual(len(launches), 1)
+        self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
+
     def test_managed_claude_denial_keeps_diagnostics_after_private_cleanup(self):
         """A denied scoped call keeps the final report and refusal codes for explicit reconciliation."""
         base = Path(self.directory.name) / "denied"

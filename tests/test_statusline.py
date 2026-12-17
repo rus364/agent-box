@@ -239,6 +239,31 @@ class RenderTests(unittest.TestCase):
         self.assertIn("\x1b[", colored)
         self.assertEqual(strip_color(colored), self._render(self.PAYLOAD, {"NO_COLOR": "1"}))
 
+    def test_console_and_status_line_share_distinct_colors_for_all_usage_blocks(self):
+        """Both renderers use the same colors and NO_COLOR preserves their text."""
+        from agent_box.config import StatuslineConfig
+
+        blocks = StatuslineConfig(claude_usage=True, codex_usage=True, mcode_usage=True,
+                                  agy_usage=True, custom_usage=True)
+        with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "claude_usage", return_value="Claude quota"),
+              mock.patch.object(usage, "codex_usage", return_value="Codex quota"),
+              mock.patch.object(usage, "mcode_usage", return_value="MiniMax quota"),
+              mock.patch.object(usage, "agy_usage", return_value="Antigravity quota"),
+              mock.patch.object(usage, "custom_usage", return_value="custom balance"),
+              mock.patch.object(usage, "atomic_write_json"),
+              mock.patch.dict(os.environ, {}, clear=True)):
+            console = usage.join_segments(*usage.usage_segments())
+            line = self._render_without_usage_stubs()
+            self.assertTrue(line.endswith(console))
+            colors = (*usage.PROVIDER_COLORS.values(), usage.CUSTOM_COLOR, usage.CONTEXT_COLOR)
+            self.assertEqual(len(set(colors)), 6)
+            for color in colors:
+                self.assertIn(f"\x1b[{color}m", line)
+            with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+                plain = self._render_without_usage_stubs()
+            self.assertEqual(plain, strip_color(line))
+
     def test_color_never_clears_the_dim_claude_code_applies(self):
         self.assertNotIn("\x1b[0m", self._render(self.PAYLOAD, {}))
 

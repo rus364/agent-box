@@ -104,6 +104,11 @@ class BehaviorConfigTests(unittest.TestCase):
                                 "session pins and fallbacks", "during recovery", "standing grants",
                                 "GitHub and the pull request audience", "uncovered transfers", "host refusals"):
                     self.assertIn(subject, result["instructions"])
+                for subject in ("Codex voice handoff", "send_message_to_user_async when available and allowed",
+                                "Keep routine progress in commentary"):
+                    self.assertIn(subject, result["instructions"])
+            else:
+                self.assertNotIn("send_message_to_user_async", result["instructions"])
 
     def test_public_entrypoint_refuses_a_missing_role_without_workflow_opt_in(self):
         """The top-level CLI must preserve the explicit-role error before tracker work."""

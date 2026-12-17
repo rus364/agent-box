@@ -350,6 +350,7 @@ class InspectTests(unittest.TestCase):
         reason = preview["resume_blocker"]
         self.assertEqual(reason, checked_out["resume_blocker"])
         self.assertEqual(reason, preview["next_step"])
+        self.assertIsNone(preview["base_change"])
         for detail in (task_branch, child_head, target, target_head, "replay only"):
             self.assertIn(detail, reason)
         with patch.object(workflow, "claim", side_effect=AssertionError("premature claim")):
@@ -412,7 +413,11 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(workflow.read_evidence(self.root, child)["child_start"], start)
         gw.git(self.root, "switch", "ab/1-task")
         gw.git(self.root, "commit", "--allow-empty", "-m", "more work on the same parent")
-        self.assertFalse(self.dispatch("resume", child.id)["warnings"])
+        resumed = self.dispatch("resume", child.id)
+        self.assertEqual(len(resumed["warnings"]), 1)
+        self.assertIn("Base ab/1-task advanced", resumed["warnings"][0])
+        self.assertIn("already contains ab/2-child", resumed["warnings"][0])
+        self.assertIsNone(self.inspect_readonly(child.id)["resume_blocker"])
 
     def test_reparented_branch_without_a_merge_base_has_no_inspectable_diff(self):
         """Resume provenance can explain a refusal even when unrelated histories prevent a diff."""

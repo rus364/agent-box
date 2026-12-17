@@ -15,7 +15,7 @@ def select(key, path=()):
     """Navigate by field identity so behavior tests survive presentation changes."""
     import curses
     data = Config().to_dict()
-    for part in path:
+    for part in (config_menu.USAGE_PATH if path == ("usage",) else path):
         data = data[part]
     keys = config_menu.menu_keys(data, path)
     return [curses.KEY_HOME, *[curses.KEY_DOWN] * keys.index(key)]
@@ -64,14 +64,16 @@ class ConfigMenuTests(unittest.TestCase):
         data = Config().to_dict()
         data.pop('version')
         expected = {
-            (): ['agents', 'box', 'credentials', 'tracker', 'workflow', 'host'],
+            (): ['agents', 'usage', 'box', 'credentials', 'tracker', 'workflow', 'host'],
             ('agents',): ['default', 'claude', 'codex', 'agy', 'proxy', 'host_env', 'external_apis'],
             ('agents', 'agy'): ['remote_control', 'bypass_permissions', 'workflow_permissions', 'statusline'],
             ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions'],
             ('agents', 'claude'): ['remote_control', 'telegram_channel', 'bypass_permissions', 'statusline'],
+            ('agents', 'claude', 'statusline'): ['enabled'],
+            ('usage',): ['claude_usage', 'codex_usage', 'mcode_usage', 'agy_usage', 'custom_usage', 'command'],
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
-            ('host',): ['notifications', 'personal_browser', 'herdr_desktop', 'claude_skill_links'],
+            ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
             ('workflow',): ['enabled', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
                            'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],
@@ -84,13 +86,17 @@ class ConfigMenuTests(unittest.TestCase):
         }
         for path, keys in expected.items():
             section = data
-            for part in path:
+            for part in config_menu.USAGE_PATH if path == ('usage',) else path:
                 section = section[part]
             with self.subTest(path=path):
                 self.assertEqual(config_menu.menu_keys(dict(reversed(section.items())), path), keys)
                 self.assertEqual(config_menu.menu_keys(section, path), keys)
-                hidden = {"final_reviewer"} if path == ("workflow", "review") else set()
-                self.assertCountEqual(keys, section.keys() - hidden)
+                hidden = {
+                    ("workflow", "review"): {"final_reviewer"}, ("host",): {"herdr_desktop"},
+                    config_menu.USAGE_PATH: set(config_menu.USAGE_FIELDS), ("usage",): {"enabled"},
+                }.get(path, set())
+                added = {"usage"} if not path else set()
+                self.assertCountEqual(keys, section.keys() - hidden | added)
 
     def test_role_model_settings_read_as_their_purpose(self):
         """Labels name what a role's lists hold rather than the storage key."""
@@ -486,23 +492,30 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(cleared.config.tracker.provider, "")
         self.assertEqual(cleared.config.tracker.connections, config.tracker.connections)
 
-    def test_usage_blocks_are_checkboxes_in_the_existing_statusline_submenu(self):
-        """Saving block opt-outs must retain the configured custom command."""
+    def test_shared_usage_edits_leave_native_statusline_activation_and_herdr_opt_out(self):
+        """Save and reload one shared record while keeping the renderer toggle and explicit desktop choice."""
         import curses
         config = Config()
+        config.host.herdr_desktop = False
+        config.agents.claude.statusline.enabled = False
         config.agents.claude.statusline.command = "echo balance"
         config.agents.claude.statusline.claude_usage = True
         config.agents.claude.statusline.codex_usage = True
         config.agents.claude.statusline.mcode_usage = True
         config.agents.claude.statusline.agy_usage = True
         config.agents.claude.statusline.custom_usage = True
-        keys = [*select("agents"), "\n", *select("claude", ("agents",)), "\n",
-                *select("statusline", ("agents", "claude")), "\n"]
+        keys = [*select("usage"), "\n"]
         for key in ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage"):
-            keys.extend([*select(key, ("agents", "claude", "statusline")), " "])
-        keys.extend(["\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
-        result, _ = self.edit(config, keys)
-        blocks = result.config.agents.claude.statusline
+            keys.extend([*select(key, ("usage",)), " "])
+        keys.append("\x1b")
+        cancelled, _ = self.edit(config, [*keys, "\x1b"])
+        self.assertIsNone(cancelled)
+        self.assertTrue(config.agents.claude.statusline.mcode_usage)
+        result, _ = self.edit(config, [*keys, curses.KEY_END, curses.KEY_UP, "\n"])
+        reloaded = Config.from_dict(result.config.to_dict())
+        blocks = reloaded.agents.claude.statusline
+        self.assertFalse(blocks.enabled)
+        self.assertFalse(reloaded.host.herdr_desktop)
         self.assertFalse(blocks.claude_usage)
         self.assertFalse(blocks.codex_usage)
         self.assertFalse(blocks.mcode_usage)

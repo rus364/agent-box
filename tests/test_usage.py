@@ -365,16 +365,26 @@ class CustomUsageTests(unittest.TestCase):
             self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
         self.assertEqual(runs.read_text().count("run"), 1)
 
-    def test_box_session_reads_the_command_from_its_snapshot(self):
-        """Claude's status line runs in the box, where the saved config is not mounted."""
+    def test_host_and_box_snapshots_carry_the_same_shared_usage_blocks(self):
+        """Native activation stays host policy while both renderers use the saved usage switches."""
         from agent_box import runtime
         from agent_box.config import Config
         config = Config()
         config.agents.claude.statusline.command = "echo balance"
-        runtime.sync_tracker_runtime(config, self.root / "session", policy=True)
-        snapshot = self.root / "session/config.json"
-        with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True):
-            self.assertEqual(usage.configured_custom_command(), "echo balance")
+        config.agents.claude.statusline.mcode_usage = True
+        config.agents.claude.statusline.agy_usage = True
+        for container in (False, True):
+            directory = self.root / str(container)
+            runtime.sync_tracker_runtime(config, directory, policy=True, container=container)
+            snapshot = directory / "config.json"
+            with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True):
+                self.assertEqual(usage.configured_custom_command(), "echo balance")
+                blocks = usage.configured_usage_blocks()
+                self.assertTrue(blocks.mcode_usage)
+                self.assertTrue(blocks.agy_usage)
+                self.assertFalse(blocks.claude_usage)
+                self.assertFalse(blocks.codex_usage)
+                self.assertFalse(blocks.custom_usage)
 
 
 if __name__ == "__main__":

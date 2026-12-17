@@ -81,6 +81,7 @@ class MiniMaxUsageTests(unittest.TestCase):
                 self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
                 path = self.login(directory)
                 path.write_text(path.read_text().replace("private", "renewed"))
+                return subprocess.CompletedProcess(command, 0)
 
             from agent_box.config import StatuslineConfig
             self.http.reset_mock()
@@ -91,7 +92,7 @@ class MiniMaxUsageTests(unittest.TestCase):
                 run.assert_called_once()
                 self.assertNotIn("renewed", output.getvalue())
                 if not args:
-                    self.assertIn("\x1b[38;5;179m20/72", output.getvalue())
+                    self.assertIn(f"\x1b[{usage.MCODE_COLOR}m20/72", output.getvalue())
                 self.http.assert_called_once()
                 self.assertEqual(self.http.call_args.kwargs["headers"]["Authorization"], "Bearer renewed")
 
@@ -159,14 +160,35 @@ class MiniMaxUsageTests(unittest.TestCase):
 
     def test_unsuccessful_renewal_or_account_switch_never_reports_a_new_quota(self):
         """A successful provider listing alone does not prove the expired account recovered."""
-        for effect in (None, FileNotFoundError(), subprocess.TimeoutExpired("mcode", 10),
-                       lambda *a, **kw: self.login(self.root / ".minimax-work", epoch="other")):
+        def switched(command, **kwargs):
+            self.login(self.root / ".minimax-work", epoch="other")
+            return subprocess.CompletedProcess(command, 0)
+
+        for effect in (None, FileNotFoundError(), subprocess.TimeoutExpired("mcode", 10), switched):
             self.expired()
             with self.subTest(effect=effect), mock.patch.object(subprocess, "run", side_effect=effect) as run:
                 result = usage.usage_snapshot("mcode", allow_refresh=True)
                 self.assertFalse(result["fresh"])
                 self.assertTrue(result["error"])
                 run.assert_called_once()
+        self.http.assert_not_called()
+
+    def test_sparse_desktop_path_and_timeout_have_distinct_renewal_guidance(self):
+        """The panel has no warm quota cache and does not share the login shell's installer PATH."""
+        for failure, advice in ((FileNotFoundError(), "desktop launcher's PATH"),
+                                (subprocess.TimeoutExpired("mcode", 10), "at least 15 seconds")):
+            with (self.subTest(failure=failure), mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+                  mock.patch.object(subprocess, "run", side_effect=failure) as run):
+                self.expired()
+                result = usage.usage_snapshot("mcode", no_cache=True, allow_refresh=True)
+                self.assertFalse(result["fresh"])
+                self.assertIn(advice, result["error"])
+                self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        with (mock.patch.object(subprocess, "run", side_effect=FileNotFoundError()),
+              contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
+            cli.usage_command(["mcode"])
+        self.assertEqual(stdout.getvalue().strip(), usage.PLACEHOLDER_USAGE)
+        self.assertIn("desktop launcher's PATH", stderr.getvalue())
         self.http.assert_not_called()
 
     def test_active_native_api_key_cannot_consume_a_stale_subscription_reserve(self):

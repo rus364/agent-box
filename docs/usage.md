@@ -155,10 +155,13 @@ workflow and session settings. A different workspace gets a different box.
 When no workload remains — no session, background daemon or nested
 container — the box exits and Podman removes it.
 
-An explicit option that conflicts with the running box names the conflict and
-asks you to end the box first. Matching shared-access flags and already
-mounted paths are accepted. Changing saved settings alone does not reconfigure
-a running box.
+A new session can join the running workspace with its existing mounts and
+localhost publications. Matching explicit options join the same box.
+An option that requests a different access mode or port names the conflict.
+Use matching options, or end the box and relaunch to change its policy.
+Temporary host networking, host-service forwards and non-loopback
+publications still need matching authorization. Changes to the saved settings
+apply to the next box.
 
 ```bash
 agent-box stop                  # end the box and every session in it, and stop its k3s cluster
@@ -431,8 +434,7 @@ agent-box usage agy --json
 
 The unlabelled segments show Claude, Codex, MiniMax and Antigravity in order, each in
 its own colour. Single-provider output is plain. In `agent-box config`, open
-Agents → Claude → Status line to toggle Claude, Codex, MiniMax, Antigravity
-and custom usage. These switches control both the status line and `usage all` (including
+**Usage** to toggle Claude, Codex, MiniMax, Antigravity and custom usage. These switches control both the status line and `usage all` (including
 `--json` and `--no-cache`): disabled blocks collect no data, make no API calls
 and do not run their custom command. All start disabled. An empty custom
 command adds no block. Explicit `usage claude`, `usage codex`, `usage mcode` and `usage agy`
@@ -455,7 +457,15 @@ queries ask `mcode provider list --json` to renew it once. MiniMax Code
 owns the credential update. Status-line redraws and workflow reserve
 checks never start MiniMax Code. If your login is missing or revoked,
 run `mcode login` in the same profile. Check `fresh` and `error` in JSON.
-The combined display shows MiniMax in yellow.
+The combined display shows MiniMax in yellow. A panel that runs
+`agent-box usage mcode` needs both MiniMax Code and its interpreter on the
+panel's PATH. For a mise installation, give the panel the installer PATH or
+invoke usage through `mise exec -- agent-box usage mcode` with mise on PATH.
+Allow at least 15 seconds for renewal and the quota request. A five-second
+panel timeout can interrupt a valid renewal. Check stderr or use
+`agent-box usage mcode --json --no-cache` with the panel's environment to
+diagnose placeholders. If a custom rotation also runs MiniMax, omit that
+entry when using the built-in MiniMax block.
 
 Antigravity usage reads the native Google OAuth subscription through
 `agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
@@ -478,8 +488,10 @@ agent-box fills Claude's `statusLine` slot in `~/.claude/settings.json` only
 when that slot is empty, and removes only its own command when you switch it
 off. Since Claude sessions outside agent-box read the same file, the line
 appears there too. Antigravity can use the same renderer when
-`agents.agy.statusline` is enabled and its native slot is available.
-Status-line reads never renew credentials.
+`agents.agy.statusline` is enabled and its native slot is available. The native
+footer stays enabled. The version of Antigravity and its terminal layout
+determine where its custom command appears. Antigravity's `/statusline`
+toggle controls visibility. Status-line reads never renew credentials.
 `AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.
 `agent-box uninstall` removes the agent-box line from Claude. In Antigravity,
 uninstall removes the line when it matches a recorded addition.

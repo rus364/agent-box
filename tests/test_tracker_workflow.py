@@ -59,6 +59,10 @@ class TrackerWorkflowTests(unittest.TestCase):
         self.assertIn("Acceptance or validation checklist remains incomplete",
                       c.completion_reasons(task, [task], "7"))
         adapter.update(task, {"description": c.set_checkboxes(task.description, [1], True)})
+        child = c.Task("2", "p", "Child", parent=task.id, state="Done",
+                       description="- [x] acceptance\n- [ ] validation")
+        self.assertEqual(c.completion_reasons(task, [task, child], "7"),
+                         ["Acceptance or validation checklist remains incomplete (2 item 2)"])
         for state in ("In progress", "In review"):
             current = adapter.set_state(task, state)
             self.assertEqual(c.completion_reasons(current, [current], "7"), [])

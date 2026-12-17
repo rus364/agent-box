@@ -389,6 +389,66 @@ class LocalLandTests(LandingCase):
         self.approve()
         self.assertEqual(self.dispatch(["finish", "7"])["state"], "In review")
 
+    def test_offline_inspection_previews_clean_and_conflicting_divergence(self):
+        """A preview explains independent changes and identifies conflicts without moving refs or writing objects."""
+        for filename, expected in (("unrelated.txt", "clean"), ("change.py", "conflicts")):
+            gw.git(self.root, "switch", "main")
+            (self.root / filename).write_text("base work\n")
+            gw.git(self.root, "add", filename)
+            gw.git(self.root, "commit", "-m", f"base changes {filename}")
+            gw.git(self.root, "switch", "ab/7-parent")
+            before = gw.git(self.root, "for-each-ref"), (self.root / "change.py").read_bytes()
+            objects = sorted((self.root / ".git/objects").rglob("*"))
+            with patch.object(gw, "_query_origin", side_effect=AssertionError("local inspection queried origin")):
+                result = self.operate("inspect")
+                early = self.dispatch(["inspect", "7"])
+            preview = result["base_change"]["preview"]
+            self.assertEqual(preview["status"], expected)
+            self.assertEqual(preview, early["base_change"]["preview"])
+            if expected == "conflicts":
+                self.assertIn("'change.py'", preview["paths"])
+                self.assertIn("change.py", result["blockers"][0])
+            self.assertEqual((gw.git(self.root, "for-each-ref"), (self.root / "change.py").read_bytes()), before)
+            self.assertEqual(sorted((self.root / ".git/objects").rglob("*")), objects)
+
+    def test_resumed_child_checks_its_parent_and_return_checks_main(self):
+        """A finished sibling changes the child's base and a later main tip belongs to the parent."""
+        self.parent.state = "In progress"
+        first = Task("8", "1", "First", state="In progress", assignees=["1"], parent="7")
+        second = Task("9", "1", "Second", state="In progress", assignees=["1"], parent="7")
+        self.parent.children = ["8", "9"]
+        self.adapter.get.side_effect = {"7": self.parent, "8": first, "9": second}.__getitem__
+        gw.git(self.root, "branch", "ab/9-second")
+        gw.git(self.root, "switch", "-c", "ab/8-first")
+        (self.root / "change.py").write_text("value = 2\n")
+        gw.git(self.root, "commit", "-am", "finish first")
+        self.dispatch(["validate", "8", "--", "true"])
+        self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
+        first.state = "Done"
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "unrelated main work")
+        gw.git(self.root, "switch", "ab/9-second")
+        (self.root / "change.py").write_text("value = 3\n")
+        gw.git(self.root, "commit", "-am", "second work")
+        with patch.object(workflow, "claim", return_value=(second, False)):
+            resumed = self.dispatch(["begin", "9", "--resume"])
+        self.assertTrue(any("ab/7-parent" in warning and "change.py" in warning for warning in resumed["warnings"]))
+        with self.assertRaisesRegex(AgentBoxError, "ab/7-parent.*diverged"):
+            self.dispatch(["review", "9"])
+        with self.assertRaisesRegex(AgentBoxError, "ab/7-parent.*diverged"):
+            self.dispatch(["finish", "9"])
+        with self.assertRaises(AgentBoxError):
+            gw.git(self.root, "merge", "--no-edit", "ab/7-parent")
+        (self.root / "change.py").write_text("sibling = 2\nvalue = 3\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "--no-edit")
+        self.assertIsNone(self.dispatch(["inspect", "9"])["base_change"])
+        self.dispatch(["validate", "9", "--", "true"])
+        result = self.dispatch(["finish", "9"])
+        self.assertEqual(result["parent_base_change"]["base"], "main")
+        self.assertEqual(result["parent_base_change"]["preview"]["status"], "clean")
+        self.assertEqual((self.root / "change.py").read_text(), "sibling = 2\nvalue = 3\n")
+
     def test_merge_refuses_dirty_or_diverged_work_before_switching(self):
         (self.root / "dirty").write_text("dirty")
         with self.assertRaisesRegex(AgentBoxError, "requires a clean working tree"):
@@ -404,7 +464,7 @@ class LocalLandTests(LandingCase):
 
     def test_merge_rereads_ownership_dependencies_children_and_checklist(self):
         child = Task("8", "1", "Child", state="In progress", parent="7",
-                     description="- [x] child")
+                     description="- [x] child\n- [ ] manual validation")
         dependency = Task("9", "1", "Dependency", state="In progress")
         self.parent.children = ["8"]
         self.parent.blockers = ["9"]
@@ -412,7 +472,7 @@ class LocalLandTests(LandingCase):
         self.parent.description = "- [ ] accepted"
         self.adapter.get.side_effect = lambda ident: {
             "7": self.parent, "8": child, "9": dependency}[ident]
-        with self.assertRaisesRegex(AgentBoxError, "assigned.*subtasks.*checklist.*Dependency"):
+        with self.assertRaisesRegex(AgentBoxError, "assigned.*subtasks.*checklist.*8 item 2.*Dependency"):
             self.operate("merge")
         self.adapter.set_state.assert_not_called()
 
@@ -783,9 +843,10 @@ class LocalPushTests(LandingCase):
         gw.git(self.root, "branch", "unrelated", "main")
         before = gw.local_branch_head(self.root, "unrelated")
 
-        def race(root, target, head, old):
-            gw.git(root, "symbolic-ref", target, "refs/heads/unrelated")
-            return original(root, target, head, old)
+        def race(root, target, head, old, **kwargs):
+            if target == "refs/remotes/origin/main":
+                gw.git(root, "symbolic-ref", target, "refs/heads/unrelated")
+            return original(root, target, head, old, **kwargs)
 
         with patch.object(gw, "_update_direct_ref", side_effect=race):
             result = self.operate("merge")
@@ -905,7 +966,7 @@ class LocalPushTests(LandingCase):
         gw.git(origin, "branch", "renamed", "main")
         gw.git(origin, "symbolic-ref", "HEAD", "refs/heads/renamed")
         before = self.remote_head()
-        with self.assertRaisesRegex(AgentBoxError, "live default/base"):
+        with self.assertRaisesRegex(AgentBoxError, "Live origin default branch is renamed; local landing targeted main"):
             self.operate("merge")
         self.assertEqual(self.remote_head(), before)
         self.adapter.set_state.assert_not_called()
@@ -914,11 +975,13 @@ class LocalPushTests(LandingCase):
         other = clone(self.temporary.name)
         gw.git(other, "commit", "--allow-empty", "-m", "remote-only work")
         gw.git(other, "push", "origin", "main")
-        with self.assertRaisesRegex(AgentBoxError, "unknown or diverged"):
+        with self.assertRaisesRegex(AgentBoxError, "Live origin base main .*unknown or diverged") as stale:
             self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
+        self.assertIn("Local tracking ref refs/remotes/origin/main is stale or missing", str(stale.exception))
         gw.git(self.root, "fetch", "origin")
-        with self.assertRaisesRegex(AgentBoxError, "unknown or diverged"):
+        with self.assertRaisesRegex(AgentBoxError, "Live origin base main .*unknown or diverged") as fresh:
             self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
+        self.assertNotIn("stale or missing", str(fresh.exception))
         self.adapter.set_state.assert_not_called()
 
     def test_unique_push_url_and_chained_rewrite_safety(self):

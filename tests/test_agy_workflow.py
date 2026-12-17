@@ -79,6 +79,27 @@ class AntigravityResultTests(unittest.TestCase):
             read([early_error, active, done], dict(terminal, status="ERROR"), exit_code=1)
         self.assertFalse(failure.exception.before_work)
 
+    def test_tracker_failure_and_unfinished_tracker_step_keep_safe_evidence(self):
+        """Terminal success can coexist with a failed allowed MCP operation."""
+        params = dict(ServerName="scope", ToolName="tracker", Arguments={"task": "private-test-id"})
+        info = dict(name="call_mcp_tool", parameters=params)
+        start = dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="call_mcp_tool", tool_info=info)
+        answer = dict(step_type="agent_response", state="DONE", step_index=2)
+        terminal = dict(status="SUCCESS", response="Sync: UPDATED", num_turns=1, usage=USAGE)
+        for tail, category in (([], "operation_incomplete"),
+                               ([dict(start, state="ERROR")], "operation_failed"),
+                               ([dict(start, state="DONE", tool_info=dict(info, output={"isError": True}))],
+                                "operation_failed")):
+            with self.subTest(category=category):
+                metadata, reports = {}, []
+                stream = events(steps=[start, *tail, answer], result=terminal)
+                with self.assertRaises(provider_runner.ProviderFailure):
+                    agy_result.final_message(stream, 0, "", ROUTE["model"], "/private/work", {"tracker"},
+                                             metadata, on_denied_report=reports.append)
+                self.assertEqual(metadata["provider_tool_issues"], [{"category": category, "tool": "tracker"}])
+                self.assertEqual(reports, ["Sync: UPDATED"])
+                self.assertNotIn("private-test-id", repr(metadata))
+
     def test_json_envelope_reads_structured_output_and_rejects_errors(self):
         """JSON support preserves generated data and still honors the terminal status."""
         report = dict(status="SUCCESS", response="", structured_output={"result": "value"}, num_turns=1)

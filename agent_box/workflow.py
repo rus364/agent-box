@@ -697,7 +697,9 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                         return review_result_summary(task, config, state, record, value, path, root)
                     base = review_base(root, config, current_task, parent, info, base)
                     head, current_scope = receipt_scope(root, base, config.workflow.review, descriptor)
-                    if current_scope != descriptor["scope"]:
+                    change = (task_base_change(root, config, current_task, parent, info, child)
+                              if current_scope == descriptor["scope"] else None)
+                    if current_scope != descriptor["scope"] or change and change["status"] == "diverged":
                         record.update(status="stale", changes=["head" if head != descriptor["head"] else "base"],
                                       reason="Code or base changed; historical verdict cannot accept this scope")
                     else:
@@ -934,7 +936,7 @@ def review_reasons(config, tasks, files, lines):
     return reasons
 
 
-def delta_review(root, config, task, tasks, head=None):
+def delta_review(root, config, task, tasks, *, fork, head=None):
     """Whether commits after this task's latest applied round need another one, judged on their delta.
 
     Only the task's own rounds count, so a parent's first review is always of its
@@ -943,7 +945,7 @@ def delta_review(root, config, task, tasks, head=None):
     up; `head` names the commit to judge when it is no longer the checkout's own.
     None means the whole diff decides: the setting is off, the latest round
     is unapplied, inconclusive or has a finding above the level, its receipt is
-    gone, or history no longer descends from it.
+    gone, the reviewed base changed, or history no longer descends from it.
     """
     review = config.workflow.review
     if review.incremental == "off" or review.final_review:
@@ -968,6 +970,7 @@ def delta_review(root, config, task, tasks, head=None):
         return None
     head = head or gw.head_sha(root)
     if (not isinstance(reviewed, str) or not re.fullmatch(r"[0-9a-f]{40,64}", reviewed)
+            or not fork or descriptor.get("scope") != scope_fingerprint(reviewed, fork)
             or reviewed == head or not gw._is_ancestor(root, reviewed, head)):
         return None
     files, lines = diff_stats(root, None, review, span=f"{reviewed}..{head}")
@@ -1110,13 +1113,13 @@ def configuration_summary(config):
             "engineering_language": config.workflow.languages().engineering}
 
 
-def resolve(root, adapter, task, *, allow_missing=False):
+def resolve(root, adapter, task, *, allow_missing=False, offline=False):
     """Branch and base for this task, read back out of Git rather than a record."""
     parent = root_task(task, adapter.get)
     branch = gw.task_branch(root, parent)
     if not branch and not allow_missing:
         raise AgentBoxError(f"No branch exists for parent task {parent.id}; run agent-box workflow begin {task.id}")
-    info = {"branch": branch, "base": gw.default_base(root)}
+    info = {"branch": branch, "base": gw.tracking_base(root) if offline else gw.default_base(root)}
     if task.id == parent.id:
         return parent, info, {}, info["base"]
     child = gw.task_branch(root, task)
@@ -1148,6 +1151,27 @@ def review_base(root, config, task, parent, info, base):
         from .github_workflow import completed_pr_fork
         return completed_pr_fork(root, info, head) or base
     return base
+
+
+def task_base_change(root, config, task, parent, info, current):
+    child = task.id != parent.id
+    if not child and config.workflow.merge_mode != "local":
+        return None
+    branch, base = ((current.get("branch"), info["branch"]) if child else (info["branch"], info["base"]))
+    if not branch or not base:
+        return None
+    task_ref = gw.base_ref(root, branch, required=False)
+    base_ref = gw.base_ref(root, base, required=False)
+    if not task_ref or not base_ref:
+        return None
+    return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
+                          gw.git(root, "rev-parse", base_ref), task.id)
+
+
+def require_current_task_base(root, config, task, parent, info, current):
+    change = task_base_change(root, config, task, parent, info, current)
+    if change and change["status"] == "diverged":
+        raise AgentBoxError(change["message"])
 
 
 def recorded_root(saved):
@@ -1266,7 +1290,8 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
 
 def inspect(root, binding, adapter, task, config, authors=None):
     """Diagnostics can precede begin; acceptance still belongs to a clean task branch."""
-    parent, info, current, base = resolve(root, adapter, task, allow_missing=True)
+    parent, info, current, base = resolve(root, adapter, task, allow_missing=True,
+                                          offline=config.workflow.merge_mode == "local")
     tasks = tree(adapter, task)
     expected = current.get("branch") if task.id != parent.id else info["branch"]
     starts, mismatch, advisory = branch_context(root, task, parent, info, current, read_evidence(root, task))
@@ -1282,12 +1307,16 @@ def inspect(root, binding, adapter, task, config, authors=None):
         unavailable.append(f"Current branch {branch or '(detached HEAD)'} is not task branch {expected}")
     if changes:
         unavailable.append(gw.dirty_tree_reason(changes))
+    # Reparenting needs its own recovery instructions even when the refs diverge.
+    change = None if mismatch else task_base_change(root, config, task, parent, info, current)
     diff_problem = None
     if not starts["integration_target_head"]:
         diff_problem = f"Fetch the default branch {info['base']} to inspect its diff and acceptance"
     elif ((mismatch or advisory) and expected == branch
           and not gw._merge_base(root, head, starts["integration_target_head"])):
-        diff_problem = advisory or f"No merge base found for {expected} and {starts['integration_target']}"
+        diff_problem = f"No merge base found for {expected} and {starts['integration_target']}"
+    elif change and change["status"] == "diverged" and task.state != "Done":
+        diff_problem = change["message"]
     if diff_problem:
         unavailable.append(diff_problem)
     review_state = read_review_state(root, binding, task)
@@ -1313,7 +1342,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
               "head": head, "scope": None, "configuration": configuration_summary(config),
               "session_provider": session_provider(),
-              "resume_blocker": mismatch,
+              "resume_blocker": mismatch, "base_change": change,
               "acceptance": {"available": not unavailable, "reasons": unavailable},
               "review": review, "validation": None,
               "execution": {"worker": execution(config, "worker", config.workflow.effective_tier(task.tier), task.id),
@@ -1365,7 +1394,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
     integrated = integrated_review_scope(task, parent, saved, final)
     if integrated:
         reasons.append("already integrated scope requires acceptance of the original work")
-    delta = delta_review(root, config, task, tasks)
+    delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
     accepted = bool(reasons) and not integrated and delta_accepted({"delta_review": delta})
     review.update(files=len(files), lines=lines, required=bool(reasons) and not accepted, reasons=reasons,
                   independent_verdict=saved.get("review", {}).get("verdict"),
@@ -2174,7 +2203,7 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
-def begin(root, adapter, task, resume, *, existing_only=False):
+def begin(root, adapter, task, resume, *, existing_only=False, config=None):
     gw.require_clean(root)
     parent, info, current, _ = resolve(root, adapter, task, allow_missing=True)
     base, existing = info["base"], info["branch"]
@@ -2240,10 +2269,16 @@ def begin(root, adapter, task, resume, *, existing_only=False):
             # The known move is reconciled. Later advances of this parent are ordinary progress.
             saved["branch_root"] = parent.id
             save_evidence(root, task, saved)
+    warnings = [advisory] if advisory else []
+    if config is not None:
+        info["branch"] = branch
+        change = task_base_change(root, config, task, parent, info, {"branch": child} if is_child else {})
+        if change:
+            warnings.append(change["message"])
     return {"task": task.id, "parent": parent.id, "branch": gw.current_branch(root), "base": base,
             "integration_target": preview["integration_target"], "task_branch_head": gw.head_sha(root),
             "branch_start": start, "parent_branch_start": parent_start if is_child else None,
-            "warnings": [advisory] if advisory else []}
+            "warnings": warnings}
 
 
 VALIDATE_FORM = "agent-box workflow validate ID -- COMMAND ARGS"
@@ -2415,9 +2450,13 @@ def finish(root, config, adapter, task_id):
         if reasons:
             raise AgentBoxError("Cannot finish: " + "; ".join(reasons))
         if task.id != parent.id:
-            return finish_child(root, config, adapter, task, parent, info, current["branch"], tasks)
+            result = finish_child(root, config, adapter, task, parent, info, current["branch"], tasks)
+            if change := task_base_change(root, config, parent, parent, info, {}):
+                result["parent_base_change"] = change
+            return result
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError("Switch to the parent branch before finishing parent work")
+        require_current_task_base(root, config, task, parent, info, current)
         base = review_base(root, config, task, parent, info, base)
         saved = evidence(root, task, scope(root, base), base)
         if saved.get("validation", {}).get("exit") != 0:
@@ -2429,7 +2468,8 @@ def finish(root, config, adapter, task_id):
         if not route:
             files, lines = diff_stats(root, base, config.workflow.review)
             reasons = review_blockers(config.workflow.review, tasks, files, lines,
-                                      {**saved, "delta_review": delta_review(root, config, task, tasks)},
+                                      {**saved, "delta_review": delta_review(
+                                          root, config, task, tasks, fork=saved.get("base_head"))},
                                       integrated=integrated_parent(root, task, parent, base))
             if reasons:
                 raise AgentBoxError("; ".join(reasons))
@@ -2447,11 +2487,16 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     head = gw.local_branch_head(root, branch)
     base_head = gw.local_branch_head(root, base)
     integrated = gw._is_ancestor(root, head, base_head)
+    if not integrated:
+        change = gw.base_change(root, branch, base, head, base_head, task.id)
+        if change:
+            raise AgentBoxError(change["message"])
     review = config.workflow.review
     staged = review.final_review and review.policy != "off"
     saved = observe_child_head(root, task, head)
     no_work = unmoved_child(saved, head, parent.id)
-    delta = delta_review(root, config, task, tasks, head=head)
+    delta = delta_review(root, config, task, tasks, head=head,
+                         fork=saved.get("base_head") if integrated else base_head)
     if integrated:
         # The parent already contains this head, so Git no longer knows where the
         # child left it; the acceptance recorded for that exact commit still does.
@@ -2464,8 +2509,6 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     else:
         if current != branch:
             raise AgentBoxError(f"Switch to child branch {branch} before validating and finishing its work")
-        if not gw._is_ancestor(root, base_head, head):
-            raise AgentBoxError("Parent and child branches have diverged; rebase the child before completion")
         saved = (evidence(root, task, scope_fingerprint(head, base_head)) if staged
                  else evidence(root, task, scope(root, base), base))
         reasons = acceptance_reasons(root, review, tasks,
@@ -2937,7 +2980,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     review_context = ""
     integrated = integrated_review_scope(task, parent, saved, final)
     if required and not integrated and delta_accepted(
-            {"delta_review": (delta := delta_review(root, config, task, tasks))}):
+            {"delta_review": (delta := delta_review(root, config, task, tasks, fork=gw.base_commit(root, base)))}):
         return {"task": task.id, "scope": fingerprint, "delta": delta,
                 "outcome": f"accepted by the delta threshold of round {delta['round']}; not a PASS, no round started",
                 "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
@@ -2970,6 +3013,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
 
     def round_evidence():
         gw.require_clean(root)
+        if task.id != parent.id or config.workflow.merge_mode == "local":
+            _, latest, child, _ = resolve(root, adapter, task)
+            require_current_task_base(root, config, task, parent, latest, child)
         head, fork = gw.head_sha(root), gw.base_commit(root, base)
         if head != identity["head"] or scope_fingerprint(head, fork) != fingerprint:
             raise AgentBoxError("Code or base changed before review; start a review of the current head")
@@ -3231,10 +3277,14 @@ def private_path(reference):
 
 
 def diagnostic_path(failure):
-    """Name a failure's private artifact by the path the coordinator can read."""
-    artifact = failure.get("artifact")
-    return {key: failure[key] for key in ("provider", "api_provider", "model", "category", "stage", "reason")
-            if failure.get(key) is not None} | ({"diagnostic": str(private_path(artifact))} if artifact else {})
+    """Expose the private artifact path and the worker runner's safe tool evidence."""
+    keys = ("provider", "api_provider", "model", "category", "stage", "reason")
+    if failure.get("role") == "worker":
+        keys += ("tool_diagnostics", "provider_tool_issues")
+    public = {key: failure[key] for key in keys if failure.get(key) is not None}
+    if artifact := failure.get("artifact"):
+        public["diagnostic"] = str(private_path(artifact))
+    return public
 
 
 def dispatch(args):
@@ -3319,20 +3369,22 @@ def dispatch(args):
                 return workflow_pause.pause(root, adapter, task,
                                             push=config.workflow.pause_push if args.push is None else args.push,
                                             reason=args.reason, resume_when=args.resume_when)
-            result = {**workflow_pause.resume(root, adapter, task), "configuration": configuration_summary(config)}
+            result = {**workflow_pause.resume(root, adapter, task, config=config), "configuration": configuration_summary(config)}
         if config.workflow.sync.policy != "off":
             from .plan_sync import schedule as sync
             result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "before")
         return result
     if args.command == "begin":
         with lock(root, "review-budget"), lock(root, "work"):
-            result = {**begin(root, adapter, task, args.resume), "configuration": configuration_summary(config)}
+            result = {**begin(root, adapter, task, args.resume, config=config), "configuration": configuration_summary(config)}
         if config.workflow.sync.policy != "off":
             from .plan_sync import schedule as sync
             result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "before")
         return result
     parent, info, current, base = resolve(root, adapter, task)
     tasks = tree(adapter, task)
+    if args.command in ("review", "approve", "validate"):
+        require_current_task_base(root, config, task, parent, info, current)
     base = review_base(root, config, task, parent, info, base)
     fingerprint = scope(root, base)
     identity = delegation_identity(root, binding)
@@ -3346,6 +3398,7 @@ def dispatch(args):
             if gw.current_branch(root) != (current.get("branch") or info["branch"]):
                 raise AgentBoxError("Switch to the task branch before recording human acceptance")
             # The user accepts what is committed now; a later commit or base move retires it.
+            require_current_task_base(root, config, task, parent, info, current)
             fingerprint = scope(root, base)
             reasons = completion_reasons(task, tasks, str(adapter.identity()["id"]),
                                          states=("In progress", "In review"), checklist=False)
@@ -3369,6 +3422,7 @@ def dispatch(args):
         with lock(root, "review-budget"):
             if result.returncode or scope(root, base) != fingerprint:
                 raise AgentBoxError("Validation failed or changed the committed code; no success recorded")
+            require_current_task_base(root, config, task, parent, info, current)
             if task.id != parent.id and identity["branch"] == current["branch"]:
                 observe_child_head(root, task, identity["head"])
             saved = evidence(root, task, fingerprint, base)

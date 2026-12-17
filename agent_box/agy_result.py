@@ -2,7 +2,9 @@
 import json
 import re
 
-from .provider_runner import HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, response_metadata
+from .provider_runner import (
+    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
+)
 
 
 COUNTERS = {
@@ -70,9 +72,11 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
     } if isinstance(usage, dict) else None}))
     response = result.get("response")
     if denial or result.get("permission_denials"):
+        if result.get("permission_denials"):
+            note_tool_issue(metadata, "permission_denied")
         if on_denied_report and not exit_code and status == "SUCCESS" and isinstance(response, str):
             on_denied_report(response)
-        raise ProviderFailure("Antigravity attempted or failed a tool operation outside the role contract", "denied")
+        raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")
     if exit_code or status != "SUCCESS":
         category, recognized = _failure(result, stderr, result.get("num_turns"))
         initial = (exit_code > 0 and status == "ERROR" and recognized and initial_turns is not None
@@ -118,7 +122,7 @@ def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None):
 def _scoped_tool(step, allowed):
     info = step.get("tool_info")
     if (step.get("tool_name") != "call_mcp_tool" or not isinstance(info, dict)
-            or info.get("name") != "call_mcp_tool" or info.get("error") is not None):
+            or info.get("name") != "call_mcp_tool"):
         return None
     args = info.get("parameters")
     if not isinstance(args, dict):
@@ -126,9 +130,6 @@ def _scoped_tool(step, allowed):
     name = args.get("ToolName")
     if (args.get("ServerName") != "scope" or not isinstance(name, str) or name not in allowed
             or not isinstance(args.get("Arguments"), dict)):
-        return None
-    output = info.get("output")
-    if isinstance(output, dict) and (output.get("isError") or output.get("error")):
         return None
     return name
 
@@ -187,20 +188,41 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                 activity = True
                 index = step.get("step_index")
                 name = _scoped_tool(step, allowed) if step_type == "tool" else None
-                if name is None or type(index) is not int or state not in ("ACTIVE", "DONE"):
+                if name is None:
+                    note_tool_issue(metadata, "out_of_scope")
                     denial = True
-                elif state == "ACTIVE":
-                    if active_tools.setdefault(index, name) != name:
+                elif state == "ERROR":
+                    note_tool_issue(metadata, "operation_failed", name)
+                    if type(index) is int:
+                        active_tools.pop(index, None)
+                    denial = True
+                elif type(index) is not int or state not in ("ACTIVE", "DONE"):
+                    note_tool_issue(metadata, "operation_incomplete", name)
+                    denial = True
+                else:
+                    info = step["tool_info"]
+                    output = info.get("output")
+                    if info.get("error") is not None or (isinstance(output, dict)
+                            and (output.get("isError") or output.get("error"))):
+                        note_tool_issue(metadata, "operation_failed", name)
                         denial = True
-                elif active_tools.pop(index, None) != name:
-                    denial = True
+                    if state == "ACTIVE":
+                        matched = active_tools.setdefault(index, name) == name
+                    else:
+                        matched = active_tools.pop(index, None) == name
+                    if not matched:
+                        note_tool_issue(metadata, "operation_incomplete", name)
+                        denial = True
             else:
                 invalid("stream", "unrecognized Antigravity step")
         else:
             invalid("stream", "unrecognized Antigravity event")
+    for name in active_tools.values():
+        note_tool_issue(metadata, "operation_incomplete", name)
+        denial = True
     if result is None:
         if denial:
-            raise ProviderFailure("Antigravity attempted an unauthorized role tool", "denied")
+            raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")
         invalid("stream", "missing Antigravity terminal result")
     if not denial and result.get("status") == "SUCCESS" and (
             active_tools or active_responses or not user_done or not response_done or failed_step):

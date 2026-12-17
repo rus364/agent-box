@@ -917,15 +917,17 @@ class TransitionReadTests(LandingCase):
     def test_finish_and_local_land_have_one_locked_task_tree_scope_read(self):
         """Unused dispatch reads add round trips without making locked acceptance fresher."""
         workflow.save_evidence(self.root, self.parent, self.saved)
+        self.adapter.get.side_effect = self.locked_task
         for arguments in (["finish", "7"], ["land", "7", "inspect"]):
             self.adapter.get.reset_mock()
             with self.subTest(arguments=arguments), \
                  patch.object(workflow, "tree", wraps=workflow.tree) as tree, \
-                 patch.object(workflow, "scope", wraps=workflow.scope) as scope:
+                 patch.object(workflow, "evidence", wraps=workflow.evidence) as evidence:
                 self.dispatch(arguments)
-            self.assertEqual(self.adapter.get.call_count, 1)
-            self.assertEqual(tree.call_count, 1)
-            self.assertEqual(scope.call_count, 1)
+            self.adapter.get.assert_called_once_with("7")
+            tree.assert_called_once()
+            evidence.assert_called_once()
+            self.assertEqual(evidence.call_args.args[:3], (self.root, self.parent, self.saved["scope"]))
 
     def test_github_pr_reuses_locked_tree_and_land_refreshes_after_network(self):
         """PR reads once; landing defers its full root/tree/scope until after network reads."""

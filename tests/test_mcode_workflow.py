@@ -161,6 +161,35 @@ class MiniMaxTests(unittest.TestCase):
             with self.assertRaises(provider_runner.ProviderFailure):
                 mcode_result.final_message(io.BytesIO(data), code, model, set(), {})
 
+    def test_successful_sync_envelope_does_not_erase_safe_failed_tool_evidence(self):
+        """MiniMax can exit zero after a failed operation even with an UPDATED answer."""
+        model = {"modelId": "fixture"}
+        for name, status, category in (("mcp__scope__tracker", 3, "operation_failed"),
+                                       ("mcp__scope__tracker", None, "operation_incomplete"),
+                                       ("secret-tool-name", 3, "out_of_scope")):
+            with self.subTest(category=category):
+                rows = events(model, "Sync: UPDATED")
+                seed = rows[3]
+                tool = dict(id="tool", type="tool_call", toolCall=dict(name=name, arguments="secret-input"))
+                rows.insert(3, dict(seed, item=tool))
+                if status is not None:
+                    rows.insert(4, dict(seed, type="item.completed",
+                                        item=dict(tool, toolCall=dict(tool["toolCall"], status=status))))
+                for index, row in enumerate(rows, 1):
+                    row["sequence"] = index
+                metadata = {}
+                reports = []
+                with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                    mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, {"mcp__scope__tracker"},
+                                               metadata, on_denied_report=reports.append)
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertEqual(reports, ["Sync: UPDATED"])
+                expected = {"category": category}
+                if category != "out_of_scope":
+                    expected["tool"] = "tracker"
+                self.assertEqual(metadata["provider_tool_issues"], [expected])
+                self.assertNotIn("secret", str(metadata))
+
     def test_upstream_status_is_diagnostic_only_even_on_an_empty_turn(self):
         """Runtime strings may include upstream text. They never establish safe replay."""
         model = {"modelId": "fixture"}
@@ -257,8 +286,9 @@ class MiniMaxTests(unittest.TestCase):
             diagnostics = role_tools.read_diagnostics(root)
             self.assertEqual([row["code"] for row in diagnostics],
                              ["invalid_history_args", "invalid_history_args", "prior_denial_blocked_write",
-                              "tool_error", "tool_error"])
+                              "tool_outside_scope", "tool_error"])
             self.assertEqual(diagnostics[2]["task"], "APP-1")
+            self.assertEqual(diagnostics[3]["tool"], "save_file")
             private = (root / "tool-diagnostics.jsonl").read_text()
             for secret in ("secret description", "credential-value", "/private-file", "ab12"):
                 self.assertNotIn(secret, private)
@@ -2099,10 +2129,14 @@ open('consumed', 'w').close()
                 self.assertFalse(failed.exists())
 
             self.assertEqual(inspect(self.root / "missing.txt"), "Not found")
-            diagnostic = role_tools.DIAGNOSTIC_MESSAGES["tool_error"]
-            for entry in (page.parent / ".." / "full.diff", page.with_name(nav.NAV_CHECKSUMS), page.parent):
+            diagnostics = role_tools.DIAGNOSTIC_MESSAGES
+            for entry, code in (
+                (page.parent / ".." / "full.diff", "path_outside_scope"),
+                (page.with_name(nav.NAV_CHECKSUMS), "tool_error"),
+                (page.parent, "tool_error"),
+            ):
                 with self.subTest(entry=entry):
-                    self.assertEqual(inspect(entry, error=True), diagnostic)
+                    self.assertEqual(inspect(entry, error=True), diagnostics[code])
 
     def test_invalid_navigation_recovery_slice_allows_corrected_read(self):
         """A malformed cursor must leave the reviewer able to read and earn patch credit."""

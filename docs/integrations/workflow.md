@@ -180,6 +180,13 @@ supplying them. Every candidate uses the same file tools, including
 fallbacks. Without a path grant, ordinary Codex and Claude Code worker
 launches retain their existing tools.
 
+For scoped source reads, pass a limit of 1 through 2000 lines to
+`inspect_path`. Use the returned start line and character offset to continue.
+A worker can correct an invalid range on an authorized read in the same run.
+Worker failures list bounded tool names and refusal codes under
+`tool_diagnostics` and provider-reported categories under `provider_tool_issues`
+when available. Check the working tree and reconcile any effects before retrying.
+
 Native agents inherit the coordinator's workspace and credentials.
 Use one coordinator per checkout. Wait for a worker to finish before editing
 or delegating another writer. Managed workers hold the checkout's work lock
@@ -676,9 +683,13 @@ the model process.
 
 An unsuccessful tracker read needs a successful retry before further writes.
 A denied tool call blocks further tracker writes in that run. Inspect
-`tool_diagnostics` for safe operation metadata and refusal codes, such as
-`invalid_history_args` and `prior_denial_blocked_write`. Descriptions, journal
-text, search terms and credentials are excluded. Use the canonical task ID
+`tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
+provider-reported operations outside the role, allowed operations that
+failed, and operations without a confirmed completion. The diagnostics carry
+allowlisted tool names and categories. Use `confirmed_updates`,
+`outstanding_updates` and `unconfirmed_write` to find the affected tracker
+tasks. Operation arguments, journal text, credentials and raw streams are
+excluded from diagnostics. Use the canonical task ID
 for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
 completion. The comment command checks the description again on its own
@@ -770,6 +781,19 @@ on (default), the parent branch is pushed after each finished subtask.
 accepted head and, with `auto_push` on, pushes exactly that commit to origin
 before marking the parent Done. Task branches are never pushed. There is no
 pull request, so every review round is local.
+
+Inspect before reviewing the parent. Local inspection compares local refs
+without querying Git origin. A diverged base can have a clean integration
+preview or conflicts reported by path. Integrate the current base on the
+task branch and resolve conflicts there. Inspect again, validate and review
+the resulting head before landing. A child uses its parent as the integration
+target, so review or finish it after integrating any finished sibling changes
+from the parent. Check the parent against its own base when you return to it.
+
+Publication checks the live default branch and head at origin independently
+of the fetch-tracking ref. If local refs moved, inspect the local branches.
+If live origin changed, fetch and inspect it before retrying. A retry checks
+the exact accepted head before it continues with publication.
 
 ```bash
 agent-box workflow land PARENT inspect    # derived refs and blockers

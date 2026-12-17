@@ -1,7 +1,9 @@
 """Validate a single mcode exec turn before exposing its Markdown to the workflow."""
 import re
 
-from .provider_runner import HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, response_metadata
+from .provider_runner import (
+    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
+)
 
 
 def _identity(event):
@@ -78,8 +80,10 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 call = item.get("toolCall")
                 name = call.get("name") if isinstance(call, dict) else None
                 if not isinstance(name, str) or name not in allowed_tools:
+                    note_tool_issue(metadata, "out_of_scope")
                     denial = "MiniMax attempted a tool outside the role"
                 elif kind == "item.completed" and call.get("status") != 2:
+                    note_tool_issue(metadata, "operation_failed", name)
                     denial = denial or "MiniMax role operation did not succeed"
             elif item.get("type") not in ("agent_message", "reasoning"):
                 invalid("stream", "unknown MiniMax item")
@@ -94,6 +98,10 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 message = item.get("content") if item["type"] == "agent_message" else None
         else:
             invalid("stream", "unknown MiniMax event")
+    for item_type, name in active.values():
+        if item_type == "tool_call" and isinstance(name, str) and name in allowed_tools:
+            note_tool_issue(metadata, "operation_incomplete", name)
+            denial = denial or "MiniMax did not complete a role operation"
     if result is None and exit_code and ids is None:
         category = failure_category(None, None, exit_code)
         raise ProviderFailure(f"MiniMax exited without a report ({category}, exit {exit_code})", category)

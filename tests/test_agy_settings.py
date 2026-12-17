@@ -333,7 +333,9 @@ class AgySettingsTests(unittest.TestCase):
         self.assertEqual(self.read(profile), custom)
         self.write(profile, {"statusLine": {}})
         self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
-        self.assertEqual(self.read(profile)["statusLine"], {"type": "command", "command": "agent-box statusline"})
+        self.assertEqual(self.read(profile)["statusLine"], {
+            "type": "command", "command": "agent-box statusline", "enabled": True, "stack_with_default": True,
+        })
         self.assertTrue(settings.reconcile_settings(self.root, statusline=False))
         self.assertEqual(self.read(profile), {"statusLine": {}})
         self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
@@ -342,6 +344,26 @@ class AgySettingsTests(unittest.TestCase):
             self.assertIn("statusLine", self.read(profile))
             self.assertTrue(settings.reconcile_settings(self.root, uninstall=True))
         self.assertEqual(self.read(profile), {"statusLine": {}})
+
+    def test_native_toggle_empty_slot_is_available_and_restored_after_cleanup(self):
+        """Native toggles can initialize the slot without supplying a user command."""
+        for container, enabled in ((False, True), (True, False)):
+            with self.subTest(container=container):
+                root = self.root / str(container)
+                native = {"type": "", "command": "", "enabled": enabled}
+                profile = self.write(paths.agy_settings_path(root), {"statusLine": native, "theme": "dark"})
+                self.assertFalse(settings.reconcile_settings(root, statusline=False, container=container))
+                report = []
+                self.assertTrue(settings.reconcile_settings(root, statusline=True, container=container, report=report))
+                self.assertFalse(report)
+                installed = self.read(profile)
+                self.assertEqual(installed["statusLine"], settings._STATUSLINE)
+                installed["statusLine"]["enabled"] = False
+                self.write(profile, installed)
+                self.assertFalse(settings.reconcile_settings(root, statusline=True, container=container))
+                self.assertFalse(self.read(profile)["statusLine"]["enabled"])
+                self.assertEqual(settings.cleanup(root), [])
+                self.assertEqual(self.read(profile), {"statusLine": native, "theme": "dark"})
 
     def test_customized_agent_box_status_line_survives_disable_and_uninstall(self):
         """Keeping the command does not give agent-box ownership of the user's presentation settings."""

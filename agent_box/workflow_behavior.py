@@ -20,6 +20,12 @@ COORDINATOR_VERIFICATION = """Before implementation, state the user-visible beha
 For each substantive review finding, verify the reproduction and cause. Identify where the same assumption or transition occurs, assess what the fix could break, and check the original case and a representative neighboring path. Compare what each path returns or leaves behind with the intended outcome. If findings recur in the same user-visible contract, use prior rounds and validation to reassess the affected flow from entry through cleanup before opening another round. Check the modes and failure transitions that share the contract, or explain concretely which check cannot run. Reuse evidence that still applies to the current head. For a narrow change, a source trace and one focused check can suffice. Record concise evidence in the existing validation or review brief and send scope expansions to triage with their evidence.
 """
 
+COORDINATOR_VOICE = (
+    "If the user asks for status or asks a question while work continues after a Codex voice handoff, "
+    "answer them directly and concisely with send_message_to_user_async when available and allowed. "
+    "Keep routine progress in commentary. Keep hidden content private.\n"
+)
+
 DELEGATION_APPROVAL = (
     "Use current session permissions for authorized native and managed launches. "
     "For the reviewer, worker, scout and sync roles, check authorization for the repository, materials and "
@@ -62,7 +68,7 @@ def instructions(role):
         raise AgentBoxError("Unknown workflow behavior role")
     text = f"Workflow behavior ({role}).\n" + COMMON + ("" if role == "reviewer" else CHOICES) + ROLE_RULES[role]
     if role == "coordinator":
-        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + DELEGATION_APPROVAL
+        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL
     return text
 
 

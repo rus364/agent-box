@@ -759,8 +759,11 @@ class DelegateCommandTests(WorkflowCase):
                                 self.fail("A second writer acquired the checkout")
                     with routing_session("claude"):
                         for options in (("--managed", "--write-path", "change.py"), ("--native",)):
-                            with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                            with self.assertRaisesRegex(AgentBoxError, "Another local work operation") as refusal:
                                 self.delegate("worker", *options)
+                            for guidance in ("after its launcher exits", "Wait for the original execution",
+                                             "reconcile any changes before delegating again"):
+                                self.assertIn(guidance, str(refusal.exception))
                 with workflow_state.lock(self.root, "work"):
                     pass
                 with workflow_state.lock(self.root, "work", handoff=True):

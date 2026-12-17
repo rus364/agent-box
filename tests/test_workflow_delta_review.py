@@ -32,6 +32,18 @@ class DeltaReviewTests(WorkflowCase):
     def budget_used(self):
         return workflow.read_review_budget(self.root, BINDING, self.task, 3)["used"]
 
+    def test_integrating_a_new_base_requires_a_fresh_review_even_for_a_small_delta(self):
+        """The earlier round's threshold shortcut covers changes over its original base."""
+        self.reviewed("Verdict: PASS\n\nReviewed.\n")
+        branch = gw.current_branch(self.root)
+        gw.git(self.root, "switch", "main")
+        self.commit("base-only", 1, "base movement")
+        gw.git(self.root, "switch", branch)
+        gw.git(self.root, "merge", "--no-edit", "main")
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertTrue(inspected["required"])
+        self.assertIsNone(inspected["delta"])
+
     def test_a_two_line_fix_of_low_findings_is_accepted_by_the_delta_threshold(self):
         """Task 408's case: fixing a LOW finding must not cost a paid round because the whole diff is large."""
         round_id = self.reviewed("Verdict: NEEDS_WORK\n\n- [LOW] change.py:1 — typo\n")

@@ -37,10 +37,10 @@ def operate(args, root, config, adapter, task):
     if getattr(args, "method", None) is not None:
         raise AgentBoxError("--method is incompatible with local merge mode; local merge is fast-forward-only")
     from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
-                           evidence, integrated_local_evidence, read_evidence, review_reasons, resolve, scope,
+                           evidence, integrated_local_evidence, read_evidence, review_reasons, resolve,
                            scope_fingerprint)
 
-    parent, info, _, _ = resolve(root, adapter, task)
+    parent, info, _, _ = resolve(root, adapter, task, offline=args.action == "inspect")
     if task.id != parent.id:
         raise AgentBoxError("Land the parent task after all subtasks are integrated")
     gw.require_clean(root)
@@ -60,26 +60,28 @@ def operate(args, root, config, adapter, task):
         raise AgentBoxError(f"Switch to {base} or {branch} before completing the merged parent")
     # Before the merge Git still names the fork point and must agree with what
     # acceptance recorded; afterwards only that record names the original diff.
+    change = gw.base_change(root, branch, base, task_head, base_head, task.id)
+    if change and change["status"] == "diverged" and args.action != "inspect":
+        raise AgentBoxError("Cannot merge locally. " + change["message"])
     if integrated:
         fork, saved = None, read_evidence(root, task)
         if staged:
             saved = integrated_local_evidence(root, task, base, task_head, saved)
-    elif staged:
-        # A fast-forward can start only at this exact destination commit.
-        fork, saved = base_head, evidence(root, task, scope_fingerprint(task_head, base_head))
     else:
-        fork, saved = gw.base_commit(root, base), evidence(root, task, scope(root, base), base)
+        # A fast-forward can start only at the exact destination we inspected.
+        fork, saved = base_head, evidence(root, task, scope_fingerprint(task_head, base_head))
     reasons, tasks = _constraints(adapter, task)
-    delta = delta_review(root, config, task, tasks, head=task_head)
+    delta = delta_review(root, config, task, tasks, head=task_head, fork=fork or saved.get("base_head"))
     reasons += acceptance_reasons(root, config.workflow.review, tasks,
                                   {**saved, "delta_review": delta}, task_head, fork)
-    if not integrated and not gw._is_ancestor(root, base_head, task_head):
-        reasons.append(f"Local base {base} and task branch {branch} have diverged")
+    if change and change["status"] == "diverged":
+        reasons.insert(0, change["message"])
     if args.action == "inspect":
-        files, lines = diff_stats(root, base, config.workflow.review)
+        files, lines = (diff_stats(root, None, config.workflow.review, span=f"{base_head}...{task_head}")
+                        if gw._merge_base(root, task_head, base_head) else ([], 0))
         return {"task": task.id, "branch": branch, "base": base,
                 "head": task_head, "base_head": base_head,
-                "integrated": integrated, "blockers": reasons,
+                "integrated": integrated, "base_change": change, "blockers": reasons,
                 "configuration": configuration_summary(config), "scope": saved.get("scope"),
                 "review": {"files": len(files), "lines": lines,
                            "reasons": review_reasons(config.workflow.review, tasks, files, lines),
@@ -89,18 +91,13 @@ def operate(args, root, config, adapter, task):
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))
     if gw.local_branch_head(root, branch) != task_head:
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
-    if staged and not integrated:
+    if not integrated:
         gw.advance_local_base(root, base, task_head, base_head)
     if current != base:
         gw.git(root, "switch", base)
-    if not integrated:
-        if not staged:
-            gw.git(root, "merge", "--ff-only", task_head)
-        if gw.local_branch_head(root, base) != task_head:
-            raise AgentBoxError("Local base did not advance to the validated task head")
     if gw.local_branch_head(root, branch) != task_head:
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
-    if staged and gw.local_branch_head(root, base) != (base_head if integrated else task_head):
+    if gw.local_branch_head(root, base) != (base_head if integrated else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
     publication = _publish(root, config, task, base, task_head, saved.get("base_head") if staged else None)
     adapter.set_state(task, "Done")

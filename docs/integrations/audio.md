@@ -41,6 +41,19 @@ The PulseAudio protocol does not separate these, so there is no
 microphone-only mode. `/dev/snd` is never passed through. Leave the switch off
 unless you use voice in the box.
 
+## Codex voice during a long turn
+
+In Codex CLI 0.178.0, voice can hand a request to an active text turn. The TUI
+hides that turn's commentary through completion, even after `/voice` closes.
+An explicit typed answer sent through the async message tool can appear after
+voice closes. While voice is active, Codex can hold even a final answer until
+the turn finishes. See the [Codex 0.178.0 TUI source](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/chatwidget/realtime.rs).
+
+Close `/voice`, ask for a typed status, and let the active turn finish. Use a
+fresh text turn if the answer is still missing. Terminal silence alone cannot
+tell you whether a managed worker stopped. If its launcher exited, wait for the
+original execution if available and reconcile the checkout before delegating again.
+
 ## Antigravity remote microphone
 
 Antigravity CLI 1.5.30 provides `agy mic-serve` to serve this machine’s

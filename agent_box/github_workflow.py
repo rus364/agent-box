@@ -340,7 +340,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
             # A merged PR proves integration, not acceptance of the merged head.
             saved = evidence(root, task, scope(root, info["base"]), info["base"])
             saved, fork_reasons = merged_review_evidence(root, task, config.workflow.review, saved, repo, pr)
-            delta = delta_review(root, config, task, tasks)
+            delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
             approved = not staged and human_approval(root, repo, pr)
             reasons += acceptance_blockers(
                 root, config, tasks, pr, {**saved, "delta_review": delta},
@@ -373,7 +373,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     task, tasks, reasons = _landing_tasks(root, adapter, task.id, info)
     saved = evidence(root, task, scope(root, info["base"]), info["base"])
     _current_head(root, pr)
-    delta = delta_review(root, config, task, tasks)
+    delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
     approved = not staged and human_approval(root, repo, pr)
     reasons += blockers(pr, feedback) + acceptance_blockers(
         root, config, tasks, pr, {**saved, "delta_review": delta}, info["base"], approved=approved,
@@ -408,7 +408,8 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     if current["scope"] != saved["scope"]:
         reasons.append("Code changed during merge; validate and review the current head")
     reasons += blockers(pr, feedback) + acceptance_blockers(
-        root, config, tasks, merged, {**current, "delta_review": delta_review(root, config, task, tasks)},
+        root, config, tasks, merged,
+        {**current, "delta_review": delta_review(root, config, task, tasks, fork=current.get("base_head"))},
         info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
     reasons += fork_reasons

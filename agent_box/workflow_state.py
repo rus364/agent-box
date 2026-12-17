@@ -213,7 +213,12 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
                 descriptors.append(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | wait)
         except BlockingIOError:
-            raise AgentBoxError(f"Another local {purpose} operation owns {scope}") from None
+            reason = f"Another local {purpose} operation owns {scope}"
+            if purpose == "work":
+                reason += (". A managed worker can still hold the lock after its launcher exits. "
+                           "Wait for the original execution if available. Once the lock is free, inspect the checkout "
+                           "and reconcile any changes before delegating again.")
+            raise AgentBoxError(reason) from None
         yield tuple(descriptors)
 
 

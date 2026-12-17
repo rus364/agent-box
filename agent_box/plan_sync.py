@@ -51,7 +51,7 @@ Report in English: IDs, saved/partial corrections, evidence, unresolved issues. 
 RULES = rules_text(tool=False)
 
 PENDING = ("RUNNING", "NATIVE", "ERROR", "BLOCKED")
-SYNC_EVIDENCE = ("outstanding_updates", "confirmed_updates", "unconfirmed_write", "tool_diagnostics")
+SYNC_EVIDENCE = ("outstanding_updates", "confirmed_updates", "unconfirmed_write", "tool_diagnostics", "provider_tool_issues")
 # Count malformed markers too: a valid line must not hide a second attempted outcome.
 SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 
@@ -478,5 +478,9 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             result.pop("recovery", None)
             result.update(status="ERROR", reason=str(exc))
             save(root, task, scope, result)
-            raise AgentBoxError(f"Plan sync failed; task writes may have completed. Inspect tasks before retrying: {exc}") from None
+            raise AgentBoxError(
+                f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "
+                "Reread the affected descriptions and journals before reconciling with "
+                f"agent-box workflow sync {task.id} --reconcile FILE."
+            ) from None
         return checked_result(result, config)

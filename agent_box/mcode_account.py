@@ -176,12 +176,24 @@ def login(directory, environment, *, allow_refresh=False):
         env.pop(name, None)
     env[mcode.DATA_ENV] = mcode.account_path(str(directory), Path.cwd())
     env["MAVIS_REGION"] = region
+    executable = mcode.managed_binary("mcode")
     try:
-        subprocess.run([mcode.managed_binary("mcode"), "provider", "list", "--json"],
-                       env=env, cwd=paths.HOST_HOME, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        result = subprocess.run([executable, "provider", "list", "--json"],
+                                env=env, cwd=paths.HOST_HOME, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        if result.returncode in (126, 127):
+            raise FileNotFoundError
+    except FileNotFoundError:
+        if os.path.isabs(executable):
+            raise AgentBoxError("The workspace MiniMax executable is missing. Check the workspace image.") from None
+        raise AgentBoxError(
+            "Cannot start mcode for login renewal. Add its installer directory and Node.js to the desktop "
+            "launcher's PATH, or run mise exec -- agent-box usage mcode for a mise installation."
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise AgentBoxError("MiniMax login renewal exceeded 10 seconds. Allow at least 15 seconds for the usage command.") from None
     except (OSError, subprocess.SubprocessError):
-        raise AgentBoxError("Cannot renew MiniMax login. Check mcode and run mcode login.") from None
+        raise AgentBoxError("Cannot start mcode for login renewal. Check the executable and its interpreter.") from None
     renewed = login(directory, environment)
     if renewed.identity != identity:
         raise SharedFileConflict("MiniMax account changed during renewal. Retry usage.")

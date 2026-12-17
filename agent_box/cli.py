@@ -167,14 +167,20 @@ def usage_command(args: list[str]) -> None:
             print(json.dumps(snapshots if provider == "all" else snapshots[0], indent=2))
         else:
             for snapshot in snapshots:
-                print(f"{snapshot['provider']}: {usage_module.format_snapshot(snapshot)}")
+                line = f"{snapshot['provider']}: {usage_module.format_snapshot(snapshot)}"
+                if provider == "all":
+                    line = usage_module.colorize(line, usage_module.PROVIDER_COLORS[snapshot["provider"]])
+                print(line)
                 if snapshot.get("error"):
                     print(snapshot["error"], file=sys.stderr)
         if "--no-cache" in rest and any(not snapshot["fresh"] for snapshot in snapshots):
             raise SystemExit(1)
         return
-    if provider == "claude":
-        print(usage_module.claude_usage())
+    if provider == "mcode":
+        snapshot = usage_module.usage_snapshot("mcode", allow_refresh=True)
+        print(usage_module.format_snapshot(snapshot))
+        if snapshot.get("error"):
+            print(snapshot["error"], file=sys.stderr)
     elif provider != "all":
         print(getattr(usage_module, f"{provider}_usage")())
     else:

@@ -557,6 +557,16 @@ def completion_reasons(task, tasks, user, *, states=("In progress", "In review")
         reasons.append("Task must remain assigned to the current API-key user")
     if any(child.state != "Done" for child in tasks if child.id != task.id):
         reasons.append("All subtasks must remain Done")
-    if checklist and any(not item["checked"] for child in tasks for item in checkboxes(child.description)):
-        reasons.append("Acceptance or validation checklist remains incomplete")
+    if checklist:
+        incomplete = [(entry.id, index) for entry in tasks
+                      for index, item in enumerate(checkboxes(entry.description), 1) if not item["checked"]]
+        if incomplete:
+            reason = "Acceptance or validation checklist remains incomplete"
+            children = [(task_id, index) for task_id, index in incomplete if task_id != task.id]
+            if children:
+                details = ", ".join(f"{task_id} item {index}" for task_id, index in children[:12])
+                if len(children) > 12:
+                    details += f" and {len(children) - 12} more"
+                reason += f" ({details})"
+            reasons.append(reason)
     return reasons

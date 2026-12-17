@@ -2432,6 +2432,7 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/bin/agent-box")))
         record = {"api_provider": "", "root": str(self.root), **herdr.mcode_picker(env, mounts)}
         with (mock.patch.object(herdr, "read_receipt", return_value=record),
+              mock.patch.object(herdr, "read_binding", return_value=("conversation", None, None)),
               mock.patch.object(herdr, "retire"), contextlib.redirect_stderr(io.StringIO()) as output):
             herdr.retire_after_exit("mcode", "a" * 32, 1, host=False)
         command = shlex.join(["agent-box", "--workspace", str(self.root), "--mount", str(parent),
@@ -2459,8 +2460,8 @@ class HerdrTests(unittest.TestCase):
         self.assertNotIn("next", unsafe)
         self.assertIn("original MiniMax account", unsafe)
 
-    def test_minimax_policy_refusal_and_unconfirmed_exit_preserve_the_selected_profile(self):
-        """Picking a conversation from the default profile can send the user to another account."""
+    def test_minimax_policy_refusal_keeps_profile_and_unconfirmed_exit_avoids_resume(self):
+        """Known recovery can select the profile, while startup failure has no confirmed session to reopen."""
         import contextlib
         import io
         key = "a" * 32
@@ -2474,7 +2475,8 @@ class HerdrTests(unittest.TestCase):
         with (mock.patch.object(herdr, "read_receipt", return_value=record),
               mock.patch.object(herdr, "retire"), contextlib.redirect_stderr(io.StringIO()) as output):
             herdr.retire_after_exit("mcode", key, 1, host=True)
-        self.assertIn("mcode --profile research --session", output.getvalue())
+        self.assertIn("no confirmed conversation", output.getvalue())
+        self.assertNotIn("--session", output.getvalue())
 
     def test_failed_receipt_read_suggests_both_manual_routes(self):
         """Unreadable, malformed or missing metadata must not hide the route back to a live pane."""
@@ -2920,10 +2922,13 @@ class HerdrTests(unittest.TestCase):
             }},
         }))
         herdr.private_root().mkdir(parents=True)
-        for agent, mode, result, key in (("codex", True, 7, "a" * 32), ("codex", False, 7, "b" * 32),
-                                         ("codex", False, 0, "c" * 32), ("mcode", True, 7, "d" * 32),
-                                         ("mcode", False, 7, "e" * 32)):
-            with self.subTest(agent=agent, host=mode, result=result):
+        for agent, mode, result, provider, key in (
+            ("codex", True, 7, "", "a" * 32), ("codex", False, 7, "", "b" * 32),
+            ("codex", False, 0, "", "c" * 32), ("mcode", True, 7, "", "d" * 32),
+            ("mcode", False, 7, "", "e" * 32), ("codex", True, 1, "custom", "f" * 32),
+            ("codex", False, 1, "custom", "1" * 32),
+        ):
+            with self.subTest(agent=agent, host=mode, result=result, provider=provider):
                 name = agent + "-" + key
                 directory = (runtime.HOST_SESSIONS_ROOT / workspace_id if mode else
                              runtime.workspace_runtime_state(workspace).root / "sessions")
@@ -2931,7 +2936,7 @@ class HerdrTests(unittest.TestCase):
                 status = directory / (name + ".status")
                 location = self.root.stat()
                 receipt = herdr.private_root() / key
-                receipt.write_text(json.dumps(dict(agent=agent, host=mode, workspace_arg=False, api_provider="",
+                receipt.write_text(json.dumps(dict(agent=agent, host=mode, workspace_arg=False, api_provider=provider,
                                                    container=None if mode else "original",
                                                    workspace=workspace_id, cwd=str(self.root), root=str(self.root),
                                                    location=[location.st_dev, location.st_ino], box_shape=[None, None],
@@ -2943,6 +2948,9 @@ class HerdrTests(unittest.TestCase):
 
                 def attached(*args, **kwargs):
                     status.write_text(str(result))
+                    if provider:
+                        # The detached observer can remove the plan without reporting to this terminal.
+                        self.assertTrue(herdr.retire_after_exit(agent, key, result, scope=scope))
                     return 0
 
                 method = "host_session_main" if mode else "attach_main"
@@ -2955,8 +2963,13 @@ class HerdrTests(unittest.TestCase):
                 self.assertFalse(receipt.exists())
                 self.assertFalse(status.exists())
                 if result:
-                    selector = "--session" if agent == "mcode" else "resume"
-                    self.assertIn(herdr.launcher_hint(mode, str(self.root), agent, selector), output.getvalue())
+                    selector = ("ext", provider, agent) if provider else (agent,)
+                    hint = herdr.launcher_hint(mode, str(self.root), "--no-tmux", *selector)
+                    self.assertIn(hint, output.getvalue())
+                    self.assertIn(f"status {result}", output.getvalue())
+                    self.assertNotIn("select the original conversation", output.getvalue())
+                else:
+                    self.assertEqual(output.getvalue(), "")
 
     def test_explicit_stop_revokes_only_the_selected_workspace_and_mode(self):
         """Even a parked provider whose server disappeared must not come back after an explicit stop."""
@@ -3241,10 +3254,11 @@ class HerdrTests(unittest.TestCase):
             return 0
 
         with (mock.patch("subprocess.call", side_effect=tmux),
-              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0) as finish):
             runtime.host_tmux_launch(workspace, "codex", ["codex"], {}, "/usr/bin/true",
                                      herdr_key="a" * 32, before_start=lambda: self.assertTrue(locked()),
-                                     on_started=lambda: self.assertTrue(locked()))
+                                     on_started=lambda: self.assertTrue(locked()), api_provider="fixture-api")
+        self.assertEqual(finish.call_args.kwargs["api_provider"], "fixture-api")
         def stopping(root, *, previously_stopped):
             self.assertTrue(locked())
             self.assertEqual(previously_stopped, [])
@@ -3433,7 +3447,7 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(status.read_text(), "7")
 
     def test_external_exit_keeps_manual_guidance_after_silent_observer_cleanup(self):
-        """An attached client and a subsequent Core retry both need an external launch option."""
+        """An attached client must diagnose an early external exit even after its receipt is gone."""
         from contextlib import redirect_stderr
         from io import StringIO
 
@@ -3446,8 +3460,9 @@ class HerdrTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(paths, "public_launcher", return_value=Path("/usr/bin/agent-box")))
         herdr.private_root().mkdir(parents=True)
-        for index, (host, observer_first) in enumerate(((True, True), (False, True), (False, False)), 1):
-            with self.subTest(host=host, observer_first=observer_first):
+        cases = ((True, True, False), (False, True, True), (False, False, False), (True, False, True))
+        for index, (host, observer_first, finish) in enumerate(cases, 1):
+            with self.subTest(host=host, observer_first=observer_first, finish=finish):
                 key = str(index) * 32
                 name = f"codex-{key}"
                 directory = (runtime.HOST_SESSIONS_ROOT / workspace_id if host else
@@ -3468,15 +3483,24 @@ class HerdrTests(unittest.TestCase):
                     self.assertFalse(receipt.exists())
                 session = runtime.TmuxSession(name, status, workspace_id)
                 with redirect_stderr(StringIO()) as output:
-                    self.assertEqual(session.recorded_status(host=host, workspace_root=str(project)), 7)
+                    if finish:
+                        rc = session.finish(None if host else "box", 0, host_root=directory if host else None,
+                                            workspace_root=str(project))
+                    else:
+                        rc = session.recorded_status(host=host, workspace_root=str(project))
+                self.assertEqual(rc, 7)
                 picker = "NAME" if observer_first else "fixture-api"
-                self.assertIn(herdr.launcher_command(host, str(project), "ext", picker, "codex"), output.getvalue())
+                hint = herdr.launcher_command(host, str(project), "--no-tmux", "ext", picker, "codex")
+                self.assertEqual(output.getvalue().count(hint), 1)
+                self.assertEqual(output.getvalue().count("exit status 7"), 1)
+                self.assertNotIn("resume", output.getvalue())
                 self.assertFalse(scope.exists())
                 self.assertFalse(receipt.exists())
                 with self.assertRaisesRegex(AgentBoxError, "recovery record expired") as expired:
                     herdr._restore_record(key, True, None)
                 for mode in (False, True):
-                    self.assertIn(herdr.launcher_command(mode, "", "ext", "NAME", "PROVIDER"), str(expired.exception))
+                    hint = herdr.launcher_command(mode, "", "--no-tmux", "ext", "NAME", "PROVIDER")
+                    self.assertIn(hint, str(expired.exception))
 
     def test_host_pane_exits_when_the_initial_tmux_client_never_attaches(self):
         """The recorder must see a failure when a detached pane loses its startup client."""

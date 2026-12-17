@@ -277,6 +277,16 @@ def launcher_hint(host, workspace, *args):
     return launcher_command(host, workspace, *args)
 
 
+def startup_diagnostic(host, workspace, agent, api_provider):
+    if api_provider is None:
+        external = launcher_hint(host, workspace, "--no-tmux", "ext", "NAME", agent)
+        return ("To see the failure directly, add --no-tmux before the provider in the original command. "
+                f"For an external launch, use {external} with the original API name in place of NAME.")
+    selector = ("ext", api_provider, agent) if api_provider else (agent,)
+    command = launcher_hint(host, workspace, "--no-tmux", *selector)
+    return f"Run {command} with the original launch options to see the failure directly."
+
+
 RESUME_SELECTOR = {"codex": "resume", "claude": "--resume", "mcode": "--session", "agy": "--conversation"}
 
 
@@ -2178,7 +2188,7 @@ def read_receipt(path):
     return record if isinstance(record, dict) else {}
 
 
-def retire_after_exit(agent, key, status, *, host=None, scope=None, workspace=""):
+def retire_after_exit(agent, key, status, *, host=None, scope=None, workspace="", api_provider=None):
     """A known exit can only be recovered if we have a conversation to resume."""
     if status:
         revoked = False
@@ -2193,18 +2203,26 @@ def retire_after_exit(agent, key, status, *, host=None, scope=None, workspace=""
             record = {} if revoked else read_receipt(private_root() / key)
         except (OSError, ValueError, RecursionError):
             record = {}
-        if record.get("cold") is True:
-            try:
-                identity, _, _ = read_binding(agent, key)
-            except OSError:
-                identity = None
-            if identity:
-                return False
-        if host is not None:
+        try:
+            identity, _, _ = read_binding(agent, key) if record else (None, None, None)
+        except (OSError, ValueError):
+            identity = None
+        if identity and record.get("cold") is True:
+            return False
+        if host is not None and not identity:
+            from .external_config import valid_name
+
+            saved_provider = record.get("api_provider")
+            if api_provider is None and (saved_provider == "" or valid_name(saved_provider)):
+                api_provider = saved_provider
+            diagnostic = startup_diagnostic(host, workspace or record.get("root", ""), agent, api_provider)
+            print(f"agent-box: Herdr recovery has no confirmed conversation for exit status {status}. {diagnostic}",
+                  file=sys.stderr)
+        elif host is not None:
             workspace = workspace or record.get("root", "")
-            if isinstance(api_provider := record.get("api_provider"), str):
-                action = manual_recovery_action(host, workspace, agent, api_provider, record=record)
-                print(f"agent-box: Herdr could not confirm the conversation. In the original worktree, {action}.",
+            if isinstance(saved_provider := record.get("api_provider"), str):
+                action = manual_recovery_action(host, workspace, agent, saved_provider, record=record)
+                print(f"agent-box: Herdr could not recover the conversation automatically. In the original worktree, {action}.",
                       file=sys.stderr)
             else:
                 native = manual_recovery_action(host, workspace, agent, record=record)
@@ -2469,13 +2487,14 @@ def restore(key, *, allow_cold=True, attachment=None):
 def recovery_record_error(reason):
     box_attach = launcher_hint(False, "", "attach")
     host_attach = launcher_hint(True, "", "attach")
-    box_external = launcher_hint(False, "", "ext", "NAME", "PROVIDER")
-    host_external = launcher_hint(True, "", "ext", "NAME", "PROVIDER")
+    box_external = launcher_hint(False, "", "--no-tmux", "ext", "NAME", "PROVIDER")
+    host_external = launcher_hint(True, "", "--no-tmux", "ext", "NAME", "PROVIDER")
     return AgentBoxError(f"Herdr: {reason}. In the original workspace run {box_attach} for a box "
                          f"or {host_attach} for a host launch. After confirming the original process exited, "
-                         "use the provider's resume picker through agent-box for a native launch. "
-                         f"For an external launch, start a new session with {box_external} in a box or "
-                         f"{host_external} on the host. Use the original API name and provider for NAME and PROVIDER.")
+                         "use the provider's picker if you had a native conversation. To diagnose a startup failure, "
+                         "add --no-tmux before the provider in the original command. "
+                         f"For an external launch, use {box_external} in a box or {host_external} on the host. "
+                         "Use the original API name and provider for NAME and PROVIDER.")
 
 
 def _restore_record(key, allow_cold, attachment):
@@ -2554,7 +2573,8 @@ def _restore_record(key, allow_cold, attachment):
                         recorder.callback(discard_retired_status, opened)
                 elif finish:
                     session = runtime.TmuxSession(name, status_file, record["workspace"])
-                    status = session.recorded_status(host=options.host, strict=True, workspace_root=original_root)
+                    status = session.recorded_status(host=options.host, strict=True, workspace_root=original_root,
+                                                     api_provider=record["api_provider"])
                 else:
                     status = recorded_exit(status_file, strict=True)
             except BlockingIOError:
@@ -2672,14 +2692,17 @@ def _restore_record(key, allow_cold, attachment):
                 return AgentBoxError(f"{reason}. Inspect {manual_attach}. {after_exit}")
             return AgentBoxError(f"{reason}. In the original worktree, {manual_action}.")
 
+        try:
+            identity, binding_policy, stamp = read_binding(agent, key)
+        except (OSError, ValueError):
+            identity, binding_policy, stamp = None, None, None
+        if not identity and ended is not None:
+            diagnostic = startup_diagnostic(options.host, original_root, agent, record["api_provider"])
+            raise AgentBoxError(f"Herdr has no confirmed conversation for exit status {ended}. {diagnostic}")
         if record["api_provider"]:
             raise restart_refused("Herdr: the external provider has no automatic conversation resume")
         if policy(config) != record["policy"]:
             raise restart_refused("Herdr recovery: launch settings changed")
-        try:
-            identity, binding_policy, stamp = read_binding(agent, key)
-        except OSError:
-            identity, binding_policy, stamp = None, None, None
         if not allow_cold or not identity or not record["cold"] or (not options.host and not live and record["extra_mounts"]):
             raise restart_refused("Herdr cannot safely restore this conversation automatically")
         if options.host or box_running(runtime.inspect_workspace_container(record["container"])):

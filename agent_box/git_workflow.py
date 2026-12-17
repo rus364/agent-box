@@ -4,6 +4,7 @@ import os
 import re
 import select
 import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 from .errors import AgentBoxError
@@ -157,6 +158,76 @@ def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
 def _merge_base(cwd: Path, a: str, b: str) -> str | None:
     result = _run(['git', 'merge-base', a, b], cwd=cwd)
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _integration_preview(root, head, base_head):
+    """Keep Git's synthesized trees private and avoid executing custom drivers."""
+    drivers = _run(["git", "config", "--get-regexp", r"^merge\..*\.driver$"], cwd=root)
+    if drivers.returncode != 1:
+        return {"status": "unavailable"}
+    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+    # Git accepts C-quoted alternate paths, including ones with a colon.
+    alternate = '"' + objects.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    fmt = git(root, "rev-parse", "--show-object-format")
+    if fmt not in {"sha1", "sha256"}:
+        return {"status": "unavailable"}
+    # A bare scratch repository also prevents a newly configured driver
+    # from running between the config check and the preview.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(ORIGINAL_OBJECTS, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_SYSTEM=os.devnull, GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1")
+    with tempfile.TemporaryDirectory(prefix="agent-box-merge-preview-") as scratch:
+        initialized = subprocess.run(
+            ["git", "init", "--bare", f"--object-format={fmt}", "--template="],
+            cwd=scratch, env=env, timeout=5, capture_output=True,
+        )
+        if initialized.returncode:
+            return {"status": "unavailable"}
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate
+        result = subprocess.run(
+            ["git", "-c", "protocol.allow=never", "merge-tree", "--write-tree", "--name-only",
+             "-z", head, base_head],
+            cwd=scratch, env=env, timeout=10, capture_output=True,
+        )
+    tree, _, tail = result.stdout.partition(b"\0")
+    if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+        return {"status": "unavailable"}
+    if result.returncode == 0:
+        return {"status": "clean"}
+    if result.returncode == 1:
+        paths = tail.partition(b"\0\0")[0].split(b"\0")
+        paths = [os.fsdecode(path) for path in paths if path]
+        if paths:
+            return {"status": "conflicts", "paths": [ascii(path)[:160] for path in paths[:10]],
+                    "additional_paths": max(0, len(paths) - 10)}
+    return {"status": "unavailable"}
+
+
+def base_change(root, branch, base, head, base_head, task_id):
+    """Use the branch's actual integration target, with no fetch or ref updates."""
+    if not head or not base_head or _is_ancestor(root, base_head, head):
+        return None
+    change = {"branch": branch, "base": base, "head": head, "base_head": base_head}
+    if _is_ancestor(root, head, base_head):
+        return {**change, "status": "advanced",
+                "message": f"Base {base} advanced to {base_head[:12]} and already contains {branch} at {head[:12]}."}
+    try:
+        preview = _integration_preview(root, head, base_head)
+    except (AgentBoxError, OSError, subprocess.SubprocessError):
+        preview = {"status": "unavailable"}
+    status = preview["status"]
+    if status == "conflicts":
+        detail = "Conflicting paths: " + ", ".join(preview["paths"])
+        if preview["additional_paths"]:
+            detail += f" and {preview['additional_paths']} more"
+    elif status == "clean":
+        detail = "The integration preview is clean"
+    else:
+        detail = "No safe integration preview is available"
+    message = (f"Base {base} at {base_head[:12]} and {branch} at {head[:12]} have diverged. {detail}. "
+               f"From a clean {branch}, integrate {base} and resolve any conflicts there. "
+               f"Run agent-box workflow inspect {task_id}, then validate and review the resulting head.")
+    return {**change, "status": "diverged", "preview": preview, "message": message}
 
 
 def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE):
@@ -337,6 +408,14 @@ def task_branch(root, task):
 _DEFAULT_BASE: dict[str, str] = {}
 
 
+def tracking_base(root):
+    """The locally recorded default branch name, usable without a transport."""
+    result = _run(["git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], cwd=root)
+    if result.returncode == 0 and result.stdout.startswith("refs/remotes/origin/"):
+        return result.stdout.strip().removeprefix("refs/remotes/origin/")
+    raise AgentBoxError("Cannot determine origin's default branch; set refs/remotes/origin/HEAD")
+
+
 def default_base(root):
     """Origin's current default branch, asked of the remote before the local copy.
 
@@ -349,13 +428,7 @@ def default_base(root):
     if key not in _DEFAULT_BASE:
         url = effective_push_url(root)
         state = _query_origin(root, "HEAD", url) if url else None
-        name = state.default_branch if state else ""
-        if not name:
-            result = _run(["git", "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], cwd=root)
-            name = result.stdout.strip().removeprefix("origin/") if result.returncode == 0 else ""
-        if not name:
-            raise AgentBoxError("Cannot determine origin's default branch; set refs/remotes/origin/HEAD")
-        _DEFAULT_BASE[key] = name
+        _DEFAULT_BASE[key] = state.default_branch if state else tracking_base(root)
     return _DEFAULT_BASE[key]
 
 
@@ -661,24 +734,39 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None):
     except (OSError, subprocess.TimeoutExpired):
         tracking = {"status": "skipped", "reason": "Cannot inspect local remote-tracking ref"}
     state = _query_origin(root, base, url)
-    if (state is None or state.default_branch != base or state.branch_symbolic or not state.branch_sha
+    if state is not None and state.default_branch != base:
+        raise AgentBoxError(f"Live origin default branch is {state.default_branch}; local landing targeted {base}. "
+                            "Inspect the origin and refresh its local default branch reference before retrying.")
+    if (state is None or state.branch_symbolic or not state.branch_sha
             or state.default_branch_sha != state.branch_sha):
         raise AgentBoxError("Cannot establish origin's live default/base and published head")
-    if reviewed_fork is not None and state.branch_sha not in (reviewed_fork, accepted_head):
-        raise AgentBoxError("Origin's base differs from the reviewed fork; align the local and remote bases")
-    if not _is_ancestor(root, state.branch_sha, accepted_head):
-        raise AgentBoxError("Remote base is unknown or diverged; refusing automatic repair")
-    if local_branch_head(root, base) != accepted_head or push_destination(root) != url:
-        raise AgentBoxError("Local base or origin destination changed before publication")
-    if state.branch_sha != accepted_head:
-        lease = [f"--force-with-lease=refs/heads/{base}:{reviewed_fork}"] if reviewed_fork is not None else []
+    live = state.branch_sha
+    tracking_note = ""
+    if "old" in tracking and tracking["old"] != live:
+        tracking_note = f" Local tracking ref {tracking['ref']} is stale or missing."
+    if reviewed_fork is not None and live not in (reviewed_fork, accepted_head):
+        raise AgentBoxError(f"Origin's base differs from the reviewed fork (live {live[:12]})."
+                            + tracking_note + " Fetch origin and inspect the local and remote base before retrying.")
+    if not _is_ancestor(root, live, accepted_head):
+        raise AgentBoxError(f"Live origin base {base} at {live[:12]} is unknown or diverged."
+                            + tracking_note + " Fetch origin and inspect it before retrying.")
+    if local_branch_head(root, base) != accepted_head:
+        raise AgentBoxError("Local base moved before publication; inspect the local branch")
+    if push_destination(root) != url:
+        raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
+    if live != accepted_head:
+        # The ancestry check permits only a fast-forward. The lease binds it to
+        # the read of live origin even when local tracking data was stale.
+        lease = f"--force-with-lease=refs/heads/{base}:{live}"
         git(root, *_url_push_config_args(root, url), "push", "--no-force", "--no-mirror",
-            "--no-follow-tags", "--recurse-submodules=no", *lease, "--", url,
+            "--no-follow-tags", "--recurse-submodules=no", lease, "--", url,
             f"{accepted_head}:refs/heads/{base}", timeout=120)
     published = _query_origin(root, base, url)
     if (published is None or published.default_branch != base or published.branch_symbolic
             or published.branch_sha != accepted_head or published.default_branch_sha != accepted_head):
         raise AgentBoxError("Origin does not confirm the exact published default/base head")
+    if current_branch(root) != base or local_branch_head(root, base) != accepted_head:
+        raise AgentBoxError("Origin confirmed the accepted head, but the local base or checkout moved during publication")
     if "status" not in tracking:
         tracking = _sync_tracking(root, base, url, accepted_head, tracking)
     return {"branch": base, "head": accepted_head, "pushed": True, "tracking": tracking}

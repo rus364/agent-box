@@ -174,17 +174,23 @@ class TmuxSessionCommandTests(unittest.TestCase):
         self.assertIsNone(session.recorded_status())
         self.assertEqual(path.read_bytes(), b"3")
 
-    def test_failed_session_says_its_output_went_with_the_terminal(self):
-        """A pane dies with its session, so a failure to read is unrecoverable.
-
-        Reporting only the exit status is how a dead external Codex launch
-        looked like a bare '[exited]' with the reason already gone.
-        """
-        session = runtime.tmux_session("codex", self.state)
-        session.status_path.write_text("1\n")
-        with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            self.assertEqual(session.finish("box", 0), 1)
-        self.assertIn("--no-tmux", stderr.getvalue())
+    def test_failed_session_names_the_same_launch_mode_and_keeps_provider_status(self):
+        """The client may return zero even when the pane died before the provider could identify itself."""
+        for agent in runtime.LAUNCH_AGENTS:
+            for host in (False, True):
+                with self.subTest(agent=agent, host=host):
+                    session = runtime.tmux_session(agent, self.state)
+                    host_root = session.status_path.parent if host else None
+                    for provider in ("", "custom") if agent == "codex" else ("",):
+                        session.status_path.write_text("1\n")
+                        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                            self.assertEqual(session.finish(None if host else "box", 0, host_root=host_root,
+                                                            api_provider=provider), 1)
+                        selector = f"ext {provider} {agent}" if provider else agent
+                        self.assertIn(f"--no-tmux {selector}", stderr.getvalue())
+                        self.assertEqual("--host" in stderr.getvalue(), host)
+                        self.assertIn("status 1", stderr.getvalue())
+                        self.assertNotIn("resume", stderr.getvalue())
 
     def test_a_clean_session_end_is_reported_only_by_its_status(self):
         session = runtime.tmux_session("claude", self.state)
@@ -210,7 +216,9 @@ class TmuxSessionCommandTests(unittest.TestCase):
                       contextlib.redirect_stderr(io.StringIO()) as stderr):
                     self.assertEqual(session.finish(container, 0, host_root=host_root), 1)
                     self.assertEqual(session.finish(container, 5, host_root=host_root), 5)
-                    self.assertIn("could not determine the exit status", stderr.getvalue())
+                    self.assertIn("Could not determine the provider exit status", stderr.getvalue())
+                    self.assertIn("--no-tmux ext NAME codex", stderr.getvalue())
+                    self.assertIn("Tmux client status 5", stderr.getvalue())
                 session.status_path.unlink()
 
     def test_desktop_exit_reads_a_result_saved_during_the_pane_lookup(self):

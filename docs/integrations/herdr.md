@@ -93,7 +93,7 @@ rechecks linked-worktree Git access during cold recovery. Remote Control
 and other session-only flags retain live reattachment.
 
 Finish and close edits to Herdr App’s `programs.json`, Codex’s `hooks.json` and
-Claude’s `settings.json` before the first Desktop launch, saving the integration setting, running `agent-box config apply`,
+Claude’s `settings.json` before the first Desktop launch, running `agent-box config apply`,
 launching after a package update, or uninstalling. If a file changes during
 reconciliation and agent-box detects the conflict, it stops and reports the
 file. The checks compare the displaced and installed files, including their
@@ -118,8 +118,9 @@ several App profiles are open, set an absolute `HERDR_APP_HOME` to select one.
 Agent-box remembers the selected profile for configuration refresh and cleanup.
 Host entries use the installed
 provider CLI. Box entries use the workspace image and normal rootless Podman
-admission, including the project's mount and network policy. To turn off automatic detection, disable **Host → Herdr Desktop** in
-`agent-box config` and save. Standalone Herdr TUI uses a different runtime.
+admission, including the project's mount and network policy. To opt out,
+set `host.herdr_desktop` to `false` in the global configuration and run
+`agent-box config apply`. Standalone Herdr TUI uses a different runtime.
 
 **Status.** The provider reports working, waiting for permission or an answer,
 and done or ready for input. Child reports have separate IDs. The box receives
@@ -163,6 +164,11 @@ After a lost terminal connection, agent-box looks for the original, uniquely
 named tmux session first. This preserves work in progress and unanswered
 questions, including when another pane shares the box. The host uses its
 installed tmux and bash. The workspace image provides both for box sessions.
+
+If a pane exits before confirming a conversation, use its exit status and
+the `--no-tmux` command shown to diagnose the same host or box launch. Keep
+the original launch options. For an external launch whose recovery record
+is gone, replace `NAME` in the command with the original API name.
 
 After detaching, use `agent-box attach` or `agent-box --host attach` in another
 Herdr Desktop terminal to move the session there. The detach message includes

@@ -2929,7 +2929,8 @@ def joined_cluster_endpoint(workspace_id: str) -> tuple[str, str, int]:
     return (*instance, int(k3s.api_port(workspace_id)))
 
 
-def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, package: Path = PACKAGE_ROOT) -> WorkspaceContainerSpec | None:
+def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, package: Path = PACKAGE_ROOT, *,
+                            plain_launch=False) -> WorkspaceContainerSpec | None:
     """Read a live box under the keeper lock; recheck its ID when admitting exec."""
     name = workspace_container_name(workspace)
     state = workspace_runtime_state(workspace)
@@ -2975,20 +2976,28 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
         if not any(item.get("Source") == source and item.get("Destination") == destination
                    for item in current.get("Mounts", [])):
             raise AgentBoxError("running workspace box lacks its session snapshot mount; end it with agent-box stop and rerun")
-        desired = effective_config(runtime_config_base())
-        desired_network = requested_network(desired.box.network, options)
+        saved = effective_config(runtime_config_base())
+        desired_network = requested_network(shared.box.network, options)
+        authorized_network = requested_network(saved.box.network, options)
         try:
-            matches = networking.identity(desired_network) == networking.identity(shared.box.network)
-            if shared.box.k3s.enabled and sorted(networking.ports(desired.box.k3s.ports)) != sorted(networking.ports(shared.box.k3s.ports)):
+            desired = networking.identity(desired_network)
+            running = networking.identity(shared.box.network)
+            authorized = networking.identity(authorized_network)
+            if shared.box.k3s.enabled and sorted(networking.ports(saved.box.k3s.ports)) != sorted(networking.ports(shared.box.k3s.ports)):
                 raise AgentBoxError("requested k3s published ports differ from the running workspace; "
                                     "end it with agent-box stop and rerun")
         except ValueError as exc:
             raise AgentBoxError(f"invalid workspace network policy: {exc}") from None
-        if not matches:
-            raise AgentBoxError("requested network mode/ports differ from the running workspace "
-                                f"(running {shared.box.network.to_dict()}, requested {desired_network.to_dict()}); "
-                                "repeat its explicit network options or "
-                                "end it with agent-box stop and rerun")
+        if options.network is None and running[0] == "host" and authorized[0] != "host":
+            raise AgentBoxError("The running workspace uses host network access. Pass --network host to authorize "
+                                "that access or end it with agent-box stop and start an isolated box")
+        if options.host_ports is None and set(running[2]) - set(authorized[2]):
+            raise AgentBoxError("The running workspace forwards host services. Repeat its --host-port options "
+                                "or end it with agent-box stop before changing access")
+        if options.publish is None and any(not ipaddress.ip_address(port.address).is_loopback
+                                           for port in set(running[1]) - set(authorized[1])):
+            raise AgentBoxError("The running workspace publishes ports beyond localhost. Repeat its --publish "
+                                "options or end it with agent-box stop before changing access")
         cluster = joined_cluster_endpoint(workspace_identity(workspace)) if shared.box.k3s.enabled else None
         api_port = cluster[2] if cluster else None
         problem = networking.inspection_problem(shared.box.network, current, api_port)
@@ -3020,15 +3029,33 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
                 actual = max(covering, key=lambda item: len(Path(item["Destination"]).parts), default=None)
                 if (actual is None or bool(actual.get("RW")) == mount.read_only
                         or Path(actual["Source"]) / mount.path.relative_to(actual["Destination"]) != mount.path):
-                    raise AgentBoxError(f"--mount {mount.path} conflicts with the running workspace box's mounts; "
-                                        "end it with agent-box stop and rerun with the requested mount")
+                    access = "read-only" if mount.read_only else "writable"
+                    current_access = ("absent" if actual is None else "writable" if actual.get("RW") else "read-only")
+                    raise AgentBoxError(f"--mount {mount.path} requests a {access} bind; the running workspace's "
+                                        f"covering mount is {current_access} or has a different source. "
+                                        "End it with agent-box stop and rerun with the requested mount")
+        browser_mounts = verified_browser_mounts(policy, current)
+        if desired != running:
+            publish = "--publish" if options.publish else "--no-publish"
+            forward = "--host-port" if options.host_ports else "--no-host-ports"
+            conflicts = [label for label, wanted, actual in zip(("--network", publish, forward), desired, running)
+                         if wanted != actual]
+            # Omitting a request for broader access may safely join the more
+            # isolated box. Never suggest dropping an isolation requirement.
+            retry = (" Run plain ab to join the existing box." if plain_launch
+                     and [option.name for option in options.given()] == ["network"]
+                     and running[0] == "default" and desired[0] == "host"
+                     and saved.agents.default in {"claude", "codex"}
+                     else "")
+            raise AgentBoxError(f"{', '.join(conflicts)} conflicts with the running workspace network. "
+                                "To change it, end the box with agent-box stop and rerun." + retry)
         spec = WorkspaceContainerSpec(
             name, workspace_identity(workspace), labels.get(WORKSPACE_CONTAINER_BASE_CONFIG_LABEL, ""),
             labels.get(WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL, ""), bool(options.mounts), [], shared, state,
             policy_id, current["Id"], current["Image"],
             joined_cluster=cluster,
             recovery_config_hash=labels.get(WORKSPACE_CONTAINER_RECOVERY_CONFIG_LABEL, ""),
-            browser_mounts=verified_browser_mounts(policy, current),
+            browser_mounts=browser_mounts,
             binds={
                 Path(m["Destination"]): (Path(m["Source"]) if m.get("Type") in {"bind", "volume"} and m.get("Source") else None,
                                          not m.get("RW")) for m in current.get("Mounts", []) if m.get("Destination")
@@ -3383,7 +3410,8 @@ class TmuxSession:
             raise AgentBoxError(f"Could not reserve exit status for {self.name}: {exc}") from exc
         return reservation
 
-    def recorded_status(self, *, host=False, strict=False, workspace_root="", reservation=None) -> int | None:
+    def recorded_status(self, *, host=False, strict=False, workspace_root="", reservation=None,
+                        api_provider=None) -> int | None:
         with ExitStack() as stack:
             try:
                 rc, opened = stack.enter_context(exit_status(self.status_path))
@@ -3398,8 +3426,12 @@ class TmuxSession:
             if desktop_session(self.name):
                 # Preserve the record across finalization while a cold plan can still inspect it.
                 scope = herdr.workspace_recovery_scope(self.workspace_id, host, self.name) if self.workspace_id else None
-                if not herdr.retire_after_exit(*self.name.split("-", 1), rc, host=host, scope=scope, workspace=workspace_root):
+                if not herdr.retire_after_exit(*self.name.split("-", 1), rc, host=host, scope=scope,
+                                               workspace=workspace_root, api_provider=api_provider):
                     return rc
+            elif rc:
+                diagnostic = herdr.startup_diagnostic(host, workspace_root, self.name.partition("-")[0], api_provider)
+                warn(f"Session '{self.name}' exited with status {rc}. {diagnostic}")
             try:
                 discard_status(self.status_path, opened, host=host)
             except (AgentBoxError, OSError) as exc:
@@ -3407,10 +3439,11 @@ class TmuxSession:
             return rc
 
     def finish(self, container: str | None, rc: int, *, host_root: Path | None = None,
-               workspace_root: str = "", reservation=None) -> int:
+               workspace_root: str = "", reservation=None, api_provider: str | None = None) -> int:
         """Translate the tmux client's exit into the launch's own exit."""
         host, desktop = host_root is not None, desktop_session(self.name)
-        recorded = self.recorded_status(host=host, workspace_root=workspace_root, reservation=reservation)
+        recorded = self.recorded_status(host=host, workspace_root=workspace_root, reservation=reservation,
+                                        api_provider=api_provider)
         exists = False
         if recorded is None:
             if rc in {126, 127}:
@@ -3421,21 +3454,14 @@ class TmuxSession:
                       tmux_session_exists(container, self.name))
             if desktop and not exists:
                 # The recorder can finish between the first read and the pane lookup.
-                recorded = self.recorded_status(host=host, workspace_root=workspace_root)
-                if recorded is None and rc == 0:
-                    warn(f"could not determine the exit status for Desktop session '{self.name}'")
-                    return 1
+                recorded = self.recorded_status(host=host, workspace_root=workspace_root, api_provider=api_provider)
+                if recorded is None:
+                    diagnostic = herdr.startup_diagnostic(host, workspace_root, self.name.partition("-")[0], api_provider)
+                    status = f" Tmux client status {rc}." if rc else ""
+                    warn(f"Could not determine the provider exit status for Desktop session '{self.name}'.{status} "
+                         f"{diagnostic}")
+                    return rc or 1
         if recorded is not None:
-            if recorded:
-                # The pane dies with its session and the terminal is restored,
-                # so a command that fails before anyone can read it -- an
-                # agent-box error raised before the CLI starts included --
-                # leaves an exit code and nothing else on screen.
-                print(
-                    f"agent-box: session '{self.name}' exited with status {recorded}; what it "
-                    "printed went with the terminal -- rerun with --no-tmux to see it",
-                    file=sys.stderr,
-                )
             return recorded
         if exists:
             location = "on the host" if host else "in this workspace's box"
@@ -3951,8 +3977,9 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     # the existing helpers' argv spelling into exec_argv's compact form.
     # Other agents may also run managed Claude children.
     # Listed before user flags so an explicit box.env.set still wins.
+    display = ["NO_COLOR"] if "NO_COLOR" in env else []
     return [f"TERM={env.get('TERM', 'xterm-256color')}", f"{PRESSURE_REAP_OPT_OUT}=1",
-            *(item[6:] for item in forwarded)], env
+            *display, *(item[6:] for item in forwarded)], env
 
 
 DOCTOR_SCRIPT = r'''
@@ -4338,7 +4365,8 @@ def _runtime_main(
     ensure_state_dirs()
     ensure_refresh_token()
     options, requested = nested_launch_options(options)
-    existing = existing_workspace_spec(workspace, options, script_dir)
+    existing = existing_workspace_spec(workspace, options, script_dir,
+                                       plain_launch=not args and not api_provider)
     config = launch_config(options, box_policy=existing.creation_config._box_policy if existing else None)
     agent, rest = config.agents.default, args
     if args and args[0] in BOX_COMMANDS:
@@ -4711,7 +4739,7 @@ def _runtime_main(
                 current = inspect_workspace_container(spec.name)
                 crashed = (rc != 0 or not current or current.get("State", {}).get("Status") != "running"
                            or session.name not in tmux_sessions(spec.name, strict=True, desktop=True))
-            rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root))
+            rc = session.finish(spec.name, rc, workspace_root=str(workspace.host_root), api_provider=api_provider)
     except BaseException as exc:
         herdr_rollback.close()
         if started_cluster is not None and started_cluster.rollback:
@@ -4824,7 +4852,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
                 process = start(argv)
         rc = process.wait()
         if ordinary:
-            recorded = ordinary.recorded_status(reservation=reservation)
+            recorded = ordinary.recorded_status(reservation=reservation, workspace_root=str(workspace.host_root))
             if recorded is not None:
                 rc = recorded
     if herdr.terminal(True):
@@ -6140,7 +6168,8 @@ def _host_main(
 
                         try:
                             return host_tmux_launch(workspace, agent, desktop_command, desktop_env, tmux, herdr_key=key,
-                                                    before_start=prepare_recovery, on_started=commit_recovery)
+                                                    before_start=prepare_recovery, on_started=commit_recovery,
+                                                    api_provider=api_provider)
                         except HerdrStateUnavailable as exc:
                             if herdr.recovering():
                                 raise
@@ -6148,7 +6177,7 @@ def _host_main(
                             command = [*helper(False), "_herdr-pane", agent, "--status-only", *command]
                             env[herdr.HELPERS_ENV] = str(Path(tmux).resolve())
                 try:
-                    return host_tmux_launch(workspace, agent, command, env, tmux)
+                    return host_tmux_launch(workspace, agent, command, env, tmux, api_provider=api_provider)
                 finally:
                     if herdr_terminal:
                         herdr.clear_status()
@@ -6256,7 +6285,8 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
-                     environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None, on_started=None) -> int:
+                     environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
+                     on_started=None, api_provider: str | None = None) -> int:
     from .paths import private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
@@ -6349,7 +6379,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
         crashed = herdr_key and herdr.recorded_exit(session.status_path)
         if herdr_key and crashed is None:
             crashed = rc != 0 or name not in tmux_sessions(None, host_root=root, strict=True, desktop=True)
-        rc = session.finish(None, rc, host_root=root, workspace_root=str(workspace.host_root))
+        rc = session.finish(None, rc, host_root=root, workspace_root=str(workspace.host_root), api_provider=api_provider)
         return herdr.recover_crash(herdr_key, rc) if crashed else rc
     except OSError:
         if not launch_finished:
@@ -6433,7 +6463,8 @@ def host_session_main(args: list[str], *, stop: bool = False, workspace_root: st
         with ExitStack() as attachment:
             reservation = ordinary.reserve_attachment(attachment)
             rc = subprocess.call(argv, env=host_tmux_env())
-            rc = ordinary.finish(None, rc, host_root=root, reservation=reservation)
+            rc = ordinary.finish(None, rc, host_root=root, workspace_root=str(workspace.host_root),
+                                 reservation=reservation)
     else:
         rc = subprocess.call(argv, env=host_tmux_env())
     if herdr.terminal(True):

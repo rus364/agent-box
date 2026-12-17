@@ -17,7 +17,13 @@ from .mounts import verify_mounted_object
 NOTIFY_KEY = "agent-box-notify"
 HERDR_KEY = "agent-box-herdr"
 NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec agent-box notify agy"}]}
-_STATUSLINE = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
+_STATUSLINE_COMMAND = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
+_STATUSLINE = {**_STATUSLINE_COMMAND, "enabled": True, "stack_with_default": True}
+_HIDDEN_STATUSLINE = {**_STATUSLINE, "enabled": False}
+_NATIVE_EMPTY_STATUSLINES = {
+    f"statusLine:empty-command:{enabled}": {"type": "", "command": "", "enabled": enabled}
+    for enabled in (True, False)
+}
 _STATUSLINE_KEY = "statusLine"
 # Keep only the original empty shape in the two-phase record. These labels
 # are distinct from generated permission rules and absolute skill paths.
@@ -27,7 +33,7 @@ _EMPTY_STATUSLINE = "statusLine:{}"
 _NULL_STATUSLINE = "statusLine:null"
 _EMPTY_ENTRIES = "entries:[]"
 _PERMISSION_SLOTS = (_EMPTY_PERMISSIONS, _EMPTY_ALLOW)
-_STATUSLINE_SLOTS = (_STATUSLINE_KEY, _EMPTY_STATUSLINE, _NULL_STATUSLINE)
+_STATUSLINE_SLOTS = (_STATUSLINE_KEY, _EMPTY_STATUSLINE, _NULL_STATUSLINE, *_NATIVE_EMPTY_STATUSLINES)
 _SETTINGS_SLOTS = {*_PERMISSION_SLOTS, *_STATUSLINE_SLOTS}
 WORKSPACE_SETUP = ".agent-box-workspace-setup"
 _WORKFLOW_FILE_RULES = ("read_file(", "write_file(")
@@ -340,10 +346,28 @@ def _publish(path, data, changed, original, info, marker_path=None, ownership=No
     return changed
 
 
-def _custom_statusline(value, enabled):
-    return value not in (None, {}, _STATUSLINE) and (
-        enabled or isinstance(value, dict) and value.get("command") == _STATUSLINE["command"]
-    )
+def _empty_statusline_slot(value):
+    if value is None:
+        return _NULL_STATUSLINE
+    if value == {}:
+        return _EMPTY_STATUSLINE
+    if isinstance(value, dict) and type(value.get("enabled")) is bool:
+        return next((slot for slot, native in _NATIVE_EMPTY_STATUSLINES.items() if value == native), None)
+    return None
+
+
+def _owned_statusline(value):
+    # The native toggle only changes visibility. Presentation and command edits
+    # still relinquish ownership.
+    return (value == _STATUSLINE_COMMAND or isinstance(value, dict) and type(value.get("enabled")) is bool
+            and value in (_STATUSLINE, _HIDDEN_STATUSLINE))
+
+
+def _custom_statusline(value, enabled, owned=False):
+    active = _owned_statusline(value) and value == _STATUSLINE
+    return (_empty_statusline_slot(value) is None and not active
+            and not (owned and _owned_statusline(value))
+            and (enabled or isinstance(value, dict) and value.get("command") == _STATUSLINE["command"]))
 
 
 def reconcile_settings(root, *, workflow_permissions=None, statusline=None, container=False,
@@ -400,22 +424,26 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
                 owned_rules = retained_rules
         if statusline is not None:
             current = data.get(_STATUSLINE_KEY)
-            if statusline and current in (None, {}):
-                if _STATUSLINE_KEY not in data:
-                    statusline_slot = _STATUSLINE_KEY
-                else:
-                    statusline_slot = _NULL_STATUSLINE if current is None else _EMPTY_STATUSLINE
+            vacant = _empty_statusline_slot(current)
+            owned_line = bool(statusline_slot and _owned_statusline(current))
+            if statusline and vacant:
+                statusline_slot = vacant if _STATUSLINE_KEY in data else _STATUSLINE_KEY
                 data[_STATUSLINE_KEY] = _STATUSLINE.copy()
                 changed = True
-            elif not (statusline and current == _STATUSLINE):
-                if statusline_slot and current == _STATUSLINE:
+            elif statusline and owned_line:
+                if current == _STATUSLINE_COMMAND:
+                    data[_STATUSLINE_KEY] = _STATUSLINE.copy()
+                    changed = True
+            else:
+                if not statusline and owned_line:
                     if statusline_slot == _STATUSLINE_KEY:
                         del data[_STATUSLINE_KEY]
                     else:
-                        data[_STATUSLINE_KEY] = None if statusline_slot == _NULL_STATUSLINE else {}
+                        empty = {} if statusline_slot == _EMPTY_STATUSLINE else _NATIVE_EMPTY_STATUSLINES.get(statusline_slot)
+                        data[_STATUSLINE_KEY] = empty
                     changed = True
                 statusline_slot = None
-            if report is not None and _custom_statusline(current, statusline):
+            if report is not None and _custom_statusline(current, statusline, owned_line):
                 report.append(f"preserved custom Antigravity statusLine in {path}")
         added = list(owned_rules)
         if owned_rules and permission_slot:
@@ -590,6 +618,9 @@ def check_profile(root=None):
                 statusline = content.get("statusLine")
                 if statusline is not None and not isinstance(statusline, dict):
                     errors.append(f"Invalid statusLine in {path}: expected an object")
+                elif (_owned_statusline(statusline) and statusline == _HIDDEN_STATUSLINE
+                      and config.agents.agy.statusline):
+                    warnings.append(f"Antigravity status line is hidden in {path}. Use /statusline to show it.")
                 elif _custom_statusline(statusline, config.agents.agy.statusline):
                     warnings.append(f"Custom Antigravity statusLine in {path}")
                 if check_saved_permissions:

@@ -102,6 +102,20 @@ def _managed_signals():
                               "interrupted") from None
 
 
+def note_tool_issue(metadata, category, name=None):
+    """Provider event fields may carry arbitrary text, even in a tool name."""
+    from .role_tools import DIAGNOSTIC_TOOLS
+
+    if isinstance(name, str):
+        name = name.removeprefix("mcp__scope__")
+    item = {"category": category}
+    if name in DIAGNOSTIC_TOOLS:
+        item["tool"] = name
+    issues = metadata.setdefault("provider_tool_issues", [])
+    if item not in issues and len(issues) < 20:
+        issues.append(item)
+
+
 class ProviderFailure(AgentBoxError):
     def __init__(self, message, category="provider-error", *, stage="execution", reason=None):
         super().__init__(message)
@@ -683,6 +697,13 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
                               category, stage=stage, reason=reason)
     if provider == "claude":
         if envelope.get("permission_denials"):
+            denials = envelope["permission_denials"]
+            if isinstance(denials, list):
+                for entry in denials[:20]:
+                    name = entry.get("tool_name") if isinstance(entry, dict) else None
+                    kind = ("out_of_scope" if isinstance(name, str) and not name.startswith("mcp__scope__")
+                            else "permission_denied")
+                    note_tool_issue(metadata, kind, name)
             if on_denied_report and isinstance(envelope.get("result"), str):
                 on_denied_report(envelope["result"])
             raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied")
@@ -1029,13 +1050,21 @@ def codex_usage(stream):
     """The final text omits both turn counters and client-side tool failures."""
     totals = {}
     complete = True
-    denied = False
+    issues, active = {}, {}
     for event in json_events(stream, RESPONSE_LIMIT):
-        if event.get("type") == "item.completed":
-            item = event.get("item")
-            if (isinstance(item, dict) and item.get("type") == "mcp_tool_call"
-                    and item.get("server") == "scope" and item.get("status") == "failed"):
-                denied = True
+        kind = event.get("type")
+        item = event.get("item")
+        if kind in ("item.started", "item.completed") and isinstance(item, dict) and item.get("type") == "mcp_tool_call":
+            index, name = item.get("id"), item.get("tool")
+            if item.get("server") != "scope":
+                note_tool_issue(issues, "out_of_scope")
+            elif kind == "item.started" and isinstance(index, str):
+                active[index] = name
+            elif kind == "item.completed":
+                if isinstance(index, str):
+                    active.pop(index, None)
+                if item.get("status") == "failed":
+                    note_tool_issue(issues, "operation_failed", name)
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
@@ -1047,8 +1076,10 @@ def codex_usage(stream):
     if not complete:
         totals.pop("total_tokens", None)
     counters = response_metadata({"usage": totals or None})
-    if denied:
-        counters["scope_failed"] = True
+    for name in active.values():
+        note_tool_issue(issues, "operation_incomplete", name)
+    if issues:
+        counters.update(scope_failed=True, **issues)
     return counters
 
 
@@ -1303,6 +1334,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             return evidence
 
         def record(exc, stdout=None, stderr=None):
+            if scoped and role == "worker" and (entries := role_tools.read_diagnostics(private)):
+                metadata["tool_diagnostics"] = [{key: item[key] for key in ("tool", "code")} for item in entries]
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
@@ -1473,6 +1506,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         metadata["response_source"] = "stdout.turn.failed"
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
+                denial = None
+                if route["provider"] == "codex":
+                    counters = codex_usage(stdout.buffer)
+                    metadata["usage"] = counters["usage"]
+                    if scoped and counters.get("scope_failed"):
+                        metadata["provider_tool_issues"] = counters["provider_tool_issues"]
+                        denial = "Codex reported a scoped tool failure; inspect effects"
                 stderr.buffer.seek(0)
                 error = stderr.buffer.read(STDERR_LIMIT).decode("utf-8", errors="replace")
                 if mini:
@@ -1494,13 +1534,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
                     output = stdout.buffer.read(RESPONSE_LIMIT + 1)
-                denial = None
-                if route["provider"] == "codex":
-                    counters = codex_usage(stdout.buffer)
-                    metadata["usage"] = counters["usage"]
-                    if scoped and counters.get("scope_failed"):
-                        denial = "Codex could not complete a scoped tool call; inspect effects"
                 if scoped and (failed.exists() or (private / "tracker-pending").exists()):
+                    if (private / "tracker-pending").exists():
+                        note_tool_issue(metadata, "operation_incomplete", "tracker")
                     denial = denial or "Managed role tool failed; inspect effects"
                 if denial and (not checkpoint_report or process.returncode):
                     raise ProviderFailure(denial, "denied")
@@ -1533,12 +1569,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     # Failed reads are returned as tool data so the agent can
                     # identify partial writes in a recoverable error report.
                     if status != "ERROR" and any(private.glob("pending-read-*")):
+                        note_tool_issue(metadata, "operation_incomplete", "tracker")
                         raise ProviderFailure("Unresolved tracker read; inspect effects", "denied",
                                               reason="unresolved tracker read")
                     if route.get("assignment", {}).get("source") and status in ("UPDATED", "UNCHANGED") and (
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
                             or (status == "UPDATED") != (private / "tracker-verified").exists()
                             or (status == "UNCHANGED" and (private / "tracker-attempted").exists())):
+                        if any(private.glob("journal-*")):
+                            note_tool_issue(metadata, "operation_incomplete", "tracker")
                         raise ProviderFailure("Sync report does not match tracker tool activity", "invalid-report",
                                               reason="sync outcome contradicts tracker activity")
                 if summary and (not reading or not role_tools.reading_delivered(private, reading)):

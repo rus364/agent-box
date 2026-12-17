@@ -120,7 +120,7 @@ def pause(root, adapter, task, *, push, reason, resume_when):
                     "Backlog tasks first need the user's decision to return to Ready"}
 
 
-def resume(root, adapter, task):
+def resume(root, adapter, task, *, config=None):
     from .workflow import begin
 
     gw.require_clean(root)
@@ -147,6 +147,6 @@ def resume(root, adapter, task):
     verify_local(root, branches)
     # Existing begin owns claim/resume and provenance. It may not create a new
     # base-derived branch here: both expected refs were resolved and preserved.
-    result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True)
+    result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config)
     return {**result, "warnings": warnings + result["warnings"],
             "next": f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed"}

@@ -19,7 +19,7 @@ from workflow_fixtures import codex_reply
 class ProviderRunnerTests(unittest.TestCase):
     def test_scoped_worker_rejects_client_side_cancellation_even_with_a_success_message(self):
         """Codex exec can cancel a write before the scope server sees it and still exit zero."""
-        from agent_box import config, provider_runner as runner
+        from agent_box import config, provider_runner as runner, workflow
 
         def launch(command, **kwargs):
             self.assertNotIn("workspace-write", command)
@@ -45,6 +45,81 @@ class ProviderRunnerTests(unittest.TestCase):
                 runner.run(route, "worker", root, "brief")
             self.assertEqual(caught.exception.category, "denied")
             self.assertFalse(caught.exception.before_work)
+            diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
+            self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
+
+    def test_scoped_worker_can_correct_a_read_range_but_cannot_erase_a_denial(self):
+        """An oversized authorized read is correctable, even though a failed write or denied path remains fatal."""
+        import tomllib
+        from agent_box import config, provider_runner as runner, role_tools, workflow
+
+        def launch(command, **kwargs):
+            setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
+            scope_path = tomllib.loads(setting)["mcp_servers"]["scope"]["args"][-1]
+            scope = json.loads(Path(scope_path).read_bytes())
+            calls = [dict(method="tools/list")]
+            if rejection:
+                tool, args, _ = rejection
+                calls.append(dict(method="tools/call", params=dict(name=tool, arguments=args)))
+            for tool, args in (
+                    ("inspect_path", {"entry": "source.txt", "limit": 9000}),
+                    ("inspect_path", {"entry": "source.txt", "start": 2, "limit": 2000}),
+                    ("save_file", {"entry": "change.txt", "text": "worker edit"})):
+                calls.append(dict(method="tools/call", params=dict(name=tool, arguments=args)))
+            requests = "\n".join(json.dumps(dict(call, id=i)) for i, call in enumerate(calls))
+            with patch.object(sys, "stdin", io.StringIO(requests)), patch.object(sys, "stdout", io.StringIO()) as replies:
+                role_tools.serve(scope)
+            catalog, *results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
+            read_tool = next(tool for tool in catalog["tools"] if tool["name"] == "inspect_path")
+            self.assertEqual(read_tool["inputSchema"]["properties"]["limit"],
+                             {"type": "integer", "minimum": 1, "maximum": 2000})
+            self.assertIn("limit 1..2000", read_tool["description"])
+            if rejection:
+                self.assertTrue(results.pop(0)["isError"])
+            retry, read, save = results
+            self.assertFalse(retry.get("isError"))
+            self.assertIn("limit 1..2000", retry["content"][0]["text"])
+            self.assertEqual(read["content"][0]["text"].splitlines(), ["2\tsource line"])
+            self.assertEqual(save["content"][0]["text"], "Saved")
+            self.assertEqual(Path(scope["failed"]).exists(), bool(rejection))
+            if "-o" in command:
+                Path(command[command.index("-o") + 1]).write_text("worker report")
+            codex_reply(kwargs["stdout"], "worker report")
+            return unittest.mock.Mock(returncode=0)
+
+        settings = config.Config()
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=settings),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.subprocess, "Popen", side_effect=launch) as popen):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "source.txt").write_text("first line\nsource line\n")
+            route = dict(provider="codex", model="fixture", effort="high",
+                         fallbacks=[dict(provider="codex", model="fallback", effort="high")])
+            assignment = {"writes": ["change.txt", "private-write.txt"]}
+            for rejection in (
+                    None,
+                    ("inspect_path", {"entry": "../private-read.txt", "limit": 8000}, "path_outside_scope"),
+                    ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17},
+                     "tool_error")):
+                with self.subTest(tool=rejection and rejection[0]):
+                    popen.reset_mock()
+                    (root / "change.txt").unlink(missing_ok=True)
+                    if rejection:
+                        with self.assertRaises(workflow.ProviderFailures) as failed:
+                            workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
+                        diagnostic = workflow.diagnostic_path(failed.exception.failures[0])
+                        self.assertEqual(diagnostic["category"], "denied")
+                        self.assertEqual(diagnostic["tool_diagnostics"], [{"tool": rejection[0], "code": rejection[2]}])
+                        for private in ("private-read.txt", "private-write.txt", "private argument", "worker report"):
+                            self.assertNotIn(private, json.dumps(diagnostic))
+                        self.assertFalse((root / "private-write.txt").exists())
+                    else:
+                        result = workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
+                        self.assertEqual(result["report"], "worker report")
+                    self.assertEqual((root / "change.txt").read_text(), "worker edit")
+                    popen.assert_called_once()
 
     def test_summary_exposes_only_the_supplied_pages(self):
         """An oversized assignment does not grant a scout access to the checkout."""

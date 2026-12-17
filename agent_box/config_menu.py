@@ -38,10 +38,12 @@ HELP = {
     "box.network.mode": "default keeps isolated networking. host shares host localhost and ports, including nested containers; wildcard listeners may reach the LAN. Global only; --network overrides one container lifetime. Not native --host execution.",
     "box.network.ports": "JSON list of [IP:]HOST:CONTAINER[/tcp|udp] workspace publications. Default 127.0.0.1 and TCP. Use [::1] for IPv6. An explicit non-loopback IP makes the service accessible from other computers (global/CLI only). Applications must listen on the container interface, not only localhost. Example: [\"8080:3000\"].",
     "box.network.host_ports": "JSON list of HOST:WORKSPACE[/tcp|udp] forwards into workspace localhost, such as [\"5432:15432\"]. Global only, off by default. Requires pasta. No host filesystem access; all processes in the workspace can use the selected host service.",
+    "usage": "Shared usage blocks for agent-box usage all and agent-box status lines on the host and in workspaces. Global only.",
     "agents": "Which agent starts, how agents run, and which provider APIs and host variables they may use.",
     "box": "What the workspace box is built with, the k3s cluster and nested Podman storage beside it, sound, and its environment.",
     "credentials": "Host identity and credentials the box's own tools may use. Everything that exposes a credential is off by default.",
     "host": "Host-owned notifications, personal desktop browser access and Claude skill links. Global only.",
+    "host.herdr_desktop": "Verified Herdr Desktop terminals use automatic registration. An explicit false in the global configuration opts out.",
     "workflow.language": ("Engineering language, such as English or Deutsch: code comments, docstrings, documentation, commits, "
                  "pull requests and review replies. Also the tracker fallback unless Tracker language overrides it. "
                  "Empty keeps English for engineering and each task's language for the tracker. "
@@ -54,19 +56,19 @@ HELP = {
     "agents.claude.telegram_channel": "Start Claude with Anthropic's official Telegram channel plugin. This requires its host-side setup and exposes the session through that channel.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
     "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
-    "agents.claude.statusline": "Claude's status line and usage blocks shared with `agent-box usage all`. Global only; changes apply after Save and apply.",
+    "agents.claude.statusline": "Activate the agent-box renderer in Claude. Configure its usage blocks under Usage. Changes apply after Save and apply.",
     "agents.claude.statusline.enabled": "Keep Claude's status line pointed at agent-box. An existing user-owned status line is never overwritten.",
     "agents.claude.statusline.claude_usage": "Show Claude usage in the status line and `agent-box usage all`. Off skips Claude usage collection, API calls and token refresh for these displays. Explicit `usage claude` still works.",
     "agents.claude.statusline.codex_usage": "Show Codex usage in the status line and `agent-box usage all`. Off skips Codex usage collection and API calls for these displays. Explicit `usage codex` still works.",
     "agents.claude.statusline.mcode_usage": "Show MiniMax subscription limits in the status line and `agent-box usage all`. Off skips MiniMax account reads and requests for these displays. Explicit `usage mcode` still works.",
     "agents.claude.statusline.custom_usage": "Show the custom command block in the status line and `agent-box usage all`. Off skips running the command and keeps its saved text.",
-    "agents.claude.statusline.command": "Extra segment in Claude's status line and `agent-box usage all`: shell command whose first output line is shown after provider usage; empty shows nothing. Runs where the line is drawn (Claude's status line runs inside the box), cached 60s, 5s timeout, failures show —. Pass keys via environment, not in the command.",
+    "agents.claude.statusline.command": "Shell command whose first line appears after built-in provider usage. Runs in the host or workspace drawing the line, with a 60s cache and a 5s timeout. An empty command adds no segment. Use environment variables for secrets.",
     "agents.codex": "Codex interactive session settings, including --host.",
     "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
     "agents.agy.remote_control": "Request Remote Control for new interactive Antigravity sessions on the host or in a box. Requires Google sign-in. Resume, API-key billing and explicit settings keep their native launch behavior.",
     "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to Antigravity container sessions. Host launches keep native permissions.",
     "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations. Grant its sandbox read/write access to the dedicated workflow state directory. Existing ask and deny rules take precedence.",
-    "agents.agy.statusline": "Install agent-box statusline in Antigravity's empty statusLine slot. Existing custom commands stay in place.",
+    "agents.agy.statusline": "Add the agent-box line alongside Antigravity's native status display in the host and workspace. A native command keeps its slot. Use Antigravity's /statusline toggle to show or hide the custom line and Usage to choose its blocks.",
     "agents.claude.statusline.agy_usage": "Show Antigravity subscription limits in the status line and agent-box usage all. Status redraws use session data or cache. Explicit usage agy can query the CLI.",
     "agents.codex.remote_control": (
         "Request Remote Control through a private app-server for new interactive Codex sessions. "
@@ -116,7 +118,6 @@ HELP = {
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
-    "host.herdr_desktop": "Automatically recognize interactive launches from Herdr Desktop. The first one sets up recovery and optional menu shortcuts for host and box sessions.",
     "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
     "host.personal_browser.enabled": "Requires Playwright Extension in the chosen profile. At launch, missing registration opens its store page; install it and start a new session. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
@@ -357,7 +358,7 @@ HOST_CHOICES = {("credentials", "registries", "hosts"), ("credentials", "registr
 # Presentation follows the user's decisions, not dataclass serialization order.
 MENU_GROUPS = {
     (): (
-        ("", ("agents", "box", "credentials", "tracker", "workflow", "host")),
+        ("", ("agents", "usage", "box", "credentials", "tracker", "workflow", "host")),
     ),
     ("agents",): (
         ("Launch", ("default",)),
@@ -373,7 +374,7 @@ MENU_GROUPS = {
         ("", ("git", "github", "gitlab", "registries", "kubernetes", "cloud")),
     ),
     ("host",): (
-        ("", ("notifications", "personal_browser", "herdr_desktop", "claude_skill_links")),
+        ("", ("notifications", "personal_browser", "claude_skill_links")),
     ),
     ("workflow",): (
         ("Workflow", ("enabled",)),
@@ -420,9 +421,26 @@ MENU_GROUPS = {
 }
 
 
+USAGE_PATH = ("agents", "claude", "statusline")
+USAGE_FIELDS = ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage", "command")
+
+
+def usage_storage_path(path):
+    if len(path) == 2 and path[0] == "usage":
+        return (*USAGE_PATH, path[1])
+    return path
+
+
 def menu_keys(data, path=(), *, include_storage=False):
-    if path == ("workflow", "review") and not include_storage:
-        data = {key: value for key, value in data.items() if key != "final_reviewer"}
+    if not include_storage:
+        hidden = {("workflow", "review"): ("final_reviewer",), ("host",): ("herdr_desktop",),
+                  USAGE_PATH: USAGE_FIELDS}
+        if path == ("usage",):
+            return [key for key in USAGE_FIELDS if key in data]
+        if path in hidden:
+            data = {key: value for key, value in data.items() if key not in hidden[path]}
+        if not path:
+            data = {**data, "usage": None}
     rel = external(path)
     if rel and len(rel) == 3 and rel[1] == 'models':
         return [key for key in data if key != 'discovered' and (key not in ('mcode', 'agy') or include_storage)]
@@ -514,7 +532,7 @@ def json_field(path):
 
 def help_for(path):
     """Return complete help for every static and generated menu entry."""
-    dotted = ".".join(path)
+    dotted = ".".join(usage_storage_path(path))
     if path[0] == "workflow" and path[-1] == "speed":
         return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher provider usage/cost. "
                 "Explicit speed uses managed CLI and is independent of effort.")
@@ -1419,7 +1437,9 @@ def edit(config, *, project=None):
             rows = []
             model_values = menu_model_values(data, path, draft)
             for key, label in zip(keys, labels):
-                value, full = (model_values[key] if model_values else data[key]), (*path, key)
+                full = usage_storage_path((*path, key))
+                value = (draft["agents"]["claude"]["statusline"] if full == ("usage",)
+                         else model_values[key] if model_values else data[key])
                 if isinstance(value, dict) and not json_field(full):
                     shown = ">"
                 elif isinstance(value, bool):
@@ -1453,7 +1473,7 @@ def edit(config, *, project=None):
                 selected_path = (*path, keys[selected])
                 hint, help_title = help_for(selected_path), ".".join(selected_path)
                 if project_mode:
-                    hint = ("Global only. Edit in agent-box config. " if project_field(selected_path) is None
+                    hint = ("Global only. Edit in agent-box config. " if project_field(usage_storage_path(selected_path)) is None
                             else "R: Inherit global (remove override; follow future global changes). "
                             + ("Copy current global unavailable: no global value for this project identity field. "
                                if default_value(selected_path, global_values) is None
@@ -1500,9 +1520,13 @@ def edit(config, *, project=None):
             elif key in ("\x1b", curses.KEY_LEFT):
                 return None
             elif key in ("r", "R", "g", "G") and selected < len(keys):
-                full = (*path, keys[selected])
+                full = usage_storage_path((*path, keys[selected]))
                 if project_mode and project_field(full) is None:
                     notice = "Global only"
+                elif full == ("usage",) and key in ("r", "R"):
+                    block = draft["agents"]["claude"]["statusline"]
+                    block.update({field: default_value((*USAGE_PATH, field), defaults) for field in USAGE_FIELDS})
+                    notice = "Reset to default: usage blocks restored in draft"
                 elif project_mode and key in ("r", "R"):
                     data[keys[selected]] = remove_override(full)
                     notice = "Inherit global: override removed; following global values"
@@ -1525,6 +1549,14 @@ def edit(config, *, project=None):
                                 current = current[part]
                             data[keys[selected]] = current
                         else:
+                            if full == ("host",):
+                                value["herdr_desktop"] = data["host"]["herdr_desktop"]
+                            if USAGE_PATH[:len(full)] == full:
+                                current = draft["agents"]["claude"]["statusline"]
+                                target = value
+                                for part in USAGE_PATH[len(full):]:
+                                    target = target[part]
+                                target.update({field: current[field] for field in USAGE_FIELDS})
                             if rel and len(rel) == 2 and rel[1] == 'models':
                                 value['discovered'] = data[keys[selected]]['discovered']
                             data[keys[selected]] = value
@@ -1676,7 +1708,12 @@ def edit(config, *, project=None):
                         else:
                             return EditResult(result, project=overrides)
                     continue
-                name, full, value = keys[selected], (*path, keys[selected]), data[keys[selected]]
+                name = keys[selected]
+                full = usage_storage_path((*path, name))
+                if full == ("usage",):
+                    menu(screen, draft["agents"]["claude"]["statusline"], full)
+                    continue
+                value = data[name]
                 if model_values:
                     value = model_values[name]
                 if project_mode and project_field(full) is None:
@@ -1742,7 +1779,8 @@ def edit(config, *, project=None):
                     menu(screen, value, full)
                 else:
                     initial = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
-                    changed = input_value(screen, " / ".join(label_for(part, full[:index]) for index, part in enumerate(full)),
+                    displayed = (*path, name)
+                    changed = input_value(screen, " / ".join(label_for(part, displayed[:index]) for index, part in enumerate(displayed)),
                                           initial, secret(full, value, editing=True))
                     if changed is not None:
                         try:

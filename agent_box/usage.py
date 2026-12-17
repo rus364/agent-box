@@ -37,14 +37,13 @@ STATUSLINE_SEPARATOR = " │ "
 #: is why colour is applied by the multi-segment lines only (the status line
 #: and `usage all`); a single-provider `usage claude` / `usage codex` names
 #: its provider in the command itself and prints plain.
-CONTEXT_COLOR = "38;5;140"   # muted violet
-CLAUDE_COLOR = "38;5;173"    # muted terracotta
-CODEX_COLOR = "38;5;110"     # muted steel blue
-MCODE_COLOR = "38;5;179"     # muted yellow
-AGY_COLOR = "38;5;74"       # muted cyan
-#: Orchid rather than a second violet: next to ``CONTEXT_COLOR`` on the status
-#: line a closer hue would stop telling the two segments apart.
-CUSTOM_COLOR = "38;5;133"    # muted orchid
+CONTEXT_COLOR = "38;5;97"   # violet
+CLAUDE_COLOR = "38;5;130"   # orange
+CODEX_COLOR = "38;5;32"    # blue
+MCODE_COLOR = "38;5;100"   # olive yellow
+AGY_COLOR = "38;5;30"      # teal
+CUSTOM_COLOR = "38;5;162"  # magenta
+PROVIDER_COLORS = {"claude": CLAUDE_COLOR, "codex": CODEX_COLOR, "mcode": MCODE_COLOR, "agy": AGY_COLOR}
 CUSTOM_PLACEHOLDER = "—"
 #: The user's command runs on every status-line redraw that misses the cache,
 #: so a slow network call is cut off rather than allowed to stall the line.
@@ -292,13 +291,10 @@ def usage_segments(payload=None):
     """Collect only enabled aggregate blocks, including payload/cache writes."""
     config = configured_usage_blocks()
     segments = []
-    for enabled, collect, color in (
-        (config.claude_usage, claude_usage, CLAUDE_COLOR),
-        (config.codex_usage, codex_usage, CODEX_COLOR),
-        (config.mcode_usage, mcode_usage, MCODE_COLOR),
-        (config.agy_usage, agy_usage, AGY_COLOR),
+    for provider, collect in (
+        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage), ("agy", agy_usage),
     ):
-        if not enabled:
+        if not getattr(config, f"{provider}_usage"):
             continue
         try:
             if collect is claude_usage and payload is not None:
@@ -311,7 +307,7 @@ def usage_segments(payload=None):
                 text = collect()
         except Exception:
             text = PLACEHOLDER_USAGE
-        segments.append(colorize(text, color))
+        segments.append(colorize(text, PROVIDER_COLORS[provider]))
     if config.custom_usage:
         segments.append(colorize(custom_usage(), CUSTOM_COLOR))
     return segments

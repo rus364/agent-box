@@ -101,12 +101,13 @@ class AgyUsageTests(unittest.TestCase):
                              "3p-5h": {"remaining_fraction": math.nextafter(0.34, 0), "reset_in_seconds": 3600},
                              "3p-weekly": {"remaining_fraction": 1, "reset_in_seconds": 1800}}}
         self.token.write_text("different oauth token")
-        with (mock.patch.object(statusline, "format_prompt", return_value="prompt"),
+        with (mock.patch.object(statusline, "format_prompt", return_value="prompt") as prompt,
               mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(agy_usage=True)),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
             self.assertEqual(statusline.render(json.dumps(payload)),
                              "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— / Third-party 33/100 · 1h0m/30m")
+            self.assertEqual(prompt.call_args.args, (self.root,))
             cached = usage._agy_snapshot(no_cache=False, allow_refresh=False)
             self.assertEqual(cached["source"], "unavailable")
         self.assertFalse(self.cache.exists())
