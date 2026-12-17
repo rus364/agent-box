@@ -243,7 +243,7 @@ def split_command(argv):
 
 def _serve(pid, life, server, browsers):
     children = []
-    env = {key: value for key, value in os.environ.items() if key not in notify.BOT_KEYS}
+    env = {key: value for key, value in os.environ.items() if key not in notify.PRIVATE_KEYS}
     try:
         readers = [server] if life is None else [server, life]
         while os.getppid() == pid:

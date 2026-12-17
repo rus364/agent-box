@@ -38,6 +38,7 @@ import urllib.parse
 from . import personal_browser, clipboard, herdr, workflow_state
 from . import claude_settings
 from . import notify as notify_module
+from . import notify_service
 from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
@@ -72,7 +73,6 @@ from .paths import (
     CONTAINER_LAUNCH_ENV,
     PACKAGE_ROOT,
     HOST_LAUNCHER,
-    CONTAINER_NOTIFY_CREDENTIALS,
     CONTAINER_TRACKER_RUNTIME_DIR,
     CONTAINER_POLICY_RUNTIME_DIR,
     CONTAINER_WORKFLOW_STATE,
@@ -1003,7 +1003,7 @@ def git_snapshot_mounts(runtime_state):
 
 
 def prepare_container_lifetime_state(
-    config: Config, *, mount_notifications: bool, runtime_state: WorkspaceRuntimeState | None = None,
+    config: Config, *, runtime_state: WorkspaceRuntimeState | None = None,
     workflow_seed: Path | None = None,
 ) -> None:
     """Seed bind-mount sources immediately before creating a new box.
@@ -1039,8 +1039,6 @@ def prepare_container_lifetime_state(
             atomic_write_text(runtime_state.glab / "config.yml", rendered, 0o600)
     else:
         seed_state_dir(runtime_state.glab)
-    if mount_notifications:
-        notify_module.sync_credentials(config, NOTIFY_CREDENTIALS)
     tracker_mounts(config, runtime_state)[0][0].mkdir(parents=True, exist_ok=True)
     for source, _, _ in [*registries.mounts(config, runtime_state.root.name),
                          *kubeconfigs.mounts(config, runtime_state.root.name),
@@ -1607,10 +1605,10 @@ def browser_session(
 
 def build_mounts(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
-    config: Config | None = None, mount_notifications: bool = True,
+    config: Config | None = None,
     runtime_state: WorkspaceRuntimeState | None = None,
 ) -> list[str]:
-    return mount_flags(workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state))
+    return mount_flags(workspace_binds(workspace, extra_mounts, script_dir, config, runtime_state))
 
 
 def mount_flags(binds):
@@ -1635,7 +1633,7 @@ def agy_runtime_admitted(config: Config, agent: str | None = None) -> bool:
 
 def workspace_binds(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
-    config: Config | None = None, mount_notifications: bool = True,
+    config: Config | None = None,
     runtime_state: WorkspaceRuntimeState | None = None, *, check_mcode: bool = False, check_agy: bool = False,
 ) -> dict[Path, tuple[Path, bool]]:
     """Choose the effective source and access mode at each bind destination.
@@ -1703,8 +1701,6 @@ def workspace_binds(
         (STATE_ROOT / "mise-config", HOST_HOME / ".config/mise", False),
         (STATE_ROOT / "cargo", HOST_HOME / ".cargo", False),
         (STATE_ROOT / "rustup", HOST_HOME / ".rustup", False),
-        # Notification hook delivery state is intentionally host-global so
-        # duplicate suppression and rate tracking work across agent sessions.
         (script_dir / "container-launcher", CONTAINER_LAUNCHER, True),
         (script_dir, CONTAINER_LAUNCHER_ROOT / "agent_box", True),
     ]
@@ -1720,13 +1716,6 @@ def workspace_binds(
             # Read-only over the writable runtime root: the sidecar mounts
             # registries.yaml from here, and the box must not rewrite it.
             pairs.append((k3s_state_dir(runtime_state), k3s_state_dir(runtime_state), True))
-    # The container never sees config.json. The legacy disposable argv helper
-    # may request a derived two-key credential file; persistent workspace
-    # boxes deliberately pass ``mount_notifications=False`` and use per-exec
-    # forwarding instead, because a shared bind mount would expose it to every
-    # concurrent process in that box.
-    if mount_notifications and NOTIFY_CREDENTIALS.is_file():
-        pairs.append((NOTIFY_CREDENTIALS, CONTAINER_NOTIFY_CREDENTIALS, True))
     # Only default-home preferences live outside the mounted Claude tree.
     # A relocated home keeps its preferences inside that tree and must not
     # gain access to unrelated default or sibling sidecars.
@@ -1772,6 +1761,11 @@ def workspace_binds(
         if any(dst.is_relative_to(CONTAINER_LAUNCH_ENV) or CONTAINER_LAUNCH_ENV.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the private launch environment directory")
         binds[CONTAINER_LAUNCH_ENV] = (runtime_state.launch_env, False)
+        if not inside_box():
+            target = paths.CONTAINER_NOTIFY_EVENTS
+            if target in binds:
+                raise AgentBoxError("A mount overlaps the notification event directory")
+            binds[target] = (paths.notify_events_root(), True)
     if mount_workspace_runtime_state and getattr(config, "_mcode_state", False):
         if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
@@ -2418,7 +2412,7 @@ def claude_telegram_mask(home: Path) -> str | None:
 
 def container_lifetime_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
-    config: Config | None = None, mount_notifications: bool = False,
+    config: Config | None = None,
     runtime_state: WorkspaceRuntimeState | None = None, kvm: bool = True, *, binds=None,
 ) -> list[str]:
     """Container-level arguments shared by workspace creation and legacy argv tests.
@@ -2432,7 +2426,7 @@ def container_lifetime_args(
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = runtime_state or legacy_runtime_state(workspace)
     if binds is None:
-        binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications, runtime_state)
+        binds = workspace_binds(workspace, extra_mounts, script_dir, config, runtime_state)
     pulse = PULSE_DIR / "native"
     audio_env = [f"--env=PULSE_SERVER=unix:{pulse}"] if config.box.audio and PULSE_DIR in binds and pulse.is_socket() else []
     home = HOST_HOME
@@ -2453,10 +2447,6 @@ def container_lifetime_args(
         f"--env=UV_CACHE_DIR={XDG_CACHE_HOME}/uv",
         f"--env=MISE_DATA_DIR={home}/.local/share/mise",
         "--env=DISABLE_AUTOUPDATER=1",
-        # Notification credentials are deliberately *not* a container mount.
-        # A workspace box is shared by shell/Claude/Codex, while notification
-        # access is an agent-invocation capability.  The hooks receive their
-        # two credentials through podman exec instead (see notification_env).
         *mount_flags(binds),
         # The Vikunja server URL is not passed as an environment variable: it
         # is rendered into the credential directory mounted just above, so
@@ -2492,7 +2482,7 @@ def container_lifetime_args(
 
 def base_podman_args(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
-    config: Config | None = None, mount_notifications: bool = True, *, agent: str | None = None,
+    config: Config | None = None, *, agent: str | None = None,
 ) -> list[str]:
     """Legacy disposable-run argv builder retained for compatibility tests.
 
@@ -2502,16 +2492,16 @@ def base_podman_args(
     """
     config = effective_config(runtime_config_base()) if config is None else config
     runtime_state = legacy_runtime_state(workspace)
-    binds = workspace_binds(workspace, extra_mounts, script_dir, config, mount_notifications,
+    binds = workspace_binds(workspace, extra_mounts, script_dir, config,
                             check_mcode=mcode_runtime_admitted(config, agent), check_agy=agy_runtime_admitted(config, agent))
     protect_mounts(binds)
     prepare_container_lifetime_state(
-        config, mount_notifications=mount_notifications, runtime_state=runtime_state,
+        config, runtime_state=runtime_state,
         workflow_seed=box_workflow_seed(binds, workspace, config),
     )
     args = ["run", "--rm", "--interactive", f"--workdir={workspace.container_cwd}"]
     args += container_lifetime_args(
-        workspace, extra_mounts, script_dir, config, mount_notifications, binds=binds,
+        workspace, extra_mounts, script_dir, config, binds=binds,
     )
     return args
 
@@ -2519,15 +2509,15 @@ def base_podman_args(
 def container_argv(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     command: list[str], config: Config | None = None, extra_env: list[str] | None = None,
-    mount_notifications: bool = True,
 ) -> list[str]:
     """Full ``["podman", ...]`` argv for one disposable container run."""
     config = effective_config(runtime_config_base()) if config is None else config
     agent = Path(command[0]).name if command else None
-    args = base_podman_args(workspace, extra_mounts, script_dir, config, mount_notifications, agent=agent)
+    args = base_podman_args(workspace, extra_mounts, script_dir, config, agent=agent)
     args += github_env(config)
     args += provider_env(config, agent or "")
-    args += [f"--env={pair}" for pair in (extra_env or [])]
+    args += [f"--env={pair}" for pair in (extra_env or [])
+             if pair.partition("=")[0] not in notify_module.PRIVATE_KEYS]
     if sys.stdin.isatty() and sys.stdout.isatty():
         args.append("--tty")
     return ["podman", *args, IMAGE, *command]
@@ -2593,13 +2583,13 @@ def workspace_container_spec(
     if check_agy is None:
         check_agy = agy_runtime_admitted(config)
     if binds is None:
-        binds = workspace_binds(workspace, extra_mounts, script_dir, config, False, runtime_state,
+        binds = workspace_binds(workspace, extra_mounts, script_dir, config, runtime_state,
                                 check_mcode=check_mcode, check_agy=check_agy)
     lifetime = container_lifetime_args(
-        workspace, extra_mounts, script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm, binds=binds,
+        workspace, extra_mounts, script_dir, config, runtime_state=runtime_state, kvm=kvm, binds=binds,
     )
     base_lifetime = container_lifetime_args(
-        workspace, [], script_dir, config, mount_notifications=False, runtime_state=runtime_state, kvm=kvm,
+        workspace, [], script_dir, config, runtime_state=runtime_state, kvm=kvm,
     )
     extra_mounts_hash = explicit_mounts_hash(extra_mounts)
     # Extra binds are the only structural setting that an omitted later
@@ -2794,9 +2784,15 @@ def protect_mounts(binds):
     sources, destinations = herdr.host_mount_boundaries()
     reservations = dict(herdr.recovery_reservations())
     try:
-        check_mount_boundaries(binds, protected_sources=sources.union((HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT)),
-                               reserved_destinations=destinations, protected_writable_sources=(
-                                   *reservations, *active_mount_reservations()))
+        check_mount_boundaries(
+            binds,
+            protected_sources=sources.union((
+                HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
+                NOTIFY_CREDENTIALS, HOST_HOME / ".config/agent-box/config.json",
+            )),
+            reserved_destinations=destinations,
+            protected_writable_sources=(*reservations, *active_mount_reservations()),
+        )
     except RecoveryOverlap as exc:
         raise AgentBoxError(f"{exc}. {herdr.reservation_hint(reservations, exc.dependency)}") from exc
     except MountError as exc:
@@ -3296,8 +3292,10 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             remove_nested_podman_volume(spec.workspace_id)
         retire_workspace_launch_files(spec.runtime_state)
         spec.runtime_state.launch_env.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if paths.CONTAINER_NOTIFY_EVENTS in spec.binds:
+            notify_service.prepare_event_directory()
         prepare_container_lifetime_state(
-            spec.creation_config, mount_notifications=False, runtime_state=spec.runtime_state, workflow_seed=spec.workflow_seed,
+            spec.creation_config, runtime_state=spec.runtime_state, workflow_seed=spec.workflow_seed,
         )
         spec.runtime_state.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         spec.runtime_state.root.chmod(0o700)
@@ -3785,7 +3783,7 @@ def launch_in_workspace_container(
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession | None, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
-    image_probe=None, tty=True,
+    image_probe=None, tty=True, prepare_notifications=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
@@ -3872,6 +3870,14 @@ def launch_in_workspace_container(
                                               if spec.creation_config.box.k3s.enabled else None),
                             *cloud.sync(spec.creation_config, spec.runtime_state.root.name)]:
                 warn(problem)
+            if prepare_notifications is not None:
+                admitted = inspect_workspace_container(spec.name)
+                require_workspace_launchable(admitted)
+                if (not admitted.get("Id") or not _container_belongs_to_workspace(admitted, spec.workspace_id)
+                        or spec.admitted_id and admitted["Id"] != spec.admitted_id):
+                    raise AgentBoxError("workspace box changed before notification registration")
+                target = admitted["Id"]
+                handoffs.enter_context(prepare_notifications(target))
             if prepare_invocation is not None:
                 command, extra_env, process_env, pane_env = prepare_invocation()
             if image_probe:
@@ -3947,30 +3953,35 @@ def codex_notification_session(config, rest, env, *, granted):
     """Codex Stop hooks inherit the shared server's first client environment."""
     return interactive_terminal("codex", rest) and (
         granted or config.host.notifications.usable or notification_opt_out(config, env)
-        or ("AGENT_BOX_RUNTIME_CONFIG" in env and NOTIFY_CREDENTIALS.is_file())
     )
 
 
-def session_notifications(config, agent, rest, *, host_env=None):
-    """Choose one complete grant before any literal session environment overrides."""
-    env = os.environ if host_env is None else host_env
+def notification_invocation(config, agent, rest, env):
     if agent not in NOTIFICATION_AGENTS or notification_opt_out(config, env):
-        return {}
-    session = (is_claude_session_invocation(rest) if agent == "claude"
-               else host_interactive_invocation(agent, rest, batch=True))
-    if not session:
-        return {}
-    if host_env is not None:
-        if env.get("AGENT_BOX_RUNTIME_CONFIG") and (agent == "agy" or inside_box()):
-            # Host and workspace snapshots omit notification settings. The
-            # parent session is the only source for the complete pair.
-            keys = notify_module.BOT_KEYS
-            return {k: env[k] for k in keys} if all(env.get(k) for k in keys) else {}
-        if agent not in {"mcode", "agy"}:
-            # MiniMax and Antigravity also use an interactive observer.
-            return {}
-    bot = config.host.notifications
-    return notify_module.bot_environment(bot) if bot.usable else {}
+        return False
+    if agent == "codex" and any(arg.partition("=")[0] == "--remote" for arg in codex_launch_tokens(rest)):
+        return False
+    return (is_claude_session_invocation(rest) if agent == "claude"
+            else host_interactive_invocation(agent, rest, batch=True))
+
+
+def session_notifications(config, agent, rest, *, host_env=None):
+    """Read the host destination for an eligible launch, before any child overlay."""
+    env = os.environ if host_env is None else host_env
+    if inside_box() or not notification_invocation(config, agent, rest, env):
+        return None
+    # Rendered settings omit the destination, including for nested host launches.
+    settings = (load_config().host.notifications if env.get("AGENT_BOX_RUNTIME_CONFIG")
+                else config.host.notifications)
+    return notify_module.configured_credentials(settings)
+
+
+def notification_origin(workspace, agent, session=None, *, host_root=None, container="", executable=""):
+    return notify_service.Origin(
+        agent, notify_module.notify_project(str(workspace.host_root)), workspace_identity(workspace),
+        target=session.name if session else "", desktop=bool(session and desktop_session(session.name)),
+        host_root=str(host_root) if session and host_root else "", container=container, executable=executable,
+    )
 
 
 def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None = None,
@@ -3992,8 +4003,9 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         env.update({name: inherited_proxy[name] for name in config.box.env.forward if name in inherited_proxy})
     # MiniMax consumes literal assignments inside the box. In particular a
     # project PATH must never participate in resolving the host Podman client.
-    for name in notify_module.BOT_KEYS:
+    for name in notify_module.PRIVATE_KEYS:
         env.pop(name, None)
+        env.pop(ENV_PREFIX + name, None)
     if agent == "mcode":
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
@@ -4015,7 +4027,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in proxy]
         env.update(proxy)
         forwarded.extend(f"--env={name}" for name in proxy)
-    forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in notify_module.BOT_KEYS]
+    forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in notify_module.PRIVATE_KEYS]
     # `--env=NAME` means inherit NAME from the local podman client. Convert
     # the existing helpers' argv spelling into exec_argv's compact form.
     # Other agents may also run managed Claude children.
@@ -4354,7 +4366,7 @@ def _runtime_main(
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items()
-                    if k not in herdr.PRIVATE_ENV and k not in notify_module.BOT_KEYS and k not in SESSION_ENV}
+                    if k not in herdr.PRIVATE_ENV and k not in notify_module.PRIVATE_KEYS and k not in SESSION_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
         data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
@@ -4402,7 +4414,7 @@ def _runtime_main(
     # Reserve private host paths even before Desktop or a sibling container starts.
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
-        binds = workspace_binds(workspace, extra_mounts, bundle, config, False, runtime_state,
+        binds = workspace_binds(workspace, extra_mounts, bundle, config, runtime_state,
                                 check_mcode=admits_mcode, check_agy=admits_agy)
         protect_mounts(binds)
     else:
@@ -4493,9 +4505,10 @@ def _runtime_main(
         shell_proxy = (path, proxy)
         proxy = {AGENT_PROXY_FILE: str(CONTAINER_LAUNCH_ENV / path.name)}
     try:
-        notifications = session_notifications(config, agent, rest) if session_tools else {}
+        credentials = session_notifications(config, agent, rest) if session_tools else None
+        notification_env = {}
         codex_no_daemon = agent == "codex" and (
-            herdr_terminal or codex_notification_session(config, rest, os.environ, granted=bool(notifications))
+            herdr_terminal or codex_notification_session(config, rest, os.environ, granted=bool(credentials))
         )
         probe_local_codex = codex_no_daemon and not (codex_remote or api_provider)
         if agent == "shell":
@@ -4527,7 +4540,7 @@ def _runtime_main(
         elif agent == "mcode":
             browsers = {name: browser.box_client(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
-            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=bool(notifications),
+            command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=bool(credentials),
                                             desktop=bool(herdr_key) and apply_integrations,
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
                                             setup=not apply_integrations)
@@ -4560,6 +4573,15 @@ def _runtime_main(
 
         provider_gate = None
 
+        @contextmanager
+        def prepare_notifications(container_id):
+            executable = shutil.which("podman")
+            origin = notification_origin(workspace, agent, session, container=container_id,
+                                         executable=str(Path(executable).resolve()) if executable else "")
+            with notify_service.launch(origin, credentials) as grant:
+                notification_env.update(grant)
+                yield
+
         def invocation_for(roots, command=command, *, agy_dir=None):
             nonlocal provider_gate
             pane_env = None
@@ -4582,14 +4604,14 @@ def _runtime_main(
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
                                                 codex_no_daemon=codex_no_daemon,
                                                 wait_for_connection=options.overrides.get("remote-control") is True)
-            if agent == "agy" and notifications and interactive_terminal(agent, rest) and not (prefix or herdr_key):
+            if agent == "agy" and notification_env and interactive_terminal(agent, rest) and not (prefix or herdr_key):
                 prefix = [*BOX_HELPER, "_session", "agy", "--notify-only"]
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
             invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
                                                      inherited_proxy=inherited_proxy)
-            process_env.update(notifications)
-            invocation.extend(notifications)
+            process_env.update(notification_env)
+            invocation.extend(notification_env)
             # The first client seeds the shared server. Only TERM belongs
             # there. Deliver the rest to this pane after tmux starts it.
             terminal_env = [item for item in invocation if item.startswith("TERM=")]
@@ -4698,7 +4720,12 @@ def _runtime_main(
         if fresh_codex and not scoped_git:
             source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
             codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
-        if scoped_git or agy_git or herdr_terminal or probe_local_codex:
+        if credentials:
+            if spec.binds.get(paths.CONTAINER_NOTIFY_EVENTS) == (paths.notify_events_root(), True):
+                launch_args["prepare_notifications"] = prepare_notifications
+            else:
+                warn("This workspace box has no notification event socket. Stop it and relaunch to enable Telegram notices.")
+        if scoped_git or agy_git or herdr_terminal or probe_local_codex or "prepare_notifications" in launch_args:
             try:
                 rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
             finally:
@@ -5397,7 +5424,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     ensure_state_dirs()
     profiles = {}
     if not session:
-        notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
+        NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
         if config.agents.codex.remote_control:
@@ -5788,7 +5815,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     for directory in rendered_credential_roots():
         credential_errors.extend(_uninstall_tree(directory, remove=True, credentials=True))
     if not credential_errors:
-        done.append("removed the rendered notification, tracker, registry, kubeconfig and cloud CLI credentials")
+        done.append("removed retired notification credentials and rendered tracker, registry, kubeconfig and cloud CLI credentials")
     profile_errors.extend(credential_errors)
     cleanup_errors.extend(profile_errors)
 
@@ -5970,7 +5997,10 @@ def _host_main(
         # Global integrations were applied by the package hook; only launch state follows.
         env[PRESSURE_REAP_OPT_OUT] = "1"
         proxy = agent_proxy_environment(config, inherited_proxy)
-        notifications = session_notifications(config, agent, rest, host_env=env)
+        credentials = session_notifications(config, agent, rest, host_env=env)
+        inherited_route = (notify_service.route_environment(env)
+                           if managed and notification_invocation(config, agent, rest, env) else {})
+        notifications = bool(credentials or inherited_route)
         if bundled_agy:
             strip_unforwarded_agy_credentials(config, env)
         env.update(config.box.env.set)
@@ -6023,9 +6053,9 @@ def _host_main(
             env[CLAUDE_SAFE_MODE_ENV] = "1"
         if getattr(config, "_launch", {}).get("notify") is False:
             env[notify_module.NOTIFY_OFF_ENV] = "1"
-        for key in notify_module.BOT_KEYS:
+        for key in notify_module.PRIVATE_KEYS:
             env.pop(key, None)
-        env.update(notifications)
+        env.update(inherited_route)
         # agent-box's own request channel is not part of the session it describes.
         for key in [k for k in env if k.startswith(ENV_PREFIX)]:
             del env[key]
@@ -6150,7 +6180,7 @@ def _host_main(
                         try:
                             return host_tmux_launch(workspace, agent, desktop_command, desktop_env, tmux, herdr_key=key,
                                                     before_start=prepare_recovery, on_started=commit_recovery,
-                                                    api_provider=api_provider)
+                                                    api_provider=api_provider, notification_credentials=credentials)
                         except HerdrStateUnavailable as exc:
                             if herdr.recovering():
                                 raise
@@ -6158,7 +6188,8 @@ def _host_main(
                             command = [*helper(False), "_herdr-pane", agent, "--status-only", *command]
                             env[herdr.HELPERS_ENV] = str(Path(tmux).resolve())
                 try:
-                    return host_tmux_launch(workspace, agent, command, env, tmux, api_provider=api_provider)
+                    return host_tmux_launch(workspace, agent, command, env, tmux, api_provider=api_provider,
+                                            notification_credentials=credentials)
                 finally:
                     if herdr_terminal:
                         herdr.clear_status()
@@ -6169,7 +6200,8 @@ def _host_main(
         if reservation:
             command = [sys.executable, "-I", "-S", str(HOST_SESSION_RUNNER), "--direct", *command]
         try:
-            return shell_status(subprocess.call(command, cwd=str(workspace.cwd), env=env))
+            with notify_service.launch(notification_origin(workspace, agent), credentials) as grant:
+                return shell_status(subprocess.call(command, cwd=str(workspace.cwd), env=env | grant))
         finally:
             if herdr_terminal:
                 herdr.clear_status()
@@ -6274,7 +6306,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
-                     on_started=None, api_provider: str | None = None) -> int:
+                     on_started=None, api_provider: str | None = None, notification_credentials=None) -> int:
     from .paths import private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
@@ -6316,7 +6348,10 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     if replacing:
         environment[herdr.HOST_ADMISSION_ENV] = f"{agent}/{herdr_key}"
     launch_finished = False
+    notification = ExitStack()
     try:
+        origin = notification_origin(workspace, agent, session, host_root=root, executable=executable)
+        environment = environment | notification.enter_context(notify_service.launch(origin, notification_credentials))
         if on_started:
             # A successful detached creation is tmux's acknowledgement. Stop can
             # now see and kill the pane even if it runs before the client attaches.
@@ -6374,6 +6409,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             env_path.unlink(missing_ok=True)
         raise
     finally:
+        notification.close()
         # A user can detach before the pane has consumed its environment.
         retire_finished_handoff(env_path, session, None, host_root=root)
 

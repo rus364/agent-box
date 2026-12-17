@@ -451,8 +451,7 @@ class NativeCodexDaemonTests(unittest.TestCase):
                 ensure_state_dirs=mock.DEFAULT, sync_tracker_runtime=mock.DEFAULT,
                 sync_managed_skills=mock.DEFAULT, claude_skill_links=mock.DEFAULT,
             ))
-            for module, name in ((runtime.notify_module, 'sync_credentials'),
-                                 (codex_settings, 'retire_notify'), (runtime, 'apply_desktop_settings'),
+            for module, name in ((codex_settings, 'retire_notify'), (runtime, 'apply_desktop_settings'),
                                  (runtime.mcode_bridge, 'cleanup_profiles'), (agent_profiles, 'sync')):
                 stack.enter_context(mock.patch.object(module, name, return_value=[]))
             stack.enter_context(mock.patch.dict(os.environ, {'CODEX_HOME': '/unused',

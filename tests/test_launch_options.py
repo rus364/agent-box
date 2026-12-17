@@ -14,6 +14,8 @@ from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
 from agent_box.routing import select
 from agent_box.workspace import Workspace
+from test_notify_service import fixture_notification_launch
+
 
 PROVIDERS = ["codex", "claude"]
 
@@ -37,6 +39,8 @@ class IsolatedLaunchTest(unittest.TestCase):
                         patch.object(runtime, "TRACKER_RUNTIME_DIR", self.root / "tracker"),
                         patch.object(runtime, "POLICY_RUNTIME_DIR", self.root / "policy"),
                         patch.object(runtime, "NOTIFY_CREDENTIALS", self.root / "notify.json"),
+                        patch.object(runtime, "inside_box", return_value=False),
+                        patch.object(runtime.notify_service, "launch", side_effect=fixture_notification_launch),
                         patch.object(runtime, "container_tracker_url", side_effect=lambda url: url),
                         patch.object(project_config, "load", return_value={})):
             patcher.start()
@@ -390,13 +394,16 @@ class NotifyOffTests(IsolatedLaunchTest):
                 self.assertEqual("--no-daemon" in call.call_args.args[0], isolate)
                 self.assertEqual(call.call_args.kwargs["env"].get(off), effective_off)
 
-    def test_no_notify_withholds_credentials_even_where_a_credential_file_exists(self):
-        """Host hooks read the credential file, so withholding the forwarded values is not enough."""
-        path = self.root / "notify.json"
-        path.write_text(json.dumps({"token": "t", "chat_id": "c"}))
-        self.assertEqual(notify.load_credentials(path), ("t", "c"))
-        with patch.dict(os.environ, {notify.NOTIFY_OFF_ENV: "1"}):
-            self.assertIsNone(notify.load_credentials(path))
+    def test_no_notify_withholds_the_saved_destination_from_a_native_hook(self):
+        """A native hook with the opt-out cannot fall back to the saved destination."""
+        config = Config()
+        bot = config.host.notifications
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "t", "c"
+        with (patch("agent_box.config.load_config", return_value=config),
+              patch.object(runtime, "inside_box", return_value=False)):
+            self.assertEqual(notify.load_credentials(), ("t", "c"))
+            with patch.dict(os.environ, {notify.NOTIFY_OFF_ENV: "1"}):
+                self.assertIsNone(notify.load_credentials())
 
     def test_host_launch_sets_the_off_switch_for_its_hooks(self):
         config = launch_options.apply(Config(), {"notify": False})

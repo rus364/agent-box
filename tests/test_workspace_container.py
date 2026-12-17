@@ -155,7 +155,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         with (mock.patch.object(runtime, "prepare_container_lifetime_state"),
               mock.patch.object(runtime, "protect_mounts")):
             disposable = runtime.container_argv(self.workspace, [], self.script_dir, ["bash"],
-                                                self.config, mount_notifications=False)
+                                                self.config)
 
         self.assertIn(mask, spec.create_argv)
         self.assertIn(mask, disposable)
@@ -600,7 +600,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             runtime.ensure_workspace_container(self.spec)
 
         prepare.assert_called_once_with(
-            self.spec.creation_config, mount_notifications=False, runtime_state=self.spec.runtime_state, workflow_seed=self.spec.workflow_seed,
+            self.spec.creation_config, runtime_state=self.spec.runtime_state, workflow_seed=self.spec.workflow_seed,
         )
         self.assertEqual(
             [call.args[0] for call in run.call_args_list],
@@ -743,7 +743,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             Workspace(second_root, second_root), [], self.script_dir, self.config,
         )
         runtime.prepare_container_lifetime_state(
-            self.config, mount_notifications=False, runtime_state=first_state,
+            self.config, runtime_state=first_state,
         )
         (first_state.git / "config").write_text("[user]\n\tname = workspace-a\n")
         (first_state.gh / "hosts.yml").write_text("workspace-a\n")
@@ -752,7 +752,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         before = (first_state.git.stat().st_ino, first_state.gh.stat().st_ino)
 
         runtime.prepare_container_lifetime_state(
-            self.config, mount_notifications=False, runtime_state=second_spec.runtime_state,
+            self.config, runtime_state=second_spec.runtime_state,
         )
 
         self.assertEqual((first_state.git.stat().st_ino, first_state.gh.stat().st_ino), before)
@@ -769,14 +769,14 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         config.credentials.git.identity = False
         state = self.spec.runtime_state
         runtime.prepare_container_lifetime_state(
-            config, mount_notifications=False, runtime_state=state,
+            config, runtime_state=state,
         )
         (state.git / "old-box").write_text("stale")
         (state.gh / "old-box").write_text("stale")
         (state.glab / "old-box").write_text("stale")
 
         runtime.prepare_container_lifetime_state(
-            config, mount_notifications=False, runtime_state=state,
+            config, runtime_state=state,
         )
 
         self.assertFalse((state.git / "old-box").exists())

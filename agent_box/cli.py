@@ -197,10 +197,15 @@ def notify_command(args: list[str]) -> None:
     if action == "test":
         if rest:
             die("agent-box notify test takes no arguments")
-        notify_module.sync_credentials(load_config())
-        if notify_module.load_credentials() is None:
+        from . import runtime
+        if runtime.inside_box():
+            die("Run agent-box notify test on the host")
+        credentials = notify_module.configured_credentials(load_config().host.notifications)
+        if os.environ.get(notify_module.NOTIFY_OFF_ENV):
+            die("Telegram notifications are disabled in this shell")
+        if credentials is None:
             die("Telegram notifications are not configured; run 'agent-box config'")
-        if not notify_module.telegram_send("🧪 <b>agent-box</b>\nTest notification"):
+        if not notify_module.telegram_send("🧪 <b>agent-box</b>\nTest notification", credentials=credentials):
             die("Telegram test failed")
         print("agent-box: test notification sent")
     elif action == "claude":
@@ -826,13 +831,20 @@ def config_show() -> None:
 
 def config_check() -> None:
     """Report notification setup without loading hooks or exposing the bot token."""
+    from . import runtime
+    if runtime.inside_box():
+        if notify_module.event_granted(os.environ):
+            print("This session has a Telegram event route. Run agent-box notify test on the host to check delivery.")
+        else:
+            print("This session has no Telegram event route. Check Host > Notifications on the host.")
+        return
     notifications = load_config().host.notifications
     if not notifications.enabled:
         print("Telegram notifications are disabled. Enable Host > Notifications in agent-box config.")
         return
     if not notifications.usable:
         die("Set the Telegram bot token and chat ID under Host > Notifications in agent-box config")
-    print("Telegram notifications are configured. Run agent-box notify test to check delivery.")
+    print("Telegram notifications are configured for outbound delivery through the host service. Run agent-box notify test to check delivery.")
     print("Codex notices require native hooks to be enabled. Open /hooks in Codex and trust the agent-box Stop hook if prompted.")
 
 

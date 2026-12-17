@@ -4,18 +4,16 @@ import unittest
 from unittest import mock
 
 from agent_box import notify, selftest
+from test_notify_service import fixture_route
 
 
 class SelftestTests(unittest.TestCase):
-    def test_notification_environment_cannot_change_selftest_credentials(self):
-        """A shell's notification credentials must not override selftest fixtures."""
-        with mock.patch.dict(os.environ, {
-            notify.NOTIFY_TOKEN_ENV: "environment-token",
-            notify.NOTIFY_CHAT_ID_ENV: "environment-chat",
-        }, clear=False):
+    def test_notification_environment_cannot_change_selftest_routes(self):
+        """An active session's grant must survive the isolated smoke checks."""
+        route = fixture_route(container=True)
+        with mock.patch.dict(os.environ, route):
             self.assertGreater(selftest.run_selftest(), 0)
-            self.assertEqual(os.environ[notify.NOTIFY_TOKEN_ENV], "environment-token")
-            self.assertEqual(os.environ[notify.NOTIFY_CHAT_ID_ENV], "environment-chat")
+            self.assertEqual({key: os.environ[key] for key in route}, route)
 
     def test_workspace_session_environment_does_not_fail_selftest(self):
         """Inside a box the session's AGENT_BOX_* variables must neither fail checks nor be lost."""
@@ -30,11 +28,11 @@ class SelftestTests(unittest.TestCase):
         """A bad credential result must identify the check without serializing secrets."""
         token = "test-only-token"
         chat_id = "test-only-chat-id"
-        with mock.patch.object(notify, "load_credentials", return_value=(token, chat_id)):
+        with mock.patch.object(notify, "configured_credentials", return_value=(token, chat_id)):
             with self.assertRaises(AssertionError) as caught:
                 selftest.run_selftest()
 
         message = str(caught.exception)
-        self.assertIn("credential file round trip", message)
+        self.assertIn("no standalone destination by default", message)
         self.assertNotIn(token, message)
         self.assertNotIn(chat_id, message)

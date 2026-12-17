@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli
+from agent_box import cli, runtime
 from agent_box import config as config_module
 from agent_box.config import Config, effective_config, load_config, save_config
 from agent_box.errors import AgentBoxError
@@ -94,11 +94,12 @@ class UnreadableFileTests(unittest.TestCase):
                 load_config(path)
 
     def test_no_command_acts_on_defaults_in_place_of_a_broken_file(self):
-        """The menu, `notify test` and a launch stop before writing or applying anything."""
+        """Configuration commands, notification tests and launches report a broken file."""
         with tempfile.TemporaryDirectory() as tmp:
             path = self.broken_file(tmp, '{ "agents": ')
             commands = {
                 "config": lambda: cli.config_interactive(),
+                "config check": lambda: cli.config_command(["check"]),
                 "notify test": lambda: cli.notify_command(["test"]),
                 "launch": lambda: effective_config(),
             }
@@ -107,12 +108,14 @@ class UnreadableFileTests(unittest.TestCase):
                 with self.subTest(command=name), \
                      mock.patch.object(config_module, "CONFIG_FILE", path), \
                      mock.patch("agent_box.config_menu.edit", return_value=None) as menu, \
-                     mock.patch.object(cli.notify_module, "sync_credentials") as sync, \
+                     mock.patch.object(runtime, "inside_box", return_value=False), \
+                     mock.patch.object(cli.notify_module, "telegram_send") as send, \
                      mock.patch("agent_box.project_config.load", return_value={}):
-                    with self.assertRaises(AgentBoxError):
+                    with self.assertRaisesRegex(AgentBoxError, "Cannot read") as caught:
                         command()
+                    self.assertIn(str(path), str(caught.exception))
                     menu.assert_not_called()
-                    sync.assert_not_called()
+                    send.assert_not_called()
                     self.assertEqual(path.read_bytes(), b'{ "agents": ')
 
 

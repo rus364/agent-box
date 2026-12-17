@@ -13,6 +13,8 @@ import unittest
 
 from unittest import mock
 
+from test_notify_service import fixture_route
+
 from agent_box import cli, herdr_identity, mcode, mcode_bridge as bridge, notify, personal_browser, pidfd, runtime
 
 ISOLATED = runtime.BROWSER_MCP_SERVER_NAME
@@ -1138,11 +1140,11 @@ input()
             if invalid:
                 (self.root / "hooks.json").write_text("broken")
             args = bridge.command(probe, {}, notifications=True)
-            env = {"MINIMAX_DATA_DIR": str(self.root), **dict.fromkeys(notify.BOT_KEYS, "test-only")}
+            env = {"MINIMAX_DATA_DIR": str(self.root), **dict.fromkeys(notify.BOT_KEYS, "test-only"), **fixture_route()}
             result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=10, check=True)
             self.assertNotIn("test-only", result.stderr)
             self.assertEqual("hooks.json" in result.stderr, invalid)
-            for key in notify.BOT_KEYS:
+            for key in notify.PRIVATE_KEYS:
                 self.assertNotIn(key, result.stdout)
 
     def test_setup_preserves_even_abandoned_registrations_and_checks_both_claims(self):
@@ -1212,7 +1214,7 @@ input()
     def test_headless_permissions_are_never_registered_with_the_session_observer(self):
         """MiniMax exec can continue immediately after requesting permission."""
         settings = {"notifications": True}
-        grants = dict.fromkeys(notify.BOT_KEYS, "fixture")
+        grants = fixture_route()
         with mock.patch.dict(os.environ, grants, clear=True):
             self.assertEqual(bridge.session_events(settings, os.getpid()), ("Stop",))
             settings["interactive"] = True

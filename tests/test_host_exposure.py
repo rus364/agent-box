@@ -16,6 +16,7 @@ from unittest import mock
 
 from agent_box import runtime
 from agent_box.config import Config
+from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 
 
@@ -184,7 +185,7 @@ class GitSeedingTests(unittest.TestCase):
              mock.patch.object(runtime, "glab_config_dir", return_value=glab_home), \
              mock.patch.object(runtime.subprocess, "run",
                                return_value=mock.Mock(returncode=0, stdout=git_output + "\n")):
-            runtime.prepare_container_lifetime_state(config, mount_notifications=False)
+            runtime.prepare_container_lifetime_state(config)
             runtime.build_mounts(Workspace(project, project), [], root, config)
         return state
 
@@ -352,100 +353,48 @@ class GitLabEnvironmentTests(unittest.TestCase):
             self.assertNotIn(f"--env={name}", argv)
 
 
-class NotificationCredentialMountTests(unittest.TestCase):
-    """The container gets a generated two-key file, never config.json — and
-    only while notifications are actually usable."""
-
-    def _mounts(self, config):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        home = root / "home"
-        home.mkdir()
-        project = root / "project"
-        project.mkdir()
-        state = root / "state"
-        config_file = root / "config.json"
-        config_file.write_text('{"host": {"notifications": {"telegram_token": "123:SECRETTOKEN"}}}')
-        with mock.patch.object(runtime, "STATE_ROOT", state), \
-             mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-             mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
-             mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
-             mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \
-             mock.patch.object(runtime, "CLAUDE_HOME", state / "claude"), \
-             mock.patch.object(runtime, "CODEX_HOME", state / "codex"), \
-             mock.patch.object(runtime, "XDG_CACHE_HOME", state / "cache"), \
-             mock.patch.object(runtime, "NOTIFY_CREDENTIALS", state / "runtime/notify.json"), \
-             mock.patch.object(runtime, "CONTAINER_NOTIFY_CREDENTIALS",
-                               home / ".local/share/agent-box/runtime/notify.json"), \
-             mock.patch.object(runtime, "HOST_HOME", home), \
-             mock.patch.object(runtime.subprocess, "run",
-                               return_value=mock.Mock(returncode=0, stdout="")):
-            runtime.prepare_container_lifetime_state(config, mount_notifications=True)
-            return runtime.build_mounts(Workspace(project, project), [], root, config), state
-
-    def test_config_json_is_never_mounted(self):
-        flags, _ = self._mounts(Config())
-        self.assertFalse([f for f in flags if "config.json" in f])
-
-    def test_disabled_notifications_expose_no_token_file(self):
-        flags, state = self._mounts(Config())
-        self.assertFalse([f for f in flags if "notify.json" in f])
-        self.assertFalse((state / "runtime/notify.json").exists())
-
-    def test_enabled_notifications_mount_the_credential_file_read_only(self):
-        config = Config()
-        config.host.notifications.enabled = True
-        config.host.notifications.telegram_token = "123:SECRETTOKEN"
-        config.host.notifications.telegram_chat_id = "555"
-        flags, state = self._mounts(config)
-        mount = next(f for f in flags if "notify.json" in f)
-        self.assertIn("ro=true", mount)
-        contents = (state / "runtime/notify.json").read_text()
-        self.assertIn("123:SECRETTOKEN", contents)
-        # Only the two keys the hook needs; no host-integration switches.
-        self.assertNotIn("gh_token", contents)
-
-    def test_callers_that_cannot_send_notifications_can_skip_the_credential(self):
-        config = Config()
-        config.host.notifications.enabled = True
-        config.host.notifications.telegram_token = "123:SECRETTOKEN"
-        config.host.notifications.telegram_chat_id = "555"
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        state = root / "state"
-        home = root / "home"
-        home.mkdir()
-        project = root / "project"
-        project.mkdir()
-        with mock.patch.object(runtime, "STATE_ROOT", state), \
-             mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-             mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
-             mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
-             mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \
-             mock.patch.object(runtime, "CLAUDE_HOME", state / "claude"), \
-             mock.patch.object(runtime, "CODEX_HOME", state / "codex"), \
-             mock.patch.object(runtime, "XDG_CACHE_HOME", state / "cache"), \
-             mock.patch.object(runtime, "NOTIFY_CREDENTIALS", state / "runtime/notify.json"), \
-             mock.patch.object(runtime, "HOST_HOME", home), \
-             mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="")):
-            runtime.prepare_container_lifetime_state(config, mount_notifications=False)
-            flags = runtime.build_mounts(Workspace(project, project), [], root, config,
-                                         mount_notifications=False)
-        self.assertFalse([flag for flag in flags if "notify.json" in flag])
-        self.assertFalse((state / "runtime/notify.json").exists())
-
-    def test_turning_notifications_off_removes_a_previously_written_file(self):
-        config = Config()
-        config.host.notifications.enabled = True
-        config.host.notifications.telegram_token = "123:SECRETTOKEN"
-        config.host.notifications.telegram_chat_id = "555"
-        flags, state = self._mounts(config)
-        self.assertTrue((state / "runtime/notify.json").exists())
-        credentials = state / "runtime/notify.json"
-        runtime.notify_module.sync_credentials(Config(), credentials)
-        self.assertFalse(credentials.exists())
+class NotificationExposureTests(unittest.TestCase):
+    def test_box_binds_only_the_event_directory_and_never_renders_a_destination(self):
+        """Even a box created before notification use may expose only the read-only event endpoint."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            project = root / "project"
+            project.mkdir()
+            credentials = state / "runtime/notify.json"
+            credentials.parent.mkdir(parents=True)
+            credentials.write_text("retired-token")
+            config = Config()
+            bot = config.host.notifications
+            bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "secret-token", "secret-chat"
+            workspace = Workspace(project, project)
+            with (mock.patch.object(runtime, "STATE_ROOT", state),
+                  mock.patch.object(runtime, "NOTIFY_CREDENTIALS", credentials),
+                  mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"),
+                  mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"),
+                  mock.patch.object(runtime, "inside_box", return_value=False),
+                  mock.patch.object(runtime.paths, "HOST_LOCK_ROOT", root / "locks")):
+                spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
+                flags = runtime.build_mounts(workspace, [], runtime.PACKAGE_ROOT, config)
+                runtime.sync_tracker_runtime(config, root / "rendered", policy=True)
+                bot.enabled = False
+                disabled = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
+                runtime.protect_mounts(spec.binds)
+                self.assertEqual(spec.base_config_hash, disabled.base_config_hash)
+                self.assertEqual(spec.binds, disabled.binds)
+                self.assertEqual(spec.binds[runtime.paths.CONTAINER_NOTIFY_EVENTS],
+                                 (runtime.paths.notify_events_root(), True))
+                self.assertFalse(any(str(runtime.paths.CONTAINER_NOTIFY_EVENTS) in flag for flag in flags))
+                with self.assertRaisesRegex(AgentBoxError, "private host state"):
+                    control = runtime.notify_service.control_path(root / "locks")
+                    runtime.protect_mounts({control: (control, True)})
+                with self.assertRaisesRegex(AgentBoxError, "invalid notification event mount"):
+                    runtime.protect_mounts({runtime.paths.CONTAINER_NOTIFY_EVENTS:
+                                            (runtime.paths.notify_events_root(), False)})
+            rendered = (root / "rendered/config.json").read_text()
+            for private in ("secret-token", "secret-chat", "notify-control.sock"):
+                self.assertNotIn(private, str((flags, spec.create_argv, rendered)))
+            self.assertNotIn("notify.json", str((flags, spec.create_argv)))
 
 
 class BunCacheTests(unittest.TestCase):

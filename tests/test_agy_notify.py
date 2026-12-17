@@ -14,15 +14,15 @@ from agent_box.config import Config
 from agent_box.herdr_pane import CAPABILITIES, OPEN, Reports
 from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import Workspace
+from test_notify_service import fixture_route
 from test_runtime import IsolatedRuntimeTest
 
 
 class AgyNotifyTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(mock.patch.dict(os.environ, {
-            notify.NOTIFY_TOKEN_ENV: "fixture", notify.NOTIFY_CHAT_ID_ENV: "42",
-        }, clear=True))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.transcript = root / "transcript.jsonl"
         self.transcript.write_text('\n'.join(map(json.dumps, (
             {"type": "USER_INPUT", "content": "Next request"},
@@ -32,12 +32,10 @@ class AgyNotifyTests(unittest.TestCase):
         self.payload = {"hookEventName": "Stop", "conversationId": "root", "rootConversationId": "root",
                         "cwd": "/home/fixture/project", "transcriptPath": str(self.transcript),
                         "terminationReason": "NO_TOOL_CALL"}
-        credentials = root / "notify.json"
-        credentials.write_text(json.dumps({"token": "host-fixture", "chat_id": "43"}))
-        read_json = notify.read_json
-        self.read_credentials = self.enterContext(mock.patch.object(
-            notify, "read_json", side_effect=lambda _: read_json(credentials),
-        ))
+        config = Config()
+        bot = config.host.notifications
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "host-fixture", "43"
+        self.read_credentials = self.enterContext(mock.patch("agent_box.config.load_config", return_value=config))
         self.send = self.enterContext(mock.patch.object(notify, "telegram_send"))
         self.report = self.enterContext(mock.patch.object(notify, "telegram_send_rich_report"))
 
@@ -64,9 +62,10 @@ class AgyNotifyTests(unittest.TestCase):
     def test_rendered_launch_without_complete_grant_cannot_use_host_file(self):
         """Omitted or partial grants leave both notification paths silent before any local reads."""
         snapshot = {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/session/config.json"}
-        token, chat = notify.BOT_KEYS
+        route = fixture_route(container=True)
+        partial = [{key: value} for key, value in route.items()]
         with mock.patch.object(notify, "_agy_reply") as reply:
-            for grant in ({}, {token: "fixture"}, {chat: "42"}):
+            for grant in ({}, *partial, dict.fromkeys(notify.BOT_KEYS, "retired")):
                 with (self.subTest(grant=grant),
                       mock.patch.dict(os.environ, snapshot | grant, clear=True)):
                     self.hook()
@@ -77,13 +76,17 @@ class AgyNotifyTests(unittest.TestCase):
         self.send.assert_not_called()
 
     def test_rendered_launch_with_complete_grant_can_notify(self):
-        """Both event routes use the launch's token and chat without opening the host file."""
-        with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/session/config.json"}):
+        """Both event types use the launch's socket without reading host configuration."""
+        route = fixture_route(container=True)
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/session/config.json", **route}),
+              mock.patch.object(notify.notify_service, "submit") as submit):
             self.hook()
             cli.notify_command(["agy", "--event", "blocked", "--kind", "auth"])
         self.read_credentials.assert_not_called()
-        self.report.assert_called_once()
-        self.send.assert_called_once()
+        self.assertEqual([(args[0], args[1], args[2]) for args, _ in submit.call_args_list],
+                         [(route, "agy", "finished"), (route, "agy", "auth")])
+        self.report.assert_not_called()
+        self.send.assert_not_called()
 
     def test_independent_native_launch_can_use_host_file(self):
         """Native Antigravity can still use configured host notifications without a rendered session."""
@@ -186,13 +189,13 @@ class AgyNotifyTests(unittest.TestCase):
         config.host.notifications.enabled = True
         config.host.notifications.telegram_token = "fixture"
         config.host.notifications.telegram_chat_id = "42"
-        expected = {notify.NOTIFY_TOKEN_ENV: "fixture", notify.NOTIFY_CHAT_ID_ENV: "42"}
+        expected = ("fixture", "42")
         with mock.patch.object(runtime, "inside_box", return_value=False):
             self.assertEqual(runtime.session_notifications(config, "agy", []), expected)
             self.assertEqual(runtime.session_notifications(config, "agy", ["-p", "prompt"]), expected)
-            self.assertEqual(runtime.session_notifications(config, "agy", ["login"]), {})
+            self.assertIsNone(runtime.session_notifications(config, "agy", ["login"]))
             config._launch = {"notify": False}
-            self.assertEqual(runtime.session_notifications(config, "agy", [], host_env=expected), {})
+            self.assertIsNone(runtime.session_notifications(config, "agy", [], host_env={}))
 
 
 class AgyHostNotifyTests(IsolatedRuntimeTest):
@@ -203,7 +206,8 @@ class AgyHostNotifyTests(IsolatedRuntimeTest):
         self.config.host.notifications.enabled = True
         self.config.host.notifications.telegram_token = "fixture"
         self.config.host.notifications.telegram_chat_id = "42"
-        self.grant = dict(zip(notify.BOT_KEYS, ("fixture", "42")))
+        self.config._agy_state_mounted = True
+        self.grant = fixture_route(container=True)
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)))
         self.enterContext(mock.patch("agent_box.project_config.load", return_value={}))
@@ -219,29 +223,40 @@ class AgyHostNotifyTests(IsolatedRuntimeTest):
         self.assertEqual(runtime.host_main(agent, list(args), options), 0)
         return self.call.call_args.args[0], self.call.call_args.kwargs["env"]
 
-    def test_nested_host_reuses_admitted_pair_for_interactive_and_batch_sessions(self):
-        """A rendered host session can report blocked events using its parent's bot grant."""
+    @contextlib.contextmanager
+    def box_session(self, environment):
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
+              mock.patch.object(runtime.agy, "check_image"),
+              mock.patch.object(runtime.agy, "state_mounted", return_value=True)):
+            yield
+
+    def test_nested_host_reuses_admitted_route_for_interactive_and_batch_sessions(self):
+        """A nested Antigravity process can report events through the parent box's grant."""
         observer = [*runtime.helper(False), "_session", "agy", "--notify-only"]
-        native = ["/fixture/agy"]
         _, parent = self.launch()
-        overrides = [(key, "replacement") for key in notify.BOT_KEYS]
-        with mock.patch.dict(os.environ, parent, clear=True):
+        self.assertEqual({key: parent[key] for key in fixture_route()}, fixture_route())
+        overrides = [(key, "replacement") for key in (*notify.BOT_KEYS, *self.grant)]
+        with self.box_session(parent | self.grant):
             for args, prefix in (([], observer), (["-p", "prompt"], [])):
                 with self.subTest(args=args):
                     command, child = self.launch(args, env=overrides)
-                    self.assertEqual(command, [*prefix, *native, *args])
-                    self.assertEqual({key: child.get(key) for key in notify.BOT_KEYS}, self.grant)
+                    self.assertEqual(command, [*prefix, runtime.agy.BINARY, *args])
+                    self.assertEqual({key: child.get(key) for key in self.grant}, self.grant)
+                    self.assertTrue(set(notify.BOT_KEYS).isdisjoint(child))
 
-            for agent, args in (("agy", ["login"]), ("codex", ["exec", "test"])):
+            for agent, args in (("agy", ["login"]), ("codex", ["--version"])):
                 with self.subTest(agent=agent, args=args):
                     command, child = self.launch(args, agent=agent, env=overrides)
-                    self.assertEqual(command, [f"/fixture/{agent}", *args])
+                    expected = runtime.agy.BINARY if agent == "agy" else f"/fixture/{agent}"
+                    self.assertEqual(command, [expected, *args])
                     self.assertTrue(self.grant.keys().isdisjoint(child))
 
     def test_nested_host_cannot_reconstruct_a_missing_or_suppressed_grant(self):
         """Launch overrides cannot enable Telegram or replace a missing part of its grant."""
         _, parent = self.launch()
-        token, chat = notify.BOT_KEYS
+        token, chat = self.grant
         off = notify.NOTIFY_OFF_ENV
         snapshot = {"AGENT_BOX_RUNTIME_CONFIG": parent["AGENT_BOX_RUNTIME_CONFIG"]}
         for inherited, overrides, no_notify in (
@@ -252,14 +267,14 @@ class AgyHostNotifyTests(IsolatedRuntimeTest):
             (self.grant, [], True),
         ):
             with (self.subTest(inherited=inherited, overrides=overrides, no_notify=no_notify),
-                  mock.patch.dict(os.environ, snapshot | inherited, clear=True)):
+                  self.box_session(snapshot | inherited)):
                 command, child = self.launch(env=overrides, no_notify=no_notify)
-                self.assertEqual(command, ["/fixture/agy"])
+                self.assertEqual(command, [runtime.agy.BINARY])
                 self.assertTrue(self.grant.keys().isdisjoint(child))
 
         _, silent_parent = self.launch(no_notify=True)
-        with mock.patch.dict(os.environ, silent_parent | self.grant, clear=True):
+        with self.box_session(silent_parent | self.grant):
             command, child = self.launch(env=[(off, "")])
-            self.assertEqual(command, ["/fixture/agy"])
+            self.assertEqual(command, [runtime.agy.BINARY])
             self.assertEqual(child[off], "1")
             self.assertTrue(self.grant.keys().isdisjoint(child))

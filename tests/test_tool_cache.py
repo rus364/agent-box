@@ -136,14 +136,14 @@ class ToolCacheMountTests(IsolatedRuntimeTest):
             state = Path(tmp) / "state"
             settings = config.Config()
             with mock.patch.object(runtime, "STATE_ROOT", state):
-                runtime.prepare_container_lifetime_state(settings, mount_notifications=False)
+                runtime.prepare_container_lifetime_state(settings)
                 self.assertFalse((state / "cache").exists())
                 settings.box.persistent_cache = True
-                runtime.prepare_container_lifetime_state(settings, mount_notifications=False)
+                runtime.prepare_container_lifetime_state(settings)
                 kept = state / "cache/kept"
                 kept.write_text("download")
                 settings.box.persistent_cache = False
-                runtime.prepare_container_lifetime_state(settings, mount_notifications=False)
+                runtime.prepare_container_lifetime_state(settings)
                 self.assertEqual(kept.read_text(), "download")
 
 

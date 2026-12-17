@@ -1,6 +1,7 @@
 """Outbound Telegram delivery and filters for native agent events."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import html
 import json
 import os
@@ -12,9 +13,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .atomicio import atomic_write_json, read_json
+from . import notify_service
+from .errors import AgentBoxError
 from .markdown import LIST_MARKER, code_spans, escaped, list_content_column, thematic_break
-from .paths import NOTIFY_CREDENTIALS
 
 #: PATH-resolved so the same hook command works on the host and inside the
 #: container, where `agent-box` is mounted onto PATH rather than living at a
@@ -23,8 +24,8 @@ NOTIFY_COMMAND = "agent-box notify claude"
 NOTIFY_TOKEN_ENV = "AGENT_BOX_NOTIFY_TOKEN"
 NOTIFY_CHAT_ID_ENV = "AGENT_BOX_NOTIFY_CHAT_ID"
 BOT_KEYS = (NOTIFY_TOKEN_ENV, NOTIFY_CHAT_ID_ENV)
-#: Set by ``agent-box --no-notify``. Host hooks would otherwise still find the
-#: credential file, so the session says "none" instead of withholding values.
+PRIVATE_KEYS = (*BOT_KEYS, *notify_service.ROUTE_KEYS)
+# Managed roles and session overrides use the same suppression flag.
 NOTIFY_OFF_ENV = "AGENT_BOX_NOTIFY_OFF"
 # Bot API limits: sendMessage text is 1-4096 characters after entity parsing;
 # sendRichMessage accepts up to 32768 UTF-8 characters in the rich text.
@@ -43,69 +44,39 @@ _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n)?$")
 _MARKDOWN_PUNCTUATION_RE = re.compile(r"([\\`*_{}\[\]()#+.!|>~-])")
 
 
-def sync_credentials(config: Any, path: Path = NOTIFY_CREDENTIALS) -> None:
-    """Write, or delete, the minimal credential file the hooks read.
-
-    This is the whole reason the container never sees ``config.json``: that
-    file holds the bot token unconditionally, so mounting it would put the
-    token in every container even with notifications switched off, alongside
-    host-integration settings the container has no reason to read. Instead the
-    host derives a two-key file and mounts it read-only *only* while
-    notifications are actually usable. Turning notifications off removes it,
-    so the credential stops being reachable rather than merely being ignored.
-    """
-    if config.host.notifications.usable:
-        atomic_write_json(path, {
-            "token": config.host.notifications.telegram_token,
-            "chat_id": config.host.notifications.telegram_chat_id,
-        }, stat.S_IRUSR | stat.S_IWUSR)
-    else:
-        path.unlink(missing_ok=True)
+def configured_credentials(settings):
+    return (settings.telegram_token, settings.telegram_chat_id) if settings.usable else None
 
 
-def bot_environment(config):
-    return {NOTIFY_TOKEN_ENV: config.telegram_token, NOTIFY_CHAT_ID_ENV: config.telegram_chat_id}
+def load_credentials() -> tuple[str, str] | None:
+    """Only standalone native hooks can read the local host configuration."""
+    from .config import load_config
+    from .runtime import inside_box
 
-
-def load_credentials(path: Path = NOTIFY_CREDENTIALS) -> tuple[str, str] | None:
-    """The bot token and chat id, or None when notifications are not active.
-
-    The same code path runs on the host (``agent-box notify test``) and inside
-    the container (the Claude/Codex hooks). The host fallback uses the local
-    file; persistent container sessions use the explicitly forwarded env.
-    """
-    # Runtime injects these values only into notification-capable exec
-    # sessions so they never enter persistent box metadata or a shared file.
-    # Same-user peers in the shared PID namespace may still inspect a running
-    # process's environment; this is metadata minimisation, not isolation.
-    if os.environ.get(NOTIFY_OFF_ENV):
+    if (os.environ.get(NOTIFY_OFF_ENV) or os.environ.get("AGENT_BOX_RUNTIME_CONFIG") or inside_box()):
         return None
-    token = os.environ.get(NOTIFY_TOKEN_ENV, "")
-    chat_id = os.environ.get(NOTIFY_CHAT_ID_ENV, "")
-    if token and chat_id:
-        return token, chat_id
     try:
-        data = read_json(path)
-    except (OSError, ValueError):
+        return configured_credentials(load_config().host.notifications)
+    except AgentBoxError:
         return None
-    if not isinstance(data, dict):
-        return None
-    token, chat_id = str(data.get("token") or ""), str(data.get("chat_id") or "")
-    return (token, chat_id) if token and chat_id else None
 
 
-def _telegram_post(method: str, body: dict[str, Any]) -> bool:
+# Keep the complete rich-text and fallback delivery on the same host destination.
+_delivery_credentials = ContextVar("telegram_delivery_credentials", default=None)
+
+
+def _telegram_post(method: str, body: dict[str, Any], *, credentials=None) -> bool:
     """POST one Bot API request. Never raises or exposes the bot token."""
-    credentials = load_credentials()
+    credentials = credentials or _delivery_credentials.get() or load_credentials()
     if credentials is None:
         return True
     token, chat_id = credentials
     url = f"https://api.telegram.org/bot{token}/{method}"
-    body = json.dumps({"chat_id": chat_id, **body}).encode()
-    request = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}, method="POST",
-    )
+    body = json.dumps({**body, "chat_id": chat_id}).encode()
     try:
+        request = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}, method="POST",
+        )
         with urllib.request.urlopen(request, timeout=20) as response:
             payload = json.load(response)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
@@ -113,13 +84,13 @@ def _telegram_post(method: str, body: dict[str, Any]) -> bool:
     return bool(isinstance(payload, dict) and payload.get("ok"))
 
 
-def telegram_send(text: str) -> bool:
+def telegram_send(text: str, *, credentials=None) -> bool:
     """POST one regular HTML message to the configured chat."""
     return _telegram_post("sendMessage", {
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    })
+    }, credentials=credentials)
 
 
 def _escape_markdown_inline(text: str) -> str:
@@ -524,6 +495,50 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
         telegram_send(telegram_notice("✅", agent, project, "Turn finished"))
 
 
+NOTICE_KINDS = {
+    "permission": ("🔐", "Permission required"),
+    "terminal-permission": ("🔐", "Permission required in the terminal"),
+    "input": ("💬", "Waiting for input"),
+    "terminal-input": ("💬", "Waiting for input in the terminal"),
+    "auth": ("🔑", "Sign-in required in the terminal"),
+    "failed": ("❌", "Stopped with an error"),
+    "oversized": ("✅", "Turn finished"),
+    "finished": ("✅", "Turn finished"),
+}
+
+
+def event_granted(environment):
+    return not environment.get(NOTIFY_OFF_ENV) and bool(notify_service.route_environment(environment))
+
+
+def _render_event(agent, project, kind, detail):
+    if kind == "finished":
+        turn_finished(agent, project, detail)
+    elif kind == "oversized":
+        _telegram_report_notice(agent, project, "Turn finished", "Full report was too large for bounded Telegram delivery.")
+    else:
+        icon, title = NOTICE_KINDS[kind]
+        telegram_send(telegram_notice(icon, agent, project, title, detail[:1000]))
+
+
+def deliver_event(origin, agent, kind, detail, credentials):
+    marker = _delivery_credentials.set(credentials)
+    try:
+        _render_event(agent, origin.project, kind, detail)
+    finally:
+        _delivery_credentials.reset(marker)
+
+
+def emit(agent, project, kind, detail="", *, environment=None):
+    env = os.environ if environment is None else environment
+    if env.get(NOTIFY_OFF_ENV):
+        return
+    if route := notify_service.route_environment(env):
+        notify_service.submit(route, agent, kind, detail if isinstance(detail, str) else "")
+    elif not env.get("AGENT_BOX_RUNTIME_CONFIG"):
+        _render_event(notify_service.AGENTS[agent], project, kind, detail)
+
+
 def notify_claude() -> None:
     obj = parse_payload(sys.stdin.read())
     if os.environ.get(NOTIFY_OFF_ENV) or obj.get("agent_id"):
@@ -535,25 +550,25 @@ def notify_claude() -> None:
         # These notifications correspond to visible prompts. PermissionRequest
         # can also run in print mode, and idle_prompt follows ordinary replies.
         if kind == "permission_prompt":
-            telegram_send(telegram_notice("🔐", "Claude", project, "Permission required"))
+            emit("claude", project, "permission")
         elif kind == "elicitation_dialog":
-            telegram_send(telegram_notice("💬", "Claude", project, "Waiting for input"))
+            emit("claude", project, "input")
     elif event == "Stop":
         tasks = obj.get("background_tasks")
         if not isinstance(tasks, list) or not tasks:
-            turn_finished("Claude", project, obj.get("last_assistant_message"))
+            emit("claude", project, "finished", obj.get("last_assistant_message"))
     elif event == "StopFailure":
         detail = str(obj.get("message") or obj.get("error") or "Claude stopped because of an API error.")
-        telegram_send(telegram_notice("❌", "Claude", project, "Stopped with an error", detail[:1000]))
+        emit("claude", project, "failed", detail)
 
 
 def notify_mcode(event: str, project: str, detail: str = "") -> None:
     if os.environ.get(NOTIFY_OFF_ENV):
         return
     if event == "PermissionRequest":
-        telegram_send(telegram_notice("🔐", "MiniMax", project, "Permission required in the terminal"))
+        emit("mcode", project, "terminal-permission")
     elif event == "Stop":
-        turn_finished("MiniMax", project, detail)
+        emit("mcode", project, "finished", detail)
 
 
 def notify_codex(payload: str | None = None) -> None:
@@ -562,7 +577,7 @@ def notify_codex(payload: str | None = None) -> None:
             or obj.get("agent_id")):
         return
     project = notify_project(str(obj.get("cwd") or os.getcwd()))
-    turn_finished("Codex", project, obj.get("last_assistant_message"))
+    emit("codex", project, "finished", obj.get("last_assistant_message"))
 
 
 def _agy_reply(path):
@@ -596,27 +611,18 @@ def _agy_reply(path):
     return ""
 
 
-AGY_BLOCKED_NOTICES = {
-    "permission": ("🔐", "Permission required in the terminal"),
-    "question": ("💬", "Waiting for input in the terminal"),
-    "auth": ("🔑", "Sign-in required in the terminal"),
-}
+AGY_BLOCKED_NOTICES = {"permission": "terminal-permission", "question": "terminal-input", "auth": "auth"}
 
 
 def _agy_notification_allowed() -> bool:
-    # A rendered launch inherits only the pair admitted by its launcher.
-    if os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
-        return not os.environ.get(NOTIFY_OFF_ENV) and all(os.environ.get(key) for key in BOT_KEYS)
-    return load_credentials() is not None
+    return event_granted(os.environ) or load_credentials() is not None
 
 
 def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
     """Acknowledge every hook invocation, including disabled and child events."""
     if event is not None:
         if event == "blocked" and kind in AGY_BLOCKED_NOTICES and _agy_notification_allowed():
-            icon, title = AGY_BLOCKED_NOTICES[kind]
-            telegram_send(telegram_notice(icon, "Antigravity", notify_project(os.getcwd()), title,
-                                          (message or "")[:1000]))
+            emit("agy", notify_project(os.getcwd()), AGY_BLOCKED_NOTICES[kind], message or "")
         return
     try:
         obj = parse_payload(sys.stdin.read() if stdin_text is None else stdin_text)
@@ -630,11 +636,11 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
         project = notify_project(cwd if isinstance(cwd, str) else "")
         if obj.get("terminationReason") == "ERROR":
             detail = str(obj.get("error") or "Antigravity stopped with an error.")[:1000]
-            telegram_send(telegram_notice("❌", "Antigravity", project, "Stopped with an error", detail))
+            emit("agy", project, "failed", detail)
         elif obj.get("terminationReason") == "NO_TOOL_CALL" and (reply := _agy_reply(obj.get("transcriptPath"))):
-            telegram_send_rich_report("Antigravity", project, "Turn finished", reply)
+            emit("agy", project, "finished", reply)
         else:
-            telegram_send(telegram_notice("✅", "Antigravity", project, "Turn finished"))
+            emit("agy", project, "finished")
     finally:
         print("{}")
 
@@ -642,9 +648,10 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
 class AgyStatusWatcher:
     """Watch the provider's OSC stream without waiting on Telegram."""
 
-    def __init__(self, dispatch=None):
+    def __init__(self, dispatch=None, *, environment=None):
         from queue import Queue
 
+        self.environment = dict(os.environ if environment is None else environment)
         self.pending = b""
         self.blocked = False
         self.dispatch = dispatch or self._dispatch
@@ -665,7 +672,8 @@ class AgyStatusWatcher:
 
     def _send(self):
         while True:
-            notify_agy(event="blocked", kind=self.queue.get())
+            emit("agy", notify_project(os.getcwd()), AGY_BLOCKED_NOTICES[self.queue.get()],
+                 environment=self.environment)
 
     def feed(self, chunk, incoming):
         from .herdr_pane import CAPABILITIES, END, OPEN, STATES

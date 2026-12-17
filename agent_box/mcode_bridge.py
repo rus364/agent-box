@@ -791,8 +791,6 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
 
 def serve(pid, life, server, browsers, events):
     from .herdr_identity import parent_pid
-    from concurrent.futures import ThreadPoolExecutor
-    sender = ThreadPoolExecutor(max_workers=1)
     children = []
     try:
         # The observer is the provider's direct child. Reparenting also
@@ -822,12 +820,14 @@ def serve(pid, life, server, browsers, events):
                     else:
                         data = json.loads(body)
                         if isinstance(data, list) and len(data) == 2 and all(isinstance(item, str) for item in data):
-                            sender.submit(notify.notify_mcode, kind, *data)
+                            # A headless provider can exit as soon as its hook returns.
+                            # Queue the event on the host before acknowledging it.
+                            notify.notify_mcode(kind, *data)
                     peer.sendall(b"1")
                 elif name in browsers:
                     peer.settimeout(None)
                     children = [child for child in children if child.poll() is None]
-                    env = {k: v for k, v in os.environ.items() if k not in notify.BOT_KEYS}
+                    env = {k: v for k, v in os.environ.items() if k not in notify.PRIVATE_KEYS}
                     try:
                         children.append(subprocess.Popen(browsers[name], stdin=peer, stdout=peer, env=env))
                     except (OSError, ValueError):
@@ -835,7 +835,6 @@ def serve(pid, life, server, browsers, events):
                     else:
                         peer.sendall(b"1")
     finally:
-        sender.shutdown(wait=False)
         for child in children:
             if child.poll() is None:
                 child.terminate()
@@ -843,8 +842,7 @@ def serve(pid, life, server, browsers, events):
 
 def session_events(settings, pid):
     events = ()
-    if (settings["notifications"] and not os.environ.get(notify.NOTIFY_OFF_ENV)
-            and all(os.environ.get(k) for k in notify.BOT_KEYS)):
+    if settings["notifications"] and notify.event_granted(os.environ):
         # Headless exec can emit PermissionRequest before continuing on its own.
         events = NOTICE_EVENTS if settings.get("interactive") else ("Stop",)
     if (settings.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
@@ -973,7 +971,7 @@ def start(options, argv):
                            scout=scout, observer=start_observer) as report:
             for notice in report:
                 warn(notice)
-            for key in notify.BOT_KEYS:
+            for key in notify.PRIVATE_KEYS:
                 os.environ.pop(key, None)
             if "replacement" in settings:
                 root, expected = settings["replacement"]

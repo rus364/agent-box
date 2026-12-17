@@ -11,6 +11,7 @@ from agent_box.config import Config, HostConfig, NotificationsConfig, TrackerCon
 from agent_box.errors import AgentBoxError
 from agent_box.mounts import MountSpec
 from agent_box.workspace import Workspace
+from test_notify_service import fixture_notification_launch
 
 
 class IsolatedRuntimeTest(unittest.TestCase):
@@ -36,6 +37,7 @@ class IsolatedRuntimeTest(unittest.TestCase):
             mock.patch.object(runtime, "MANAGED_SKILLS_SOURCE", state / "shipped-skills"),
             # Host launches unless a test says otherwise; the suite itself may run in a box.
             mock.patch.object(runtime, "inside_box", return_value=False),
+            mock.patch.object(runtime.notify_service, "launch", side_effect=fixture_notification_launch),
         ]
         for patch in self._patches:
             patch.start()
@@ -110,7 +112,7 @@ class ContainerStatePreparationTests(IsolatedRuntimeTest):
             with mock.patch.object(runtime, "STATE_ROOT", state_root), \
                  mock.patch.object(runtime, "BUILD_STATE", state_root / "build"):
                 self.assertFalse(state_root.exists())
-                runtime.prepare_container_lifetime_state(Config(), mount_notifications=False)
+                runtime.prepare_container_lifetime_state(Config())
                 self.assertFalse((state_root / "cache").exists())
                 self.assertTrue((state_root / "uv").is_dir())
                 self.assertTrue((state_root / "mise").is_dir())
@@ -788,12 +790,17 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
         )))
 
     def test_apply_and_disable_reconcile_codex_alongside_claude(self):
-        """Both providers must gain and lose notifications at the apply boundary."""
+        """Apply installs hooks and removes the retired credential copy without recreating it."""
+        retired = runtime.NOTIFY_CREDENTIALS
+        retired.parent.mkdir(parents=True)
+        retired.write_text('{"token":"retired-token"}')
         runtime.apply_config(self._notifying())
+        self.assertFalse(retired.exists())
         path = runtime.CODEX_HOME / "hooks.json"
         self.assertIn(codex_settings.STOP_HOOK, json.loads(path.read_text())["hooks"]["Stop"])
         runtime.apply_config(Config())
         self.assertNotIn("Stop", json.loads(path.read_text()).get("hooks", {}))
+        self.assertFalse(retired.exists())
 
     def test_apply_installs_the_managed_hooks_and_disturbs_nothing_else(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -803,8 +810,7 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
                  mock.patch.object(runtime, "sync_managed_skills"), \
                  mock.patch.object(runtime, "claude_skill_links"), \
                  mock.patch.object(runtime, "sync_tracker_runtime"), \
-                 mock.patch.object(runtime, "ensure_state_dirs"), \
-                 mock.patch.object(runtime.notify_module, "sync_credentials"):
+                 mock.patch.object(runtime, "ensure_state_dirs"):
                 runtime.apply_config(self._notifying())
 
             settings = json.loads(settings_path.read_text())
@@ -837,7 +843,6 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
                  mock.patch.object(runtime, "claude_skill_links"), \
                  mock.patch.object(runtime, "sync_tracker_runtime"), \
                  mock.patch.object(runtime, "ensure_state_dirs"), \
-                 mock.patch.object(runtime.notify_module, "sync_credentials"), \
                  mock.patch.object(
                      claude_settings, "write_shared_json",
                      wraps=claude_settings.write_shared_json) as write_json:

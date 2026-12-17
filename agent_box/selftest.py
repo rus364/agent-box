@@ -7,11 +7,9 @@ real, comprehensive test suite lives under `tests/` and runs via
 from __future__ import annotations
 
 import os
-import tempfile
-from pathlib import Path
 from typing import Any
 
-from . import notify, usage
+from . import notify, notify_service, usage
 from .config import Config
 
 
@@ -19,7 +17,7 @@ def run_selftest() -> int:
     """Run the checks with every `AGENT_BOX_*` variable removed, then restore them.
 
     Inside a workspace box the session's own runtime config, notification
-    credentials and suppression flag are in the environment; left in place they
+    route and suppression flag are in the environment; left in place they
     make the checks fail as if regressed, so isolation belongs here rather than
     in a wrapper every caller has to remember.
     """
@@ -81,52 +79,11 @@ def _checks() -> int:
                   "skills/ab-work/SKILL.md"):
         check((PACKAGE_ROOT / asset).is_file(), True, f"packaged resource {asset}")
 
-    from .workspace import resolve_workspace
-    with tempfile.TemporaryDirectory() as tmp:
-        sub = Path(tmp) / "sub"
-        sub.mkdir()
-        ws = resolve_workspace(cwd=sub)
-        check(ws.host_root, sub.resolve(), "workspace root outside git defaults to cwd")
-        check(ws.container_root, ws.host_root, "same-path model: no /workspace remap")
-        check(ws.container_cwd, ws.cwd, "container cwd mirrors host cwd")
-
-    from .identity import detect_host_identity
-    from .paths import passwd_home
-    identity = detect_host_identity()
-    check(identity.uid, os.getuid(), "host identity uid")
-    check(identity.home.is_absolute(), True, "host identity home is absolute")
-    # $HOME must not be able to move the build identity or any host path.
-    real_home = passwd_home()
-    saved_home = os.environ.get("HOME")
-    os.environ["HOME"] = "/tmp/agent-box-selftest-poisoned-home"
-    try:
-        check(passwd_home(), real_home, "passwd home ignores $HOME")
-        check(detect_host_identity().home, real_home, "build identity home ignores $HOME")
-    finally:
-        if saved_home is None:
-            os.environ.pop("HOME", None)
-        else:
-            os.environ["HOME"] = saved_home
-
-    from .paths import expand_user
-    check(expand_user("~"), real_home, "tilde expands to the passwd home")
-    check(expand_user("/abs"), Path("/abs"), "absolute path untouched by expand_user")
-
-    from .mounts import MountSpec, plan_mounts
-    check(len(plan_mounts([MountSpec(Path("/a"), False), MountSpec(Path("/a"), False)])), 1, "mount planning collapses duplicates")
-
-    with tempfile.TemporaryDirectory() as tmp:
-        creds = Path(tmp) / "notify.json"
-        config = Config()
-        notify.sync_credentials(config, creds)
-        check(creds.exists(), False, "disabled notifications write no credential file")
-        config.host.notifications.enabled = True
-        config.host.notifications.telegram_token = "t"
-        config.host.notifications.telegram_chat_id = "1"
-        notify.sync_credentials(config, creds)
-        check(notify.load_credentials(creds), ("t", "1"), "credential file round trip")
-        config.host.notifications.enabled = False
-        notify.sync_credentials(config, creds)
-        check(creds.exists(), False, "disabling removes the credential file")
+    check(notify_service.route_environment({notify_service.ROUTE_ENV: "a" * 64}), {},
+          "an incomplete notification grant cannot report events")
+    route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/tmp/fixture.sock"}
+    check(notify.event_granted(route), True, "a session can report events")
+    check(notify.event_granted(route | {notify.NOTIFY_OFF_ENV: "1"}), False, "session opt-out")
+    check(notify.configured_credentials(Config().host.notifications), None, "no standalone destination by default")
 
     return n

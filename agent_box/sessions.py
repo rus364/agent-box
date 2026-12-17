@@ -187,7 +187,7 @@ def tmux_argv(*args: str, host_root: Path | None = None, desktop: bool = False) 
 
 
 def tmux_sessions(container: str | None, *, host_root: Path | None = None, strict: bool = False,
-                  desktop: bool | None = None, on_partial=None) -> list[str]:
+                  desktop: bool | None = None, on_partial=None, executable=None, local=False) -> list[str]:
     """Every live session in a running box.
 
     Deliberately just names.  tmux still counts the client a closed terminal
@@ -199,7 +199,7 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
         names, errors = [], []
         for server in (False, True):
             try:
-                names.extend(tmux_sessions(container, host_root=host_root, strict=strict, desktop=server))
+                names.extend(tmux_sessions(container, host_root=host_root, strict=strict, desktop=server, executable=executable, local=local))
             except AgentBoxError as exc:
                 errors.append(str(exc))
         if errors:
@@ -215,11 +215,19 @@ def tmux_sessions(container: str | None, *, host_root: Path | None = None, stric
     if host_root is not None:
         server += " host"
     failure = f"could not list {server} tmux sessions"
+    if executable and container is None:
+        command[0] = executable
+    child_env = {}
+    if host_root is not None:
+        child_env["env"] = host_tmux_env()
+    if container is not None:
+        command = [executable or "podman", *(["--remote=false"] if local else []), "exec", container, *command]
+        if local:
+            from .host_podman import local_environment
+            child_env["env"] = local_environment()
     try:
         result = subprocess.run(
-            ["podman", "exec", container, *command] if container is not None else command,
-            text=True, capture_output=True, timeout=5,
-            **({"env": host_tmux_env()} if host_root is not None else {}),
+            command, text=True, capture_output=True, timeout=5, **child_env,
         )
     except subprocess.TimeoutExpired as exc:
         raise AgentBoxError(f"{failure}: tmux did not answer in 5 seconds") from exc

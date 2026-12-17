@@ -119,7 +119,7 @@ def agy_preflight(executable: str) -> None:
 def _run_agy(command, *, automatic_remote):
     from .clipboard import TerminalProxy
     from .herdr import ROOT_PID_ENV
-    from .notify import AgyStatusWatcher, BOT_KEYS, NOTIFY_OFF_ENV
+    from .notify import AgyStatusWatcher, event_granted
     from .sessions import shell_status
 
     if automatic_remote:
@@ -134,7 +134,7 @@ def _run_agy(command, *, automatic_remote):
         # The Herdr PTY already relays status and owns the native hook PID.
         host_k3s.register_provider(command)
         os.execvp(command[0], command)
-    granted = not os.environ.get(NOTIFY_OFF_ENV) and all(os.environ.get(key) for key in BOT_KEYS)
+    granted = event_granted(os.environ)
     if not (granted and sys.stdin.isatty() and sys.stdout.isatty()):
         return shell_status(wait_for_client(command))
 

@@ -1017,7 +1017,7 @@ class ApplyConfigTests(unittest.TestCase):
         root = paths.agy_state_root(self.state, state.root.name)
         with (mock.patch.object(runtime, "ensure_state_dirs"), mock.patch.object(runtime, "seed_git_config"),
               mock.patch.object(runtime, "seed_state_dir")):
-            runtime.prepare_container_lifetime_state(launch, mount_notifications=False, runtime_state=state)
+            runtime.prepare_container_lifetime_state(launch, runtime_state=state)
         self.assertEqual(list(root.iterdir()), [])
 
         container = {

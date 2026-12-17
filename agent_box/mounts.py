@@ -142,6 +142,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
     managed = {paths.CONTAINER_MCODE_ROOT: "MiniMax profile",
                paths.CONTAINER_LAUNCH_ENV: "launch environment",
                agy_root: "Antigravity CLI state"}
+    event_root = paths.notify_events_root()
+    event_target = paths.CONTAINER_NOTIFY_EVENTS
     resolved_entries = []
     for destination, (source, read_only) in binds.items():
         target = Path(destination)
@@ -149,6 +151,10 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             raise MountError(f"mount {target} overlaps private container IPC")
         if managed_agy and target != agy_root and (_is_within(target, agy_root) or _is_within(agy_root, target)):
             raise MountError(f"mount {target} overlaps managed Antigravity CLI state")
+        if target != event_target and (_is_within(event_target, target) or _is_within(target, event_target)):
+            raise MountError(f"mount {target} overlaps notification IPC")
+        if target == event_target and not source:
+            raise MountError("invalid notification event mount")
         if not source:
             if target == agy_root:
                 raise MountError("invalid managed Antigravity CLI state mount")
@@ -172,6 +178,10 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
                 raise MountError(f"invalid managed {managed[target]} mount")
             private = paths.workspace_mount_boundary(target)
             allowed = (private, private.resolve())
+        if target == event_target:
+            if not read_only or original != event_root or source != event_root:
+                raise MountError("invalid notification event mount")
+            allowed = (paths.HOST_LOCK_ROOT, paths.HOST_LOCK_ROOT.resolve())
         if any(path not in allowed and (_is_within(path, source) or _is_within(source, path)) for path in protected):
             raise MountError(f"workspace mount {source} overlaps private host state; choose a narrower project or mount")
         if not read_only:

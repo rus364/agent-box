@@ -203,6 +203,11 @@ shipped skills and the configured agent profiles — and leaves host-only parts
 (notifications, hooks, status line, credentials, PATH, Claude's skill links)
 alone. The interactive menu refuses in a box.
 
+**Telegram.** The global bot token and chat ID stay in the saved host
+configuration. Session snapshots carry launch overrides such as `--no-notify`.
+An enabled launch receives an event route from the host service.
+See [Telegram notifications](integrations/telegram.md#notifications).
+
 ## Defaults
 
 **Clipboard images.** Interactive Claude Code, Codex, MiniMax Code and Antigravity CLI terminals in a box support

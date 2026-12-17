@@ -12,6 +12,11 @@
   updated launcher and mask the existing Claude Telegram credential directory.
   [Setup](docs/integrations/telegram.md#notifications)
 
+- Telegram delivery uses one on-demand host service for agent-box sessions.
+  Bot credentials stay on the host. The service tracks detached sessions and
+  exits after the last session and queued deliveries finish. Restart running
+  workspace boxes to adopt the new event transport.
+
 - Local interactive Codex uses `--no-daemon` where supported when Telegram
   notices are configured or the launch opts out. Those conversations are
   unavailable through the shared daemon's phone connection. For native daemon

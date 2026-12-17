@@ -13,7 +13,7 @@ running boxes before setting up a separate host poller.
 
 1. Under **Host → Notifications** in `agent-box config`, enable them and set
    the bot token and chat ID (`host.notifications.*`).
-2. Save, then run `agent-box notify test` to check bot delivery.
+2. Save, then run `agent-box notify test` from the host to check bot delivery.
 3. In Codex, open `/hooks` and review and trust the agent-box `Stop` hook when
    prompted. `agent-box config check` reports notification configuration.
 
@@ -64,18 +64,23 @@ to prompts in the terminal. Phone control is unavailable with MiniMax Code
 Antigravity uses the `agent-box notify agy` command from its native `Stop`
 hook. Canceled turns are silent. Interactive terminal status reports also send
 one notice per blocked episode. Herdr Desktop forwards the same OSC 7501 status
-to Desktop. For agent-box launches, both kinds of notice require a token and
-chat ID passed to the session, including for `--host agy` inside another
-agent-box session.
+to Desktop. Both kinds of notice use the launch's host event route.
 A standalone native `agy` session can use the configured host credentials.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 
-**Where the token goes.** The bot token stays in
-`~/.config/agent-box/config.json` (mode 0600). Boxes never see that file; they
-receive only the token and chat ID, and only while notifications are usable.
-A box pane receives them through a private one-use file, keeping them out
-of the shared tmux server. Inside a workspace, a nested `--host` session
-can reuse only the complete pair passed to its parent. Environment
-overrides cannot supply or redirect it. Help, version and login commands
-receive neither value. Managed workflow roles drop both variables.
-Use `--no-notify` to disable notices for one launch.
+**Delivery and lifetime.** The bot token and chat ID stay in the host
+configuration. The first eligible agent-box launch starts an outbound-only
+host service. Other launches reuse it across host and workspace sessions,
+including Herdr Desktop. A detached tmux session keeps its route until that
+session closes. A direct launch can deliver notices while its launcher is
+running. The service exits after its last registered session ends and its
+queued notices finish. Standalone host hooks and `agent-box notify test` can
+send from the host configuration.
+
+A workspace box gets a read-only event socket directory and each eligible
+launch gets its own event grant. The host launcher selects the destination
+and records the originating session. A nested `--host` agent in a managed
+workspace can use its parent's route while it remains live. Management
+commands, guided setup for MiniMax and Antigravity, and managed workflow roles
+have no event grant. Stop and relaunch boxes started before this change to
+pick up the new transport and discard their old notification environment.

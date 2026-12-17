@@ -22,6 +22,7 @@ from agent_box.launch_options import LaunchOptions
 from agent_box.mounts import MountError, check_mount_boundaries
 from agent_box.workspace import Workspace
 from test_external_config import agy_config
+from test_notify_service import fixture_route, planned_notification_launch
 from test_runtime import IsolatedRuntimeTest
 
 
@@ -396,13 +397,13 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         with (mock.patch.object(runtime, "ensure_state_dirs"),
               mock.patch.object(runtime, "seed_git_config"),
               mock.patch.object(runtime, "seed_state_dir")):
-            runtime.prepare_container_lifetime_state(self.config, mount_notifications=False, runtime_state=runtime_state)
+            runtime.prepare_container_lifetime_state(self.config, runtime_state=runtime_state)
             self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
             account = self.state / "antigravity-cli"
             account.mkdir()
             token = account / "antigravity-oauth-token"
             token.write_text("fixture")
-            runtime.prepare_container_lifetime_state(self.config, mount_notifications=False, runtime_state=runtime_state)
+            runtime.prepare_container_lifetime_state(self.config, runtime_state=runtime_state)
         self.assertEqual(token.read_text(), "fixture")
 
     def test_guided_setup_box_finalizes_once_using_mounted_skills_and_saved_settings(self):
@@ -812,7 +813,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=False)), 0)
 
     def test_inherited_provider_credentials_and_integrations_are_not_granted(self):
-        """Only the configured notification pair reaches an opted-in Antigravity launch."""
+        """An opted-in Antigravity launch receives only its session event route."""
         self.config.agents.host_env.api_keys = True
         self.config.host.notifications.telegram_token = "123:fixture"
         self.config.host.notifications.telegram_chat_id = "123"
@@ -821,7 +822,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                   "GEMINI_API_KEY": "fixture-gemini", "ANTHROPIC_BASE_URL": "https://internal.example",
                   mcode.BROKER: "parent-broker",
                   **dict.fromkeys(runtime.notify_module.BOT_KEYS, "inherited")}
-        configured = runtime.notify_module.bot_environment(self.config.host.notifications)
+        route = fixture_route(container=True)
         with (mock.patch.dict(os.environ, values, clear=True),
               mock.patch.object(runtime, "browser_session") as browser,
               mock.patch.object(runtime.personal_browser, "prepare") as personal):
@@ -840,15 +841,18 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                     options.tmux = False
                     # The fixture replaces launch_config; apply the parsed override here.
                     launch_options.apply(self.config, options.overrides)
-                    _, _, _, flags, env = self.plan_launch(argv, options).args
+                    call = planned_notification_launch(self.plan_launch(argv, options))
+                    _, _, command, flags, env = call.args
                     self.assertIn("HTTPS_PROXY", flags)
                     self.assertEqual(env["HTTPS_PROXY"], values["HTTPS_PROXY"])
                     self.assertFalse(any(flag.startswith("ANTHROPIC_") for flag in flags))
                     self.assertNotIn("GEMINI_API_KEY", flags)
                     self.assertNotIn(mcode.BROKER, env)
                     self.assertNotIn(mcode.BROKER, flags)
-                    actual = {key: env[key] for key in configured if key in env}
-                    self.assertEqual(actual, configured if enabled and not suppressed else {})
+                    actual = {key: env[key] for key in route if key in env}
+                    self.assertEqual(actual, route if enabled and not suppressed else {})
+                    self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(env))
+                    self.assertNotIn("123:fixture", str((command, flags, env)))
         browser.assert_not_called()
         personal.assert_not_called()
 

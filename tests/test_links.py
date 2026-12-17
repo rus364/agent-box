@@ -499,7 +499,7 @@ class LinkPolicyTests(unittest.TestCase):
                             mock.patch.object(runtime.registries, "mounts", return_value=[]), \
                             mock.patch.object(runtime.kubeconfigs, "mounts", return_value=[]), \
                             mock.patch.object(runtime.cloud, "mounts", return_value=[]):
-                        runtime.prepare_container_lifetime_state(Config(), mount_notifications=False, runtime_state=state)
+                        runtime.prepare_container_lifetime_state(Config(), runtime_state=state)
                     self.assertEqual(broker.poll(), 0)
                     self.assertFalse(links.context_file("ws").exists())
                 finally:

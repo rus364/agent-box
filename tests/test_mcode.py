@@ -15,6 +15,7 @@ from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.provider_runner import ProviderFailure
 from agent_box.workspace import Workspace
+from test_notify_service import fixture_route, planned_notification_launch
 from test_runtime import IsolatedRuntimeTest
 
 
@@ -502,9 +503,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                                    "HC_TERMINAL_SOCKET": "forbidden"}
         self.config.box.env.forward = ["MCODE_PROVIDER_API_KEY"]
         proxy = {"HTTPS_PROXY": "http://selected"}
+        bot = self.config.host.notifications
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "bot-secret", "chat-secret"
 
-        def launch(spec, workspace, *, prepare_invocation, **kwargs):
-            command, flags, _, handoff = prepare_invocation()
+        def launch(spec, workspace, *, prepare_invocation, prepare_notifications, **kwargs):
+            with prepare_notifications("1" * 64):
+                command, flags, _, handoff = prepare_invocation()
             self.assertIn("_herdr-pane", command)
             self.assertIn("_herdr-start", command)
             self.assertNotIn("private-key", str((command, flags)))
@@ -531,6 +535,15 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(env["MCODE_PROVIDER_API_KEY"], "private-key")
         self.assertNotIn("HC_TERMINAL_SOCKET", env)
         self.assertIn("AGENT_BOX_RUNTIME_CONFIG", env)
+        route = fixture_route(container=True)
+        self.assertEqual({key: env[key] for key in route}, route)
+        self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(env))
+        self.assertNotIn("bot-secret", str(env))
+        self.assertNotIn("chat-secret", str(env))
+        origin, _ = runtime.notify_service.launch.call_args.args
+        self.assertTrue(origin.desktop)
+        self.assertEqual(origin.container, "1" * 64)
+        self.assertEqual(env[runtime.herdr.RUN_ENV], "mcode/" + origin.target.removeprefix("mcode-"))
 
     def test_named_connection_owns_account_after_box_environment_restore(self):
         """A direct overlay, tmux or Desktop must never overwrite the prepared endpoint."""
@@ -1224,10 +1237,10 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
     def test_nested_sessions_reuse_only_the_whole_parent_notification_grant(self):
         """A rendered box has no host settings. An overlay cannot supply or redirect the parent's grant."""
         notify = runtime.notify_module
-        token, chat = notify.BOT_KEYS
-        parent = {token: "fixture-token", chat: "fixture-chat"}
+        parent = fixture_route(container=True)
+        token, chat = parent
         bot = self.config.host.notifications
-        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, parent[token], parent[chat]
+        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "fixture-token", "fixture-chat"
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runtime.sync_tracker_runtime(self.config, directory, policy=True, container=True)
         snapshot = directory / "config.json"
@@ -1258,7 +1271,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         command = call.call_args.args[0]
                         env = call.call_args.kwargs["env"]
                         self.assertNotIn("fixture-", str(command))
-                        self.assertEqual({k: env[k] for k in notify.BOT_KEYS if k in env}, expected)
+                        self.assertEqual({k: env[k] for k in parent if k in env}, expected)
+                        self.assertTrue(set(notify.BOT_KEYS).isdisjoint(env))
                         if agent == "mcode" and args != ["--version"]:
                             bridge = runtime.mcode_bridge
                             start = command.index("_mcode-start")
@@ -1293,7 +1307,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         bot = self.config.host.notifications
         bot.enabled = True
         bot.telegram_token, bot.telegram_chat_id = "configured-token", "configured-chat"
-        keys = runtime.notify_module.BOT_KEYS
+        keys = runtime.notify_module.PRIVATE_KEYS
         self.config.box.env.forward = list(keys)
         self.config.box.env.set[keys[0]] = "literal"
         for args in (["--version"], ["--help"], ["login"], ["exec", "prompt"]):
@@ -1336,12 +1350,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     runtime.host_main(args[0], args[1:], options)
                 with self.assertRaises(SystemExit):
                     runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
-                _, _, command, _, env = self.launch.call_args.args
-                for argv, environment in ((call.call_args.args[0], call.call_args.kwargs["env"]), (command, env)):
+                box = planned_notification_launch(self.launch.call_args)
+                _, _, command, _, env = box.args
+                for container, argv, environment in (
+                    (False, call.call_args.args[0], call.call_args.kwargs["env"]), (True, command, env),
+                ):
                     observer = json.loads(argv[argv.index("_mcode-start") + 1])
                     self.assertEqual(observer["notifications"], expected)
-                    for key, value in runtime.notify_module.bot_environment(bot).items():
-                        self.assertEqual(environment.get(key), value if expected else None)
+                    route = fixture_route(container=container)
+                    self.assertEqual({key: environment[key] for key in route if key in environment},
+                                     route if expected else {})
+                    self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(environment))
 
     def test_existing_agents_keep_notification_choices_private_per_pane(self):
         """A Claude or Codex pane must neither seed tmux with a token nor inherit another pane's decision."""
@@ -1360,15 +1379,16 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                           mock.patch.object(runtime, "tmux_enabled", return_value=pane),
                           self.assertRaises(SystemExit)):
                         runtime.runtime_main([agent], runtime.PACKAGE_ROOT)
-                    _, _, command, flags, env = self.launch.call_args.args
-                    self.assertNotIn("sensitive-", str((command, flags)))
+                    plan = planned_notification_launch(self.launch.call_args)
+                    _, _, command, flags, env = plan.args
+                    self.assertNotIn("sensitive-", str((command, flags, env, plan.kwargs)))
                     if pane:
-                        self.assertTrue(set(flags).isdisjoint(runtime.notify_module.BOT_KEYS))
-                        handoff = self.launch.call_args.kwargs.get("pane_env")
+                        self.assertTrue(set(flags).isdisjoint(runtime.notify_module.PRIVATE_KEYS))
+                        handoff = plan.kwargs.get("pane_env")
                         sent = handoff[2] if handoff else {}
                     else:
                         sent = {key: env[key] for key in flags if "=" not in key}
-                    for key, value in runtime.notify_module.bot_environment(bot).items():
+                    for key, value in fixture_route(container=True).items():
                         self.assertEqual(sent.get(key), value if expected else None)
 
     def test_explicit_notify_clears_inherited_suppression_for_one_launch_across_agents(self):
@@ -1393,21 +1413,25 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     runtime.host_main(agent, [], options)
                     host = call.call_args.kwargs["env"]
                     self.assertFalse(host.get(off))
-                    self.assertEqual(set(runtime.notify_module.BOT_KEYS).issubset(host), agent == "mcode")
+                    for key, value in fixture_route().items():
+                        self.assertEqual(host[key], value)
+                    self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(host))
                 for pane in (False, True):
                     with (self.subTest(agent=agent, pane=pane),
                           mock.patch.object(runtime, "tmux_enabled", return_value=pane)):
                         with self.assertRaises(SystemExit):
                             runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
-                        _, _, command, flags, env = self.launch.call_args.args
+                        plan = planned_notification_launch(self.launch.call_args)
+                        _, _, command, flags, env = plan.args
                         sent = {}
                         for item in flags:
                             name, sep, value = item.partition("=")
                             sent[name] = value if sep else env[name]
-                        if handoff := self.launch.call_args.kwargs.get("pane_env"):
+                        if handoff := plan.kwargs.get("pane_env"):
                             sent.update(handoff[2])
                         self.assertFalse(sent.get(off))
-                        for name, value in runtime.notify_module.bot_environment(bot).items():
+                        self.assertTrue(set(runtime.notify_module.BOT_KEYS).isdisjoint(sent))
+                        for name, value in fixture_route(container=True).items():
                             self.assertEqual(sent.get(name), value)
                             self.assertNotIn(value, str((command, flags)))
                             if pane:
@@ -1417,8 +1441,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(os.environ[off], "1")
             self.assertFalse(runtime.session_notifications(runtime.launch_config(), "mcode", []))
 
-    def test_notification_secrets_are_scoped_to_the_observer_launch(self):
-        """Never send bot keys in public argv, to login commands or to the tmux server."""
+    def test_notification_routes_are_scoped_to_the_observer_launch(self):
+        """Send the event route to the observer without seeding tmux or a login command."""
         bot = self.config.host.notifications
         bot.telegram_token, bot.telegram_chat_id = "sensitive-token", "sensitive-chat"
         for pane in (False, True):
@@ -1431,15 +1455,16 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                       mock.patch.object(runtime, "tmux_enabled", return_value=pane and not args),
                       self.assertRaises(SystemExit)):
                     runtime.runtime_main(["mcode", *args], runtime.PACKAGE_ROOT)
-                _, _, command, flags, env = self.launch.call_args.args
-                self.assertNotIn("sensitive-", str((command, flags)))
+                plan = planned_notification_launch(self.launch.call_args)
+                _, _, command, flags, env = plan.args
+                self.assertNotIn("sensitive-", str((command, flags, env, plan.kwargs)))
                 self.assertEqual(json.loads(command[command.index("_mcode-start") + 1])["notifications"], expected)
                 if pane and not args:
-                    self.assertTrue(set(flags).isdisjoint(runtime.notify_module.BOT_KEYS))
-                    sent = self.launch.call_args.kwargs["pane_env"][2]
+                    self.assertTrue(set(flags).isdisjoint(runtime.notify_module.PRIVATE_KEYS))
+                    sent = plan.kwargs["pane_env"][2]
                 else:
                     sent = {key: env[key] for key in flags if "=" not in key}
-                for key, value in runtime.notify_module.bot_environment(bot).items():
+                for key, value in fixture_route(container=True).items():
                     self.assertEqual(sent.get(key), value if expected else None)
 
     def test_provider_key_opt_in_does_not_grant_minimax_anthropic_credentials(self):

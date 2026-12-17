@@ -385,6 +385,11 @@ def agy_workflow_excluded_paths() -> tuple[Path, ...]:
 
 MCODE_PROFILES_HOME = HOST_HOME
 CONTAINER_LAUNCH_ENV = Path("/var/lib/agent-box/launch-env")
+CONTAINER_NOTIFY_EVENTS = CONTAINER_LAUNCH_ENV.with_name("notify-events")
+
+
+def notify_events_root(root: Path | None = None) -> Path:
+    return (HOST_LOCK_ROOT if root is None else root) / "notify-events"
 
 
 def mcode_profile_home(profile: str) -> Path:
@@ -535,16 +540,8 @@ CONFIG_FILE = CONFIG_ROOT / "config.json"
 MIGRATION_STATE = STATE_ROOT / "migrations"
 APPLIED_PACKAGE = CONFIG_ROOT / "applied-package.json"
 PACKAGE_APPLY_LOCK = CONFIG_ROOT / "package-apply.lock"
-# The only credential the container ever sees for notifications: a generated
-# two-key file (bot token + chat id), written solely when notifications are
-# usable and mounted read-only. Deliberately NOT the main config file, which
-# also describes host-integration switches the container has no business
-# reading -- and which would otherwise carry the bot token into every
-# container even with notifications turned off. See agent_box.notify.
+# A retired generated copy. Apply and uninstall remove it without reading its contents.
 NOTIFY_CREDENTIALS = _SHARED_STATE_ROOT / "runtime/notify.json"
-# Where the container looks for it: agent-box inside the container gets no
-# AGENT_BOX_STATE_DIR/XDG_DATA_HOME, so it resolves the default location.
-CONTAINER_NOTIFY_CREDENTIALS = HOST_HOME / ".local/share/agent-box/runtime/notify.json"
 
 DEFAULT_CLAUDE_HOME = HOST_HOME / ".claude"
 DEFAULT_CLAUDE_SIDECAR = HOST_HOME / ".claude.json"
@@ -583,7 +580,7 @@ def launcher_private_paths(environ, *, overrides_only=False):
     # A config directory can itself be the checkout, so name the file too.
     if not overrides_only:
         yield from (CONFIG_ROOT, CONFIG_FILE, STATE_ROOT / "runtime", NOTIFY_CREDENTIALS.parent,
-                    CONTAINER_NOTIFY_CREDENTIALS.parent, NOTIFY_CREDENTIALS, XDG_DATA_HOME / "agent-box/runtime")
+                    NOTIFY_CREDENTIALS, XDG_DATA_HOME / "agent-box/runtime")
     if data := environ.get("XDG_DATA_HOME"):
         yield expand_user(data) / "agent-box/runtime"
     if not overrides_only or environ.get("AGENT_BOX_CONFIG_DIR") or environ.get("XDG_CONFIG_HOME"):

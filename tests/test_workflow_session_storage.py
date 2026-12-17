@@ -198,7 +198,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertIn(f"{workflow_state.HANDOFF_DIR_ENV}=", environment)
                 self.assertEqual(spec.binds[runtime.CONTAINER_WORKFLOW_STATE], (state, False))
                 self.assertEqual(spec.workflow_seed, state)
-                runtime.prepare_container_lifetime_state(config, mount_notifications=False, runtime_state=spec.runtime_state,
+                runtime.prepare_container_lifetime_state(config, runtime_state=spec.runtime_state,
                                                          workflow_seed=spec.workflow_seed)
                 self.assertTrue(config.tracker.enabled and config.workflow.enabled)
                 self.assertEqual(config._launch, flags)
@@ -362,7 +362,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             with patch.object(runtime, "WORKFLOW_STATE", state):
                 spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
                 self.assertEqual(spec.workflow_seed, state)
-                runtime.prepare_container_lifetime_state(config, mount_notifications=False, runtime_state=spec.runtime_state,
+                runtime.prepare_container_lifetime_state(config, runtime_state=spec.runtime_state,
                                                          workflow_seed=spec.workflow_seed)
                 with patch.object(runtime, "running_box_checkout", return_value=box_checkout(root)):
                     self.assertEqual(runtime.box_workflow_storage(config, [], spec, root, {}), [])

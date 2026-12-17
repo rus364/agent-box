@@ -269,6 +269,40 @@ class HostSessionDispatchTests(unittest.TestCase):
             self.assertIn("container-only", die.call_args.args[0])
 
 
+class TelegramCommandTests(unittest.TestCase):
+    def test_config_check_reports_outbound_setup_and_notify_test_sends(self):
+        """Checking setup does not send a message or reveal the configured destination."""
+        from agent_box import cli, project_config, runtime
+        from agent_box.config import Config, NotificationsConfig
+
+        config = Config()
+        config.host.notifications = NotificationsConfig(
+            enabled=True, telegram_token="fixture-token", telegram_chat_id="fixture-chat",
+        )
+        output = io.StringIO()
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            unittest.mock.patch.object(project_config, "load", return_value={}),
+            unittest.mock.patch.object(runtime, "inside_box", return_value=False),
+            unittest.mock.patch.object(cli, "load_config", return_value=config),
+            unittest.mock.patch.object(notify_module, "telegram_send", return_value=True) as send,
+            contextlib.redirect_stdout(output),
+        ):
+            with unittest.mock.patch("sys.argv", ["agent-box", "config", "check"]):
+                cli.main()
+            send.assert_not_called()
+            self.assertIn("configured for outbound delivery", output.getvalue())
+            self.assertNotIn("fixture-token", output.getvalue())
+            self.assertNotIn("fixture-chat", output.getvalue())
+
+            with unittest.mock.patch("sys.argv", ["agent-box", "notify", "test"]):
+                cli.main()
+            send.assert_called_once_with(
+                "🧪 <b>agent-box</b>\nTest notification", credentials=("fixture-token", "fixture-chat"),
+            )
+            self.assertIn("test notification sent", output.getvalue())
+
+
 class NotifyCodexDispatchTests(unittest.TestCase):
     """The Codex Stop hook payload reaches the notification handler unchanged."""
 

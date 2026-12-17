@@ -263,7 +263,9 @@ The [clipboard image bridge](integrations/clipboard.md) works automatically
 when attaching to an agent session from a host terminal. Previously
 pasted images stay in the box across detach, until that container is removed.
 
-A detached session keeps its box alive. Only real terminals are wrapped:
+A detached session keeps its box alive and can continue sending configured
+[Telegram notices](integrations/telegram.md#notifications) until the session
+closes. Only real terminals are wrapped:
 pipes, redirects and CI write straight to stdout. In the box, a batch command
 such as `claude -p` started from a terminal is wrapped too; pass `--no-tmux`
 to get its output directly, as for any one launch. A wrapped session that fails reports only its
@@ -414,6 +416,8 @@ and non-interactive commands such as `claude -p` also start directly.
 | k3s | Shared project cluster and kubeconfig; inherit the active project choice. |
 | Isolated browser | Separate managed container in both modes; opt-in and local Podman required. |
 
+The host notification service keeps a detached session's event route until the
+session ends. Direct processes can send notices while their launcher is alive.
 See [Telegram notifications](integrations/telegram.md#notifications) for setup and launch overrides.
 
 ## Usage limits and the status line

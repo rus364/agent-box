@@ -201,19 +201,19 @@ class NotifyLogicTests(unittest.TestCase):
             cli.main()
         report.assert_called_once_with("Codex", "project", "Turn finished", "Finished")
 
-    def test_only_notification_capable_box_invocations_get_credentials(self):
+    def test_only_notification_capable_invocations_select_a_host_destination(self):
         """Management commands and shell launches have no provider notification grant."""
         config = Config()
         settings = config.host.notifications
         settings.enabled = True
         settings.telegram_token = "fixture"
         settings.telegram_chat_id = "42"
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with (mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(runtime, "inside_box", return_value=False)):
             for agent, args, expected in (("claude", [], True), ("codex", ["exec", "test"], True),
                                           ("claude", ["plugin", "list"], False), ("shell", [], False)):
                 with self.subTest(agent=agent, args=args):
                     grant = runtime.session_notifications(config, agent, args)
-                    self.assertEqual(grant, notify.bot_environment(settings) if expected else {})
+                    self.assertEqual(grant, ("fixture", "42") if expected else None)
 
     def test_a_reviewer_markdown_report_is_delivered_whole_and_sanitized(self):
         """The reviewer already answers in Markdown: its verdict line and every finding arrive as written."""

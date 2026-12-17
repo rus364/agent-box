@@ -239,12 +239,9 @@ def run(agent, command):
     passthrough = subprocess.run([*option, "allow-passthrough", "on"], capture_output=True)
     watcher = None
     if agent == "agy":
-        from .notify import AgyStatusWatcher, BOT_KEYS, NOTIFY_OFF_ENV
-        if not env.get(NOTIFY_OFF_ENV) and all(env.get(key) for key in BOT_KEYS):
-            # The box pane receives its grant over the private admission stream.
-            os.environ.pop(NOTIFY_OFF_ENV, None)
-            os.environ.update({key: env[key] for key in BOT_KEYS})
-            watcher = AgyStatusWatcher()
+        from .notify import AgyStatusWatcher, event_granted
+        if event_granted(env):
+            watcher = AgyStatusWatcher(environment=env)
     reports = None
     if passthrough.returncode:
         print("agent-box: tmux cannot relay Herdr status; starting the provider in its ordinary tmux pane",

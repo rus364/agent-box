@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from test_notify_service import fixture_route
+
 from agent_box import agy, agy_bridge, agy_settings, herdr, herdr_pane, host_k3s, notify, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError, HerdrStateUnavailable
@@ -311,7 +313,7 @@ class AgyHerdrTests(unittest.TestCase):
     def test_tmux_without_passthrough_keeps_the_admitted_notification_watcher(self):
         """Hosts and boxes can notify about blocked episodes when tmux cannot relay Desktop status."""
         key = "a" * 32
-        grant = {notify.NOTIFY_TOKEN_ENV: "fixture", notify.NOTIFY_CHAT_ID_ENV: "42"}
+        grant = fixture_route()
         marker = {herdr.RUN_ENV: f"agy/{key}"}
         watcher_type = notify.AgyStatusWatcher
         for boxed in (False, True):
@@ -334,7 +336,7 @@ class AgyHerdrTests(unittest.TestCase):
                   mock.patch.object(herdr_pane, "TerminalProxy") as relay,
                   mock.patch.object(herdr_pane.signal, "signal") as signal,
                   mock.patch.object(herdr_pane.os, "execvpe") as execute,
-                  mock.patch.object(notify, "AgyStatusWatcher", side_effect=lambda: watcher_type(seen.append)) as watcher,
+                  mock.patch.object(notify, "AgyStatusWatcher", side_effect=lambda **_: watcher_type(seen.append)) as watcher,
                   redirect_stderr(io.StringIO())):
                 proxy = relay.return_value
 
@@ -353,7 +355,8 @@ class AgyHerdrTests(unittest.TestCase):
                 proxy.wait.side_effect = feed_events
                 self.assertEqual(herdr_pane.run("agy", command), 143)
                 self.assertEqual(seen, ["permission", "question", "auth"])
-                watcher.assert_called_once_with()
+                watcher.assert_called_once()
+                self.assertEqual({name: watcher.call_args.kwargs["environment"][name] for name in grant}, grant)
                 execute.assert_not_called()
                 signal.assert_not_called()
                 self.assertNotIn("replay_output", relay.call_args.kwargs)
@@ -370,17 +373,15 @@ class AgyHerdrTests(unittest.TestCase):
                 self.assertEqual(launched_env[host_k3s.CHILD_ENV], "reservation")
                 self.assertEqual(launched_env["TERM_PROGRAM"], "ghostty")
                 for name, value in grant.items():
-                    self.assertEqual(os.environ[name], value)
                     self.assertEqual(launched_env[name], value)
-                self.assertNotIn(notify.NOTIFY_OFF_ENV, os.environ)
 
     def test_tmux_without_passthrough_execs_without_an_agy_notification_grant(self):
         """An opt-out, incomplete box grant or different provider keeps the ordinary exec path."""
-        grant = {notify.NOTIFY_TOKEN_ENV: "fixture", notify.NOTIFY_CHAT_ID_ENV: "42"}
+        grant = fixture_route()
         key = "a" * 32
         for agent, boxed, admitted in (
             ("agy", False, grant | {notify.NOTIFY_OFF_ENV: "1"}),
-            ("agy", True, {notify.NOTIFY_TOKEN_ENV: "fixture"}),
+            ("agy", True, {next(iter(grant)): next(iter(grant.values()))}),
             ("codex", False, grant),
         ):
             parent = {"TMUX_PANE": "%1", host_k3s.CHILD_ENV: "reservation"}
