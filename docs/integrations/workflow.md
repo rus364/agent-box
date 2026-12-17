@@ -238,12 +238,13 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   list has no candidate to check.
 - **Native handoff at launch.** The plain managed command (`workflow delegate`,
   `workflow review` or `workflow sync` without `--native` or `--managed`)
-  selects after reserve filtering and any balancing. When the pick belongs to
-  the session's detected CLI and exactly matches the candidate (model, effort,
-  speed, built-in API) in an intact agent-box-owned profile, it returns a
-  `launch: native` [handoff](#text-delivery) with `profile`, `message` and
-  `result_command`, plus `task_call` for a MiniMax scout. This includes a reserve fallback after inspection
-  reported `managed`. Claude Code Plan sync always runs managed. An undetected
+  selects after reserve filtering and any balancing. When the list allows
+  native execution and the pick belongs to the session's detected CLI and
+  exactly matches the candidate (model, effort, speed, built-in API) in an
+  intact agent-box-owned profile, it returns a `launch: native`
+  [handoff](#text-delivery) with `profile`, `message` and `result_command`, plus
+  `task_call` for a MiniMax scout. This includes a reserve fallback after
+  inspection reported `managed`. Claude Code Plan sync always runs managed. An undetected
   session or one launched through `ext` also uses managed execution. If native
   spawning fails before work starts, rerun with
   `--managed` to select again and run the pick and fallbacks managed, following
@@ -280,12 +281,15 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   vendor opens without consuming a turn; with none, list order stands.
   Counters persist across processes and repositories per role and effective
   tier; changed eligible weights reset that rotation. Route reasons name the
-  choice and weights. Inspection consumes no turn: multiple positive-weight vendors,
-  or a sole weighted vendor behind the list opener, report `balanced: true` and
-  `for_this_session: balanced` when the session CLI is detected. Run the `managed`
-  command without `--native`: selection consumes the turn and may return a
-  native handoff as described above; explicit `--native` is refused for
-  balanced routes.
+  choice and weights. Inspection consumes no turn and reports `balanced: true`
+  when weights can change the opener. For a detected CLI,
+  `for_this_session: balanced` means selection can still return an eligible
+  native handoff. Lists containing `agy` for any role or `mcode` for a worker
+  always run managed. With a detected CLI they show
+  `for_this_session: managed` even with `balanced: true`. Run the command
+  shown in `managed` without `--native`. For worker lists containing `agy` or
+  `mcode`, add `--write-path PATH` for each assigned file or subtree on every
+  launch, whichever vendor is picked.
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
   `workflow.scout.delegate` off does the same while keeping the saved models;
@@ -320,8 +324,7 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   without a role-level memory override.
 - **Execution follows the selected CLI and API.** Managed candidates run in
   a separate CLI process. Eligible candidates can run as native subagents
-  when their profile and built-in API match. Lists containing Antigravity
-  use managed execution throughout. Configured candidates run managed from
+  when their profile and built-in API match. Configured candidates run managed from
   an external-API session so built-in picks can restore their API environment.
 - **Session pins** override the lists for one session:
   `--worker`, `--scout`, `--sync`, `--reviewer` with

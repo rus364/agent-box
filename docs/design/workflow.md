@@ -104,14 +104,19 @@ with existing-only branch switching. It never recreates lost work from base.
   including while waiting for the first model response. The coordinator
   counts its native scouts itself.
 - When weights can change the list opener, inspection reports `balanced: true`
-  and, for a detected CLI, `for_this_session: balanced`; explicit `--native` is
-  then refused with the plain command.
+  without consuming a turn. Lists containing `agy` for any role or `mcode`
+  for a worker always run managed. A detected CLI sees
+  `for_this_session: managed` for those lists, and `for_this_session: balanced`
+  for other lists whose weights can change the opener. Run the command shown
+  in `managed` without `--native`. For worker lists containing `agy` or
+  `mcode`, add `--write-path PATH` for each assigned file or subtree on every
+  launch, whichever vendor is picked.
 - The plain `managed` command (no `--native`, no `--managed`) of a delegate,
-  review or plan sync selects once, after reserve filtering and any balancing, then
-  returns a `launch: native` handoff on any route when the pick belongs to the
-  detected session CLI, matches the saved profile candidate (model, effort,
-  inherited speed, built-in API, no `ext` session), and the installed file
-  matches both its ownership digest and the current rendering. Missing,
+  review or plan sync selects once after reserve filtering and any balancing.
+  A `launch: native` handoff requires a list that allows native execution and
+  a pick matching the detected CLI's saved profile candidate (model, effort,
+  inherited speed, built-in API, no `ext` session). The installed file must
+  match both its ownership digest and the current rendering. Missing,
   symlinked, edited or stale profiles leave the run managed. A Claude pick
   stays managed if `CLAUDE_CODE_EFFORT_LEVEL` or `CLAUDE_CODE_SUBAGENT_MODEL`
   is nonempty because either can override the profile. Safe mode hides custom
@@ -368,10 +373,12 @@ records the verdict without provider usage or reviewer wall time.
   Changed eligible weights reset that key. A blocking global lock protects each
   atomic private write; malformed, unreadable or unsupported formats are refused.
   Credits use an equivalent exact integer scale to avoid float overflow/drift.
-  Launch selection consumes one turn whether it returns a native handoff or
-  runs managed. Inspection checks lists statically without consuming turns:
-  multiple positive vendor shares, or a sole weighted vendor that does not
-  open the list, require the balanced launch route.
+  When multiple weighted vendors remain eligible, launch selection consumes
+  one turn whether it returns a native handoff or runs managed. Inspection
+  reports `balanced: true` for multiple positive vendor shares or a sole
+  weighted vendor behind the opener. The
+  [role's launch route](#roles-and-delegation) determines whether that
+  selection can return a native handoff.
 - Every managed role can advance on a recognized initial API rejection. Claude
   must report an unsuccessful first API turn with zero usage and no model activity.
   Codex must end its first turn with a recognized provider error and no agent
