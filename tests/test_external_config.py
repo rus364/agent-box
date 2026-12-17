@@ -84,6 +84,7 @@ class ExternalConfigTests(unittest.TestCase):
             ({'url': 'https://api.example/gateway/v1beta/'}, 'versionless'),
             ({'default_model': 'actor/other'}, 'configured model'),
             ({'env': {'GEMINI_API_KEY': 'unexpected'}}, 'launcher-owned'),
+            ({'env': {'GOOGLE_CLOUD_PROJECT': 'unexpected'}}, 'launcher-owned'),
             ({'env': {'PATH': '/unexpected'}}, 'leave env empty'),
             ({'api_format': 'openai-responses'}, r'external_apis\.lab\.agy'),
         ):

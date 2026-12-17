@@ -172,11 +172,13 @@ connection. Use a plain Gemini model ID such as `gemini-test`.
 agent-box --host ext lab agy --model gemini-test --effort low -p 'Read README.md'
 ```
 
-Each launch uses a disposable profile and supplies the named key through the
-environment. Use the regular Antigravity launch for account and conversation
-management. Named launches support conversation options including print and
-structured output. Resume, Remote Control, custom settings and explicit modes
-are unavailable on this route.
+A standalone named launch uses temporary session settings and supplies the named
+key through the environment. It keeps the native Antigravity profile and
+conversation history. Use the regular Antigravity launch for account and
+conversation management. Named launches support print and structured output.
+Resume, Remote Control, custom settings and explicit modes are unavailable on
+this route. [Managed Antigravity roles](workflow.md#managed-antigravity-roles)
+use private profiles.
 
 ```bash
 agent-box ext deepseek                 # when the default is Claude or Codex

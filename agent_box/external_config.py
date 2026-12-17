@@ -236,7 +236,8 @@ def parse_env(value, path, cli):
         raise AgentBoxError(f'Invalid external provider configuration: {path} must be an environment object')
     for key, item in value.items():
         if (not isinstance(key, str) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key) is None
-                or not isinstance(item, str) or '\0' in item or key in reserved or agy.api_environment_name(key)
+                or not isinstance(item, str) or '\0' in item or key in reserved
+                or (cli == 'agy' and agy.api_environment_name(key))
                 or key.startswith(('AGENT_BOX_', 'ANTHROPIC_DEFAULT_', 'CLAUDE_CODE_OAUTH_',
                                    'CLAUDE_CODE_USE_', 'CLAUDE_CODE_API_KEY_'))
                 or 'REMOTE_CONTROL' in key):

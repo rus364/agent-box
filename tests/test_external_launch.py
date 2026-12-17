@@ -19,6 +19,36 @@ from workflow_fixtures import codex_reply
 
 
 class ExternalProcessTests(unittest.TestCase):
+    def test_codex_and_claude_keep_their_google_environment_on_shared_connections(self):
+        """Endpoint and model settings apply to their own CLI and cannot affect nested Antigravity billing."""
+        original = {'GOOGLE_CLOUD_PROJECT': 'shell-project', 'GEMINI_API_KEY': 'built-in-key'}
+        for cli in ('codex', 'claude'):
+            with self.subTest(cli=cli), tempfile.TemporaryDirectory() as temp:
+                draft = agy_config().to_dict()
+                lab = draft['agents']['external_apis']['lab']
+                lab[cli].update(url='https://api.example/v1',
+                                env={'GOOGLE_CLOUD_PROJECT': 'endpoint-project', 'GOOGLE_CLOUD_LOCATION': 'global'})
+                lab['models']['actor'][cli]['env'] = {'GOOGLE_CLOUD_PROJECT': 'model-project',
+                                                     'GOOGLE_GENAI_USE_VERTEXAI': 'true'}
+                config = Config.from_dict(draft)
+                command, env = ext.prepare([cli], 'lab', cli, config, temp, original)
+                expected = {'GOOGLE_CLOUD_PROJECT': 'model-project', 'GOOGLE_CLOUD_LOCATION': 'global',
+                            'GOOGLE_GENAI_USE_VERTEXAI': 'true'}
+                self.assertEqual({key: env[key] for key in expected}, expected)
+                self.assertNotIn(agy.API_KEY_ENV, env)
+                if cli == 'claude':
+                    settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())['env']
+                    self.assertEqual({key: settings[key] for key in expected}, expected)
+                self.assertEqual(ext.builtin_environment(env), original)
+
+                nested = Path(temp) / 'nested'
+                nested.mkdir()
+                _, agy_env = ext.prepare(['agy', '-p'], 'lab', 'agy', config, nested, env)
+                self.assertTrue(expected.keys().isdisjoint(agy_env))
+                self.assertEqual(agy_env[agy.API_KEY_ENV], 'private-agy-key')
+                self.assertEqual(agy_env[agy.API_URL_ENV], 'https://api.example/gateway')
+                self.assertEqual(ext.builtin_environment(agy_env), original)
+
     def test_agy_external_settings_and_environment_stay_bound_through_the_browser_bridge(self):
         """Both launchers preserve the browser wrapper while the CLI receives its own endpoint and alias."""
         original = {'GEMINI_API_KEY': 'built-in-gemini-key', 'GOOGLE_API_KEY': 'other-key',
