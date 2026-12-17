@@ -107,7 +107,8 @@ class NotificationServiceTests(unittest.TestCase):
                   mock.patch.object(notify_service.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"running")),
                   mock.patch.object(sessions, "tmux_sessions", side_effect=pane_list),
                   mock.patch.object(notify.urllib.request.HTTPSHandler, "https_open", autospec=True, side_effect=https_open),
-                  mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://bootstrap-proxy", "NO_PROXY": "*"}),
+                  mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://bootstrap-proxy", "NO_PROXY": "*",
+                                               "SSL_CERT_FILE": "certs/telegram.pem"}),
                   ThreadPoolExecutor(max_workers=3) as pool):
                 destinations = ((host, ("bot-host", "host-chat")), (box, ("bot-box", "box-chat")),
                                 (direct, ("bot-direct", "direct-chat")))
@@ -118,6 +119,8 @@ class NotificationServiceTests(unittest.TestCase):
                 )
                 popen.assert_called_once()
                 self.assertNotIn("HTTPS_PROXY", popen.call_args.kwargs["env"])
+                self.assertEqual(popen.call_args.kwargs["env"]["SSL_CERT_FILE"],
+                                 str(Path.cwd() / "certs/telegram.pem"))
                 self.assertNotIn("test%40user", str(popen.call_args))
                 self.assertEqual(len({route[notify_service.ROUTE_ENV] for route in
                                       (host_route, box_route, direct_route)}), 3)

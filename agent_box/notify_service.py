@@ -133,9 +133,11 @@ def _register(request):
                         [sys.executable, "-I", "-S", "-c", bootstrap, str(paths.PACKAGE_ROOT.parent), str(root)],
                         cwd="/", start_new_session=True,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        env={k: v for k, v in host_podman.local_environment().items()
-                             if not k.startswith(("AGENT_BOX_", "LD_", "DYLD_"))
-                             and not k.lower().endswith("_proxy")},
+                        env=paths.anchor_ca_paths({
+                            k: v for k, v in host_podman.local_environment().items()
+                            if not k.startswith(("AGENT_BOX_", "LD_", "DYLD_"))
+                            and not k.lower().endswith("_proxy")
+                        }),
                     )
             time.sleep(0.025)
         raise AgentBoxError("host notification service did not accept the session")

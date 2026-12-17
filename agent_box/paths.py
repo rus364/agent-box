@@ -537,6 +537,7 @@ TOOLS_REFRESH_FILE = BUILD_STATE / "tools-refresh"
 
 # The one agent-box configuration file (see agent_box.config).
 CONFIG_FILE = CONFIG_ROOT / "config.json"
+DEFAULT_HOST_CONFIG_FILE = HOST_HOME / ".config/agent-box/config.json"
 MIGRATION_STATE = STATE_ROOT / "migrations"
 APPLIED_PACKAGE = CONFIG_ROOT / "applied-package.json"
 PACKAGE_APPLY_LOCK = CONFIG_ROOT / "package-apply.lock"

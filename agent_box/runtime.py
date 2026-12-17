@@ -2788,7 +2788,7 @@ def protect_mounts(binds):
             binds,
             protected_sources=sources.union((
                 HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
-                NOTIFY_CREDENTIALS, HOST_HOME / ".config/agent-box/config.json",
+                NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE,
             )),
             reserved_destinations=destinations,
             protected_writable_sources=(*reservations, *active_mount_reservations()),
