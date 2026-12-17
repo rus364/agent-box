@@ -685,11 +685,11 @@ An unsuccessful tracker read needs a successful retry before further writes.
 A denied tool call blocks further tracker writes in that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
 provider-reported operations outside the role, allowed operations that
-failed, and operations without a confirmed completion. The diagnostics carry
-allowlisted tool names and categories. Use `confirmed_updates`,
-`outstanding_updates` and `unconfirmed_write` to find the affected tracker
-tasks. Operation arguments, journal text, credentials and raw streams are
-excluded from diagnostics. Use the canonical task ID
+failed, and operations without a confirmed completion. Tool diagnostics carry
+allowlisted tool names, actions and codes. They exclude operation arguments,
+including task references, and omit journal text, credentials and raw streams.
+Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
+records to find the affected tracker tasks. Use the canonical task ID
 for writes. For each updated description the scoped tool requires a
 matching reread followed by a journal comment on that task before accepting
 completion. The comment command checks the description again on its own
@@ -793,6 +793,11 @@ base on the task branch and resolve conflicts there. Inspect again, validate and
 the resulting head before landing. A child uses its parent as the integration
 target, so review or finish it after integrating any finished sibling changes
 from the parent. Check the parent against its own base when you return to it.
+
+Parent resume, return from a child, and both parent inspect commands warn
+when the last known `refs/remotes/origin/<base>` contains commits outside the
+local base. Check live origin and reconcile the local base before reviewing.
+The tracking ref may be stale. The fast-forward gate still uses the local base.
 
 Publication checks the live default branch and head at origin independently
 of the fetch-tracking ref. If local refs moved, inspect the local branches.

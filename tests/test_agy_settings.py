@@ -365,9 +365,36 @@ class AgySettingsTests(unittest.TestCase):
                 self.assertEqual(settings.cleanup(root), [])
                 self.assertEqual(self.read(profile), {"statusLine": native, "theme": "dark"})
 
+    def test_native_toggle_without_stack_keeps_owned_visibility_and_original_slot(self):
+        """The native rewrite keeps ownership and reapplying preserves either visibility choice."""
+        initial = {"statusLine": {"type": "", "command": "", "enabled": True}, "theme": "dark"}
+        marker = paths.agy_permissions_marker_path()
+        config = Config()
+        config.agents.agy.statusline = True
+        for enabled in (True, False):
+            for reapply in (True, False):
+                with self.subTest(enabled=enabled, reapply=reapply):
+                    profile = self.write(paths.agy_settings_path(), initial)
+                    settings.reconcile_settings(self.root, statusline=True)
+                    receipt = marker.read_bytes()
+                    native = {**settings._STATUSLINE_COMMAND, "enabled": enabled}
+                    self.write(profile, {**initial, "statusLine": native})
+                    with mock.patch("agent_box.config.effective_config", return_value=config):
+                        _, warnings, errors = settings.check_profile(self.root)
+                    self.assertFalse(errors)
+                    self.assertFalse(any("Custom Antigravity statusLine" in line for line in warnings))
+                    self.assertEqual(any("Antigravity status line is hidden" in line for line in warnings), not enabled)
+                    if reapply:
+                        self.assertTrue(settings.reconcile_settings(self.root, statusline=True))
+                        self.assertEqual(self.read(profile)["statusLine"], {**native, "stack_with_default": True})
+                        self.assertEqual(marker.read_bytes(), receipt)
+                    self.assertTrue(settings.reconcile_settings(self.root, statusline=False))
+                    self.assertEqual(self.read(profile), initial)
+                    self.assertFalse(marker.exists())
+
     def test_customized_agent_box_status_line_survives_disable_and_uninstall(self):
         """Keeping the command does not give agent-box ownership of the user's presentation settings."""
-        for customization in ({"padding": 4}, {"enabled": False}, {"stack_with_default": True}):
+        for customization in ({"padding": 4}, {"enabled": False}, {"enabled": True}, {"stack_with_default": True}):
             with self.subTest(customization=customization):
                 profile = self.write(paths.agy_settings_path(), {"statusLine": {
                     "type": "command", "command": "agent-box statusline", **customization,

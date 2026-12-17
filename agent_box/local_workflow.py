@@ -79,9 +79,11 @@ def operate(args, root, config, adapter, task):
     if args.action == "inspect":
         files, lines = (diff_stats(root, None, config.workflow.review, span=f"{base_head}...{task_head}")
                         if gw._merge_base(root, task_head, base_head) else ([], 0))
+        warning = gw.tracking_base_warning(root, base)
         return {"task": task.id, "branch": branch, "base": base,
                 "head": task_head, "base_head": base_head,
                 "integrated": integrated, "base_change": change, "blockers": reasons,
+                "warnings": [warning] if warning else [],
                 "configuration": configuration_summary(config), "scope": saved.get("scope"),
                 "review": {"files": len(files), "lines": lines,
                            "reasons": review_reasons(config.workflow.review, tasks, files, lines),

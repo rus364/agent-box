@@ -287,10 +287,11 @@ class MiniMaxTests(unittest.TestCase):
             self.assertEqual([row["code"] for row in diagnostics],
                              ["invalid_history_args", "invalid_history_args", "prior_denial_blocked_write",
                               "tool_outside_scope", "tool_error"])
-            self.assertEqual(diagnostics[2]["task"], "APP-1")
+            self.assertEqual(diagnostics[2]["action"], "update")
+            self.assertNotIn("task", diagnostics[2])
             self.assertEqual(diagnostics[3]["tool"], "save_file")
             private = (root / "tool-diagnostics.jsonl").read_text()
-            for secret in ("secret description", "credential-value", "/private-file", "ab12"):
+            for secret in ("secret description", "credential-value", "/private-file", "ab12", "APP-1"):
                 self.assertNotIn(secret, private)
 
     def test_tracker_rejections_name_the_blocking_requirement(self):
@@ -320,6 +321,19 @@ class MiniMaxTests(unittest.TestCase):
                 self.assertNotIn("private text", (root / "tool-diagnostics.jsonl").read_text())
                 run.assert_not_called()
 
+    def test_failed_tracker_read_records_the_action_without_the_task_argument(self):
+        """A failed read may contain a typed reference that resembles a private tracker ID."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            run.return_value = Mock(returncode=1, stderr="private error")
+            reply, = self.scoped_sync_calls(root, [("tracker", {"action": "get", "task": "APP-42"})])
+            self.assertFalse(reply.get("isError", False))
+            row, = role_tools.read_diagnostics(root)
+            self.assertEqual((row["code"], row["action"]), ("tracker_read_failed", "get"))
+            private = (root / "tool-diagnostics.jsonl").read_text()
+            for secret in ("APP-42", "private error"):
+                self.assertNotIn(secret, private)
+
     def test_scope_diagnostic_reader_rejects_links_and_untrusted_fields(self):
         """Even a malformed diagnostic file cannot expose arbitrary text or block on a FIFO."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -332,7 +346,7 @@ class MiniMaxTests(unittest.TestCase):
             self.assertEqual(role_tools.read_diagnostics(root), [])
             log.unlink()
             log.write_text("invalid line\n" + json.dumps({
-                "tool": "tracker", "task": "unique query", "action": "search", "text": "hidden",
+                "tool": "tracker", "task": "APP-123", "action": "get", "text": "hidden",
                 "code": "tracker_read_failed", "message": "Tracker read failed. Retry the same read before proceeding.",
             }) + "\n" + json.dumps({"tool": "tracker", "code": "tool_error", "message": "secret"}) + "\n")
             row, = role_tools.read_diagnostics(root)
@@ -543,8 +557,12 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                             role_tools.tracker(root, settings, args)
                         role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
                         self.assertIn("before dispatch", role_tools.tracker(root, settings, args))
-                self.assertEqual([row["code"] for row in role_tools.read_diagnostics(root)],
+                diagnostics = role_tools.read_diagnostics(root)
+                self.assertEqual([row["code"] for row in diagnostics],
                                  [] if dispatched else ["tracker_write_refused", "tracker_write_refused"])
+                if diagnostics:
+                    self.assertTrue(all(row["action"] == "update" for row in diagnostics))
+                    self.assertNotIn('"task"', (root / "tool-diagnostics.jsonl").read_text())
                 self.assertEqual(adapter.update.called, dispatched)
                 self.assertEqual((root / "tracker-pending").exists(), dispatched)
                 self.assertEqual(role_tools.outstanding_updates(root, str), [])

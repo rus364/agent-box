@@ -1227,12 +1227,25 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual(len(launches), 1)
                 self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
 
+    def test_saved_diagnostics_exclude_tracker_arguments_but_preserve_write_evidence(self):
+        """Inspecting a saved failure keeps actionable codes and independent write receipts."""
+        diagnostic = {"tool": "tracker", "code": "tracker_read_failed", "action": "get",
+                      "message": "Tracker read failed. Retry the same read before proceeding."}
+        confirmed = [{"task": "1", "comment": "73"}]
+        plan_sync.save(self.root, self.task, self.sync_scope, {
+            "status": "ERROR", "confirmed_updates": confirmed,
+            "tool_diagnostics": [{**diagnostic, "task": "APP-91", "text": "private content"}],
+        })
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual(saved["tool_diagnostics"], [diagnostic])
+        self.assertEqual(saved["confirmed_updates"], confirmed)
+
     def test_managed_claude_denial_keeps_diagnostics_after_private_cleanup(self):
         """A denied scoped call keeps the final report and refusal codes for explicit reconciliation."""
         base = Path(self.directory.name) / "denied"
         report = "The history call failed.\nSync: ERROR"
         calls = [("history", dict(commit="HEAD")),
-                 ("tracker", dict(action="update", task="1", text="private task body", revision="r1"))]
+                 ("tracker", dict(action="update", task="APP-42", text="private task body", revision="r1"))]
         with self.claude_sync_fixture(base, calls, report, denied=(0, 1)):
             with self.assertRaisesRegex(AgentBoxError, "invalid_history_args") as exc:
                 self.run_workflow("sync", "1")
@@ -1240,6 +1253,8 @@ sys.exit(fixture["exit_code"])
         self.assertEqual((saved["status"], saved["report"]), ("ERROR", report))
         self.assertEqual([item["code"] for item in saved["tool_diagnostics"]],
                          ["invalid_history_args", "prior_denial_blocked_write"])
+        self.assertEqual(saved["tool_diagnostics"][1]["action"], "update")
+        self.assertNotIn("APP-42", json.dumps(saved))
         self.assertNotIn("private task body", str(exc.exception))
         self.assertNotIn("recovery", saved)
         self.assertFalse(list(base.glob("agent-box-api-*")))

@@ -99,6 +99,11 @@ def last_result(root, task, scope):
         return None
     except (OSError, ValueError, RecursionError) as exc:
         raise AgentBoxError(f"Cannot read plan sync record for task {task.id}: {exc}") from exc
+    if "tool_diagnostics" in result:
+        from .role_tools import diagnostic_fields
+        records = result.pop("tool_diagnostics")
+        if isinstance(records, list) and (safe := [row for data in records if (row := diagnostic_fields(data))]):
+            result["tool_diagnostics"] = safe
     if result.get("status") not in (*PENDING, "UPDATED", "UNCHANGED", "REQUIRED"):
         # Preserve the file until the coordinator has checked any previous tracker writes.
         return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}

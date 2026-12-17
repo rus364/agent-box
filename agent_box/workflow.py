@@ -1171,8 +1171,11 @@ def task_base_change(root, config, task, parent, info, current):
         base_ref = refs[0] if refs else None
         if len(refs) == 2 and not gw._is_ancestor(root, refs[1], refs[0]):
             base_ref = refs[1]
-    else:
+    elif child:
         base_ref = gw.base_ref(root, base, required=False)
+    else:
+        local_ref = f"refs/heads/{base}"
+        base_ref = local_ref if local_ref in gw.branch_refs(root, base) else None
     if not task_ref or not base_ref:
         return None
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
@@ -1376,6 +1379,9 @@ def inspect(root, binding, adapter, task, config, authors=None):
         result["warnings"].append(advisory)
     if change and not task_base_blocks(config, task, parent):
         result["warnings"].append(change["message"])
+    if task.id == parent.id and config.workflow.merge_mode == "local":
+        if warning := gw.tracking_base_warning(root, info["base"]):
+            result["warnings"].append(warning)
     if unavailable:
         branch_problem = mismatch or diff_problem
         if task.state == "Done" or parent.state == "Done":
@@ -2290,6 +2296,9 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None):
         change = task_base_change(root, config, task, parent, info, {"branch": child} if is_child else {})
         if change:
             warnings.append(change["message"])
+        if not is_child and config.workflow.merge_mode == "local":
+            if warning := gw.tracking_base_warning(root, base):
+                warnings.append(warning)
     return {"task": task.id, "parent": parent.id, "branch": gw.current_branch(root), "base": base,
             "integration_target": preview["integration_target"], "task_branch_head": gw.head_sha(root),
             "branch_start": start, "parent_branch_start": parent_start if is_child else None,
@@ -2468,6 +2477,9 @@ def finish(root, config, adapter, task_id):
             result = finish_child(root, config, adapter, task, parent, info, current["branch"], tasks)
             if change := task_base_change(root, config, parent, parent, info, {}):
                 result["parent_base_change"] = change
+            if config.workflow.merge_mode == "local":
+                if warning := gw.tracking_base_warning(root, info["base"]):
+                    result["warnings"] = [warning]
             return result
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError("Switch to the parent branch before finishing parent work")

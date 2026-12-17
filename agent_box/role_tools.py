@@ -419,20 +419,20 @@ def open_private_file(path, *, append=False):
         os.close(directory)
 
 
-def _diagnostic(tool, code, message, action, task):
+def diagnostic_fields(data):
+    if not isinstance(data, dict):
+        return None
+    tool, code, message, action = (data.get(key) for key in ("tool", "code", "message", "action"))
     if not isinstance(code, str) or DIAGNOSTIC_MESSAGES.get(code) != message or message is None:
         return None
     record = dict(tool=tool if tool in DIAGNOSTIC_TOOLS else "unknown", code=code, message=message)
     if record["tool"] == "tracker" and action in TRACKER_ACTIONS:
         record["action"] = action
-        if action != "search" and _safe_task(task):
-            record["task"] = task
     return record
 
 
-def _record_diagnostic(failed: Path, *, tool: str, code: str, message: str,
-                       action: str | None = None, task: str | None = None):
-    if record := _diagnostic(tool, code, message, action, task):
+def _record_diagnostic(failed: Path, *, tool: str, code: str, message: str, action: str | None = None):
+    if record := diagnostic_fields(dict(tool=tool, code=code, message=message, action=action)):
         with contextlib.suppress(OSError), open_private_file(failed.with_name(DIAGNOSTIC_FILE), append=True) as stream:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
             stream.seek(0)
@@ -451,8 +451,7 @@ def read_diagnostics(private_dir: Path, *, limit: int = 20) -> list[dict]:
                 data = json.loads(line)
             except (ValueError, RecursionError):
                 continue
-            if isinstance(data, dict) and (record := _diagnostic(
-                    *(data.get(key) for key in ("tool", "code", "message", "action", "task")))):
+            if record := diagnostic_fields(data):
                 records.append(record)
         return records[-min(limit, DIAGNOSTIC_COUNT):] if limit > 0 else []
     return []
@@ -594,7 +593,7 @@ def tracker(root, config, args, work_fds=()):
             env["AGENT_BOX_SYNC_DIGEST"] = receipt["digest"]
 
     def diagnostic(code):
-        _record_diagnostic(failed, tool="tracker", action=action, task=task,
+        _record_diagnostic(failed, tool="tracker", action=action,
                            code=code, message=DIAGNOSTIC_MESSAGES[code])
 
     cmd = [*config["launcher"], "tracker", action]
@@ -1336,7 +1335,7 @@ def serve(config, work_fds=()):
                 message = DIAGNOSTIC_MESSAGES[code]
                 fields = args if isinstance(args, dict) else {}
                 _record_diagnostic(failed, tool=name, code=code, message=message,
-                                   action=fields.get("action"), task=fields.get("task"))
+                                   action=fields.get("action"))
                 return {"isError": True, "content": [{"type": "text", "text": message}]}
 
             try:

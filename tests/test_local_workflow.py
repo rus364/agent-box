@@ -13,7 +13,7 @@ from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker.core import Task
-from workflow_fixtures import BINDING, LandingCase, answer, candidate, repository, selected_route
+from workflow_fixtures import BINDING, LandingCase, answer, candidate, clone, repository, selected_route
 
 
 class LocalLandTests(LandingCase):
@@ -410,6 +410,51 @@ class LocalLandTests(LandingCase):
                 self.assertIn("change.py", result["blockers"][0])
             self.assertEqual((gw.git(self.root, "for-each-ref"), (self.root / "change.py").read_bytes()), before)
             self.assertEqual(sorted((self.root / ".git/objects").rglob("*")), objects)
+
+    def test_fetched_base_work_warns_while_the_local_base_still_allows_landing(self):
+        """A fetched origin advance is advisory across parent preflights until local main contains it."""
+        other = clone(self.temporary.name)
+        gw.git(other, "commit", "--allow-empty", "-m", "independent origin work")
+        known = gw.head_sha(other)
+        gw.git(other, "push", "origin", "main")
+        gw.git(self.root, "fetch", "origin")
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        before = gw.git(self.root, "show-ref"), (self.root / "change.py").read_bytes()
+        with patch.object(gw, "_query_origin", side_effect=AssertionError("local inspection queried origin")):
+            early = self.dispatch(["inspect", "7"])
+            landing = self.dispatch(["land", "7", "inspect"])
+        self.assertIsNone(early["base_change"])
+        self.assertTrue(early["acceptance"]["available"])
+        self.assertIsNone(landing["base_change"])
+        self.assertEqual(landing["blockers"], [])
+        self.assertEqual((gw.git(self.root, "show-ref"), (self.root / "change.py").read_bytes()), before)
+        warning, = landing["warnings"]
+        for detail in (f"Last known refs/remotes/origin/main at {known[:12]}", "may be stale", "Check live origin"):
+            self.assertIn(detail, warning)
+        self.assertIn(warning, early["warnings"])
+        with patch.object(workflow, "claim", return_value=(self.parent, False)):
+            resumed = self.dispatch(["resume", "7"])
+        self.assertIn(warning, resumed["warnings"])
+
+        self.parent.state = "In progress"
+        child = Task("8", "1", "Child", state="In progress", assignees=["1"], parent="7")
+        self.parent.children = ["8"]
+        self.adapter.get.side_effect = {"7": self.parent, "8": child}.__getitem__
+        gw.git(self.root, "switch", "-c", "ab/8-child")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "child work")
+        self.dispatch(["validate", "8", "--", "true"])
+        finished = self.dispatch(["finish", "8"])
+        self.assertEqual(finished["state"], "Done")
+        self.assertNotIn("parent_base_change", finished)
+        self.assertIn(warning, finished["warnings"])
+
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "merge", "--ff-only", "refs/remotes/origin/main")
+        gw.git(self.root, "switch", "ab/7-parent")
+        updated = self.dispatch(["inspect", "7"])
+        self.assertEqual(updated["base_change"]["status"], "diverged")
+        self.assertNotIn(warning, updated["warnings"])
+        self.assertEqual(self.dispatch(["land", "7", "inspect"])["warnings"], [])
 
     def test_preview_is_unavailable_when_repository_disables_rename_detection(self):
         """The default merge can be clean even though this repository reports a modify/delete conflict."""

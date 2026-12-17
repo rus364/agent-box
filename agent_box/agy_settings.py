@@ -357,10 +357,11 @@ def _empty_statusline_slot(value):
 
 
 def _owned_statusline(value):
-    # The native toggle only changes visibility. Presentation and command edits
-    # still relinquish ownership.
+    # The native toggle can drop the stack flag while changing visibility.
+    # Explicit presentation and command edits still relinquish ownership.
     return (value == _STATUSLINE_COMMAND or isinstance(value, dict) and type(value.get("enabled")) is bool
-            and value in (_STATUSLINE, _HIDDEN_STATUSLINE))
+            and value.get("stack_with_default", True) is True
+            and {"stack_with_default": True, **value} in (_STATUSLINE, _HIDDEN_STATUSLINE))
 
 
 def _custom_statusline(value, enabled, owned=False):
@@ -431,8 +432,8 @@ def reconcile_settings(root, *, workflow_permissions=None, statusline=None, cont
                 data[_STATUSLINE_KEY] = _STATUSLINE.copy()
                 changed = True
             elif statusline and owned_line:
-                if current == _STATUSLINE_COMMAND:
-                    data[_STATUSLINE_KEY] = _STATUSLINE.copy()
+                if "stack_with_default" not in current:
+                    data[_STATUSLINE_KEY] = {**_STATUSLINE, "enabled": current.get("enabled", True)}
                     changed = True
             else:
                 if not statusline and owned_line:
@@ -612,17 +613,19 @@ def check_profile(root=None):
                     content, _, _, _ = agy_bridge._read_registry(path, settle=False)
                 else:
                     content, original, _ = _read(path)
-                    _ownership(marker, path, original, settle=False)
+                    owned, _, _ = _ownership(marker, path, original, settle=False)
             if name == "settings":
                 _permissions(content, path)
                 statusline = content.get("statusLine")
                 if statusline is not None and not isinstance(statusline, dict):
                     errors.append(f"Invalid statusLine in {path}: expected an object")
-                elif (_owned_statusline(statusline) and statusline == _HIDDEN_STATUSLINE
-                      and config.agents.agy.statusline):
-                    warnings.append(f"Antigravity status line is hidden in {path}. Use /statusline to show it.")
-                elif _custom_statusline(statusline, config.agents.agy.statusline):
-                    warnings.append(f"Custom Antigravity statusLine in {path}")
+                else:
+                    owned_line = any(slot in owned for slot in _STATUSLINE_SLOTS) and _owned_statusline(statusline)
+                    hidden = statusline == _HIDDEN_STATUSLINE or (owned_line and statusline.get("enabled") is False)
+                    if hidden and config.agents.agy.statusline:
+                        warnings.append(f"Antigravity status line is hidden in {path}. Use /statusline to show it.")
+                    elif _custom_statusline(statusline, config.agents.agy.statusline, owned_line):
+                        warnings.append(f"Custom Antigravity statusLine in {path}")
                 if check_saved_permissions:
                     verify_workflow_permissions(root)
             elif name == "hooks":

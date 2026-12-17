@@ -41,8 +41,10 @@ def _url_push_config_args(root, url) -> list[str]:
     return [*_push_config_args(), "-c", f"remote.{_URL_PUSH_DECOY}.url={url}"]
 
 def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10, *,
-         text: bool=True, stdout=subprocess.PIPE) -> subprocess.CompletedProcess:
+         text: bool=True, stdout=subprocess.PIPE, offline=False) -> subprocess.CompletedProcess:
     env = {**os.environ, **ORIGINAL_OBJECTS, "GIT_TERMINAL_PROMPT": "0"}
+    if offline:
+        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     return subprocess.run(args, cwd=str(cwd) if cwd else None, stdout=stdout, stderr=subprocess.PIPE,
                           text=text, timeout=timeout, check=False, env=env)
 
@@ -520,6 +522,24 @@ def local_branch_head(root, branch):
     if result.returncode:
         raise AgentBoxError(f"Local branch {branch} is required for local merge")
     return result.stdout.strip()
+
+
+def tracking_base_warning(root, base):
+    """A fetched tip can warn about publication without determining local acceptance."""
+    tracking = f"refs/remotes/origin/{base}"
+    try:
+        refs = _run(["git", "show-ref", "--verify", "--hash", f"refs/heads/{base}", tracking],
+                    cwd=root, offline=True)
+        if refs.returncode:
+            return None
+        local, known = refs.stdout.splitlines()
+        ancestry = _run(["git", "merge-base", "--is-ancestor", known, local], cwd=root, offline=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if ancestry.returncode == 1:
+        return (f"Last known {tracking} at {known[:12]} may be stale. Its tip contains commits outside "
+                f"local {base} at {local[:12]}. Check live origin and reconcile the local base before reviewing the parent.")
+    return None
 
 
 def base_commit(root, base):

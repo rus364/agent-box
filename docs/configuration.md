@@ -117,7 +117,9 @@ Control for eligible sessions. `agents.agy.statusline` installs
 `agent-box statusline` in an available native slot, alongside the native
 display. Custom output appears where the native terminal layout places it.
 Use Antigravity's `/statusline` to toggle the command and **Usage** to show
-its quota. These settings start off. Apply these integrations from a host terminal
+its quota. Reapplying restores the managed line's stacked layout if the native
+toggle removed it, while keeping the selected visibility. These settings start off.
+Apply these integrations from a host terminal
 outside a rendered session, or choose **Save and apply** in the global menu
 from a host session. The menu reloads the saved host file before applying changes
 to the host and workspace profiles. New boxes get their profile from the host.
