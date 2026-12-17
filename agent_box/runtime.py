@@ -3869,9 +3869,9 @@ def session_notifications(config, agent, rest, *, host_env=None):
     if not session:
         return {}
     if host_env is not None:
-        if env.get("AGENT_BOX_RUNTIME_CONFIG") and inside_box():
-            # A workspace snapshot omits host settings. Only the parent
-            # session can supply this pair, never a mix with --env values.
+        if env.get("AGENT_BOX_RUNTIME_CONFIG") and (agent == "agy" or inside_box()):
+            # Host and workspace snapshots omit notification settings. The
+            # parent session is the only source for the complete pair.
             keys = notify_module.BOT_KEYS
             return {k: env[k] for k in keys} if all(env.get(k) for k in keys) else {}
         if agent not in {"mcode", "agy"}:

@@ -12,6 +12,9 @@ from unittest import mock
 from agent_box import cli, notify, runtime
 from agent_box.config import Config
 from agent_box.herdr_pane import CAPABILITIES, OPEN
+from agent_box.launch_options import LaunchOptions
+from agent_box.workspace import Workspace
+from test_runtime import IsolatedRuntimeTest
 
 
 class AgyNotifyTests(unittest.TestCase):
@@ -128,3 +131,73 @@ class AgyNotifyTests(unittest.TestCase):
             self.assertEqual(runtime.session_notifications(config, "agy", ["login"]), {})
             config._launch = {"notify": False}
             self.assertEqual(runtime.session_notifications(config, "agy", [], host_env=expected), {})
+
+
+class AgyHostNotifyTests(IsolatedRuntimeTest):
+    def setUp(self):
+        super().setUp()
+        root = Path(self._state_tmp.name)
+        self.config = runtime.load_config.return_value
+        self.config.host.notifications.enabled = True
+        self.config.host.notifications.telegram_token = "fixture"
+        self.config.host.notifications.telegram_chat_id = "42"
+        self.grant = dict(zip(notify.BOT_KEYS, ("fixture", "42")))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)))
+        self.enterContext(mock.patch("agent_box.project_config.load", return_value={}))
+        self.enterContext(mock.patch.object(runtime.shutil, "which", side_effect=lambda name, **_: f"/fixture/{name}"))
+        self.enterContext(mock.patch.object(runtime.host_k3s, "reserve", return_value=None))
+        self.enterContext(mock.patch.object(runtime, "desktop_launch", return_value=None))
+        for stream in (runtime.sys.stdin, runtime.sys.stdout):
+            self.enterContext(mock.patch.object(stream, "isatty", return_value=True))
+        self.call = self.enterContext(mock.patch.object(runtime.subprocess, "call", return_value=0))
+
+    def launch(self, args=(), *, agent="agy", env=(), no_notify=False):
+        options = LaunchOptions(tmux=False, env=list(env), overrides={"notify": False} if no_notify else {})
+        self.assertEqual(runtime.host_main(agent, list(args), options), 0)
+        return self.call.call_args.args[0], self.call.call_args.kwargs["env"]
+
+    def test_nested_host_reuses_admitted_pair_for_interactive_and_batch_sessions(self):
+        """A rendered host session can report blocked events using its parent's bot grant."""
+        observer = [*runtime.helper(False), "_session", "agy", "--notify-only"]
+        native = ["/fixture/agy"]
+        _, parent = self.launch()
+        overrides = [(key, "replacement") for key in notify.BOT_KEYS]
+        with mock.patch.dict(os.environ, parent, clear=True):
+            for args, prefix in (([], observer), (["-p", "prompt"], [])):
+                with self.subTest(args=args):
+                    command, child = self.launch(args, env=overrides)
+                    self.assertEqual(command, [*prefix, *native, *args])
+                    self.assertEqual({key: child.get(key) for key in notify.BOT_KEYS}, self.grant)
+
+            for agent, args in (("agy", ["login"]), ("codex", ["exec", "test"])):
+                with self.subTest(agent=agent, args=args):
+                    command, child = self.launch(args, agent=agent, env=overrides)
+                    self.assertEqual(command, [f"/fixture/{agent}", *args])
+                    self.assertTrue(self.grant.keys().isdisjoint(child))
+
+    def test_nested_host_cannot_reconstruct_a_missing_or_suppressed_grant(self):
+        """Launch overrides cannot enable Telegram or replace a missing part of its grant."""
+        _, parent = self.launch()
+        token, chat = notify.BOT_KEYS
+        off = notify.NOTIFY_OFF_ENV
+        snapshot = {"AGENT_BOX_RUNTIME_CONFIG": parent["AGENT_BOX_RUNTIME_CONFIG"]}
+        for inherited, overrides, no_notify in (
+            ({token: self.grant[token]}, [(chat, "replacement")], False),
+            ({f"{runtime.ENV_PREFIX}{token}": "replacement"}, [(chat, "replacement")], False),
+            (self.grant | {off: "1"}, [], False),
+            (self.grant, [(off, "1")], False),
+            (self.grant, [], True),
+        ):
+            with (self.subTest(inherited=inherited, overrides=overrides, no_notify=no_notify),
+                  mock.patch.dict(os.environ, snapshot | inherited, clear=True)):
+                command, child = self.launch(env=overrides, no_notify=no_notify)
+                self.assertEqual(command, ["/fixture/agy"])
+                self.assertTrue(self.grant.keys().isdisjoint(child))
+
+        _, silent_parent = self.launch(no_notify=True)
+        with mock.patch.dict(os.environ, silent_parent | self.grant, clear=True):
+            command, child = self.launch(env=[(off, "")])
+            self.assertEqual(command, ["/fixture/agy"])
+            self.assertEqual(child[off], "1")
+            self.assertTrue(self.grant.keys().isdisjoint(child))
