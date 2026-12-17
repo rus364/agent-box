@@ -48,6 +48,90 @@ class ProviderRunnerTests(unittest.TestCase):
             diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
             self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
 
+    def test_scoped_worker_timeout_preserves_safe_provider_tool_issues(self):
+        """An interrupted exchange can contain tool evidence without a usable worker report."""
+        from agent_box import agy_launch, config, mcode_launch, provider_runner as runner, role_tools, workflow
+        from test_agy_workflow import ROUTE
+        from test_mcode_workflow import events, stream
+
+        arguments = {"entry": "private-path", "text": "private-edit"}
+        report = "private-answer"
+
+        def managed(route, role, api_config, private, env, root, read_paths, **kwargs):
+            _, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
+            if provider == "mcode":
+                expected = {"modelId": "fixture"}
+                allowed = role_tools.names(role)
+            else:
+                expected = model
+                allowed = {"save_file"}
+            return [provider], env, private, expected, allowed, failed
+
+        def launch(command, **kwargs):
+            stdout = kwargs["stdout"]
+            if provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool="save_file", status="failed", arguments=arguments)
+                stdout.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                codex_reply(stdout, report)
+            elif provider == "claude":
+                denial = dict(tool_name="mcp__scope__save_file", tool_input=arguments)
+                stdout.write(json.dumps(dict(type="result", subtype="success", result=report,
+                                             permission_denials=[denial])))
+            elif provider == "mcode":
+                rows = events({"modelId": "fixture"}, report)
+                item = dict(id="write", type="tool_call",
+                            toolCall=dict(name="mcp__scope__save_file", arguments=arguments, status=1))
+                stdout.buffer.write(stream([*rows[:3], dict(rows[3], item=item)]))
+            else:
+                params = dict(ServerName="scope", ToolName="save_file", Arguments=arguments)
+                step = dict(conversation_id="turn", step_type="tool", tool_name="call_mcp_tool", state="ACTIVE",
+                            step_index=1, tool_info=dict(name="call_mcp_tool", parameters=params))
+                stdout.buffer.write(stream([
+                    dict(event="init", conversation_id="turn", init=dict(
+                        cwd=str(kwargs["cwd"]), model=model, agent="scope")),
+                    dict(event="step_update", step_update=step),
+                ]))
+            stdout.flush()
+            kwargs["stderr"].write("private-stderr")
+            process = unittest.mock.Mock(returncode=None)
+            process.communicate.side_effect = runner.subprocess.TimeoutExpired(provider, 1)
+            return process
+
+        settings = config.Config()
+        fallback = dict(provider="codex", model="backup", effort="high")
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=settings),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(agy_launch, "managed", side_effect=managed),
+              patch.object(mcode_launch, "managed", side_effect=managed),
+              patch.object(runner, "_monitor_provider", wraps=runner._monitor_provider) as monitor,
+              patch.object(runner.subprocess, "Popen", side_effect=launch) as popen):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, model, expected_issue in (
+                    ("codex", "fixture", "operation_failed"),
+                    ("claude", "fixture", "permission_denied"),
+                    ("mcode", "minimax/MiniMax-M3", "operation_incomplete"),
+                    ("agy", ROUTE["model"], "operation_incomplete")):
+                with self.subTest(provider=provider):
+                    popen.reset_mock()
+                    checkpoint = unittest.mock.Mock()
+                    selected = dict(provider=provider, model=model, effort="default", fallbacks=[fallback])
+                    with self.assertRaises(workflow.ProviderFailures) as caught:
+                        workflow.execute(settings.workflow, selected, "worker", root, "brief",
+                                         assignment={"writes": ["docs"]}, on_sync_checkpoint=checkpoint)
+                    failure, = caught.exception.failures
+                    public = workflow.diagnostic_path(failure)
+                    self.assertEqual(public["category"], "timeout")
+                    self.assertEqual(public["stage"], "execution")
+                    self.assertEqual(public["provider_tool_issues"], [{"category": expected_issue, "tool": "save_file"}])
+                    for private in (*arguments.values(), report, "private-stderr"):
+                        self.assertNotIn(private, json.dumps(public))
+                        self.assertNotIn(private, str(caught.exception))
+                    popen.assert_called_once()
+                    self.assertIsNone(monitor.call_args.kwargs["checkpoint"])
+                    checkpoint.assert_not_called()
+
     def test_scoped_worker_can_correct_a_read_range_but_cannot_erase_a_denial(self):
         """An oversized authorized read is correctable, even though a failed write or denied path remains fatal."""
         import tomllib

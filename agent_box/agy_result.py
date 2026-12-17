@@ -64,6 +64,11 @@ def _zero_usage(usage):
         type(count) is int and count == 0 for count in usage.values())
 
 
+def _note_permission_denials(result, metadata):
+    if result.get("permission_denials"):
+        note_tool_issue(metadata, "permission_denied")
+
+
 def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, denial=False, on_denied_report=None):
     status = result.get("status")
     usage = result.get("usage")
@@ -72,8 +77,6 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
     } if isinstance(usage, dict) else None}))
     response = result.get("response")
     if denial or result.get("permission_denials"):
-        if result.get("permission_denials"):
-            note_tool_issue(metadata, "permission_denied")
         if on_denied_report and not exit_code and status == "SUCCESS" and isinstance(response, str):
             on_denied_report(response)
         raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")
@@ -114,6 +117,7 @@ def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None):
         result = None
     if not isinstance(result, dict):
         invalid("envelope", "Antigravity did not return a JSON result")
+    _note_permission_denials(result, metadata)
     return _accept(result, exit_code, stderr, metadata, source="stdout.response",
                    initial_turns=0 if result.get("conversation_id") == "" else None,
                    on_denied_report=on_denied_report)
@@ -158,6 +162,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     invalid("stream", "Antigravity result has the wrong conversation")
                 if conversation is None and result.get("status") == "SUCCESS":
                     invalid("stream", "Antigravity success has no matching initialization")
+                _note_permission_denials(result, metadata)
             elif kind == "step_update" and conversation:
                 step = event.get("step_update")
                 if not isinstance(step, dict) or step.get("conversation_id") != conversation:

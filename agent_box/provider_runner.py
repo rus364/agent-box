@@ -107,6 +107,8 @@ def note_tool_issue(metadata, category, name=None):
     """Provider event fields may carry arbitrary text, even in a tool name."""
     from .role_tools import DIAGNOSTIC_TOOLS
 
+    if category not in ("out_of_scope", "operation_failed", "operation_incomplete", "permission_denied"):
+        return
     if isinstance(name, str):
         name = name.removeprefix("mcp__scope__")
     item = {"category": category}
@@ -650,20 +652,14 @@ def claude_initial_rejection(result):
             and usage.get("iterations", []) == [] and result.get("permission_denials", []) == [])
 
 
-def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None, scope_tools=None):
-    """Read the final message from plain output or a provider's JSON envelope."""
-    metadata = metadata if metadata is not None else {}
-    if provider == "agy":
-        from .agy_result import json_message
-        return json_message(output, returncode, stderr, metadata, on_denied_report=on_denied_report)
+def _claude_envelope(output, metadata, scope_tools):
     try:
-        result = json.loads(output) if provider == "claude" else None
+        result = json.loads(output)
     except (ValueError, TypeError, RecursionError):
-        result = None
-    if isinstance(result, dict):
-        metadata.update(response_metadata(result, model_usage=result.get("modelUsage")))
-    envelope = result if isinstance(result, dict) else {}
-    denials = envelope.get("permission_denials")
+        return None
+    if not isinstance(result, dict):
+        return None
+    denials = result.get("permission_denials")
     if isinstance(denials, list):
         for entry in denials[:20]:
             name = entry.get("tool_name") if isinstance(entry, dict) else None
@@ -673,6 +669,20 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
                 if not allowed:
                     kind = "out_of_scope"
             note_tool_issue(metadata, kind, name)
+    return result
+
+
+def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None, scope_tools=None):
+    """Read the final message from plain output or a provider's JSON envelope."""
+    metadata = metadata if metadata is not None else {}
+    if provider == "agy":
+        from .agy_result import json_message
+        return json_message(output, returncode, stderr, metadata, on_denied_report=on_denied_report)
+    result = _claude_envelope(output, metadata, scope_tools) if provider == "claude" else None
+    if result is not None:
+        metadata.update(response_metadata(result, model_usage=result.get("modelUsage")))
+    envelope = result if result is not None else {}
+    denials = envelope.get("permission_denials")
     subtype = envelope.get("subtype")
     failed_envelope = (envelope.get("is_error") or
                        provider == "claude" and (isinstance(subtype, str) and subtype.startswith("error_") or envelope.get("errors")))
@@ -748,9 +758,8 @@ def recovered_tool_issues(private):
         items = json.loads(stream.read(4096))
         if isinstance(items, list):
             for item in items[:20]:
-                if isinstance(item, dict) and item.get("category") in (
-                        "out_of_scope", "operation_failed", "operation_incomplete"):
-                    note_tool_issue(safe, item["category"], item.get("tool"))
+                if isinstance(item, dict):
+                    note_tool_issue(safe, item.get("category"), item.get("tool"))
     return safe.get("provider_tool_issues")
 
 
@@ -1503,7 +1512,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             return issues.get("provider_tool_issues", [])
 
         recovery = None
-        stream_diagnostics = role == "sync" and (mini or antigravity)
+        capture_tool_issues = scoped and role in ("worker", "sync")
+        stream_diagnostics = capture_tool_issues and (mini or antigravity)
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
             parsed = False
@@ -1529,7 +1539,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         saved_issues = issues
                     sampled_bytes = len(prefix)
 
-            checkpoint = checkpoint_tool_issues if stream_diagnostics and scoped and on_sync_checkpoint else None
+            checkpoint = checkpoint_tool_issues if role == "sync" and stream_diagnostics and on_sync_checkpoint else None
             try:
                 # The CLI runs in its own session, so a signal to this process
                 # alone would leave it spending unobserved; the default SIGTERM
@@ -1629,6 +1639,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         output = ""
                     else:
                         invalid("response", "response is not valid UTF-8")
+                parsed = True
                 report = output if antigravity else parse_result(
                     route["provider"], process.returncode, output, error, metadata=metadata,
                     on_denied_report=checkpoint_report, scope_tools=scope_tools)
@@ -1681,16 +1692,20 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
-                if (role == "sync" and route["provider"] == "codex" and counters is None
-                        and os.fstat(stdout.fileno()).st_size <= CAPTURE_LIMIT):
-                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools)
-                    if counters.get("scope_failed"):
-                        metadata["provider_tool_issues"] = counters["provider_tool_issues"]
-                if stream_diagnostics and not parsed:
+                if capture_tool_issues and not parsed:
+                    # A timeout or interruption can leave tool events without a validated response.
                     issues = saved_issues
-                    with contextlib.suppress(OSError):
-                        if os.fstat(stdout.fileno()).st_size <= CAPTURE_LIMIT:
+                    with contextlib.suppress(OSError, UnicodeError):
+                        size = os.fstat(stdout.fileno()).st_size
+                        if stream_diagnostics and size <= CAPTURE_LIMIT:
                             issues = stream_tool_issues(stdout.buffer)
+                        elif route["provider"] == "codex" and counters is None and size <= CAPTURE_LIMIT:
+                            issues = codex_usage(stdout.buffer, scope_tools=scope_tools).get("provider_tool_issues")
+                        elif route["provider"] == "claude" and not checkpoint_report and size <= RESPONSE_LIMIT:
+                            stdout.buffer.seek(0)
+                            envelope = stdout.buffer.read(RESPONSE_LIMIT + 1)
+                            if len(envelope) <= RESPONSE_LIMIT:
+                                _claude_envelope(envelope.decode("utf-8"), metadata, scope_tools)
                     if issues:
                         metadata["provider_tool_issues"] = issues
                 if checkpoint_report and not report_saved:

@@ -1596,14 +1596,12 @@ sys.exit(fixture["exit_code"])
         self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
 
     def test_streaming_sync_retains_safe_tool_evidence_when_the_turn_stops(self):
-        """A failed history call and a truncated retry cannot undo confirmed writes or authorize replay."""
+        """An interrupted turn retains safe tool issues and confirmed writes through reconciliation."""
         from agent_box import agy_launch, config, mcode_launch, role_tools
         from test_agy_workflow import ROUTE
         from test_mcode_workflow import events, stream
 
         confirmed = [{"task": "1", "comment": "73"}]
-        issues = [{"category": "operation_failed", "tool": "history"},
-                  {"category": "operation_incomplete", "tool": "history"}]
         arguments = {"commit": "private-argument"}
         body, journal = "Private changed description", "Private journal"
 
@@ -1642,6 +1640,9 @@ sys.exit(fixture["exit_code"])
                                tool_info=dict(name="call_mcp_tool", parameters=params), step_index=1, state="ACTIVE")
                 rows = [init, *(dict(event="step_update", step_update=step) for step in (
                     history, dict(history, state="ERROR"), dict(history, step_index=2)))]
+                rows.append(dict(event="result", result=dict(
+                    conversation_id="turn", status="SUCCESS", response="Private provider report",
+                    permission_denials=[dict(tool_name="private-tool", tool_input=arguments)])))
                 prefix = stream(rows)
             kwargs["stdout"].buffer.write(prefix + b'{"truncated":')
             kwargs["stdout"].flush()
@@ -1668,6 +1669,10 @@ sys.exit(fixture["exit_code"])
             return Mock(returncode=None, communicate=communicate)
 
         for provider, model in (("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
+            issues = [{"category": "operation_failed", "tool": "history"}]
+            if provider == "agy":
+                issues.append({"category": "permission_denied"})
+            issues.append({"category": "operation_incomplete", "tool": "history"})
             for interruption in ("timeout", "interrupted", "launcher-lost"):
                 scope = {}
                 selected = dict(candidate(provider, model, "default"),
@@ -1695,7 +1700,7 @@ sys.exit(fixture["exit_code"])
                     self.assertEqual(saved["status"], "RUNNING" if interruption == "launcher-lost" else "ERROR")
                     self.assertEqual(saved["confirmed_updates"], confirmed)
                     self.assertEqual(saved["provider_tool_issues"], issues)
-                    for hidden in ("private-argument", body, journal, "truncated"):
+                    for hidden in ("private-argument", "private-tool", "Private provider report", body, journal, "truncated"):
                         self.assertNotIn(hidden, repr(saved))
                     self.assertNotIn("report", saved)
                     with self.assertRaisesRegex(AgentBoxError, "reconcile"):
