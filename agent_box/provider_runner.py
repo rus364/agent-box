@@ -6,6 +6,7 @@ import contextlib
 import errno
 import fcntl
 import html
+import io
 import json
 import math
 import os
@@ -738,6 +739,21 @@ def _extract_sync_report(provider, output, *, metadata=None):
     return report
 
 
+def recovered_tool_issues(private):
+    """Read the bounded diagnostic receipt without opening a provider capture."""
+    from .role_tools import open_private_file
+
+    safe = {}
+    with contextlib.suppress(OSError, ValueError, RecursionError), open_private_file(private / "provider-tool-issues") as stream:
+        items = json.loads(stream.read(4096))
+        if isinstance(items, list):
+            for item in items[:20]:
+                if isinstance(item, dict) and item.get("category") in (
+                        "out_of_scope", "operation_failed", "operation_incomplete"):
+                    note_tool_issue(safe, item["category"], item.get("tool"))
+    return safe.get("provider_tool_issues")
+
+
 def recovered_sync_report(recovery):
     """Recover a final capture after the managed provider has stopped."""
     from .role_tools import names, open_private_file
@@ -1184,7 +1200,7 @@ def _check_captures(stdout, stderr, result):
 
 
 @contextlib.contextmanager
-def _monitor_provider(process, stdout, stderr, result, listener, work_fds):
+def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, checkpoint=None):
     """Bound crash captures and hand off locks while the owner waits for the CLI."""
     stopped = threading.Event()
     errors = []
@@ -1200,6 +1216,8 @@ def _monitor_provider(process, stdout, stderr, result, listener, work_fds):
                         client, _ = listener.accept()
                         with client:
                             socket.send_fds(client, [b"1"], work_fds)
+                if checkpoint is not None:
+                    checkpoint()
             except (OSError, ProviderFailure) as exc:
                 errors.append(exc)
                 # Wake communicate. The owner reaps the entire pinned group.
@@ -1475,9 +1493,43 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 raise ProviderFailure("Cannot prepare managed output storage", "unavailable",
                                       stage="preflight") from None
 
+        def stream_tool_issues(stream):
+            issues = {}
+            with contextlib.suppress(ProviderFailure):
+                if mini:
+                    final_message(stream, 1, expected, allowed, issues, diagnostics_only=True)
+                else:
+                    final_message(stream, 1, "", expected, cwd, allowed, issues, diagnostics_only=True)
+            return issues.get("provider_tool_issues", [])
+
         recovery = None
+        stream_diagnostics = role == "sync" and (mini or antigravity)
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
+            parsed = False
+            sampled_bytes, next_sample, saved_issues = 0, 0.0, []
+
+            def checkpoint_tool_issues():
+                # Confidential captures are anonymous. Save only categories while
+                # the launcher is alive, and cap repeated parsing to a fixed prefix.
+                nonlocal sampled_bytes, next_sample, saved_issues
+                now = time.monotonic()
+                if now < next_sample:
+                    return
+                with contextlib.suppress(OSError):
+                    size = min(os.fstat(stdout.fileno()).st_size, RESPONSE_LIMIT)
+                    if size <= sampled_bytes:
+                        return
+                    next_sample = now + 0.5
+                    # pread keeps the writer's shared file offset intact.
+                    prefix = os.pread(stdout.fileno(), size, 0)
+                    issues = stream_tool_issues(io.BytesIO(prefix))
+                    if issues != saved_issues:
+                        atomic_write_json(private / "provider-tool-issues", issues, 0o600)
+                        saved_issues = issues
+                    sampled_bytes = len(prefix)
+
+            checkpoint = checkpoint_tool_issues if stream_diagnostics and scoped and on_sync_checkpoint else None
             try:
                 # The CLI runs in its own session, so a signal to this process
                 # alone would leave it spending unobserved; the default SIGTERM
@@ -1500,7 +1552,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     except OSError:
                         raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
                     try:
-                        with _managed_group(process), _monitor_provider(process, stdout, stderr, result, listener, work_fds):
+                        with _managed_group(process), _monitor_provider(
+                                process, stdout, stderr, result, listener, work_fds, checkpoint=checkpoint):
                             communicate(process, prompt, timeout)
                             if scoped and reading is not None and not process.returncode:
                                 _finish_delivery(private)
@@ -1538,9 +1591,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 stderr.buffer.seek(0)
                 error = stderr.buffer.read(STDERR_LIMIT).decode("utf-8", errors="replace")
                 if mini:
+                    parsed = True
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
                                            on_denied_report=checkpoint_report)
                 elif antigravity:
+                    parsed = True
                     output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
                                            metadata, on_denied_report=checkpoint_report)
                 elif json_reply and not process.returncode:
@@ -1631,6 +1686,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     counters = codex_usage(stdout.buffer, scope_tools=scope_tools)
                     if counters.get("scope_failed"):
                         metadata["provider_tool_issues"] = counters["provider_tool_issues"]
+                if stream_diagnostics and not parsed:
+                    issues = saved_issues
+                    with contextlib.suppress(OSError):
+                        if os.fstat(stdout.fileno()).st_size <= CAPTURE_LIMIT:
+                            issues = stream_tool_issues(stdout.buffer)
+                    if issues:
+                        metadata["provider_tool_issues"] = issues
                 if checkpoint_report and not report_saved:
                     # Keep any final answer available for reconciliation after capture cleanup.
                     with contextlib.suppress(AgentBoxError, OSError):

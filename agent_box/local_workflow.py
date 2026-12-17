@@ -46,14 +46,19 @@ def _operate(args, root, config, adapter, task):
                            evidence, integrated_local_evidence, read_evidence, review_reasons, resolve,
                            scope_fingerprint)
 
-    parent, info, _, _ = resolve(root, adapter, task, config=config)
+    # The reviewed scope binds commits. Two branches may share that fork,
+    # so discovery alone cannot authorize updating a newly selected ref.
+    parent, info, _, _ = resolve(root, adapter, task, config=config, require_recorded_base=True)
     if task.id != parent.id:
         raise AgentBoxError("Land the parent task after all subtasks are integrated")
     gw.require_clean(root)
     branch, base = info["branch"], info["base"]
     if branch == base:
         raise AgentBoxError("Task branch cannot be the base branch")
-    task_head, base_head = gw.local_branch_head(root, branch), gw.local_branch_head(root, base)
+    base_head = gw.local_branch_head(root, base, required=False)
+    if base_head is None:
+        raise AgentBoxError(gw.missing_local_base(base))
+    task_head = gw.local_branch_head(root, branch)
     current = gw.current_branch(root)
     review = config.workflow.review
     staged = review.final_review and review.policy != "off"

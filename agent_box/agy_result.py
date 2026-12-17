@@ -134,92 +134,97 @@ def _scoped_tool(step, allowed):
     return name
 
 
-def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None):
+def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None,
+                  diagnostics_only=False):
     """Bind one terminal result to the assigned agent, model and private directory."""
     conversation = result = None
     activity = user_done = initial_error = failed_step = response_done = denial = False
     active_tools = {}
     active_responses = set()
-    for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
-        kind = event.get("event")
-        if result is not None:
-            invalid("stream", "events after the Antigravity terminal result")
-        if kind == "init" and number == 1:
-            conversation = event.get("conversation_id")
-            init = event.get("init")
-            if (not isinstance(conversation, str) or not conversation or not isinstance(init, dict)
-                    or init.get("model") != model or init.get("cwd") != str(cwd) or init.get("agent") != "scope"):
-                invalid("stream", "Antigravity did not start the assigned model, directory and scope agent")
-        elif kind == "result":
-            result = event.get("result")
-            if not isinstance(result, dict) or result.get("conversation_id") != (conversation or ""):
-                invalid("stream", "Antigravity result has the wrong conversation")
-            if conversation is None and result.get("status") == "SUCCESS":
-                invalid("stream", "Antigravity success has no matching initialization")
-        elif kind == "step_update" and conversation:
-            step = event.get("step_update")
-            if not isinstance(step, dict) or step.get("conversation_id") != conversation:
-                invalid("stream", "Antigravity step has the wrong conversation")
-            step_type, state = step.get("step_type"), step.get("state")
-            if step_type == "user_input" and not (user_done or activity or failed_step) and state == "DONE":
-                user_done = True
-            elif step_type == "error_message" and state == "DONE":
-                # agy can retry a rejected request inside one turn. A bare
-                # pre-output error step can precede a completed response.
-                if (user_done and not activity and type(step.get("step_index")) is int
-                        and not (step.get("text_delta") or step.get("thinking_delta"))
-                        and ("usage" not in step or _zero_usage(step["usage"]))
-                        and step.keys() <= {"conversation_id", "step_index", "step_type", "state",
-                                            "duration_seconds", "text_delta", "thinking_delta", "usage"}):
-                    initial_error = True
-                else:
-                    failed_step = True
-            elif step_type == "agent_response":
-                activity = True
-                index = step.get("step_index")
-                if type(index) is not int or state not in ("ACTIVE", "DONE"):
-                    failed_step = True
-                elif state == "ACTIVE":
-                    active_responses.add(index)
-                else:
-                    active_responses.discard(index)
-                    response_done = True
-            elif step_type in ("tool", "subagent"):
-                activity = True
-                index = step.get("step_index")
-                name = _scoped_tool(step, allowed) if step_type == "tool" else None
-                if name is None:
-                    note_tool_issue(metadata, "out_of_scope")
-                    denial = True
-                elif state == "ERROR":
-                    note_tool_issue(metadata, "operation_failed", name)
-                    if type(index) is int:
-                        active_tools.pop(index, None)
-                    denial = True
-                elif type(index) is not int or state not in ("ACTIVE", "DONE"):
-                    note_tool_issue(metadata, "operation_incomplete", name)
-                    denial = True
-                else:
-                    info = step["tool_info"]
-                    output = info.get("output")
-                    if info.get("error") is not None or (isinstance(output, dict)
-                            and (output.get("isError") or output.get("error"))):
-                        note_tool_issue(metadata, "operation_failed", name)
-                        denial = True
-                    if state == "ACTIVE":
-                        matched = active_tools.setdefault(index, name) == name
+    try:
+        for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
+            kind = event.get("event")
+            if result is not None:
+                invalid("stream", "events after the Antigravity terminal result")
+            if kind == "init" and number == 1:
+                conversation = event.get("conversation_id")
+                init = event.get("init")
+                if (not isinstance(conversation, str) or not conversation or not isinstance(init, dict)
+                        or init.get("model") != model or init.get("cwd") != str(cwd) or init.get("agent") != "scope"):
+                    invalid("stream", "Antigravity did not start the assigned model, directory and scope agent")
+            elif kind == "result":
+                result = event.get("result")
+                if not isinstance(result, dict) or result.get("conversation_id") != (conversation or ""):
+                    invalid("stream", "Antigravity result has the wrong conversation")
+                if conversation is None and result.get("status") == "SUCCESS":
+                    invalid("stream", "Antigravity success has no matching initialization")
+            elif kind == "step_update" and conversation:
+                step = event.get("step_update")
+                if not isinstance(step, dict) or step.get("conversation_id") != conversation:
+                    invalid("stream", "Antigravity step has the wrong conversation")
+                step_type, state = step.get("step_type"), step.get("state")
+                if step_type == "user_input" and not (user_done or activity or failed_step) and state == "DONE":
+                    user_done = True
+                elif step_type == "error_message" and state == "DONE":
+                    # agy can retry a rejected request inside one turn. A bare
+                    # pre-output error step can precede a completed response.
+                    if (user_done and not activity and type(step.get("step_index")) is int
+                            and not (step.get("text_delta") or step.get("thinking_delta"))
+                            and ("usage" not in step or _zero_usage(step["usage"]))
+                            and step.keys() <= {"conversation_id", "step_index", "step_type", "state",
+                                                "duration_seconds", "text_delta", "thinking_delta", "usage"}):
+                        initial_error = True
                     else:
-                        matched = active_tools.pop(index, None) == name
-                    if not matched:
+                        failed_step = True
+                elif step_type == "agent_response":
+                    activity = True
+                    index = step.get("step_index")
+                    if type(index) is not int or state not in ("ACTIVE", "DONE"):
+                        failed_step = True
+                    elif state == "ACTIVE":
+                        active_responses.add(index)
+                    else:
+                        active_responses.discard(index)
+                        response_done = True
+                elif step_type in ("tool", "subagent"):
+                    activity = True
+                    index = step.get("step_index")
+                    name = _scoped_tool(step, allowed) if step_type == "tool" else None
+                    if name is None:
+                        note_tool_issue(metadata, "out_of_scope")
+                        denial = True
+                    elif state == "ERROR":
+                        note_tool_issue(metadata, "operation_failed", name)
+                        if type(index) is int:
+                            active_tools.pop(index, None)
+                        denial = True
+                    elif type(index) is not int or state not in ("ACTIVE", "DONE"):
                         note_tool_issue(metadata, "operation_incomplete", name)
                         denial = True
+                    else:
+                        info = step["tool_info"]
+                        output = info.get("output")
+                        if info.get("error") is not None or (isinstance(output, dict)
+                                and (output.get("isError") or output.get("error"))):
+                            note_tool_issue(metadata, "operation_failed", name)
+                            denial = True
+                        if state == "ACTIVE":
+                            matched = active_tools.setdefault(index, name) == name
+                        else:
+                            matched = active_tools.pop(index, None) == name
+                        if not matched:
+                            note_tool_issue(metadata, "operation_incomplete", name)
+                            denial = True
+                else:
+                    invalid("stream", "unrecognized Antigravity step")
             else:
-                invalid("stream", "unrecognized Antigravity step")
-        else:
-            invalid("stream", "unrecognized Antigravity event")
-    for name in active_tools.values():
-        note_tool_issue(metadata, "operation_incomplete", name)
-        denial = True
+                invalid("stream", "unrecognized Antigravity event")
+    finally:
+        for name in active_tools.values():
+            note_tool_issue(metadata, "operation_incomplete", name)
+            denial = True
+    if diagnostics_only:
+        return
     if result is None:
         if denial:
             raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")

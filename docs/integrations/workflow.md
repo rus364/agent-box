@@ -686,8 +686,10 @@ A denied tool call blocks further tracker writes in that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
 provider-reported operations outside the assigned tool catalog, allowed
 operations that failed or were denied, and operations without a confirmed
-completion. Diagnostics carry allowlisted tool names, actions and codes.
-They exclude operation arguments,
+completion. MiniMax and Antigravity retain these categories on timeout or
+interruption from the available event prefix. After launcher loss, inspect the
+last saved sample. It may omit later activity, so confirm effects on the tracker.
+Diagnostics carry allowlisted tool names, actions and codes. They exclude operation arguments,
 including task references, and omit journal text, credentials and raw streams.
 Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
 records to find the affected tracker tasks. Use the canonical task ID
@@ -787,8 +789,13 @@ before marking the parent Done. Task branches are never pushed. There is no
 pull request, so every review round is local.
 
 Inspect before reviewing the parent. Both local inspect commands use the
-default branch recorded in `refs/remotes/origin/HEAD`. Local validation, review,
-approval and finish use that same branch. Inspection disables Git transport,
+default branch recorded directly in `refs/remotes/origin/HEAD`. Other online
+workflow commands prefer it and can discover the live default when the ref
+is absent. If inspection reports a missing or invalid recorded default, verify
+origin's current default and record it explicitly with `git remote set-head origin BRANCH`.
+If the local base branch is missing, verify its intended tip and create or restore
+that local branch before reviewing. A fetched tracking branch alone cannot
+authorize acceptance. Inspection disables Git transport,
 including lazy fetch in partial clones, and skips Git clean and process
 filters in the project and its submodules. If a filter is needed to determine
 whether a file is clean, inspection reports that uncertainty. Check the named
@@ -810,7 +817,7 @@ when the last known `refs/remotes/origin/<base>` contains commits outside the
 local base. Check live origin and reconcile the local base before reviewing.
 The tracking ref may be stale. The fast-forward gate still uses the local base.
 
-Local merge uses the same recorded default branch as inspection. With
+Local merge requires the same recorded default branch as inspection. With
 `auto_push` on, it verifies that branch is still the live default before moving
 local refs. Publication independently checks the live default and head again.
 If the default changed, verify the new default, refresh the recorded

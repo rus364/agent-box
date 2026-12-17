@@ -46,62 +46,67 @@ def failure_category(status, error, code):
     return "provider-error"
 
 
-def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_denied_report=None):
+def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_denied_report=None,
+                  diagnostics_only=False):
     """A denied tool can still produce exit zero and a successful final message."""
     prefix = ("exec.started", "session.started", "turn.started")
     ids = turn = result = message = None
     denial = None
     active = {}
-    for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
-        if number == 1:
-            ids = _identity(event)
-            if not all(isinstance(value, str) and value for value in ids):
-                invalid("stream", "missing MiniMax run identity")
-        if (not _matches(event, ids) or type(event.get("sequence")) is not int
-                or event["sequence"] != number or result is not None):
-            invalid("stream", "inconsistent MiniMax event sequence")
-        kind = event.get("type")
-        if number <= len(prefix):
-            if kind != prefix[number - 1]:
-                invalid("stream", "unexpected MiniMax startup")
-        elif turn is not None:
-            result = event.get("result")
-            if (kind != "exec.completed" or not isinstance(result, dict)
-                    or result.get("type") != "exec.result" or not _matches(result, ids)):
-                invalid("stream", "invalid MiniMax terminal event")
-        elif kind in ("turn.completed", "turn.failed"):
-            turn = event
-        elif kind in ("item.started", "item.updated", "item.completed"):
-            item = event.get("item")
-            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
-                invalid("stream", "invalid MiniMax item")
-            name = None
-            if item.get("type") == "tool_call":
-                call = item.get("toolCall")
-                name = call.get("name") if isinstance(call, dict) else None
-                if not isinstance(name, str) or name not in allowed_tools:
-                    note_tool_issue(metadata, "out_of_scope")
-                    denial = "MiniMax attempted a tool outside the role"
-                elif kind == "item.completed" and call.get("status") != 2:
-                    note_tool_issue(metadata, "operation_failed", name)
-                    denial = denial or "MiniMax role operation did not succeed"
-            elif item.get("type") not in ("agent_message", "reasoning"):
-                invalid("stream", "unknown MiniMax item")
-            key = item["id"]
-            signature = (item["type"], name)
-            if kind == "item.started" and key not in active:
-                active[key] = signature
-            elif kind == "item.started" or active.get(key) != signature:
-                invalid("stream", "inconsistent MiniMax item")
-            if kind == "item.completed":
-                del active[key]
-                message = item.get("content") if item["type"] == "agent_message" else None
-        else:
-            invalid("stream", "unknown MiniMax event")
-    for item_type, name in active.values():
-        if item_type == "tool_call" and isinstance(name, str) and name in allowed_tools:
-            note_tool_issue(metadata, "operation_incomplete", name)
-            denial = denial or "MiniMax did not complete a role operation"
+    try:
+        for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
+            if number == 1:
+                ids = _identity(event)
+                if not all(isinstance(value, str) and value for value in ids):
+                    invalid("stream", "missing MiniMax run identity")
+            if (not _matches(event, ids) or type(event.get("sequence")) is not int
+                    or event["sequence"] != number or result is not None):
+                invalid("stream", "inconsistent MiniMax event sequence")
+            kind = event.get("type")
+            if number <= len(prefix):
+                if kind != prefix[number - 1]:
+                    invalid("stream", "unexpected MiniMax startup")
+            elif turn is not None:
+                result = event.get("result")
+                if (kind != "exec.completed" or not isinstance(result, dict)
+                        or result.get("type") != "exec.result" or not _matches(result, ids)):
+                    invalid("stream", "invalid MiniMax terminal event")
+            elif kind in ("turn.completed", "turn.failed"):
+                turn = event
+            elif kind in ("item.started", "item.updated", "item.completed"):
+                item = event.get("item")
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                    invalid("stream", "invalid MiniMax item")
+                name = None
+                if item.get("type") == "tool_call":
+                    call = item.get("toolCall")
+                    name = call.get("name") if isinstance(call, dict) else None
+                    if not isinstance(name, str) or name not in allowed_tools:
+                        note_tool_issue(metadata, "out_of_scope")
+                        denial = "MiniMax attempted a tool outside the role"
+                    elif kind == "item.completed" and call.get("status") != 2:
+                        note_tool_issue(metadata, "operation_failed", name)
+                        denial = denial or "MiniMax role operation did not succeed"
+                elif item.get("type") not in ("agent_message", "reasoning"):
+                    invalid("stream", "unknown MiniMax item")
+                key = item["id"]
+                signature = (item["type"], name)
+                if kind == "item.started" and key not in active:
+                    active[key] = signature
+                elif kind == "item.started" or active.get(key) != signature:
+                    invalid("stream", "inconsistent MiniMax item")
+                if kind == "item.completed":
+                    del active[key]
+                    message = item.get("content") if item["type"] == "agent_message" else None
+            else:
+                invalid("stream", "unknown MiniMax event")
+    finally:
+        for item_type, name in active.values():
+            if item_type == "tool_call" and isinstance(name, str) and name in allowed_tools:
+                note_tool_issue(metadata, "operation_incomplete", name)
+                denial = denial or "MiniMax did not complete a role operation"
+    if diagnostics_only:
+        return
     if result is None and exit_code and ids is None:
         category = failure_category(None, None, exit_code)
         raise ProviderFailure(f"MiniMax exited without a report ({category}, exit {exit_code})", category)

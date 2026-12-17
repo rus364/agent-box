@@ -158,9 +158,11 @@ def _cleanup_branch(root, config, task, *, branch=None, base=None, expected_head
         if not branch.startswith(prefix):
             raise AgentBoxError("Branch is outside the task namespace")
         result["branch"] = branch
-        default = remote_base or gw.default_base(root)
+        local_mode = config.workflow.merge_mode == "local"
+        recorded = gw.tracking_base(root, allow_missing=True) if local_mode else None
+        default = recorded or remote_base or gw.default_base(root)
         base = base or default
-        if branch in (base, default):
+        if branch in (base, default, remote_base):
             raise AgentBoxError("Preserving the base/default branch")
         _unoccupied(root, branch, base)
         merged_head = merged() if merged is not None else None
@@ -175,9 +177,12 @@ def _cleanup_branch(root, config, task, *, branch=None, base=None, expected_head
                 if expected_head is not None and head != expected_head:
                     raise AgentBoxError("Branch head moved since merge; preserving new work")
                 _integrated_head(root, head, base, merged_head, exact=exact)
-                if config.workflow.merge_mode == "local" and kind == "remote" and (
-                        remote_base != gw.default_base(root) or not gw._is_ancestor(root, head, published)):
-                    raise AgentBoxError("Task head is not proven in the live published origin base; publish the base or fetch missing objects, then retry")
+                if local_mode and kind == "remote":
+                    if remote_base != default:
+                        raise AgentBoxError(f"Live origin defaults to {remote_base}; local landing targets {default}. "
+                                            "Verify the default before retrying remote cleanup")
+                    if not gw._is_ancestor(root, head, published):
+                        raise AgentBoxError("Task head is not proven in the live published origin base; publish the base or fetch missing objects, then retry")
                 _unoccupied(root, branch, base)
                 if kind == "local":
                     gw.git(root, "update-ref", "--no-deref", "-d", ref, head)

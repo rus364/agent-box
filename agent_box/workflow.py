@@ -695,11 +695,14 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                                       reason="Switch to the task branch before reconciliation")
                         save_review_state(root, binding, task, state)
                         return review_result_summary(task, config, state, record, value, path, root)
+                    change = (task_base_change(root, config, current_task, parent, info, child)
+                              if task_base_blocks(config, current_task, parent) else None)
+                    if change and change["status"] == "missing":
+                        record.update(status="blocked", changes=["base"], reason=change["message"])
+                        save_review_state(root, binding, task, state)
+                        return review_result_summary(task, config, state, record, value, path, root)
                     base = review_base(root, config, current_task, parent, info, base)
                     head, current_scope = receipt_scope(root, base, config.workflow.review, descriptor)
-                    change = None
-                    if current_scope == descriptor["scope"] and task_base_blocks(config, current_task, parent):
-                        change = task_base_change(root, config, current_task, parent, info, child)
                     if current_scope != descriptor["scope"] or change and change["status"] == "diverged":
                         record.update(status="stale", changes=["head" if head != descriptor["head"] else "base"],
                                       reason="Code or base changed; historical verdict cannot accept this scope")
@@ -782,6 +785,7 @@ def applied_final_status(root, adapter, task, config, descriptor):
         parent, info, child, base = resolve(root, adapter, current, config=config)
         branch = info["branch"] if current.id == parent.id else child["branch"]
         if gw.current_branch(root) == branch:
+            require_current_task_base(root, config, current, parent, info, child)
             base = review_base(root, config, current, parent, info, base)
             gw.require_clean(root)
             _, current_scope = receipt_scope(root, base, review, descriptor)
@@ -1114,14 +1118,16 @@ def configuration_summary(config):
             "engineering_language": config.workflow.languages().engineering}
 
 
-def resolve(root, adapter, task, *, config=None, allow_missing=False):
+def resolve(root, adapter, task, *, config=None, allow_missing=False, require_recorded_base=False):
     """Branch and base for this task, read back out of Git rather than a record."""
     parent = root_task(task, adapter.get)
     branch = gw.task_branch(root, parent)
     if not branch and not allow_missing:
         raise AgentBoxError(f"No branch exists for parent task {parent.id}; run agent-box workflow begin {task.id}")
     # Local landing advances the recorded default, so acceptance uses that same branch.
-    select_base = gw.tracking_base if config and config.workflow.merge_mode == "local" else gw.default_base
+    select_base = gw.default_base
+    if config and config.workflow.merge_mode == "local":
+        select_base = gw.tracking_base if require_recorded_base else gw.local_base
     info = {"branch": branch, "base": select_base(root)}
     if task.id == parent.id:
         return parent, info, {}, info["base"]
@@ -1166,29 +1172,35 @@ def task_base_change(root, config, task, parent, info, current):
     branch, base = ((current.get("branch"), info["branch"]) if child else (info["branch"], info["base"]))
     if not branch or not base:
         return None
+    if not child and not advisory:
+        base_head = gw.local_branch_head(root, base, required=False)
+        if base_head is None:
+            return {"branch": branch, "base": base, "status": "missing",
+                    "message": gw.missing_local_base(base)}
+    else:
+        base_head = None
     task_ref = gw.base_ref(root, branch, required=False)
+    if not task_ref:
+        return None
     if advisory:
         # A fetched origin advance can be visible before the local default branch moves.
         refs = gw.branch_refs(root, base)
         base_ref = refs[0] if refs else None
         if len(refs) == 2 and not gw._is_ancestor(root, refs[1], refs[0]):
             base_ref = refs[1]
-    elif child:
-        base_ref = gw.base_ref(root, base, required=False)
     else:
-        local_ref = f"refs/heads/{base}"
-        base_ref = local_ref if local_ref in gw.branch_refs(root, base) else None
-    if not task_ref or not base_ref:
-        return None
+        base_ref = gw.base_ref(root, base, required=False) if child else None
+    if base_ref:
+        base_head = gw.git(root, "rev-parse", base_ref)
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
-                          gw.git(root, "rev-parse", base_ref), task.id, advisory=advisory)
+                          base_head, task.id, advisory=advisory)
 
 
 def require_current_task_base(root, config, task, parent, info, current):
     if not task_base_blocks(config, task, parent):
         return
     change = task_base_change(root, config, task, parent, info, current)
-    if change and change["status"] == "diverged":
+    if change and change["status"] in ("missing", "diverged"):
         raise AgentBoxError(change["message"])
 
 
@@ -1200,13 +1212,17 @@ INTERRUPTED_CHILD = ("Interrupted child creation has an existing branch or chang
                      "reconcile its origin before resuming")
 
 
-def branch_context(root, task, parent, info, current, saved):
-    """Use the same local or tracking source as switch_branch, including an interrupted Ready start."""
+def branch_context(root, task, parent, info, current, saved, *, local_base_only=False):
+    """Use switch_branch's source for a possible start, or the local base for acceptance."""
     child = task.id != parent.id
     target = (info["branch"] or gw.branch_name(parent)) if child else info["base"]
     source = target if child and info["branch"] else info["base"]
-    target_ref = gw.base_ref(root, source, required=False)
-    target_head = gw.git(root, "rev-parse", target_ref) if target_ref else None
+    if local_base_only:
+        target_ref = None
+        target_head = gw.local_branch_head(root, source, required=False)
+    else:
+        target_ref = gw.base_ref(root, source, required=False)
+        target_head = gw.git(root, "rev-parse", target_ref) if target_ref else None
     existing = current["branch"] if child else info["branch"]
     task_ref = gw.base_ref(root, existing) if existing else None
     head = gw.git(root, "rev-parse", task_ref) if task_ref else None
@@ -1316,7 +1332,9 @@ def _inspect(root, binding, adapter, task, config, authors):
     parent, info, current, base = resolve(root, adapter, task, config=config, allow_missing=True)
     tasks = tree(adapter, task)
     expected = current.get("branch") if task.id != parent.id else info["branch"]
-    starts, mismatch, advisory = branch_context(root, task, parent, info, current, read_evidence(root, task))
+    local_parent = task.id == parent.id and config.workflow.merge_mode == "local"
+    starts, mismatch, advisory = branch_context(root, task, parent, info, current, read_evidence(root, task),
+                                               local_base_only=local_parent and expected is not None)
     branch = gw.current_branch(root)
     head = gw.git(root, "rev-parse", "--verify", "HEAD")
     changes = gw.worktree_changes(root)
@@ -1332,7 +1350,9 @@ def _inspect(root, binding, adapter, task, config, authors):
     # Reparenting needs its own recovery instructions even when the refs diverge.
     change = None if mismatch else task_base_change(root, config, task, parent, info, current)
     diff_problem = None
-    if not starts["integration_target_head"]:
+    if change and change["status"] == "missing" and task.state != "Done":
+        diff_problem = change["message"]
+    elif not starts["integration_target_head"]:
         diff_problem = f"Fetch the default branch {info['base']} to inspect its diff and acceptance"
     elif ((mismatch or advisory) and expected == branch
           and not gw._merge_base(root, head, starts["integration_target_head"])):
@@ -3407,7 +3427,8 @@ def dispatch(args):
             if args.command == "pause":
                 return workflow_pause.pause(root, adapter, task,
                                             push=config.workflow.pause_push if args.push is None else args.push,
-                                            reason=args.reason, resume_when=args.resume_when)
+                                            reason=args.reason, resume_when=args.resume_when,
+                                            local_mode=config.workflow.merge_mode == "local")
             result = {**workflow_pause.resume(root, adapter, task, config=config), "configuration": configuration_summary(config)}
         if config.workflow.sync.policy != "off":
             from .plan_sync import schedule as sync

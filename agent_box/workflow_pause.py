@@ -19,10 +19,11 @@ def owned_tasks(adapter, task):
     return tasks
 
 
-def snapshot(root, tasks, *, local_only=False):
+def snapshot(root, tasks, *, local_mode=False, local_only=False):
     """A stale tracking ref can diagnose ambiguity, but cannot resurrect lost work."""
+    recorded = gw.tracking_base(root, allow_missing=True) if local_mode else None
     url = gw.push_destination(root)
-    branches, warnings, base = [], [], None
+    branches, warnings, live_base = [], [], None
     for task in tasks:
         known = gw.task_branch(root, task)
         local = gw.task_branches(root, task.id)
@@ -31,17 +32,18 @@ def snapshot(root, tasks, *, local_only=False):
         except (AgentBoxError, OSError, subprocess.TimeoutExpired):
             if not local_only or not local:
                 raise
-            remote, symbols, default = {}, set(), gw.default_base(root)
+            remote, symbols = {}, set()
+            default = live_base or recorded or (gw.tracking_base(root) if local_mode else gw.default_base(root))
             warnings.append(f"Task {task.id}: origin could not be verified; only the local copy is preserved")
-        if base is not None and base != default:
+        if live_base is not None and live_base != default:
             raise AgentBoxError("Origin's default branch changed during inspection; retry")
-        base = default
+        live_base = default
         names = set(local) | set(remote) | ({known} if known else set())
         if len(names) != 1:
             raise AgentBoxError(f"Task {task.id} has missing or ambiguous branches; recover existing work before resuming")
         name = names.pop()
         ref = f"refs/heads/{name}"
-        if name == base or ref in symbols:
+        if name in (recorded, live_base) or ref in symbols:
             raise AgentBoxError(f"Preserving unsafe base or symbolic task branch {name}")
         local_head = None
         if local:
@@ -55,7 +57,7 @@ def snapshot(root, tasks, *, local_only=False):
             raise AgentBoxError(f"Origin/{name} is ahead, diverged or not fetched; reconcile before continuing")
         branches.append({"task": task.id, "branch": name, "head": local_head or remote_head,
                          "local": bool(local_head), "remote_head": remote_head})
-    return url, base, branches, warnings
+    return url, recorded or live_base, live_base, branches, warnings
 
 
 def verify_local(root, branches):
@@ -71,12 +73,12 @@ def verify_remote(root, url, base, branches):
             raise AgentBoxError("Origin checkpoint could not be verified; inspect remote refs before retrying")
 
 
-def pause(root, adapter, task, *, push, reason, resume_when):
+def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
     if not reason.strip() or not resume_when.strip():
         raise AgentBoxError("Pause requires a non-empty reason and resumption condition")
     gw.require_clean(root)
     tasks = owned_tasks(adapter, task)
-    url, base, branches, warnings = snapshot(root, tasks, local_only=not push)
+    url, base, live_base, branches, warnings = snapshot(root, tasks, local_mode=local_mode, local_only=not push)
     if not all(item["local"] for item in branches):
         raise AgentBoxError("Pause needs existing local task branches; resume the remote work first")
     if gw.current_branch(root) not in {base, *(item["branch"] for item in branches)}:
@@ -93,7 +95,7 @@ def pause(root, adapter, task, *, push, reason, resume_when):
             gw.git(root, *gw._url_push_config_args(root, url), "push", "--no-mirror", "--no-force",
                    "--no-follow-tags", "--recurse-submodules=no", url,
                    *(f"{item['head']}:refs/heads/{item['branch']}" for item in branches), timeout=120)
-            verify_remote(root, url, base, branches)
+            verify_remote(root, url, live_base, branches)
             published = True
         verify_local(root, branches)
         if [item.id for item in owned_tasks(adapter, adapter.get(task.id))] != [item.id for item in tasks]:
@@ -131,7 +133,8 @@ def resume(root, adapter, task, *, config=None):
     blockers = blocking_reasons(task, adapter.get)
     if blockers:
         raise AgentBoxError("; ".join(blockers))
-    url, base, branches, warnings = snapshot(root, tasks)
+    local_mode = bool(config and config.workflow.merge_mode == "local")
+    url, base, live_base, branches, warnings = snapshot(root, tasks, local_mode=local_mode)
     if gw.current_branch(root) not in {base, *(item["branch"] for item in branches)}:
         raise AgentBoxError("Switch to the base or this task's branch before resuming")
     for item in branches:
@@ -140,7 +143,7 @@ def resume(root, adapter, task, *, config=None):
             gw.git(root, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
                    url, f"refs/heads/{item['branch']}", timeout=120)
             heads, symbols, default, _ = _remote_refs(root, url, gw.branch_prefix(item["task"]))
-            if default != base or symbols or heads != {item["branch"]: item["head"]}:
+            if default != live_base or symbols or heads != {item["branch"]: item["head"]}:
                 raise AgentBoxError("Remote branch moved during recovery; retry from fresh Git state")
             gw.git(root, "branch", item["branch"], item["head"])
             item["local"] = True

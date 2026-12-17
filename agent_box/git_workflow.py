@@ -549,12 +549,34 @@ def task_branch(root, task):
 _DEFAULT_BASE: dict[str, str] = {}
 
 
-def tracking_base(root):
-    """The locally recorded default branch name, usable without a transport."""
-    result = _run(["git", "symbolic-ref", "--no-recurse", "-q", "refs/remotes/origin/HEAD"], cwd=root)
-    if result.returncode == 0 and result.stdout.startswith("refs/remotes/origin/"):
-        return result.stdout.strip().removeprefix("refs/remotes/origin/")
-    raise AgentBoxError("Cannot determine origin's default branch; set refs/remotes/origin/HEAD")
+def tracking_base(root, *, allow_missing=False):
+    """Read the direct recorded default and distinguish an absent ref from an invalid one."""
+    ref = "refs/remotes/origin/HEAD"
+    prefix = "refs/remotes/origin/"
+    result = _run(["git", "symbolic-ref", "--no-recurse", "-q", ref], cwd=root)
+    if result.returncode == 0:
+        target = result.stdout.rstrip("\n")
+        if (target.startswith(prefix) and target != ref
+                and _run(["git", "check-ref-format", target], cwd=root).returncode == 0
+                and _run(["git", "symbolic-ref", "--no-recurse", "-q", target], cwd=root).returncode != 0):
+            return target.removeprefix(prefix)
+    elif result.returncode in (1, 128):
+        path = git(root, "rev-parse", "--path-format=absolute", "--git-path", ref)
+        if (not os.path.lexists(path)
+                and _run(["git", "show-ref", "--verify", "--quiet", ref], cwd=root).returncode == 1):
+            if allow_missing:
+                return None
+            raise AgentBoxError("No default branch recorded in refs/remotes/origin/HEAD. "
+                                "Verify origin's default and record it with git remote set-head origin BRANCH, then inspect again")
+    raise AgentBoxError("Invalid refs/remotes/origin/HEAD. Verify origin's default and repair it with "
+                        "git remote set-head origin BRANCH, then inspect again")
+
+
+def local_base(root):
+    """Prefer the recorded landing target even when live origin is reachable."""
+    if _OFFLINE_READS.get():
+        return tracking_base(root)
+    return tracking_base(root, allow_missing=True) or default_base(root)
 
 
 def default_base(root):
@@ -643,13 +665,18 @@ def abandoned_work(root, task_id, targets):
     return {"unmerged": sorted(unmerged), "unfetched": sorted(unfetched)}
 
 
-def local_branch_head(root, branch):
+def missing_local_base(base):
+    return (f"Local base branch {base} is missing or unreadable. Verify its expected tip, "
+            f"create or restore refs/heads/{base} from that commit, then inspect again before reviewing or landing")
+
+
+def local_branch_head(root, branch, *, required=True):
     """Resolve a local branch exactly; landing must not substitute a remote ref."""
     result = _run(["git", "rev-parse", "--verify", "--quiet",
                    f"refs/heads/{branch}^{{commit}}"], cwd=root)
-    if result.returncode:
+    if result.returncode and required:
         raise AgentBoxError(f"Local branch {branch} is required for local merge")
-    return result.stdout.strip()
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def tracking_base_warning(root, base):

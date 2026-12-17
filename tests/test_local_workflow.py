@@ -546,6 +546,48 @@ class LocalLandTests(LandingCase):
             gw.worktree_changes(self.root)
         self.assertFalse((nested / "filter-ran").exists())
 
+    def test_tracking_branch_cannot_supply_a_missing_local_landing_base(self):
+        """Parent review needs the branch that landing will actually advance."""
+        gw.git(self.root, "branch", "-D", "main")
+        self.assertEqual(gw.branch_refs(self.root, "main"), ["refs/remotes/origin/main"])
+        before = gw.git(self.root, "show-ref"), (self.root / "change.py").read_bytes()
+        with (patch.object(gw, "_query_origin", side_effect=AssertionError("queried live origin")),
+              patch.object(workflow, "review") as review):
+            inspected = self.dispatch(["inspect", "7"])
+            self.assertEqual(inspected["base_change"]["status"], "missing")
+            self.assertFalse(inspected["acceptance"]["available"])
+            self.assertIsNone(inspected["integration_target_head"])
+            self.assertIn("create or restore refs/heads/main", inspected["next_step"])
+            for command in (["review", "7"], ["land", "7", "inspect"]):
+                with self.assertRaisesRegex(AgentBoxError, "Local base branch main is missing"):
+                    self.dispatch(command)
+            review.assert_not_called()
+        self.assertEqual((gw.git(self.root, "show-ref"), (self.root / "change.py").read_bytes()), before)
+
+    def test_online_discovery_requires_an_absent_recorded_default(self):
+        """An init-and-fetch checkout can resolve online, while inspect needs a direct recorded default."""
+        ref = "refs/remotes/origin/HEAD"
+        gw.git(self.root, "symbolic-ref", "--delete", ref)
+        gw._DEFAULT_BASE.clear()
+        with patch.object(gw, "_query_origin", wraps=gw._query_origin) as query:
+            self.config.workflow.auto_push = True
+            for command in (["inspect", "7"], ["land", "7", "inspect"], ["land", "7", "merge"]):
+                with self.assertRaisesRegex(AgentBoxError, "No default branch recorded"):
+                    self.dispatch(command)
+            query.assert_not_called()
+            self.assertEqual(self.dispatch(["validate", "7", "--", "true"])["base_head"], self.saved["base_head"])
+            query.assert_called_once()
+            query.reset_mock()
+            gw.git(self.root, "update-ref", ref, self.saved["base_head"])
+            with self.assertRaisesRegex(AgentBoxError, "Invalid refs/remotes/origin/HEAD"):
+                self.dispatch(["validate", "7", "--", "true"])
+            gw.git(self.root, "symbolic-ref", ref, "refs/remotes/origin/alias")
+            gw.git(self.root, "symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/main")
+            with self.assertRaisesRegex(AgentBoxError, "Invalid refs/remotes/origin/HEAD"):
+                self.dispatch(["validate", "7", "--", "true"])
+            query.assert_not_called()
+        self.adapter.set_state.assert_not_called()
+
     def test_fetched_base_work_warns_while_the_local_base_still_allows_landing(self):
         """A fetched origin advance is advisory across parent preflights until local main contains it."""
         other = clone(self.temporary.name)
@@ -721,7 +763,7 @@ class LocalLandTests(LandingCase):
             self.operate("merge", saved={})
         self.config.workflow.review.policy = "off"
         gw.git(self.root, "branch", "-D", "main")
-        with self.assertRaisesRegex(AgentBoxError, "Local branch main"):
+        with self.assertRaisesRegex(AgentBoxError, "Local base branch main is missing"):
             self.operate("merge")
 
     def test_merge_refuses_ancestry_without_acceptance_even_for_an_unchanged_branch(self):
@@ -1120,15 +1162,30 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.git(self.root, "rev-parse", "refs/remotes/origin/main"), before)
 
     def test_symbolic_tracking_ref_does_not_mutate_its_target(self):
-        """A symbolic tracking name is not permission to update another local branch."""
+        """Landing requires a direct recorded default and publication preserves symbolic tracking refs."""
         self.config.workflow.auto_push = True
         gw.git(self.root, "branch", "unrelated", "main")
         before = gw.local_branch_head(self.root, "unrelated")
-        gw.git(self.root, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/unrelated")
-        result = self.operate("merge")
-        self.assertEqual(result["publication"]["tracking"]["status"], "skipped")
+        tracking_ref = "refs/remotes/origin/main"
+        gw.git(self.root, "symbolic-ref", tracking_ref, "refs/heads/unrelated")
+        ref_format = "--format=%(refname) %(objectname) %(symref)"
+        local_refs = gw.git(self.root, "for-each-ref", ref_format)
+        remote_head = self.remote_head()
+        with self.assertRaisesRegex(AgentBoxError, "Invalid refs/remotes/origin/HEAD"):
+            self.operate("merge")
+        self.assertEqual(gw.git(self.root, "for-each-ref", ref_format), local_refs)
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
+        self.assertEqual(self.remote_head(), remote_head)
+        self.adapter.set_state.assert_not_called()
+
+        head = self.saved["head"]
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "merge", "--ff-only", head)
+        result = gw.push_local_base(self.root, "main", head)
+        self.assertEqual(result["tracking"], {"status": "skipped", "reason": "Remote-tracking ref is symbolic"})
+        self.assertEqual(self.remote_head(), head)
         self.assertEqual(gw.local_branch_head(self.root, "unrelated"), before)
-        self.assertEqual(gw.git(self.root, "symbolic-ref", "refs/remotes/origin/main"), "refs/heads/unrelated")
+        self.assertEqual(gw.git(self.root, "symbolic-ref", tracking_ref), "refs/heads/unrelated")
 
     def test_tracking_lock_failure_does_not_retry_push_or_block_done(self):
         """Local ref lock failure is diagnostic, not a remote publication failure."""

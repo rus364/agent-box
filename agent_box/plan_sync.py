@@ -108,11 +108,15 @@ def last_result(root, task, scope):
         # Preserve the file until the coordinator has checked any previous tracker writes.
         return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}
     if result["status"] == "RUNNING" and isinstance(result.get("recovery"), dict):
+        from .provider_runner import recovered_tool_issues
         from .role_tools import read_diagnostics, sync_evidence
         private = recovery_path(result["recovery"].get("private_dir"), "agent-box-api-")
         if private:
             if diagnostics := read_diagnostics(private):
                 result["tool_diagnostics"] = diagnostics
+            if (result["recovery"].get("provider") in ("mcode", "agy")
+                    and "provider_tool_issues" not in result and (issues := recovered_tool_issues(private))):
+                result["provider_tool_issues"] = issues
             result.update(sync_evidence(private, str))
     return result
 
@@ -323,7 +327,7 @@ def complete(root, task, scope, config, result, report):
     return result
 
 
-def integration(root, adapter, task):
+def integration(root, adapter, task, config):
     """State where the source's work belongs instead of letting the sync agent guess.
 
     Sync agents asked to verify integration themselves searched origin's default
@@ -334,7 +338,7 @@ def integration(root, adapter, task):
     """
     from . import workflow
     try:
-        parent, info, _, target = workflow.resolve(root, adapter, task, allow_missing=True)
+        parent, info, _, target = workflow.resolve(root, adapter, task, config=config, allow_missing=True)
     except AgentBoxError as exc:
         return f"Integration target unknown ({exc}); never infer it from the default branch"
     if task.id != parent.id and parent.state == "Done":
@@ -413,7 +417,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     saved = workflow.read_evidence(root, task)
     if saved.get("base_head") and saved.get("head"):
         prompt += f"Source commits: {saved['base_head']}..{saved['head']}\n"
-    prompt += integration(root, adapter, task) + "\n"
+    prompt += integration(root, adapter, task, config) + "\n"
     from .workflow_behavior import instructions
     prompt += instructions("sync")
     guidance = workflow.repository_instructions(root, config.workflow, config=config)

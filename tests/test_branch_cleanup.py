@@ -691,6 +691,16 @@ class CleanupTests(unittest.TestCase):
         gw.git(self.root, 'push', 'origin', 'refs/heads/main')
         self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
 
+    def test_local_cleanup_keeps_the_recorded_base_after_live_default_drift(self):
+        """A different live default cannot prove publication to the local landing target."""
+        self.integrated()
+        gw.git(self.origin, "branch", "trunk", "main")
+        gw.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        result = self.run_cleanup()
+        self.assertEqual(result["local"]["status"], "deleted")
+        self.assertIn("Live origin defaults to trunk; local landing targets main", result["remote"]["reason"])
+        self.assertTrue(self.exists(remote=True))
+
     def test_done_does_not_prove_integration(self):
         result = self.run_cleanup()
         for kind in ('local', 'remote'):

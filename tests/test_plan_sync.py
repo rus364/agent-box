@@ -433,6 +433,15 @@ class PlanSyncTests(WorkflowCase):
         workflow.gw.git(self.root, "branch", "-D", "ab/1-task")
         self.assertIn("Integration target unknown: parent 1 has no branch", self.sync_assignment("2"))
 
+    def test_local_sync_assignment_uses_the_recorded_base_after_origin_drift(self):
+        """Plan sync names the local integration target even if origin now defaults elsewhere."""
+        origin = Path(self.directory.name) / "origin.git"
+        workflow.gw.git(origin, "branch", "trunk", "main")
+        workflow.gw.git(origin, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self.assertEqual(workflow.gw.default_base(self.root), "trunk")
+        self.config.workflow.merge_mode = "local"
+        self.assertIn("Integration: not yet in main;", self.sync_assignment("1"))
+
     def test_native_result_records_partial_writes_as_blocked_without_touching_lifecycle(self):
         """A native report is an outcome, never code acceptance or task completion."""
         opened = self.run_workflow("sync", "1", "--native")
@@ -1585,6 +1594,117 @@ sys.exit(fixture["exit_code"])
             with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
         self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
+
+    def test_streaming_sync_retains_safe_tool_evidence_when_the_turn_stops(self):
+        """A failed history call and a truncated retry cannot undo confirmed writes or authorize replay."""
+        from agent_box import agy_launch, config, mcode_launch, role_tools
+        from test_agy_workflow import ROUTE
+        from test_mcode_workflow import events, stream
+
+        confirmed = [{"task": "1", "comment": "73"}]
+        issues = [{"category": "operation_failed", "tool": "history"},
+                  {"category": "operation_incomplete", "tool": "history"}]
+        arguments = {"commit": "private-argument"}
+        body, journal = "Private changed description", "Private journal"
+
+        def managed(route, role, api_config, private, env, root, read_paths, **kwargs):
+            server, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
+            scope.update(json.loads(Path(server["args"][-1]).read_text()))
+            model = {"modelId": "fixture"} if provider == "mcode" else ROUTE["model"]
+            allowed = role_tools.names(role) if provider == "mcode" else {"tracker", "history"}
+            return [provider], env, private, model, allowed, failed
+
+        def launch(argv, **kwargs):
+            replies = (dict(id="1"), dict(id="1"), dict(id="1", description=body), dict(id="73"))
+            calls = [dict(action="get"), dict(action="update", text=body, revision="r1"),
+                     dict(action="get", canonical_id=True), dict(action="comment", text=journal)]
+            with patch.object(role_tools.subprocess, "run",
+                              side_effect=[Mock(returncode=0, stdout=json.dumps(reply)) for reply in replies]) as tracker:
+                for call in calls:
+                    role_tools.tracker(self.root, scope, dict(task="1", **call))
+                action = len(scope["launcher"]) + 1
+                self.assertEqual([call.args[0][action] for call in tracker.call_args_list],
+                                 ["get", "update", "get", "comment"])
+
+            if provider == "mcode":
+                rows = events({"modelId": "fixture"}, "Sync: UPDATED")
+                history = dict(id="history", type="tool_call",
+                               toolCall=dict(name="mcp__scope__history", arguments=arguments, status=1))
+                failed = dict(history, toolCall=dict(history["toolCall"], status=3))
+                rows = [*rows[:3], dict(rows[3], item=history), dict(rows[4], item=failed),
+                        dict(rows[3], item=dict(history, id="retry"))]
+                prefix = stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)])
+            else:
+                params = dict(ServerName="scope", ToolName="history", Arguments=arguments)
+                init = dict(event="init", conversation_id="turn", init=dict(
+                    cwd=str(kwargs["cwd"]), model=ROUTE["model"], agent="scope"))
+                history = dict(conversation_id="turn", step_type="tool", tool_name="call_mcp_tool",
+                               tool_info=dict(name="call_mcp_tool", parameters=params), step_index=1, state="ACTIVE")
+                rows = [init, *(dict(event="step_update", step_update=step) for step in (
+                    history, dict(history, state="ERROR"), dict(history, step_index=2)))]
+                prefix = stream(rows)
+            kwargs["stdout"].buffer.write(prefix + b'{"truncated":')
+            kwargs["stdout"].flush()
+
+            def communicate(*args, **kwargs):
+                deadline = time.monotonic() + 5
+                while True:
+                    prior = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                    if prior.get("provider_tool_issues"):
+                        break
+                    self.assertLess(time.monotonic(), deadline, "safe checkpoint was not saved")
+                    time.sleep(.01)
+                self.assertEqual(prior["status"], "RUNNING")
+                self.assertEqual(prior["provider_tool_issues"], issues)
+                self.assertEqual(prior["confirmed_updates"], confirmed)
+                self.assertNotIn("report_path", prior["recovery"])
+                self.assertNotIn("private-argument", repr(prior))
+                if interruption == "timeout":
+                    raise subprocess.TimeoutExpired(provider, 1)
+                if interruption == "interrupted":
+                    raise provider_runner.Interrupted
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            return Mock(returncode=None, communicate=communicate)
+
+        for provider, model in (("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
+            for interruption in ("timeout", "interrupted", "launcher-lost"):
+                scope = {}
+                selected = dict(candidate(provider, model, "default"),
+                                fallbacks=[candidate("codex", "backup", "high")])
+                with (self.subTest(provider=provider, interruption=interruption),
+                      patch.object(config, "effective_config", return_value=self.config),
+                      patch.object(workflow, "candidates", return_value=selected),
+                      patch.object(mcode_launch if provider == "mcode" else agy_launch, "managed", side_effect=managed),
+                      patch.object(provider_runner, "subprocess", wraps=subprocess) as runner):
+                    runner.Popen.side_effect = launch
+                    runner.TimeoutExpired = subprocess.TimeoutExpired
+                    if interruption == "launcher-lost":
+                        launcher = os.fork()
+                        if not launcher:
+                            try:
+                                self.run_workflow("sync", "1", "--managed")
+                            finally:
+                                os._exit(1)
+                        _, status = os.waitpid(launcher, 0)
+                        self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                    else:
+                        with self.assertRaisesRegex(AgentBoxError, f'"category": "{interruption}"'):
+                            self.run_workflow("sync", "1", "--managed")
+                    saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                    self.assertEqual(saved["status"], "RUNNING" if interruption == "launcher-lost" else "ERROR")
+                    self.assertEqual(saved["confirmed_updates"], confirmed)
+                    self.assertEqual(saved["provider_tool_issues"], issues)
+                    for hidden in ("private-argument", body, journal, "truncated"):
+                        self.assertNotIn(hidden, repr(saved))
+                    self.assertNotIn("report", saved)
+                    with self.assertRaisesRegex(AgentBoxError, "reconcile"):
+                        self.run_workflow("sync", "1", "--managed")
+                    self.report.write_text("Verified the saved description and its single journal entry.\nSync: UPDATED\n")
+                    result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                    self.assertEqual(result["provider_tool_issues"], issues)
+                    self.assertEqual(result["confirmed_updates"], confirmed)
+                    self.assertEqual(runner.Popen.call_count, 0 if interruption == "launcher-lost" else 1)
 
     def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
         """Recovery keeps task confirmation for opaque journal IDs alongside unfinished updates."""

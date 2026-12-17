@@ -213,6 +213,31 @@ class PauseTests(WorkflowCase):
         self.assertEqual(gw.head_sha(self.root), self.head)
         self.assertEqual(workflow.read_evidence(self.root, self.task), saved)
 
+    def test_local_child_resumes_online_without_a_recorded_default(self):
+        """A fetched checkout can preserve an existing child against its actual parent branch."""
+        self.config.workflow.merge_mode = "local"
+        child = Task("2", "1", "Child", state="In progress", assignees=["1"], parent="1")
+        self.task.children = ["2"]
+        self.adapter.get.side_effect = {"1": self.task, "2": child}.__getitem__
+        gw.git(self.root, "switch", "-c", "ab/2-child")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "child work")
+        child_head = gw.head_sha(self.root)
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        result = self.run_workflow("resume", child.id)
+        self.assertEqual((result["base"], result["integration_target"]), ("main", self.branch))
+        self.assertEqual((result["branch"], gw.head_sha(self.root)), ("ab/2-child", child_head))
+        self.assertEqual(gw._run(["git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], self.root).stdout, "")
+
+    def test_local_resume_prefers_the_recorded_base_when_the_live_default_changes(self):
+        """Live branch discovery still protects task refs while the local checkout uses its selected base."""
+        self.config.workflow.merge_mode = "local"
+        self.stop("--no-push")
+        gw.git(self.origin, "branch", "trunk", "main")
+        gw.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        result = self.run_workflow("resume", self.task.id)
+        self.assertEqual((result["base"], result["branch"]), ("main", self.branch))
+
     def test_resume_adopts_a_live_remote_branch_in_a_fresh_clone(self):
         """A checkpoint is useful on another machine without a preexisting tracking ref."""
         self.stop('--push')
