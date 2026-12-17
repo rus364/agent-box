@@ -1684,15 +1684,22 @@ class FailureDiagnosticsTests(unittest.TestCase):
             streams.assert_not_called()
 
     def test_managed_agents_read_proxy_settings_from_workspace_shells(self):
-        """Only agent launches read the private proxy file supplied to workspace shells."""
+        """Both managed CLIs combine the proxy handoff with allowed transport overrides."""
         from agent_box import config
         selected = config.AgentProxyConfig(True, 'http://proxy.example:8082', 'test-user', 'test-secret', 'localhost')
         secret_file = self.root / 'shell-proxy.json'
         secret_file.write_text(json.dumps(selected.environment()))
-        bootstrap = {config.AGENT_PROXY_FILE: str(secret_file)}
+        settings = config.Config()
+        settings.box.env.set = {"SSL_CERT_FILE": "saved.pem", "NODE_EXTRA_CA_CERTS": "trust/node.pem",
+                                "UNRELATED_SETTING": "private"}
+        bootstrap = {config.AGENT_PROXY_FILE: str(secret_file), "AGENT_BOX_ENV_SSL_CERT_FILE": "prefix.pem",
+                     "AGENT_BOX_ENV_HTTP_PROXY": "http://ignored.example"}
 
         def start(command, *, env, stdout, **kwargs):
-            self.assertFalse(bootstrap.keys() & env.keys())
+            self.assertNotIn(config.AGENT_PROXY_FILE, env)
+            self.assertNotIn("UNRELATED_SETTING", env)
+            self.assertEqual(env["SSL_CERT_FILE"], str(Path.cwd() / "prefix.pem"))
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "trust/node.pem"))
             for name, value in selected.environment().items():
                 self.assertEqual(env[name], value)
             if command[0] == 'codex':
@@ -1703,7 +1710,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
             return unittest.mock.Mock(returncode=0)
 
         with (patch.dict(os.environ, bootstrap, clear=True),
-              patch.object(config, 'effective_config', return_value=config.Config()),
+              patch.object(config, 'effective_config', return_value=settings),
               patch.object(self.r.subprocess, 'Popen', side_effect=start)):
             for provider in ('claude', 'codex'):
                 with self.subTest(provider=provider):
@@ -1859,6 +1866,13 @@ class FailureDiagnosticsTests(unittest.TestCase):
             failure = self.fail_response(json.dumps({**refusal, "result": result}).encode(), code=1)
             self.assertEqual((failure.category, failure.stage), ("quota", stage))
 
+    def test_claude_initial_internal_error_counts_as_provider_unavailability(self):
+        """The shared HTTP category applies when the CLI confirms an unused API turn."""
+        refusal = json.loads((Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text())
+        refusal.update(api_error_status=500, result="API Error: 500 Internal Server Error")
+        failure = self.fail_response(json.dumps(refusal).encode(), code=1)
+        self.assertEqual((failure.category, failure.stage), ("unavailable", "initial-rejection"))
+
     def test_codex_first_rejection_requires_a_complete_turn_without_agent_items(self):
         """A terminal HTTP error is safe only when every preceding event rules out tool activity."""
         route = {**self.route, "provider": "codex"}
@@ -1868,6 +1882,7 @@ class FailureDiagnosticsTests(unittest.TestCase):
                                   ("exceeded retry limit, last status: 429 Too Many Requests", "quota"),
                                   ("You’ve hit your usage limit. Try again later.", "quota"),
                                   ("The model fixture does not exist", "model-unavailable"),
+                                  ("unexpected status 500 Internal Server Error", "unavailable"),
                                   ("unexpected status 503 Service Unavailable", "unavailable")):
             events = [*start, {"type": "error", "message": message},
                       {"type": "turn.failed", "error": {"message": message}}]

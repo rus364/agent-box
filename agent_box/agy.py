@@ -330,9 +330,11 @@ def native_environment(environment):
 def native_probe_environment(environment):
     from .config import ENV_PREFIX
 
-    # Billing probes use the native account or an explicitly resolved Gemini key.
-    return native_environment({name: value for name, value in environment.items()
+    # Probes can use the native account without updating its CLI or selecting an ambient Gemini backend.
+    env = native_environment({name: value for name, value in environment.items()
                                if not (api_environment_name(name) or name.startswith(ENV_PREFIX))})
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+    return env
 
 
 def login_environment(args, environ):

@@ -164,7 +164,7 @@ class MiniMaxTests(unittest.TestCase):
     def test_upstream_status_is_diagnostic_only_even_on_an_empty_turn(self):
         """Runtime strings may include upstream text. They never establish safe replay."""
         model = {"modelId": "fixture"}
-        for code, category in ((401, "authentication"), (429, "quota"), (404, "model-unavailable")):
+        for code, category in ((401, "authentication"), (429, "quota"), (404, "model-unavailable"), (500, "unavailable")):
             rows = events(model, "")[:3]
             error = dict(category="runtime", message=f"BYOK provider custom_provider:lab upstream error: {code} secret")
             identity = {k: v for k, v in rows[0].items() if k not in ("type", "sequence")}
@@ -1644,6 +1644,44 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual(env[external_launch.API_ENV], "stub-key")
                 self.assertNotIn("stub-key", (Path(env["MINIMAX_DATA_DIR"]) / "config.yaml").read_text())
             self.assertEqual([p.name for p in source.iterdir()], ["config.yaml"])
+
+    def test_managed_minimax_preserves_allowed_transport_through_private_launch(self):
+        """Both MiniMax version probes and the turn need the same CA bundle and proxy."""
+        from agent_box import runtime
+
+        settings = config.Config()
+        settings.agents.external_apis = connection()
+        settings.box.env.set = {"SSL_CERT_FILE": "trust/saved.pem", "UNRELATED_SETTING": "private"}
+        route = parse_spec("--scout", "mcode@fixture:org/model:high")[0]
+        model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
+                     protocol="openai-completions", providerSource="custom_provider", variant="thinking")
+
+        def verify(env):
+            self.assertEqual(env["SSL_CERT_FILE"], str(Path.cwd() / "trust/prefix.pem"))
+            self.assertEqual(env["HTTPS_PROXY"], "http://transport.example:3128")
+            self.assertNotIn("UNRELATED_SETTING", env)
+
+        def binary(private, env, resolver):
+            verify(env)
+            return "/fixture/mcode"
+
+        def start(command, *, env, stdout, **kwargs):
+            verify(env)
+            stdout.buffer.write(stream(events(model, "Done")))
+            return Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as root,
+              patch.dict(os.environ, AGENT_BOX_ENV_SSL_CERT_FILE="trust/prefix.pem",
+                         AGENT_BOX_ENV_HTTPS_PROXY="http://transport.example:3128"),
+              patch.object(config, "effective_config", return_value=settings),
+              patch.object(runtime, "runtime_config_base", return_value=settings),
+              patch.object(provider_runner.shutil, "which", return_value="/fixture/mcode"),
+              patch.object(mcode_launch, "host_binary", side_effect=binary) as probe,
+              patch.object(provider_runner.subprocess, "Popen", side_effect=start) as launch):
+            provider_runner.preflight(route)
+            self.assertEqual(provider_runner.run(route, "scout", root, "brief"), "Done")
+            self.assertEqual(probe.call_count, 2)
+            launch.assert_called_once()
 
 
 class MixedWorkflowTests(WorkflowCase):

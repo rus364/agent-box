@@ -25,6 +25,7 @@ def _probe(command, env, cwd):
 
 def role_environment(private, original, config, *, bundled, external=False):
     from .external_launch import tracker_transport
+    from .runtime import COMMON_TRANSPORT_ENV
 
     executable = str(agy.INSTALL_ROOT / "agy") if bundled else "agy"
     if bundled:
@@ -34,7 +35,8 @@ def role_environment(private, original, config, *, bundled, external=False):
     cwd = private / "work"
     cwd.mkdir(mode=0o700)
     env = paths.anchor_ca_paths({
-        key: value for key, value in original.items() if tracker_transport(key) and key != "REQUEST_METHOD"
+        key: value for key, value in original.items()
+        if key in COMMON_TRANSPORT_ENV or (tracker_transport(key) and key != "REQUEST_METHOD")
     })
     env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
                PATH=os.defpath, LANG="C.UTF-8", AGY_CLI_DISABLE_AUTO_UPDATE="1")

@@ -76,11 +76,10 @@ with existing-only branch switching. It never recreates lost work from base.
 
 ## Roles and delegation
 
-- The contract is the same for a native subagent and a managed `codex exec` /
-  `claude -p`. It is a contract boundary, not credential isolation: a native
-  delegation inherits the coordinator's workspace, `.git` and credentials, so
-  neither backend gets private restrictions. Workers and scouts are only
-  launched, never tracked.
+- Native delegation inherits the coordinator's workspace, `.git` and
+  credentials. The worker and scout contract also applies to managed
+  delegation. Managed MiniMax and Antigravity lists use private scope tools
+  across provider fallbacks. Workers and scouts are only launched, never tracked.
 - `delegate` runs the role's selected usable candidate once as a fresh process
   and prints its Markdown answer on stdout; the route, token usage and the path
   of a private copy of the answer follow on stderr as one JSON line. The prompt
@@ -159,15 +158,16 @@ with existing-only branch switching. It never recreates lost work from base.
   managed `workflow` block in the root `AGENTS.md`, comparing both committed
   versions; missing files or damaged blocks cannot qualify. Missing source
   commit evidence triggers inspection rather than a silent skip.
-- Managed Codex, Claude Code and MiniMax use a private stdio MCP server
+- Managed Codex, Claude Code, MiniMax and Antigravity use a private stdio MCP server
   for project reads, Git history and bound tracker operations. The server
   enforces the assignment. Codex runs read-only with its shell disabled.
   Native agents inherit session permissions and follow the no-edit rule
   by contract. Description updates require a revision and a verification read.
-- Managed sync agents receive `AGENT_BOX_SYNC_EXECUTOR=1` in their own
-  environment; `workflow sync` refuses such callers before configuration,
-  tracker access or locks. This diagnoses accidental recursion, not isolation.
-  The coordinator passes a task reference and scope, never assembled texts.
+- Managed Codex, Claude Code and MiniMax sync agents receive
+  `AGENT_BOX_SYNC_EXECUTOR=1`. The launcher refuses nested sync for those
+  callers before configuration, tracker access or locks. Managed Antigravity
+  exposes only its assigned scope tools. The coordinator passes a task
+  reference and scope, never assembled texts.
 - Managed sync advances past an unavailable candidate before launch or on a
   verified initial provider rejection. Exhausting those candidates leaves the
   event REQUIRED. A configuration refusal before work stops selection and also
@@ -192,12 +192,13 @@ with existing-only branch switching. It never recreates lost work from base.
   speed, otherwise the managed command. Every provider's profile shares one
   name and runs that provider's first candidate, so the route names only the
   provider opening the list. `--native` reviews, plan sync and delegation
-  refuse a session whose provider the route does not name; the session's CLI
-  is read from `CLAUDECODE` or `CODEX_THREAD_ID` (`CODEX_HOME` is set in every
-  box), else from `--provider`, and `inspect` reports it as
+  refuse a session whose provider the route does not name. Session detection
+  uses the MiniMax broker or the calling CLI's `CLAUDECODE`, `CODEX_THREAD_ID`
+  or `ANTIGRAVITY_CONVERSATION_ID` marker. `inspect` reports the route as
   `for_this_session`. An earlier thread-limit error is not proof native
-  launching is still unavailable. An empty reviewer list allows only an
-  independent native reviewer, never self-review. A native result is taken on
+  launching is still unavailable. An empty reviewer list allows an
+  independent native reviewer on Codex or Claude Code. MiniMax and Antigravity
+  require a configured managed reviewer. A native result is taken on
   trust: its model and fresh context are the coordinator's word, but a round
   opened for a configured profile refuses an answer named as another
   provider, model or effort. Only
@@ -336,7 +337,7 @@ records the verdict without provider usage or reviewer wall time.
 
 - Global `workflow.balance.mode` is `off` by default; ordered selection stays
   unchanged. `weighted` uses static vendor shares in `workflow.balance.weights`:
-  `codex`, `claude` or a configured external API name, each a nonnegative whole
+  `codex`, `claude`, `mcode`, `agy` or a configured external API name, each a nonnegative whole
   number. A session drops weights of APIs it cannot reach. Unknown names and weighted mode without a positive weight are errors.
   Weights describe subscriptions; usage-score argmax herds onto lagging data,
   while random allocation produces streaks.
@@ -529,7 +530,7 @@ records the verdict without provider usage or reviewer wall time.
   receipts. A failed removal is reported as `review_streams_error` and leaves
   the task Done. If the host denies durable capture for an authorized round, the
   scoped runner uses anonymous captures and reports `raw_streams: temporary`.
-  Managed MiniMax runs, named endpoints, explicit provider keys and
+  Managed MiniMax and Antigravity runs, named endpoints, explicit provider keys and
   authenticated proxies skip raw stream retention and capture stdout
   and stderr in unnamed files. Only failure metadata is retained on error.
   For anonymous Codex capture, the completed turn supplies the final agent message and usage through JSONL.

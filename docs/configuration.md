@@ -128,10 +128,16 @@ or configuration directory at the reported location and retry apply or uninstall
 
 **Model lists.** Worker, scout, sync and reviewer models are ordered
 candidate lists: add, reorder, change effort or speed, or remove a candidate.
-The picker offers Codex, Claude and enabled
-[external API](integrations/external-providers.md) models together with manual
-model IDs, since any CLI's model may serve any role. The suggestions are hints,
-not availability checks.
+The picker offers built-in Codex, Claude Code, MiniMax Code and Antigravity
+models alongside configured models from enabled
+[external API connections](integrations/external-providers.md#workflow).
+Codex and Claude Code query the installed CLI and use bundled suggestions if
+the probe fails. MiniMax uses a bundled list. Antigravity queries `agy models`
+with the selected Google sign-in or Gemini API-key billing. Its managed picker
+excludes native custom aliases and Orchestrator. Enter a model ID manually
+if it is absent. Suggestions do not confirm account access, quota or supported
+effort. See [managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles)
+for billing, model and effort requirements.
 
 **Engineering guidance.** Read the current instructions with
 `agent-box workflow behavior --role coordinator|worker|reviewer|scout|sync`.
@@ -385,3 +391,10 @@ installation settings are never proposed this way; set them in
 **Workspace box → Network** groups workspace and k3s publications, selected
 host services and mode. The k3s list remains `box.k3s.ports`. See
 [workspace networking](networking.md) for settings, scopes and launch overrides.
+
+Built-in model and quota probes and managed roles use the current session's
+transport. They accept assignments for HTTP(S), all-protocol and bypass proxy
+variables, `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` from `box.env.set` and
+`AGENT_BOX_ENV_*`. The configured agent HTTP proxy takes precedence for
+HTTP(S) and bypass settings. Relative CA paths resolve from the calling
+directory before a CLI changes to a private directory.

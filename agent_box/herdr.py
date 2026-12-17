@@ -1498,7 +1498,7 @@ def route_identity(environment, configured_names):
     names.update(("PATH", "KUBECONFIG", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"))
     prefixes = ("OPENAI_", "AZURE_", "GOOGLE_", "AWS_", "CLOUD_ML_", "CLAUDE_CODE_USE_", "VERTEX_")
     selected = {k: v for k, v in environment.items()
-                if k in names or auth_name(k) or agy.api_environment_name(k) or k.startswith(prefixes)}
+                if k in names or auth_name(k, include_agy=True) or k.startswith(prefixes)}
     return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
 
 

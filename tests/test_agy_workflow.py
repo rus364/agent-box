@@ -90,7 +90,9 @@ class AntigravityResultTests(unittest.TestCase):
     def test_only_matching_first_request_rejections_can_retry(self):
         """Code and status alone cannot authorize a retry after output or tool activity."""
         for code, status, category in ((401, "UNAUTHENTICATED", "authentication"), (404, "NOT_FOUND", "model-unavailable"),
-                                       (429, "RESOURCE_EXHAUSTED", "quota"), (503, "UNAVAILABLE", "unavailable"),
+                                       (429, "RESOURCE_EXHAUSTED", "quota"), (500, "INTERNAL", "unavailable"),
+                                       (500, "UNAVAILABLE", "provider-error"), (502, "BAD_GATEWAY", "provider-error"),
+                                       (504, "DEADLINE_EXCEEDED", "provider-error"), (503, "UNAVAILABLE", "unavailable"),
                                        (503, "INTERNAL", "provider-error")):
             detail = f"agent executor error: generating and executing: Error {code}, Message: Test, Status: {status}, Details: []"
             result = dict(status="ERROR", response="", error=detail, num_turns=1, usage=USAGE, finished_reason="error")
@@ -103,9 +105,10 @@ class AntigravityResultTests(unittest.TestCase):
                 ("wrong status", first_error, diagnostic.replace(f'"status": "{status}"', '"status": "OTHER"'), False),
                 ("duplicate", first_error, f"{diagnostic}\n{diagnostic}", False),
                 ("partial output", dict(first_error, text_delta="partial"), diagnostic, False),
+                ("reported usage", dict(first_error, usage=USAGE | {"output_tokens": 1}), diagnostic, False),
             ):
                 with self.subTest(code=code, status=status, evidence=label), self.assertRaises(provider_runner.ProviderFailure) as failure:
-                    agy_result.final_message(events(steps=[step], result=result), 1, stderr, ROUTE["model"],
+                    agy_result.final_message(events(steps=[step], result=result), 3, stderr, ROUTE["model"],
                                              "/private/work", set(), {})
                 self.assertEqual(failure.exception.before_work, expected)
                 if label == "matched":
@@ -176,6 +179,10 @@ assert len(lines) == 1
 request, = map(json.loads, lines)
 assert request["event"] == "user"
 action = request["message"]["content"].splitlines()[-1]
+if action == "transport":
+    assert os.environ["SSL_CERT_FILE"].endswith("/trust/workflow.pem")
+    assert os.environ["NODE_EXTRA_CA_CERTS"].endswith("/trust/node.pem")
+    assert os.environ["HTTPS_PROXY"] == "http://agent.example:3128"
 def emit(event, payload, **fields):
     print(json.dumps(dict({event: payload}, event=event, **fields)), flush=True)
 def step(kind, state, index=2, **fields):
@@ -197,12 +204,13 @@ if action in ("allowed", "outside"):
     step("tool", "DONE", tool_name="call_mcp_tool", tool_info=info)
 elif action == "child":
     step("subagent", "ERROR", tool_name="invoke_subagent")
-elif action in ("rejected", "unavailable", "unavailable-after-tool", "print-timeout", "resumed", "timeout"):
+elif action in ("rejected", "internal-error", "unavailable", "unavailable-after-tool", "print-timeout", "resumed", "timeout"):
     step("error_message", "DONE", index=1)
     if action == "timeout":
         time.sleep(30)
     if action != "resumed":
-        code, status = (429, "RESOURCE_EXHAUSTED") if action == "rejected" else (503, "UNAVAILABLE")
+        code, status = {"rejected": (429, "RESOURCE_EXHAUSTED"), "internal-error": (500, "INTERNAL")}.get(
+            action, (503, "UNAVAILABLE"))
         error = f"agent executor error: generating and executing: Error {code}, Message: Test, Status: {status}, Details: []"
         if action == "unavailable-after-tool":
             info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="inspect_path", Arguments={}))
@@ -214,7 +222,7 @@ elif action in ("rejected", "unavailable", "unavailable-after-tool", "print-time
         emit("result", dict(conversation_id="test", status="ERROR", response="", error=error,
                             finished_reason="print_timeout" if action == "print-timeout" else "error",
                             num_turns=1, usage=usage))
-        sys.exit(1)
+        sys.exit(3 if action == "internal-error" else 1)
     step("agent_response", "ACTIVE")
 output = "final " + os.environ.get("GEMINI_API_KEY", "")
 step("agent_response", "DONE", text_delta=output)
@@ -308,7 +316,8 @@ class AntigravityManagedTests(unittest.TestCase):
         config.scout.models = [ROUTE, dict(provider="codex", model="gpt-5.5", effort="default")]
         selected = select(config, "scout", None)
         for prompt, category, outcome in (
-            ("rejected", "quota", "fallback"), ("unavailable", "unavailable", "fallback"), ("resumed", None, "success"),
+            ("rejected", "quota", "fallback"), ("internal-error", "unavailable", "fallback"),
+            ("unavailable", "unavailable", "fallback"), ("resumed", None, "success"),
             ("unavailable-after-tool", "unavailable", "failure"), ("print-timeout", "timeout", "failure"),
             ("timeout", "timeout", "failure"),
         ):
@@ -410,6 +419,29 @@ class AntigravityManagedTests(unittest.TestCase):
             with self.assertRaises(provider_runner.ProviderFailure) as failure:
                 provider_runner.run(self.route, "scout", self.repo, "oauth", timeout=10)
             self.assertEqual(failure.exception.category, "configuration")
+
+    def test_managed_oauth_preflight_and_turn_use_the_same_transport(self):
+        """A private version probe, login check and turn must retain caller-relative trust roots."""
+        self.settings.write_text("{}")
+        paths.agy_oauth_paths(self.native)[0].write_text("fixture-oauth-token")
+        config = Config()
+        config.agents.proxy.enabled = True
+        config.agents.proxy.url = "http://agent.example:3128"
+        config.box.env.set = {"SSL_CERT_FILE": "stale.pem", "NODE_EXTRA_CA_CERTS": "trust/node.pem",
+                              "UNRELATED_SETTING": "private"}
+        with (patch("agent_box.config.effective_config", return_value=config),
+              patch.dict(os.environ, AGENT_BOX_ENV_SSL_CERT_FILE="trust/workflow.pem",
+                         AGENT_BOX_ENV_HTTPS_PROXY="http://overlay.example"),
+              patch.object(agy_launch, "_probe", wraps=agy_launch._probe) as probe):
+            provider_runner.preflight(self.route)
+            self.assertEqual(provider_runner.run(self.route, "scout", self.repo, "transport", timeout=10), "final ")
+        self.assertEqual([call.args[0][1] for call in probe.call_args_list], ["--version", "--version", "login"])
+        for call in probe.call_args_list:
+            _, env, _ = call.args
+            self.assertEqual(env["SSL_CERT_FILE"], str(Path.cwd() / "trust/workflow.pem"))
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "trust/node.pem"))
+            self.assertEqual(env["HTTPS_PROXY"], "http://agent.example:3128")
+            self.assertNotIn("UNRELATED_SETTING", env)
 
     def test_mixed_candidate_list_keeps_scope_after_reserve_filter(self):
         """An exhausted Antigravity candidate cannot relax another CLI's review grants."""

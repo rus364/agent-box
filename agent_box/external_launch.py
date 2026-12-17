@@ -32,8 +32,9 @@ _AUTH_NAMES = {
 }
 
 
-def auth_name(name):
-    return name in _AUTH_NAMES or name.startswith(('ANTHROPIC_', 'AGENT_BOX_EXTERNAL_HEADER_'))
+def auth_name(name, *, include_agy=False):
+    return (name in _AUTH_NAMES or name.startswith(('ANTHROPIC_', 'AGENT_BOX_EXTERNAL_HEADER_'))
+            or (include_agy and agy.api_environment_name(name)))
 
 
 def toml_value(value):
@@ -385,8 +386,7 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         # Record both overrides even when absent originally so a nested launch
         # drops the named credentials without filtering other CLIs' Google env.
         custom_env.update({agy.API_KEY_ENV: spec.api_key, agy.API_URL_ENV: endpoint.url})
-    hidden = {k: v for k, v in original.items()
-              if auth_name(k) or (cli == 'agy' and agy.api_environment_name(k))}
+    hidden = {k: v for k, v in original.items() if auth_name(k, include_agy=cli == 'agy')}
     baseline = directory / 'api-baseline.json'
     atomic_write_json(baseline, {**hidden, **{k: original.get(k) for k in custom_env}}, 0o600)
     env = {k: v for k, v in original.items() if k not in hidden}

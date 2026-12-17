@@ -293,7 +293,8 @@ then enable the setting. Use **Bypass proxy for** to list hosts that should
 remain directly reachable. The default list covers localhost and loopback.
 
 The setting applies to new Claude, Codex, MiniMax and Antigravity processes in
-workspace boxes and with `--host`. Managed workflow launches also use it. Both cases of `HTTP_PROXY`,
+workspace boxes and with `--host`. Managed workflow launches, built-in model
+discovery and live subscription quota checks also use it. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over
 external API model and endpoint environment overrides. Use a proxy address
 reachable from both modes.

@@ -320,7 +320,7 @@ def _start_observer(folder, lock, browsers):
     from .external_launch import BASELINE_ENV, auth_name
 
     env = {key: value for key, value in os.environ.items()
-           if key != BASELINE_ENV and not (auth_name(key) or agy.api_environment_name(key))}
+           if key != BASELINE_ENV and not auth_name(key, include_agy=True)}
     observer = subprocess.Popen([*runtime.helper(), "_agy-watch"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=True, pass_fds=(folder, lock), env=env)

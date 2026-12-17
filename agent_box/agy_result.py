@@ -2,7 +2,7 @@
 import json
 import re
 
-from .provider_runner import RESPONSE_LIMIT, ProviderFailure, invalid, json_events, response_metadata
+from .provider_runner import HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, response_metadata
 
 
 COUNTERS = {
@@ -10,10 +10,9 @@ COUNTERS = {
     "thinking_tokens": "reasoning_output_tokens", "cache_read_tokens": "cached_input_tokens",
     "cache_write_tokens": "cache_write_input_tokens",
 }
-REJECTIONS = {
-    (401, "UNAUTHENTICATED"): "authentication", (403, "PERMISSION_DENIED"): "authentication",
-    (404, "NOT_FOUND"): "model-unavailable", (429, "RESOURCE_EXHAUSTED"): "quota",
-    (503, "UNAVAILABLE"): "unavailable",
+HTTP_STATUS_NAMES = {
+    401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 429: "RESOURCE_EXHAUSTED",
+    500: "INTERNAL", 503: "UNAVAILABLE",
 }
 HTTP_ERROR = re.compile(r"^agent executor error: generating and executing: Error (\d{3}), "
                         r"Message: .*?, Status: ([A-Z_]+), Details: ", re.S)
@@ -48,10 +47,11 @@ def _failure(result, stderr, turns):
     if turns == 1 and (match := HTTP_ERROR.match(error)):
         code, status = int(match[1]), match[2]
         evidence = _reported_error(stderr)
-        if (type(evidence.get("error_code")) is int and evidence["error_code"] == code
+        if (HTTP_STATUS_NAMES.get(code) == status
+                and type(evidence.get("error_code")) is int and evidence["error_code"] == code
                 and evidence.get("code_kind") == "http" and evidence.get("status") == status
                 and evidence.get("short_error") == error):
-            if category := REJECTIONS.get((code, status)):
+            if category := HTTP_REJECTIONS.get(code):
                 return category, True
     return "provider-error", False
 

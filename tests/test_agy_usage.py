@@ -79,7 +79,8 @@ class AgyUsageTests(unittest.TestCase):
             self.assertEqual(cached["source"], "cache")
             self.assertCountEqual(cached["windows"], snapshot["windows"])
         run.assert_called_once_with(["/test/agy", "usage", "--json"], input="",
-                                    env={"NO_COLOR": "1", "HOME": str(paths.HOST_HOME)},
+                                        env={"NO_COLOR": "1", "HOME": str(paths.HOST_HOME),
+                                             "AGY_CLI_DISABLE_AUTO_UPDATE": "1"},
                                     text=True, capture_output=True, timeout=10)
         cache, = self.cache.iterdir()
         self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
@@ -391,3 +392,30 @@ class AgyUsageTests(unittest.TestCase):
                 self.assertNotIn("secret", json.dumps(data))
                 self.assertEqual(run.call_args.kwargs["env"]["HOME"], str(paths.HOST_HOME))
                 self.assertEqual(run.call_args.kwargs["env"]["HTTPS_PROXY"], "http://fixture:secret@proxy.invalid:3128")
+
+    def test_quota_and_oauth_status_share_allowed_transport(self):
+        """Quota and both identity reads use the same trust roots and winning proxy settings."""
+        self.token.unlink()
+        config = Config()
+        config.box.env.set = {"SSL_CERT_FILE": "saved.pem", "NODE_EXTRA_CA_CERTS": "trust/node.pem",
+                              "HTTPS_PROXY": "http://saved.example:3128", "FIXTURE_SECRET": "unrelated"}
+        config.agents.proxy.enabled = True
+        config.agents.proxy.url = "http://agent.example:3128"
+        overrides = {"AGENT_BOX_ENV_SSL_CERT_FILE": "prefix.pem", "AGENT_BOX_ENV_HTTPS_PROXY": "http://prefix.example",
+                     "AGENT_BOX_ENV_ALL_PROXY": "socks5://tunnel.example:1080", "AGENT_BOX_ENV_HOME": "/wrong"}
+        account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
+        with (mock.patch.dict(os.environ, overrides),
+              mock.patch.object(runtime, "runtime_config_base", return_value=config),
+              mock.patch.object(usage.subprocess, "run", side_effect=[account, self.quota_result(), account]) as run):
+            self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
+            self.assertEqual([call.args[0][1] for call in run.call_args_list], ["login", "usage", "login"])
+            for call in run.call_args_list:
+                child = call.kwargs["env"]
+                self.assertEqual(child["SSL_CERT_FILE"], str(Path.cwd() / "prefix.pem"))
+                self.assertEqual(child["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "trust/node.pem"))
+                self.assertEqual(child["HTTPS_PROXY"], "http://agent.example:3128")
+                self.assertEqual(child["ALL_PROXY"], "socks5://tunnel.example:1080")
+                self.assertEqual(child["HOME"], str(paths.HOST_HOME))
+                self.assertEqual(child["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
+                self.assertTrue(({"FIXTURE_SECRET"} | overrides.keys()).isdisjoint(child))
+            self.assertNotIn("SSL_CERT_FILE", os.environ)

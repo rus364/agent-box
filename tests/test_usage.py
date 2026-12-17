@@ -7,6 +7,79 @@ from agent_box.errors import AgentBoxError
 
 
 class UsageFormattingTests(unittest.TestCase):
+    def test_builtin_http_quota_uses_resolved_transport_only_on_live_reads(self):
+        """All HTTP quota clients preserve account settings and leave cached reads in process."""
+        import json
+        import subprocess
+        import tempfile
+        import time
+        from pathlib import Path
+        from agent_box import mcode_account, runtime
+        from agent_box.config import AgentProxyConfig, Config
+        from agent_box.external_launch import BASELINE_ENV
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        codex_auth, claude_auth = root / "codex.json", root / "claude.json"
+        codex_auth.write_text('{"tokens":{"access_token":"codex-fixture"}}')
+        claude_auth.write_text('{"claudeAiOauth":{"accessToken":"claude-fixture","expiresAt":1}}')
+        config = Config()
+        config.box.env.set = {"SSL_CERT_FILE": "trust/saved.pem", "https_proxy": "http://env.example",
+                              "CODEX_USAGE_URL": "https://wrong.example", "FIXTURE_SECRET": "unrelated"}
+        config.agents.proxy = AgentProxyConfig(True, "http://agent.example:3128", no_proxy="local.test")
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps({"CODEX_USAGE_URL": "https://builtin.example/usage"}))
+        now = time.time()
+        responses = {
+            "codex": ("https://builtin.example/usage", {"rate_limit": {"primary_window": {
+                "used_percent": 50, "limit_window_seconds": 18000, "reset_at": now + 600}}}),
+            "claude": ("https://api.anthropic.com/api/oauth/usage",
+                       {"five_hour": {"utilization": 50, "resets_at": now + 600}}),
+            "mcode": ("https://platform.minimax.io/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
+                      {"model_remains": [{"current_interval_total_count": 20, "current_interval_usage_count": 10,
+                                          "end_time": (now + 600) * 1000}]}),
+        }
+
+        def child(command, *, env, input, **kwargs):
+            self.assertNotIn(BASELINE_ENV, env)
+            self.assertNotIn("https://wrong.example", command)
+            with mock.patch.dict(os.environ, env, clear=True):
+                result = usage.usage_snapshot(**json.loads(input))
+            return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+        for provider, (url, data) in responses.items():
+            def fetch(endpoint, *, headers, **kwargs):
+                self.assertEqual(endpoint, url)
+                self.assertEqual(headers["Authorization"], f"Bearer {provider}-fixture")
+                self.assertEqual(os.environ["https_proxy"], "http://agent.example:3128")
+                self.assertEqual(os.environ["no_proxy"], "local.test")
+                self.assertEqual(os.environ["SSL_CERT_FILE"], str(Path.cwd() / "trust/prefix.pem"))
+                self.assertNotIn("FIXTURE_SECRET", os.environ)
+                return data
+
+            env = {"CODEX_AUTH_PATH": str(codex_auth), "CLAUDE_CREDENTIALS_PATH": str(claude_auth),
+                   "AGENT_BOX_ENV_SSL_CERT_FILE": "trust/prefix.pem"}
+            if provider == "codex":
+                env.update({BASELINE_ENV: str(baseline), "CODEX_USAGE_URL": "https://named.example/usage"})
+            with (self.subTest(provider=provider), mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(usage, "XDG_CACHE_HOME", root / "cache"),
+                  mock.patch.object(usage, "CLAUDE_USAGE_CACHE", root / "claude-cache.json"),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=config),
+                  mock.patch.object(mcode_account, "configured_environment", return_value={}),
+                  mock.patch.object(mcode_account, "profile_directory", return_value=root),
+                  mock.patch.object(mcode_account, "login", return_value=mcode_account.Login(
+                      "fixture-account", "en", "mcode-fixture")),
+                  mock.patch.object(usage.subprocess, "run", side_effect=child) as run,
+                  mock.patch.object(usage, "http_json", side_effect=fetch) as request):
+                snapshot = usage.usage_snapshot(provider, no_cache=True, allow_refresh=False)
+                self.assertEqual(snapshot["source"], "live", snapshot)
+                self.assertEqual(run.call_count, 2 if provider == "codex" else 1)
+                self.assertTrue(json.loads(run.call_args.kwargs["input"])["_transport_ready"])
+                request.assert_called_once()
+                if provider != "codex":
+                    self.assertEqual(usage.usage_snapshot(provider, allow_refresh=False)["source"], "cache")
+                    self.assertEqual(run.call_count, 1)
+                self.assertEqual(dict(os.environ), env)
+
     def test_invalid_cached_window_cannot_block_a_forced_live_lookup(self):
         """Even syntactically valid JSON can exceed the range used for quota arithmetic."""
         import contextlib

@@ -79,7 +79,6 @@ def _probe(command, *, env, cwd=None, request=None, timeout=3):
 
 def _agy_models():
     from . import runtime
-    from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
     from .external_launch import builtin_environment
 
     bundled = agy.in_managed_workspace()
@@ -100,15 +99,8 @@ def _agy_models():
         key = agy.native_api_key(config, original, bundled=bundled)
         if not key:
             return []
-    env = agy.native_probe_environment(original)
-    proxy = runtime.agent_proxy_environment(config, env)
-    if env.pop(AGENT_PROXY_ACTIVE, None) == "1":
-        for name in AGENT_PROXY_VARIABLES:
-            env.pop(name, None)
-    env.pop(AGENT_PROXY_FILE, None)
-    env.update(proxy)
+    env = agy.native_probe_environment(runtime.provider_transport_environment(config, original))
     env["PATH"] = paths.coordinator_path(env)
-    env = paths.anchor_ca_paths(env)
     # Project-local settings have no role in picking a built-in workflow model.
     with tempfile.TemporaryDirectory(prefix="agent-box-models-") as cwd:
         version = agy.version_tuple(_probe([executable, "--version"], env=env, cwd=cwd).strip())
@@ -127,18 +119,25 @@ def _agy_models():
 
 def load_models(provider):
     """Each probe is bounded and failures stay quiet so the editor remains usable."""
+    from . import runtime
+    from .external_launch import builtin_environment
+
     try:
         if provider == "mcode":
             return BUNDLED_MODELS[provider]
         if provider == "agy":
             return tuple(dict.fromkeys(_agy_models()))
-        executable = shutil.which(provider)
+        original = builtin_environment(os.environ)
+        search = paths.coordinator_path(original)
+        executable = shutil.which(provider, path=search)
         if not executable:
             return BUNDLED_MODELS[provider]
         executable = str(Path(executable).resolve())
+        env = runtime.provider_transport_environment(runtime.runtime_config_base(), original)
+        env["PATH"] = search
         if provider == "codex":
             output = _probe([executable, "debug", "models"],
-                            env={**os.environ, "CODEX_HOME": str(CODEX_HOME)})
+                            env={**env, "CODEX_HOME": str(CODEX_HOME)})
             models = _codex_models(output)
         else:
             # Initialization writes state even with session persistence disabled.
@@ -150,7 +149,7 @@ def load_models(provider):
                     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     with os.fdopen(fd, "wb") as destination, credentials.open("rb") as source:
                         shutil.copyfileobj(source, destination)
-                env = {**os.environ, "CLAUDE_CONFIG_DIR": directory}
+                env["CLAUDE_CONFIG_DIR"] = directory
                 for key in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID"):
                     env.pop(key, None)
                 output = _probe([

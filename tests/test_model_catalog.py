@@ -37,7 +37,7 @@ class CatalogTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         for target, kwargs in (
-            ("shutil.which", {"side_effect": lambda provider: str(self.root / provider)}),
+            ("shutil.which", {"side_effect": lambda provider, **kwargs: str(self.root / provider)}),
             ("_probe", {"return_value": ""}),
             ("subprocess.Popen", {"side_effect": AssertionError("Real process forbidden")}),
         ):
@@ -169,6 +169,7 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("timeout", version.kwargs)
         self.assertEqual(catalog.kwargs["timeout"], 12)
         self.assertEqual(catalog.kwargs["env"]["HOME"], str(model_catalog.paths.HOST_HOME))
+        self.assertEqual(catalog.kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
         self.assertEqual(catalog.kwargs["cwd"], version.kwargs["cwd"])
 
     def test_agy_no_catalog_leaves_manual_ids_available(self):
@@ -186,6 +187,37 @@ class CatalogTests(unittest.TestCase):
                     self._probe.side_effect = output
                     self.assertEqual(model_catalog.load_models("agy"), ())
                     self.assertEqual(self._probe.call_count, len(output))
+
+    def test_builtin_catalogs_use_allowlisted_transport_after_restoring_named_api(self):
+        """Every dynamic picker keeps the built-in connection and coordinator-relative trust roots."""
+        baseline = self.root / "baseline.json"
+        baseline.write_text(json.dumps({"ALL_PROXY": "http://builtin.example:3128"}))
+        self.config.box.env.set = {"SSL_CERT_FILE": "stored.pem", "NODE_EXTRA_CA_CERTS": "trust/node.pem",
+                                   "FIXTURE_SECRET": "unrelated"}
+        env = {BASELINE_ENV: str(baseline), "ALL_PROXY": "http://named.example:3128",
+               "AGENT_BOX_ENV_SSL_CERT_FILE": "prefixed.pem", "AGENT_BOX_ENV_NO_PROXY": "internal",
+               "AGENT_BOX_ENV_PATH": "/wrong", "AGENT_BOX_ENV_ANTHROPIC_API_KEY": "unrelated"}
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(agy, "in_managed_workspace", return_value=False),
+              patch.object(agy, "executable", return_value="/fixture/agy")):
+            for provider, outputs in (
+                ("agy", ["1.5.30", "model\tDisplay"]),
+                ("claude", [claude_response([{"value": "model"}])]),
+                ("codex", ['{"models":[{"slug":"model","visibility":"list"}]}']),
+            ):
+                with self.subTest(provider=provider):
+                    self._probe.reset_mock()
+                    self._probe.side_effect = outputs
+                    self.assertEqual(model_catalog.load_models(provider), ("model",))
+                    for call in self._probe.call_args_list:
+                        child = call.kwargs["env"]
+                        self.assertEqual(child["ALL_PROXY"], "http://builtin.example:3128")
+                        self.assertEqual(child["NO_PROXY"], "internal")
+                        self.assertEqual(child["SSL_CERT_FILE"], str(Path.cwd() / "prefixed.pem"))
+                        self.assertEqual(child["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "trust/node.pem"))
+                        self.assertNotEqual(child["PATH"], "/wrong")
+                        self.assertTrue({BASELINE_ENV, "FIXTURE_SECRET", "ANTHROPIC_API_KEY"}.isdisjoint(child))
+            self.assertEqual(dict(os.environ), env)
 
     def test_agy_catalog_omits_exact_native_aliases(self):
         """A private managed profile cannot resolve native alias keys, even when they resemble built-in IDs."""

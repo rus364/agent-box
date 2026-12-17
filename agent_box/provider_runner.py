@@ -879,9 +879,12 @@ def preflight(route):
         from . import agy
         from .agy_launch import role_environment
         from .config import effective_config
+        from .runtime import provider_transport_environment
         try:
+            config = effective_config(include_project=False)
+            env = provider_transport_environment(config, env)
             with private_api_temp({}, Path.cwd()) as directory:
-                role_environment(Path(directory), env, effective_config(include_project=False),
+                role_environment(Path(directory), env, config,
                                  bundled=agy.in_managed_workspace(), external=bool(route.get("api_provider")))
         except ProviderFailure:
             raise
@@ -893,10 +896,14 @@ def preflight(route):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
     if route["provider"] == "mcode":
         from .mcode_launch import role_environment
+        from .runtime import provider_transport_environment, runtime_config_base
         try:
+            env = provider_transport_environment(runtime_config_base(), env)
             with private_api_temp({}, Path.cwd()) as directory:
                 role_environment(Path(directory), env)
-        except OSError:
+        except ProviderFailure:
+            raise
+        except (OSError, AgentBoxError):
             raise ProviderFailure("Cannot prepare MiniMax version probe", "configuration", stage="preflight") from None
 
 
@@ -1170,10 +1177,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     rejected alternative: a killed runner copies nothing, and a kill is exactly
     what the streams have to explain.
     """
-    from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, effective_config
+    from .config import effective_config
     from .external_launch import API_ENV, builtin_environment, prepare
     from .git_workflow import ORIGINAL_OBJECTS
-    from .runtime import agent_proxy_environment
+    from .runtime import provider_transport_environment
     from .herdr import PRIVATE_ENV
     from .workflow_state import checkout_key, scratch
     try:
@@ -1181,7 +1188,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         env = builtin_environment(os.environ)
         api_config = effective_config(include_project=bool(route.get("api_provider")))
         setup = "agent proxy settings or workspace proxy handoff"
-        proxy = agent_proxy_environment(api_config, env)
+        env = provider_transport_environment(api_config, env)
         setup = "workflow scratch directory"
         key = checkout_key()
         workdir = scratch(WORKFLOW_STATE, key) if key else None
@@ -1192,11 +1199,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         exc = ProviderFailure(reason, "configuration", stage="preflight", reason=reason)
         exc.diagnostic = dict(failure_metadata(route, role), stage=exc.stage, reason=reason)
         raise exc from None
-    if env.pop(AGENT_PROXY_ACTIVE, None) == "1":
-        for name in AGENT_PROXY_VARIABLES:
-            env.pop(name, None)
-    env.pop(AGENT_PROXY_FILE, None)
-    env.update(proxy)
     def proxy_credentials(environment):
         return {value for name, value in environment.items()
                 if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} and "@" in value}

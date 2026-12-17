@@ -2018,6 +2018,20 @@ PROVIDER_TRANSPORT_ENV = (
 )
 
 
+def provider_transport_environment(config, inherited):
+    """Apply launch transport policy without replaying unrelated session settings."""
+    proxy = agent_proxy_environment(config, inherited)
+    environment = dict(inherited)
+    if environment.pop(AGENT_PROXY_ACTIVE, None) == "1":
+        for name in AGENT_PROXY_VARIABLES:
+            environment.pop(name, None)
+    environment.pop(AGENT_PROXY_FILE, None)
+    assignments = config.box.env.overlay(environ=inherited).set
+    environment.update({name: assignments[name] for name in COMMON_TRANSPORT_ENV if name in assignments})
+    environment.update(proxy)
+    return paths.anchor_ca_paths(environment)
+
+
 def strip_unforwarded_agy_credentials(config, environment):
     """Bundled Antigravity needs an explicit grant for inherited API keys."""
     forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))

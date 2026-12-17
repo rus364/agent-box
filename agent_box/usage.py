@@ -527,7 +527,7 @@ def agy_usage_from_payload(obj):
 
 def _agy_snapshot(no_cache, allow_refresh):
     from .runtime import (
-        PROVIDER_API_KEY_ENV, agent_proxy_environment, runtime_config_base, separate_agent_proxy,
+        PROVIDER_API_KEY_ENV, provider_transport_environment, runtime_config_base,
         strip_unforwarded_agy_credentials,
     )
 
@@ -538,17 +538,11 @@ def _agy_snapshot(no_cache, allow_refresh):
         config = runtime_config_base()
         if bundled and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
-        with separate_agent_proxy() as inherited:
-            env = dict(os.environ)
+        env = dict(os.environ)
         if agy.native_model_provider() == "gemini":
             if not agy.native_api_key(config, env, bundled=bundled):
                 raise AgentBoxError(agy.API_KEY_REQUIRED)
             raise AgentBoxError("API-key billing has no Antigravity subscription quota")
-        if bundled:
-            strip_unforwarded_agy_credentials(config, env)
-        assignments = config.box.env.overlay(environ=env).set
-        env = agy.native_probe_environment(env)
-        env.update({name: assignments[name] for name in PROVIDER_API_KEY_ENV if name in assignments})
         identity = _agy_file_identity()
         cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else None
         if cache is not None:
@@ -574,7 +568,10 @@ def _agy_snapshot(no_cache, allow_refresh):
             raise AgentBoxError("'agy' not found on PATH")
         if bundled:
             agy.check_local_image_mounts()
-        env.update(agent_proxy_environment(config, inherited))
+            strip_unforwarded_agy_credentials(config, env)
+        assignments = config.box.env.overlay(environ=env).set
+        env = agy.native_probe_environment(provider_transport_environment(config, env))
+        env.update({name: assignments[name] for name in PROVIDER_API_KEY_ENV if name in assignments})
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
         if identity is None and status is None:
             raise AgentBoxError("Sign in with agy login to check subscription quota")
@@ -659,7 +656,7 @@ def current_window(window, now):
     return bool(window.get("unlimited") or window.get("unstarted") or window["reset_at"] > now)
 
 
-def _builtin_snapshot(environment, provider, no_cache, allow_refresh):
+def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transport_ready=False):
     import agent_box
     # urllib, TLS, OAuth renewal and import-time paths all read the process
     # environment. Keep the coordinator's endpoint settings out of those reads.
@@ -669,6 +666,8 @@ from agent_box.usage import usage_snapshot
 print(json.dumps(usage_snapshot(**json.load(sys.stdin))))
 """
     request = dict(provider=provider, no_cache=no_cache, allow_refresh=allow_refresh)
+    if transport_ready:
+        request["_transport_ready"] = True
     try:
         result = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", script, str(Path(agent_box.__path__[0]).parent)],
                                 env=environment, input=json.dumps(request), text=True, capture_output=True, check=True)
@@ -677,7 +676,7 @@ print(json.dumps(usage_snapshot(**json.load(sys.stdin))))
         raise AgentBoxError(f"Cannot read {provider} subscription usage in the original environment") from None
 
 
-def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
+def usage_snapshot(provider, no_cache=False, *, allow_refresh=True, _transport_ready=False):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
     if provider not in PROVIDERS:
         raise AgentBoxError("Unknown usage provider")
@@ -686,9 +685,12 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh)
     if provider == "agy":
         return _agy_snapshot(no_cache, allow_refresh)
+    config = None
     if provider == "mcode":
+        from .runtime import runtime_config_base
         try:
-            environment = mcode_account.configured_environment()
+            config = runtime_config_base()
+            environment = mcode_account.configured_environment(config)
             directory = mcode_account.profile_directory(environment)
             raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
             if mcode_account.billing_key(raw or b"", environment):
@@ -717,6 +719,14 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=True):
         return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
                 "windows": cached_windows}
     try:
+        if not _transport_ready:
+            from .runtime import provider_transport_environment, runtime_config_base
+
+            environment = provider_transport_environment(config or runtime_config_base(), os.environ)
+            if environment != os.environ:
+                # A process-local environment keeps urllib proxy bypass and TLS
+                # defaults consistent across the quota request and OAuth renewal.
+                return _builtin_snapshot(environment, provider, no_cache, allow_refresh, transport_ready=True)
         if provider == "mcode":
             url = login.quota_url
             headers = {"Authorization": "Bearer " + login.token, "Accept": "application/json"}
