@@ -11,10 +11,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-from agent_box import agy, cli, config as config_module, herdr, launch_options, paths, project_config, runtime, statusline, usage
+from agent_box import (
+    agy, cli, config as config_module, external_launch, herdr, launch_options, paths, project_config, runtime,
+    statusline, usage,
+)
 from agent_box.config import AGENT_PROXY_FILE, Config, StatuslineConfig
-from agent_box.external_launch import BASELINE_ENV
 from agent_box.workspace import Workspace
+from test_external_config import agy_config
 
 
 class AgyUsageTests(unittest.TestCase):
@@ -248,20 +251,25 @@ class AgyUsageTests(unittest.TestCase):
     def test_named_connection_cannot_supply_the_native_usage_key(self):
         """The key on a named session cannot satisfy the built-in Gemini billing selection."""
         paths.agy_settings_path().write_text('{"modelProvider": "gemini"}')
-        baseline = self.root / "api-baseline.json"
-        baseline.write_text("{}")
+        config = agy_config()
 
         def builtin_snapshot(environment, provider, no_cache, allow_refresh):
-            self.assertNotIn(BASELINE_ENV, environment)
+            self.assertNotIn(external_launch.BASELINE_ENV, environment)
             with mock.patch.dict(os.environ, environment, clear=True):
                 return usage.usage_snapshot(provider, no_cache, allow_refresh=allow_refresh)
 
-        with (mock.patch.dict(os.environ, {BASELINE_ENV: str(baseline), agy.API_KEY_ENV: "named-key"}),
-              mock.patch.object(usage, "_builtin_snapshot", side_effect=builtin_snapshot),
+        with (mock.patch.object(usage, "_builtin_snapshot", side_effect=builtin_snapshot) as read_original,
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
-            self.assertIn("requires GEMINI_API_KEY", usage.usage_snapshot("agy")["error"])
-            baseline.write_text(json.dumps({agy.API_KEY_ENV: "built-in-key"}))
-            self.assertIn("has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
+            for original, error in (
+                ({}, "requires GEMINI_API_KEY"),
+                ({agy.API_KEY_ENV: "built-in-key"}, "has no Antigravity subscription quota"),
+            ):
+                with self.subTest(native_key_present=agy.API_KEY_ENV in original):
+                    _, named_env = external_launch.prepare(["agy", "-p"], "lab", "agy", config, self.root, original)
+                    self.assertEqual(named_env[agy.API_KEY_ENV], config.agents.external_apis["lab"].api_key)
+                    with mock.patch.dict(os.environ, named_env, clear=True):
+                        self.assertIn(error, usage.usage_snapshot("agy")["error"])
+                    self.assertEqual(read_original.call_args.args[0], original)
 
     def test_box_usage_preserves_explicit_gemini_assignments_across_session_snapshots(self):
         """Native API-key billing must remain visible to usage after the launch overlay is discarded."""
