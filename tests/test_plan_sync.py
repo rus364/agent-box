@@ -1251,9 +1251,10 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual(len(launches), 1)
                 self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
 
-    def test_reconciliation_keeps_safe_tool_categories_from_surviving_provider_captures(self):
-        """After launcher loss, a saved success claim remains evidence until a coordinator reconciles it."""
+    def test_inspection_shows_tool_issues_before_reconciliation_of_surviving_captures(self):
+        """After launcher loss, inspect exposes safe evidence while reconciliation owns the outcome."""
         confirmed = [{"task": "1", "comment": "73"}]
+        captured_report = "Capture-only report\nSync: UPDATED"
         for provider, tracker_category in (("claude", "permission_denied"), ("codex", "operation_failed")):
             with self.subTest(provider=provider):
                 capture = Path(self.directory.name) / f"agent-box-run-{provider}"
@@ -1261,35 +1262,48 @@ sys.exit(fixture["exit_code"])
                 stdout = capture / "stdout"
                 if provider == "claude":
                     report_path = stdout
-                    report_path.write_text(json.dumps({"result": "Sync: UPDATED", "permission_denials": [
+                    report_path.write_text(json.dumps({"result": captured_report, "permission_denials": [
                         {"tool_name": "mcp__scope__" + tool, "tool_input": {"entry": "private-argument"}}
                         for tool in ("save_file", "tracker")
                     ]}))
                 else:
                     report_path = capture / "result.json"
-                    report_path.write_text("Sync: UPDATED")
+                    report_path.write_text(captured_report)
                     stdout.write_text("".join(json.dumps({
                         "type": "item.completed", "item": {
                             "type": "mcp_tool_call", "server": "scope", "tool": tool, "status": "failed",
                             "arguments": {"task": "private-argument"},
                         },
                     }) + "\n" for tool in ("save_file", "tracker")))
+                checkpoint = "Earlier checkpoint\nSync: UPDATED" if provider == "codex" else None
                 plan_sync.save(self.root, self.task, self.sync_scope, {
                     "status": "RUNNING", "confirmed_updates": confirmed,
                     "recovery": {"provider": provider, "report_path": str(report_path)},
-                    **({"report": "Earlier checkpoint\nSync: UPDATED"} if provider == "codex" else {}),
+                    **({"report": checkpoint} if checkpoint else {}),
                 })
+                record = plan_sync.record_path(self.root, self.task, self.sync_scope)
+                original = record.read_bytes()
                 self.report.write_text("Reread and verified the existing journal.\nSync: UPDATED\n")
                 with patch.object(workflow, "execute") as launch:
+                    sync = self.run_workflow("inspect", "1")["plan_sync"]
+                    prior = sync["last_result"]
+                    self.assertIn("--reconcile FILE", sync["next_step"])
+                    self.assertEqual(prior["status"], "RUNNING")
+                    self.assertEqual(prior["confirmed_updates"], confirmed)
+                    self.assertEqual(prior["provider_tool_issues"], [
+                        {"category": "out_of_scope", "tool": "save_file"},
+                        {"category": tracker_category, "tool": "tracker"},
+                    ])
+                    self.assertEqual(prior.get("report"), checkpoint)
+                    self.assertNotIn("private-argument", repr(prior))
+                    self.assertEqual(record.read_bytes(), original)
+
                     result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 launch.assert_not_called()
                 self.assertEqual(result["reconciliation"]["previous_status"], "RUNNING")
-                self.assertEqual(result["report"], "Earlier checkpoint\nSync: UPDATED" if provider == "codex" else "Sync: UPDATED")
+                self.assertEqual(result["report"], checkpoint or captured_report)
                 self.assertEqual(result["confirmed_updates"], confirmed)
-                self.assertEqual(result["provider_tool_issues"], [
-                    {"category": "out_of_scope", "tool": "save_file"},
-                    {"category": tracker_category, "tool": "tracker"},
-                ])
+                self.assertEqual(result["provider_tool_issues"], prior["provider_tool_issues"])
                 self.assertNotIn("private-argument", repr(result))
 
     def test_saved_diagnostics_exclude_tracker_arguments_but_preserve_write_evidence(self):

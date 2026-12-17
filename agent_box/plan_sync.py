@@ -107,17 +107,22 @@ def last_result(root, task, scope):
     if result.get("status") not in (*PENDING, "UPDATED", "UNCHANGED", "REQUIRED"):
         # Preserve the file until the coordinator has checked any previous tracker writes.
         return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}
-    if result["status"] == "RUNNING" and isinstance(result.get("recovery"), dict):
-        from .provider_runner import recovered_tool_issues
+    if result["status"] == "RUNNING" and isinstance(recovery := result.get("recovery"), dict):
+        from .provider_runner import recovered_sync_report, recovered_tool_issues
         from .role_tools import read_diagnostics, sync_evidence
-        private = recovery_path(result["recovery"].get("private_dir"), "agent-box-api-")
+        private = recovery_path(recovery.get("private_dir"), "agent-box-api-")
         if private:
             if diagnostics := read_diagnostics(private):
                 result["tool_diagnostics"] = diagnostics
-            if (result["recovery"].get("provider") in ("mcode", "agy")
-                    and "provider_tool_issues" not in result and (issues := recovered_tool_issues(private))):
-                result["provider_tool_issues"] = issues
             result.update(sync_evidence(private, str))
+        if "provider_tool_issues" not in result:
+            if private and recovery.get("provider") in ("mcode", "agy"):
+                issues = recovered_tool_issues(private)
+            else:
+                # Leave the captured report for reconciliation under the work lock.
+                issues = recovered_sync_report(recovery).get("provider_tool_issues")
+            if issues:
+                result["provider_tool_issues"] = issues
     return result
 
 
