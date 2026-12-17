@@ -1015,7 +1015,7 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(stub.with_suffix(".out").read_bytes(), body.encode())
 
     @contextlib.contextmanager
-    def claude_sync_fixture(self, base, calls, report, *, denied=(), pause=False):
+    def claude_sync_fixture(self, base, calls, report, *, denied=(), pause=False, result_fields=None, exit_code=0):
         """Run the real managed launcher and scope server against disposable stdio peers."""
         from agent_box import config, runtime
 
@@ -1048,7 +1048,8 @@ else:
 text = description.read_bytes().decode("utf-8") if description.exists() else ""
 print(json.dumps({"id": "1", "description": text, "revision": revision}))
 """)
-        (base / "calls.json").write_text(json.dumps(dict(calls=calls, report=report, denied=list(denied), pause=pause)))
+        (base / "calls.json").write_text(json.dumps(dict(calls=calls, result={"result": report, **(result_fields or {})},
+                                                        denied=list(denied), pause=pause, exit_code=exit_code)))
         claude = """
 import json, subprocess, sys, time
 from pathlib import Path
@@ -1077,10 +1078,11 @@ with subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIP
             wait_for("resume")
     child.stdin.close()
     assert child.wait(timeout=5) == 0
-print(json.dumps({"result": fixture["report"]}), flush=True)
+print(json.dumps(fixture["result"]), flush=True)
 if fixture["pause"]:
     (base / "answered").touch()
     wait_for("release")
+sys.exit(fixture["exit_code"])
 """
 
         real_popen = subprocess.Popen
@@ -1178,6 +1180,52 @@ if fixture["pause"]:
             self.assertEqual(result["status"], "UPDATED")
             self.assertEqual(len(launches), 1)
         self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
+
+    def test_failed_claude_envelopes_keep_safe_denials_after_confirmed_sync_writes(self):
+        """A nonzero exit or error envelope preserves denial evidence without authorizing replay."""
+        body, journal = "Changed requirement", "Verified change"
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("tracker", dict(action="update", task="1", text=body, revision="r1")),
+                 ("tracker", dict(action="get", task="1", canonical_id=True)),
+                 ("tracker", dict(action="comment", task="1", text=journal))]
+        denials = [{"tool_name": "secret-tool-name", "tool_input": {"token": "secret-tool-argument"}},
+                   {"tool_name": "mcp__scope__tracker", "tool_input": {"action": "secret-action"}}]
+        for name, exit_code, fields, category in (
+            ("exit", 1, {}, "quota"),
+            ("envelope", 0, {"is_error": True, "subtype": "error_during_execution"}, "quota"),
+            ("scope-and-exit", 1, {}, "denied"),
+        ):
+            base = Path(self.directory.name) / name
+            scoped_failure = name == "scope-and-exit"
+            operations = [*calls, ("history", dict(commit="HEAD"))] if scoped_failure else calls
+            envelope = dict(fields, api_error_status=429, permission_denials=denials)
+            with (self.subTest(case=name),
+                  self.claude_sync_fixture(base, operations, "Sync: UPDATED", result_fields=envelope,
+                                           exit_code=exit_code, denied=(4,) if scoped_failure else ()) as launches):
+                self.config.workflow.sync.models.append(candidate("codex", "backup", "high"))
+                with self.assertRaisesRegex(AgentBoxError, "writes may have completed") as caught:
+                    self.run_workflow("sync", "1", "--managed")
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual(saved["status"], "ERROR")
+                self.assertIn(f'"category": "{category}"', str(caught.exception))
+                self.assertEqual(saved["confirmed_updates"], [{"task": "1", "comment": "73"}])
+                self.assertEqual(saved["provider_tool_issues"], [
+                    {"category": "out_of_scope"}, {"category": "permission_denied", "tool": "tracker"},
+                ])
+                for hidden in ("secret-tool-name", "secret-tool-argument", "secret-action", body, journal):
+                    self.assertNotIn(hidden, str(caught.exception))
+                    self.assertNotIn(hidden, repr(saved))
+                with self.assertRaisesRegex(AgentBoxError, "reconcile"):
+                    self.run_workflow("sync", "1", "--managed")
+                self.assertEqual((base / "description").read_text(), body)
+                self.assertEqual((base / "journal").read_text(), journal)
+                self.report.write_text("Confirmed description and journal after rereading.\nSync: UPDATED\n")
+                result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                self.assertEqual(result["status"], "UPDATED")
+                self.assertEqual(result["provider_tool_issues"], saved["provider_tool_issues"])
+                self.assertEqual(result["confirmed_updates"], saved["confirmed_updates"])
+                self.assertEqual(len(launches), 1)
+                self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
 
     def test_managed_claude_denial_keeps_diagnostics_after_private_cleanup(self):
         """A denied scoped call keeps the final report and refusal codes for explicit reconciliation."""

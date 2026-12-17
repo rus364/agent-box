@@ -662,6 +662,13 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
     if isinstance(result, dict):
         metadata.update(response_metadata(result, model_usage=result.get("modelUsage")))
     envelope = result if isinstance(result, dict) else {}
+    denials = envelope.get("permission_denials")
+    if isinstance(denials, list):
+        for entry in denials[:20]:
+            name = entry.get("tool_name") if isinstance(entry, dict) else None
+            kind = ("out_of_scope" if isinstance(name, str) and not name.startswith("mcp__scope__")
+                    else "permission_denied")
+            note_tool_issue(metadata, kind, name)
     subtype = envelope.get("subtype")
     failed_envelope = (envelope.get("is_error") or
                        provider == "claude" and (isinstance(subtype, str) and subtype.startswith("error_") or envelope.get("errors")))
@@ -696,14 +703,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
         raise ProviderFailure(f"{provider} failed ({category}: {reason}, exit {returncode}); no task verdict",
                               category, stage=stage, reason=reason)
     if provider == "claude":
-        if envelope.get("permission_denials"):
-            denials = envelope["permission_denials"]
-            if isinstance(denials, list):
-                for entry in denials[:20]:
-                    name = entry.get("tool_name") if isinstance(entry, dict) else None
-                    kind = ("out_of_scope" if isinstance(name, str) and not name.startswith("mcp__scope__")
-                            else "permission_denied")
-                    note_tool_issue(metadata, kind, name)
+        if denials:
             if on_denied_report and isinstance(envelope.get("result"), str):
                 on_denied_report(envelope["result"])
             raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied")
@@ -716,7 +716,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
     return output
 
 
-def _extract_sync_report(provider, output):
+def _extract_sync_report(provider, output, *, metadata=None):
     if len(output) > RESPONSE_LIMIT:
         return {}
     report = {}
@@ -728,7 +728,7 @@ def _extract_sync_report(provider, output):
     with contextlib.suppress(ValueError, ProviderFailure):
         # A denied Claude turn can still have a final answer. Its outcome
         # remains evidence only, even if it claims success.
-        retain(parse_result(provider, 0, output.decode("utf-8"), "", on_denied_report=retain))
+        retain(parse_result(provider, 0, output.decode("utf-8"), "", metadata=metadata, on_denied_report=retain))
     return report
 
 
@@ -1609,7 +1609,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     with contextlib.suppress(AgentBoxError, OSError):
                         if route["provider"] == "claude":
                             stdout.buffer.seek(0)
-                            recovered = _extract_sync_report("claude", stdout.buffer.read(RESPONSE_LIMIT + 1))
+                            recovered = _extract_sync_report("claude", stdout.buffer.read(RESPONSE_LIMIT + 1),
+                                                             metadata=metadata)
                         elif route["provider"] == "codex" and json_reply:
                             recovered = _extract_sync_report("codex", codex_final_message(stdout.buffer))
                         elif recovery and not anonymous:

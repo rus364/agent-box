@@ -828,6 +828,56 @@ class LandingFreshnessTests(LandingCase):
                 self.command.assert_called_once()
                 self.adapter.set_state.assert_not_called()
 
+    def test_fetched_base_divergence_is_advisory_for_a_github_parent(self):
+        """An independent origin advance should be visible while the same reviewed fork can still land."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from agent_box import git_workflow as gw
+
+        self.parent.state = self.child.state = "In progress"
+        self.parent.children = ["8"]
+        self.child.assignees = ["1"]
+        gw.git(self.root, "switch", "-c", "independent", "main")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "independent default branch work")
+        base_head = gw.head_sha(self.root)
+        gw.git(self.root, "update-ref", "refs/remotes/origin/main", base_head)
+        gw.git(self.root, "switch", "-c", "ab/8-child", "ab/7-parent")
+        self.advance()
+        self.dispatch(["validate", "8", "--", "true"])
+        finished = self.dispatch(["finish", "8"])
+        self.assertEqual(finished["parent_base_change"]["base_head"], base_head)
+        self.child.state = "Done"
+        head = gw.head_sha(self.root)
+        self.pr["headRefOid"] = self.merged["headRefOid"] = head
+
+        with patch.object(workflow, "claim", return_value=(self.parent, False)):
+            resumed = self.dispatch(["begin", "7", "--resume"])
+        inspected = self.dispatch(["inspect", "7"])
+        change = inspected["base_change"]
+        self.assertEqual((change["base"], change["base_head"], change["status"]), ("main", base_head, "diverged"))
+        self.assertIn(change["message"], resumed["warnings"])
+        self.assertIn(change["message"], inspected["warnings"])
+        self.assertIn("Check the pull request", change["message"])
+        self.assertTrue(inspected["acceptance"]["available"])
+        validated = self.dispatch(["validate", "7", "--", "true"])
+        self.assertEqual(validated["scope"], workflow.scope_fingerprint(head, self.saved["base_head"]))
+
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.review.github_provider = "local"
+        report = Path(self.temporary.name) / "divergence-review.md"
+        report.write_text("Verdict: PASS\n\nReviewed the unchanged fork.\n")
+        with patch.object(workflow, "session_provider", return_value="claude"):
+            opened = self.dispatch(["review", "7", "--native", "--provider", "claude"])
+            self.dispatch(["review", "7", "--result", str(report), "--provider", "claude", "--model", "m",
+                           "--round", opened["round"]])
+        inspected = self.dispatch(["inspect", "7"])
+        self.assertEqual(inspected["review"]["independent_verdict"], "PASS")
+        self.assertEqual(inspected["scope"], validated["scope"])
+        self.dispatch(["approve", "7", "--reason", "Accepted the reviewed scope."])
+        self.assertEqual(self.dispatch(["finish", "7"])["state"], "In review")
+        self.parent.state = "In review"
+        self.assertEqual(self.run_land()["state"], "Done")
+
     def test_changed_base_scope_during_feedback_or_result_invalidates_acceptance(self):
         """If the base absorbs reviewed work, old diff acceptance cannot authorize the new scope."""
         from agent_box import git_workflow as gw

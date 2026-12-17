@@ -697,8 +697,9 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                         return review_result_summary(task, config, state, record, value, path, root)
                     base = review_base(root, config, current_task, parent, info, base)
                     head, current_scope = receipt_scope(root, base, config.workflow.review, descriptor)
-                    change = (task_base_change(root, config, current_task, parent, info, child)
-                              if current_scope == descriptor["scope"] else None)
+                    change = None
+                    if current_scope == descriptor["scope"] and task_base_blocks(config, current_task, parent):
+                        change = task_base_change(root, config, current_task, parent, info, child)
                     if current_scope != descriptor["scope"] or change and change["status"] == "diverged":
                         record.update(status="stale", changes=["head" if head != descriptor["head"] else "base"],
                                       reason="Code or base changed; historical verdict cannot accept this scope")
@@ -1153,22 +1154,34 @@ def review_base(root, config, task, parent, info, base):
     return base
 
 
+def task_base_blocks(config, task, parent):
+    return task.id != parent.id or config.workflow.merge_mode == "local"
+
+
 def task_base_change(root, config, task, parent, info, current):
     child = task.id != parent.id
-    if not child and config.workflow.merge_mode != "local":
-        return None
+    advisory = not task_base_blocks(config, task, parent)
     branch, base = ((current.get("branch"), info["branch"]) if child else (info["branch"], info["base"]))
     if not branch or not base:
         return None
     task_ref = gw.base_ref(root, branch, required=False)
-    base_ref = gw.base_ref(root, base, required=False)
+    if advisory:
+        # A fetched origin advance can be visible before the local default branch moves.
+        refs = gw.branch_refs(root, base)
+        base_ref = refs[0] if refs else None
+        if len(refs) == 2 and not gw._is_ancestor(root, refs[1], refs[0]):
+            base_ref = refs[1]
+    else:
+        base_ref = gw.base_ref(root, base, required=False)
     if not task_ref or not base_ref:
         return None
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
-                          gw.git(root, "rev-parse", base_ref), task.id)
+                          gw.git(root, "rev-parse", base_ref), task.id, advisory=advisory)
 
 
 def require_current_task_base(root, config, task, parent, info, current):
+    if not task_base_blocks(config, task, parent):
+        return
     change = task_base_change(root, config, task, parent, info, current)
     if change and change["status"] == "diverged":
         raise AgentBoxError(change["message"])
@@ -1315,7 +1328,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
     elif ((mismatch or advisory) and expected == branch
           and not gw._merge_base(root, head, starts["integration_target_head"])):
         diff_problem = f"No merge base found for {expected} and {starts['integration_target']}"
-    elif change and change["status"] == "diverged" and task.state != "Done":
+    elif change and change["status"] == "diverged" and task.state != "Done" and task_base_blocks(config, task, parent):
         diff_problem = change["message"]
     if diff_problem:
         unavailable.append(diff_problem)
@@ -1361,6 +1374,8 @@ def inspect(root, binding, adapter, task, config, authors=None):
     result["warnings"] = model_warnings(config)
     if advisory:
         result["warnings"].append(advisory)
+    if change and not task_base_blocks(config, task, parent):
+        result["warnings"].append(change["message"])
     if unavailable:
         branch_problem = mismatch or diff_problem
         if task.state == "Done" or parent.state == "Done":

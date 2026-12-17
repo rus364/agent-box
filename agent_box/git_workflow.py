@@ -162,8 +162,16 @@ def _merge_base(cwd: Path, a: str, b: str) -> str | None:
 
 def _integration_preview(root, head, base_head):
     """Keep Git's synthesized trees private and avoid executing custom drivers."""
-    drivers = _run(["git", "config", "--get-regexp", r"^merge\..*\.driver$"], cwd=root)
-    if drivers.returncode != 1:
+    # The scratch repository cannot reproduce merge options or attributes
+    # outside the committed trees. In particular, rename detection can turn
+    # a modify/delete conflict into a clean merge.
+    settings = _run(["git", "config", "--name-only", "--get-regexp",
+                     r"^(merge\.(renames|renamelimit|directoryrenames|renormalize|default|.*\.(driver|recursive))"
+                     r"|diff\.(renames|renamelimit)|branch\..*\.mergeoptions|core\.attributesfile)$"], cwd=root)
+    if settings.returncode != 1 or any(os.environ.get(key) for key in ("GIT_ATTR_SOURCE", "GIT_CONFIG")):
+        return {"status": "unavailable"}
+    attributes = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes")
+    if Path(attributes).exists():
         return {"status": "unavailable"}
     objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     # Git accepts C-quoted alternate paths, including ones with a colon.
@@ -203,7 +211,7 @@ def _integration_preview(root, head, base_head):
     return {"status": "unavailable"}
 
 
-def base_change(root, branch, base, head, base_head, task_id):
+def base_change(root, branch, base, head, base_head, task_id, *, advisory=False):
     """Use the branch's actual integration target, with no fetch or ref updates."""
     if not head or not base_head or _is_ancestor(root, base_head, head):
         return None
@@ -224,9 +232,12 @@ def base_change(root, branch, base, head, base_head, task_id):
         detail = "The integration preview is clean"
     else:
         detail = "No safe integration preview is available"
-    message = (f"Base {base} at {base_head[:12]} and {branch} at {head[:12]} have diverged. {detail}. "
-               f"From a clean {branch}, integrate {base} and resolve any conflicts there. "
-               f"Run agent-box workflow inspect {task_id}, then validate and review the resulting head.")
+    message = f"Base {base} at {base_head[:12]} and {branch} at {head[:12]} have diverged. {detail}. "
+    recheck = f"agent-box workflow inspect {task_id}, then validate and review the resulting head."
+    if advisory:
+        message += "Check the pull request's mergeability and branch protection. If you integrate the base, run " + recheck
+    else:
+        message += f"From a clean {branch}, integrate {base} and resolve any conflicts there. Run " + recheck
     return {**change, "status": "diverged", "preview": preview, "message": message}
 
 

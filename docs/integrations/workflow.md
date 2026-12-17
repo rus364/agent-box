@@ -776,6 +776,9 @@ acceptance and merges with `--match-head-commit`. Branch protection is never
 bypassed. The pull request is found by head and base each time, never stored,
 and agent-box writes no closing keywords into it. With `workflow.auto_push`
 on (default), the parent branch is pushed after each finished subtask.
+Parent resume, return from a child and `workflow inspect PARENT` report
+known default-branch drift as advice. The pull request's mergeability,
+branch protection and reviewed scope still determine whether it can land.
 
 **Local.** `workflow land PARENT merge` fast-forwards the local base to the
 accepted head and, with `auto_push` on, pushes exactly that commit to origin
@@ -784,8 +787,9 @@ pull request, so every review round is local.
 
 Inspect before reviewing the parent. Local inspection compares local refs
 without querying Git origin. A diverged base can have a clean integration
-preview or conflicts reported by path. Integrate the current base on the
-task branch and resolve conflicts there. Inspect again, validate and review
+preview or conflicts reported by path. Repository merge settings such as
+custom drivers can make a safe preview unavailable. Integrate the current
+base on the task branch and resolve conflicts there. Inspect again, validate and review
 the resulting head before landing. A child uses its parent as the integration
 target, so review or finish it after integrating any finished sibling changes
 from the parent. Check the parent against its own base when you return to it.

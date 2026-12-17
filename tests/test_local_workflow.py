@@ -411,6 +411,36 @@ class LocalLandTests(LandingCase):
             self.assertEqual((gw.git(self.root, "for-each-ref"), (self.root / "change.py").read_bytes()), before)
             self.assertEqual(sorted((self.root / ".git/objects").rglob("*")), objects)
 
+    def test_preview_is_unavailable_when_repository_disables_rename_detection(self):
+        """The default merge can be clean even though this repository reports a modify/delete conflict."""
+        gw.git(self.root, "switch", "main")
+        (self.root / "original.txt").write_text("original content\n")
+        gw.git(self.root, "add", "original.txt")
+        gw.git(self.root, "commit", "-m", "add file")
+        gw.git(self.root, "switch", "ab/7-parent")
+        gw.git(self.root, "merge", "--no-edit", "main")
+        (self.root / "original.txt").write_text("task edits\n")
+        gw.git(self.root, "commit", "-am", "edit before rename")
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "mv", "original.txt", "renamed.txt")
+        gw.git(self.root, "commit", "-m", "rename file")
+        gw.git(self.root, "switch", "ab/7-parent")
+        self.assertEqual(self.operate("inspect")["base_change"]["preview"]["status"], "clean")
+        before = gw.git(self.root, "for-each-ref"), (self.root / "original.txt").read_bytes()
+        objects = sorted((self.root / ".git/objects").rglob("*"))
+        for setting, value in (("diff.renames", "false"), ("merge.renameLimit", "1"),
+                               ("merge.example.driver", "false"), ("merge.renames", "false")):
+            with self.subTest(setting=setting):
+                gw.git(self.root, "config", setting, value)
+                self.assertEqual(self.operate("inspect")["base_change"]["preview"], {"status": "unavailable"})
+                if setting != "merge.renames":
+                    gw.git(self.root, "config", "--unset", setting)
+        self.assertEqual((gw.git(self.root, "for-each-ref"), (self.root / "original.txt").read_bytes()), before)
+        self.assertEqual(sorted((self.root / ".git/objects").rglob("*")), objects)
+        with self.assertRaises(AgentBoxError):
+            gw.git(self.root, "merge", "--no-edit", "main")
+        self.assertEqual(gw.git(self.root, "diff", "--name-only", "--diff-filter=U"), "original.txt")
+
     def test_resumed_child_checks_its_parent_and_return_checks_main(self):
         """A finished sibling changes the child's base and a later main tip belongs to the parent."""
         self.parent.state = "In progress"
