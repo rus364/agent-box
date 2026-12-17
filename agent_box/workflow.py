@@ -1223,7 +1223,7 @@ def branch_context(root, task, parent, info, current, saved):
     previous = recorded_root(saved)
     if not child or not head or not target_head or previous == parent.id:
         return fields, None, None
-    ancestry = gw._run(["git", "merge-base", "--is-ancestor", target_head, head], cwd=root)
+    ancestry = gw._ancestry(root, "--is-ancestor", target_head, head)
     if ancestry.returncode == 0:
         return fields, None, None
     observed = f"{task_ref} at {head} and {target_ref} at {target_head}"
@@ -1306,6 +1306,11 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
 
 def inspect(root, binding, adapter, task, config, authors=None):
     """Diagnostics can precede begin; acceptance still belongs to a clean task branch."""
+    with gw.offline_reads(config.workflow.merge_mode == "local"):
+        return _inspect(root, binding, adapter, task, config, authors)
+
+
+def _inspect(root, binding, adapter, task, config, authors):
     parent, info, current, base = resolve(root, adapter, task, allow_missing=True,
                                           offline=config.workflow.merge_mode == "local")
     tasks = tree(adapter, task)
@@ -1401,21 +1406,27 @@ def inspect(root, binding, adapter, task, config, authors=None):
             next_step = f"Switch to task branch {expected}, then rerun agent-box workflow inspect {task.id}"
         result["next_step"] = next_step if branch_problem else result["plan_sync"].get("next_step", next_step)
         return result
-    base = review_base(root, config, task, parent, info, base)
+    try:
+        base = review_base(root, config, task, parent, info, base)
+        fingerprint = scope(root, base)
+        saved = evidence(root, task, fingerprint, base)
+        files, lines = diff_stats(root, base, config.workflow.review)
+        delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
+    except gw.MissingGitObject as exc:
+        result["acceptance"] = {"available": False, "reasons": [str(exc)]}
+        review["reasons"] = [str(exc)]
+        result["next_step"] = str(exc)
+        return result
     merged_recovery = config.workflow.merge_mode == "github" and task.id == parent.id and base != info["base"]
     if merged_recovery:
         review["route"] = review_route(config, task, parent, merged_recovery=True)
         result["execution"]["reviewer"] = execution(config, "reviewer", config.workflow.effective_tier(task.tier),
                                                     task.id, authors)
-    fingerprint = scope(root, base)
-    saved = evidence(root, task, fingerprint, base)
-    files, lines = diff_stats(root, base, config.workflow.review)
     reasons = review_reasons(config.workflow.review, tasks, files, lines)
     final = final_review_status(config.workflow.review, saved)
     integrated = integrated_review_scope(task, parent, saved, final)
     if integrated:
         reasons.append("already integrated scope requires acceptance of the original work")
-    delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
     accepted = bool(reasons) and not integrated and delta_accepted({"delta_review": delta})
     review.update(files=len(files), lines=lines, required=bool(reasons) and not accepted, reasons=reasons,
                   independent_verdict=saved.get("review", {}).get("verdict"),

@@ -1,4 +1,6 @@
 """Local landing proves integration from Git without GitHub or stored merge state."""
+import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -411,6 +413,89 @@ class LocalLandTests(LandingCase):
             self.assertEqual((gw.git(self.root, "for-each-ref"), (self.root / "change.py").read_bytes()), before)
             self.assertEqual(sorted((self.root / ".git/objects").rglob("*")), objects)
 
+    def test_partial_clone_inspection_never_fetches_missing_diff_blobs(self):
+        """Both aggregate and incremental statistics block until their promised objects are local."""
+        origin = Path(self.temporary.name) / "origin.git"
+        branch = "ab/7-parent"
+        reviewed, fork = gw.head_sha(self.root), gw.local_branch_head(self.root, "main")
+        missing = gw.git(self.root, "rev-parse", f"{reviewed}:change.py")
+        (self.root / "change.py").write_text("value = 2\n")
+        gw.git(self.root, "commit", "-am", "revise task work")
+        head = gw.head_sha(self.root)
+        gw.git(self.root, "push", "origin", branch)
+        gw.git(origin, "config", "uploadpack.allowFilter", "true")
+        gw.git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        partial = Path(self.temporary.name) / "partial"
+        gw.git(self.root, "clone", "--filter=blob:none", "--branch", branch, origin.as_uri(), partial)
+        self.root = partial
+        gw.git(partial, "branch", "main", "refs/remotes/origin/main")
+
+        def snapshot():
+            return (gw.git(partial, "show-ref"), (partial / ".git/index").read_bytes(),
+                    (partial / "change.py").read_bytes(), sorted((partial / ".git/objects").rglob("*")))
+
+        self.assertIn(f"?{missing}", gw.git(partial, "rev-list", "--objects", "--missing=print", "HEAD").splitlines())
+        self.assertEqual(workflow.diff_stats(partial, "main", self.config.workflow.review), (["change.py"], 1))
+        self.config.workflow.review.incremental = "LOW"
+        record = {"round": "earlier", "status": "applied", "receipt": "earlier", "changes": [], "reason": ""}
+        receipt = {"descriptor": {"task": "7", "delegation": "earlier", "head": reviewed,
+                                  "scope": workflow.scope_fingerprint(reviewed, fork)},
+                   "output": {"report": {"verdict": "PASS"}}}
+        before = snapshot()
+        with patch.object(workflow, "read_review_state", return_value={"used": 1, "results": [record]}), \
+             patch.object(workflow.review_results, "read", return_value=(receipt, None)):
+            early = self.dispatch(["inspect", "7"])
+            landing = self.dispatch(["land", "7", "inspect"])
+        self.assertFalse(early["acceptance"]["available"])
+        for result in (early, landing):
+            self.assertIsNone(result["review"]["files"])
+            self.assertIsNone(result["review"]["lines"])
+            self.assertIsNone(result["review"]["delta"])
+            self.assertIn(f"git cat-file -t {missing}", result["review"]["reasons"][0])
+        self.assertTrue(any(missing in reason for reason in landing["blockers"]))
+        self.assertEqual(snapshot(), before)
+
+        gw.git(partial, "branch", "-f", "main", reviewed)
+        before = snapshot()
+        for command in (["inspect", "7"], ["land", "7", "inspect"]):
+            result = self.dispatch(command)
+            self.assertIsNone(result["review"]["files"])
+            self.assertIn(missing, result["review"]["reasons"][0])
+        self.assertEqual(snapshot(), before)
+
+        self.assertEqual(gw.git(partial, "cat-file", "-t", missing), "blob")
+        self.assertEqual(workflow.diff_stats(partial, "main", self.config.workflow.review, span=f"{reviewed}..{head}"),
+                         (["change.py"], 2))
+        self.assertEqual(self.dispatch(["inspect", "7"])["review"]["files"], 1)
+
+    def test_offline_inspection_keeps_unrelated_git_failures_distinct(self):
+        """A broken Git read does not report a missing promised object or a zero diff."""
+        run = gw._run
+
+        def invalid_diff(args, **kwargs):
+            if "--numstat" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: index file corrupt\n")
+            return run(args, **kwargs)
+
+        with patch.object(gw, "_run", side_effect=invalid_diff):
+            for command in (["inspect", "7"], ["land", "7", "inspect"]):
+                with self.assertRaisesRegex(AgentBoxError, "index file corrupt"):
+                    self.dispatch(command)
+
+    def test_offline_status_does_not_run_a_configured_clean_filter(self):
+        """Inspection must not execute a filter while checking a modified tracked file."""
+        attrs = self.root / ".gitattributes"
+        attrs.write_text("change.py filter=example\n")
+        gw.git(self.root, "add", ".gitattributes")
+        gw.git(self.root, "commit", "-m", "configure an example filter attribute")
+        gw.git(self.root, "config", "filter.example.clean", "touch filter-ran && cat")
+        (self.root / "change.py").write_text("changed worktree content\n")
+        early = self.dispatch(["inspect", "7"])
+        self.assertFalse(early["acceptance"]["available"])
+        with self.assertRaisesRegex(AgentBoxError, "clean working tree"):
+            self.dispatch(["land", "7", "inspect"])
+        self.assertFalse((self.root / "filter-ran").exists())
+
     def test_fetched_base_work_warns_while_the_local_base_still_allows_landing(self):
         """A fetched origin advance is advisory across parent preflights until local main contains it."""
         other = clone(self.temporary.name)
@@ -485,6 +570,33 @@ class LocalLandTests(LandingCase):
         with self.assertRaises(AgentBoxError):
             gw.git(self.root, "merge", "--no-edit", "main")
         self.assertEqual(gw.git(self.root, "diff", "--name-only", "--diff-filter=U"), "original.txt")
+
+    def test_preview_refuses_external_attributes_and_respects_disabled_system_attributes(self):
+        """Git's external attributes can change conflict resolution and must not be ignored in the preview."""
+        gw.git(self.root, "switch", "main")
+        (self.root / "change.py").write_text("base work\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "conflicting base work")
+        gw.git(self.root, "switch", "ab/7-parent")
+        attributes = Path(self.temporary.name) / "external attributes"
+        attributes.write_text("change.py merge=union\n")
+        before = gw.git(self.root, "show-ref"), (self.root / "change.py").read_bytes()
+        run = gw._run
+
+        def system_attributes(args, **kwargs):
+            if args == ["git", "var", "GIT_ATTR_SYSTEM"]:
+                return subprocess.CompletedProcess(args, 0, os.fsencode(attributes) + b"\n", b"")
+            return run(args, **kwargs)
+
+        with patch.object(gw, "_run", side_effect=system_attributes), \
+             patch.dict(os.environ, {"GIT_ATTR_NOSYSTEM": "0"}):
+            self.assertEqual(self.operate("inspect")["base_change"]["preview"], {"status": "unavailable"})
+        with patch.object(gw, "_run", side_effect=system_attributes), \
+             patch.dict(os.environ, {"GIT_ATTR_NOSYSTEM": "1"}):
+            self.assertEqual(self.operate("inspect")["base_change"]["preview"]["status"], "conflicts")
+            gw.git(self.root, "config", "core.attributesFile", str(attributes))
+            self.assertEqual(self.operate("inspect")["base_change"]["preview"], {"status": "unavailable"})
+        self.assertEqual((gw.git(self.root, "show-ref"), (self.root / "change.py").read_bytes()), before)
 
     def test_resumed_child_checks_its_parent_and_return_checks_main(self):
         """A finished sibling changes the child's base and a later main tip belongs to the parent."""
@@ -1033,6 +1145,33 @@ class LocalPushTests(LandingCase):
         self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
         self.assertEqual(self.remote_head(), gw.head_sha(self.root))
 
+
+    def test_fresh_landing_refuses_a_new_live_default_at_the_same_fork(self):
+        """The reviewed fork cannot authorize a different branch, even when its tip is identical."""
+        self.config.workflow.auto_push = True
+        origin = Path(self.temporary.name) / "origin.git"
+        gw.git(origin, "branch", "trunk", "main")
+        gw.git(origin, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        gw.git(self.root, "branch", "trunk", "main")
+        gw._DEFAULT_BASE.clear()
+
+        def snapshot():
+            return (gw.git(self.root, "show-ref"), gw.current_branch(self.root),
+                    (self.root / "change.py").read_bytes(), gw.git(origin, "show-ref"))
+
+        before = snapshot()
+        self.assertEqual(self.operate("inspect")["base"], "main")
+        with self.assertRaisesRegex(AgentBoxError, "Live origin default branch is trunk; local landing targeted main"):
+            self.operate("merge")
+        self.assertEqual(snapshot(), before)
+        self.adapter.set_state.assert_not_called()
+
+        self.config.workflow.auto_push = False
+        with patch.object(gw, "_query_origin", side_effect=AssertionError("local-only landing queried origin")):
+            result = self.operate("merge")
+        self.assertEqual(result["merge"]["base"], "main")
+        self.assertEqual(gw.local_branch_head(self.root, "trunk"), self.saved["base_head"])
+        self.assertEqual(gw.git(origin, "show-ref"), before[-1])
 
     def test_live_default_change_and_unknown_remote_stop_before_done(self):
         """A stale cached default or unseen remote commit is never authority to push."""

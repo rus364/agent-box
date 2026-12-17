@@ -5,6 +5,8 @@ import re
 import select
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 from .errors import AgentBoxError
@@ -15,6 +17,15 @@ _PUSH_CONFIG_OVERRIDES = {"push.followTags": "false", "push.recurseSubmodules": 
 # and integration. Disabling replace refs alone still honors info/grafts.
 ORIGINAL_OBJECTS = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": ""}
 PROJECT_REFS = ("--branches", "--remotes", "--tags", "HEAD")
+_OFFLINE_READS = ContextVar("offline_git_reads", default=False)
+# The empty protocol list also blocks lazy fetch on Git versions that ignore GIT_NO_LAZY_FETCH.
+_OFFLINE_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+_MISSING_OBJECT = re.compile(
+    r"^(?:error|fatal): (?:unable to read(?: (?:tree|object))?|could not (?:read|fetch)|"
+    r"bad (?:tree )?object|failed to read object|missing (?:blob|tree|commit|object)|"
+    r"not a valid (?:commit|object) name) ([0-9a-f]{64}|[0-9a-f]{40})\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 # Eligibility, summary and patch describe the same parent tree, including
 # gitlinks but never the contents of another repository.
 COMMITTED_DIFF = ("-c", "core.quotePath=true", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -40,13 +51,37 @@ def _url_push_config_args(root, url) -> list[str]:
         raise AgentBoxError(f"Remote {_URL_PUSH_DECOY} is reserved for agent-box URL pushes")
     return [*_push_config_args(), "-c", f"remote.{_URL_PUSH_DECOY}.url={url}"]
 
+class MissingGitObject(AgentBoxError):
+    def __init__(self, object_id):
+        super().__init__(
+            f"Git inspection data is unavailable offline because object {object_id} is missing. "
+            f"Materialize it with git cat-file -t {object_id} while online, or use a complete clone, then inspect again."
+        )
+
+
+@contextmanager
+def offline_reads(enabled=True):
+    """Keep Git's read policy local to inspection without changing tracker or provider subprocesses."""
+    token = _OFFLINE_READS.set(enabled or _OFFLINE_READS.get())
+    try:
+        yield
+    finally:
+        _OFFLINE_READS.reset(token)
+
+
 def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10, *,
          text: bool=True, stdout=subprocess.PIPE, offline=False) -> subprocess.CompletedProcess:
     env = {**os.environ, **ORIGINAL_OBJECTS, "GIT_TERMINAL_PROMPT": "0"}
+    offline = offline or _OFFLINE_READS.get()
     if offline:
-        env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
-    return subprocess.run(args, cwd=str(cwd) if cwd else None, stdout=stdout, stderr=subprocess.PIPE,
-                          text=text, timeout=timeout, check=False, env=env)
+        env.update(_OFFLINE_ENV)
+    result = subprocess.run(args, cwd=str(cwd) if cwd else None, stdout=stdout, stderr=subprocess.PIPE,
+                            text=text, timeout=timeout, check=False, env=env)
+    if offline and result.returncode:
+        error = result.stderr if text else os.fsdecode(result.stderr)
+        if match := _MISSING_OBJECT.search(error):
+            raise MissingGitObject(match[1])
+    return result
 
 def current_branch(cwd: Path) -> str | None:
     result = _run(['git', 'symbolic-ref', '--short', '-q', 'HEAD'], cwd=cwd)
@@ -153,13 +188,41 @@ def _worktree_clean(cwd: Path) -> bool:
 def _has_commit(cwd: Path, commit: str) -> bool:
     return _run(['git', 'cat-file', '-e', f'{commit}^{{commit}}'], cwd=cwd).returncode == 0
 
+def _ancestry(cwd, *args):
+    result = _run(["git", "merge-base", *args], cwd=cwd)
+    if _OFFLINE_READS.get() and result.returncode not in (0, 1):
+        raise AgentBoxError(f"Cannot inspect Git ancestry: {result.stderr.strip()[:1000]}")
+    return result
+
+
 def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
-    result = _run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=cwd)
-    return result.returncode == 0
+    return _ancestry(cwd, "--is-ancestor", ancestor, descendant).returncode == 0
+
 
 def _merge_base(cwd: Path, a: str, b: str) -> str | None:
-    result = _run(['git', 'merge-base', a, b], cwd=cwd)
+    result = _ancestry(cwd, a, b)
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _external_attributes(root):
+    """Ask Git about its effective attribute paths, including its system-attribute switch."""
+    variables = ["GIT_ATTR_GLOBAL"]
+    no_system = os.environ.get("GIT_ATTR_NOSYSTEM", "false")
+    if git(root, "-c", f"agentbox.noSystemAttributes={no_system}", "config", "--bool",
+           "--get", "agentbox.noSystemAttributes") != "true":
+        variables.append("GIT_ATTR_SYSTEM")
+    for variable in variables:
+        result = _run(["git", "var", variable], cwd=root, text=False)
+        path = result.stdout.removesuffix(b"\n")
+        if result.returncode or not os.path.isabs(path):
+            return True
+        attributes = Path(os.fsdecode(path))
+        try:
+            attributes.stat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
 
 
 def _integration_preview(root, head, base_head):
@@ -169,11 +232,11 @@ def _integration_preview(root, head, base_head):
     # a modify/delete conflict into a clean merge.
     settings = _run(["git", "config", "--name-only", "--get-regexp",
                      r"^(merge\.(renames|renamelimit|directoryrenames|renormalize|default|.*\.(driver|recursive))"
-                     r"|diff\.(renames|renamelimit)|branch\..*\.mergeoptions|core\.attributesfile)$"], cwd=root)
+                     r"|diff\.(renames|renamelimit)|branch\..*\.mergeoptions)$"], cwd=root)
     if settings.returncode != 1 or any(os.environ.get(key) for key in ("GIT_ATTR_SOURCE", "GIT_CONFIG")):
         return {"status": "unavailable"}
     attributes = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes")
-    if Path(attributes).exists():
+    if Path(attributes).exists() or _external_attributes(root):
         return {"status": "unavailable"}
     objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     # Git accepts C-quoted alternate paths, including ones with a colon.
@@ -184,8 +247,8 @@ def _integration_preview(root, head, base_head):
     # A bare scratch repository also prevents a newly configured driver
     # from running between the config check and the preview.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(ORIGINAL_OBJECTS, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_CONFIG_SYSTEM=os.devnull, GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1")
+    env.update({**ORIGINAL_OBJECTS, **_OFFLINE_ENV}, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_SYSTEM=os.devnull, GIT_ATTR_NOSYSTEM="1")
     with tempfile.TemporaryDirectory(prefix="agent-box-merge-preview-") as scratch:
         initialized = subprocess.run(
             ["git", "init", "--bare", f"--object-format={fmt}", "--template="],
@@ -195,7 +258,7 @@ def _integration_preview(root, head, base_head):
             return {"status": "unavailable"}
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate
         result = subprocess.run(
-            ["git", "-c", "protocol.allow=never", "merge-tree", "--write-tree", "--name-only",
+            ["git", "-c", f"core.attributesFile={os.devnull}", "merge-tree", "--write-tree", "--name-only",
              "-z", head, base_head],
             cwd=scratch, env=env, timeout=10, capture_output=True,
         )
@@ -333,10 +396,22 @@ def private_patch_paths(read, head, blobs, *, span=None):
             yield from map(os.fsdecode, names)
 
 
+def _inspection_status_config(root):
+    # A stat refresh can compare worktree content using a configured clean or process filter.
+    filters = _run(["git", "config", "--null", "--name-only", "--get-regexp",
+                    r"^filter\..*\.(clean|process)$"], cwd=root, text=False)
+    if filters.returncode not in (0, 1):
+        raise AgentBoxError("Cannot read Git filter configuration for offline inspection")
+    sections = sorted({os.fsdecode(key).rsplit(".", 1)[0] for key in filters.stdout.split(b"\0") if key})
+    return ["-c", "core.fsmonitor=false", *(arg for section in sections
+            for setting in ("clean=", "process=", "required=false") for arg in ("-c", f"{section}.{setting}"))]
+
+
 def worktree_changes(root):
     """Keep Git's quoted paths and XY columns; diagnostics must not refresh the index."""
     try:
-        result = _run(['git', '--no-optional-locks', '-c', 'core.quotePath=false',
+        config = _inspection_status_config(root) if _OFFLINE_READS.get() else []
+        result = _run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', *config,
                        'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'],
                       cwd=root, text=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -423,7 +498,7 @@ _DEFAULT_BASE: dict[str, str] = {}
 
 def tracking_base(root):
     """The locally recorded default branch name, usable without a transport."""
-    result = _run(["git", "symbolic-ref", "-q", "refs/remotes/origin/HEAD"], cwd=root)
+    result = _run(["git", "symbolic-ref", "--no-recurse", "-q", "refs/remotes/origin/HEAD"], cwd=root)
     if result.returncode == 0 and result.stdout.startswith("refs/remotes/origin/"):
         return result.stdout.strip().removeprefix("refs/remotes/origin/")
     raise AgentBoxError("Cannot determine origin's default branch; set refs/remotes/origin/HEAD")
@@ -534,6 +609,8 @@ def tracking_base_warning(root, base):
             return None
         local, known = refs.stdout.splitlines()
         ancestry = _run(["git", "merge-base", "--is-ancestor", known, local], cwd=root, offline=True)
+    except MissingGitObject as exc:
+        return f"Cannot compare last known {tracking}. {exc}"
     except (OSError, subprocess.SubprocessError):
         return None
     if ancestry.returncode == 1:
@@ -749,7 +826,27 @@ def _sync_tracking(root, base, url, head, snapshot):
         return {"status": "failed", "reason": "Published successfully; local tracking update failed or its configuration/ref changed"}
 
 
-def push_local_base(root, base, accepted_head, *, reviewed_fork=None):
+def _live_local_base(root, base, url):
+    state = _query_origin(root, base, url)
+    if state is not None and state.default_branch != base:
+        raise AgentBoxError(f"Live origin default branch is {state.default_branch}; local landing targeted {base}. "
+                            "Verify origin's default, refresh refs/remotes/origin/HEAD and inspect the landing again.")
+    if (state is None or state.branch_symbolic or not state.branch_sha
+            or state.default_branch_sha != state.branch_sha):
+        raise AgentBoxError("Cannot establish origin's live default/base and published head")
+    return state.branch_sha
+
+
+def preflight_local_publication(root, base):
+    """Confirm the recorded landing target before changing any local branch."""
+    url = push_destination(root)
+    _live_local_base(root, base, url)
+    if push_destination(root) != url:
+        raise AgentBoxError("Origin destination changed during local preflight; inspect the remote configuration")
+    return url
+
+
+def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None):
     """Publish only the accepted fast-forward result, with no mutable source ref."""
     require_clean(root)
     git(root, "check-ref-format", f"refs/heads/{base}")
@@ -758,20 +855,15 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None):
     if _run(["git", "symbolic-ref", "-q", f"refs/heads/{base}"], cwd=root).returncode != 1:
         raise AgentBoxError("Cannot publish a symbolic or unreadable local base ref")
     url = push_destination(root)
+    if expected_url is not None and url != expected_url:
+        raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
     try:
         tracking = _tracking_snapshot(root, base, url)
     except AgentBoxError as exc:
         tracking = {"status": "skipped", "reason": str(exc)}
     except (OSError, subprocess.TimeoutExpired):
         tracking = {"status": "skipped", "reason": "Cannot inspect local remote-tracking ref"}
-    state = _query_origin(root, base, url)
-    if state is not None and state.default_branch != base:
-        raise AgentBoxError(f"Live origin default branch is {state.default_branch}; local landing targeted {base}. "
-                            "Inspect the origin and refresh its local default branch reference before retrying.")
-    if (state is None or state.branch_symbolic or not state.branch_sha
-            or state.default_branch_sha != state.branch_sha):
-        raise AgentBoxError("Cannot establish origin's live default/base and published head")
-    live = state.branch_sha
+    live = _live_local_base(root, base, url)
     tracking_note = ""
     if "old" in tracking and tracking["old"] != live:
         tracking_note = f" Local tracking ref {tracking['ref']} is stale or missing."

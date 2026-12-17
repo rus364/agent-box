@@ -18,11 +18,12 @@ def _constraints(adapter, task):
     return reasons, tasks
 
 
-def _publish(root, config, task, base, task_head, reviewed_fork=None):
-    if not config.workflow.auto_push:
+def _publish(root, task, base, task_head, reviewed_fork, url):
+    if url is None:
         return {"status": "disabled", "pushed": False}
     try:
-        return {"status": "published", **gw.push_local_base(root, base, task_head, reviewed_fork=reviewed_fork)}
+        return {"status": "published", **gw.push_local_base(root, base, task_head,
+                                                            reviewed_fork=reviewed_fork, expected_url=url)}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(
             f"Local merge succeeded, but base publication failed: {exc}. "
@@ -36,11 +37,17 @@ def operate(args, root, config, adapter, task):
         raise AgentBoxError("Pull requests are unavailable in local merge mode")
     if getattr(args, "method", None) is not None:
         raise AgentBoxError("--method is incompatible with local merge mode; local merge is fast-forward-only")
+    with gw.offline_reads(args.action == "inspect"):
+        return _operate(args, root, config, adapter, task)
+
+
+def _operate(args, root, config, adapter, task):
     from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
                            evidence, integrated_local_evidence, read_evidence, review_reasons, resolve,
                            scope_fingerprint)
 
-    parent, info, _, _ = resolve(root, adapter, task, offline=args.action == "inspect")
+    # Inspection and merge must name the same target even when origin changes its default.
+    parent, info, _, _ = resolve(root, adapter, task, offline=True)
     if task.id != parent.id:
         raise AgentBoxError("Land the parent task after all subtasks are integrated")
     gw.require_clean(root)
@@ -71,26 +78,32 @@ def operate(args, root, config, adapter, task):
         # A fast-forward can start only at the exact destination we inspected.
         fork, saved = base_head, evidence(root, task, scope_fingerprint(task_head, base_head))
     reasons, tasks = _constraints(adapter, task)
-    delta = delta_review(root, config, task, tasks, head=task_head, fork=fork or saved.get("base_head"))
-    reasons += acceptance_reasons(root, config.workflow.review, tasks,
-                                  {**saved, "delta_review": delta}, task_head, fork)
+    try:
+        delta = delta_review(root, config, task, tasks, head=task_head, fork=fork or saved.get("base_head"))
+        reasons += acceptance_reasons(root, review, tasks, {**saved, "delta_review": delta}, task_head, fork)
+        if args.action == "inspect":
+            files, lines = (diff_stats(root, None, review, span=f"{base_head}...{task_head}")
+                            if gw._merge_base(root, task_head, base_head) else ([], 0))
+            statistics = {"files": len(files), "lines": lines, "reasons": review_reasons(review, tasks, files, lines),
+                          "verdict": saved.get("review", {}).get("verdict"), "delta": delta}
+    except gw.MissingGitObject as exc:
+        if args.action != "inspect":
+            raise
+        reasons.append(str(exc))
+        statistics = {"files": None, "lines": None, "reasons": [str(exc)], "verdict": None, "delta": None}
     if change and change["status"] == "diverged":
         reasons.insert(0, change["message"])
     if args.action == "inspect":
-        files, lines = (diff_stats(root, None, config.workflow.review, span=f"{base_head}...{task_head}")
-                        if gw._merge_base(root, task_head, base_head) else ([], 0))
         warning = gw.tracking_base_warning(root, base)
         return {"task": task.id, "branch": branch, "base": base,
                 "head": task_head, "base_head": base_head,
                 "integrated": integrated, "base_change": change, "blockers": reasons,
                 "warnings": [warning] if warning else [],
                 "configuration": configuration_summary(config), "scope": saved.get("scope"),
-                "review": {"files": len(files), "lines": lines,
-                           "reasons": review_reasons(config.workflow.review, tasks, files, lines),
-                           "verdict": saved.get("review", {}).get("verdict"), "delta": delta},
-                "max_rounds": config.workflow.review.max_rounds}
+                "review": statistics, "max_rounds": review.max_rounds}
     if reasons:
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))
+    url = gw.preflight_local_publication(root, base) if config.workflow.auto_push else None
     if gw.local_branch_head(root, branch) != task_head:
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
     if not integrated:
@@ -101,7 +114,7 @@ def operate(args, root, config, adapter, task):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
     if gw.local_branch_head(root, base) != (base_head if integrated else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
-    publication = _publish(root, config, task, base, task_head, saved.get("base_head") if staged else None)
+    publication = _publish(root, task, base, task_head, saved.get("base_head") if staged else None, url)
     adapter.set_state(task, "Done")
     return after_done({"task": task.id, "state": "Done",
                        "merge": {"base": base, "head": task_head}, "publication": publication},

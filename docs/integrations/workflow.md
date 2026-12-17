@@ -785,24 +785,35 @@ accepted head and, with `auto_push` on, pushes exactly that commit to origin
 before marking the parent Done. Task branches are never pushed. There is no
 pull request, so every review round is local.
 
-Inspect before reviewing the parent. Local inspection compares local refs
-without querying Git origin. A diverged base can have a clean integration
-preview or conflicts reported by path. Repository merge settings such as
-custom drivers can make a safe preview unavailable. Integrate the current
-base on the task branch and resolve conflicts there. Inspect again, validate and review
-the resulting head before landing. A child uses its parent as the integration
-target, so review or finish it after integrating any finished sibling changes
-from the parent. Check the parent against its own base when you return to it.
+Inspect before reviewing the parent. Both local inspect commands use the
+default branch recorded in `refs/remotes/origin/HEAD` and disable Git transport,
+including lazy fetch in partial clones. If Git reports a missing object,
+materialize it while online or use a complete clone, then inspect again.
+Statistics remain unavailable until Git can read the full diff and any
+incremental review range.
+
+A diverged base can have a clean integration preview or conflicts reported by
+path. The preview can be unavailable when Git reports external attributes,
+custom merge settings, or missing objects. Integrate the current base on the
+task branch and resolve conflicts there. Inspect again, validate and review the
+resulting head before landing. A child uses its parent as the integration target,
+so review or finish it after integrating any finished sibling changes from the
+parent. Check the parent against its own base when you return to it.
 
 Parent resume, return from a child, and both parent inspect commands warn
 when the last known `refs/remotes/origin/<base>` contains commits outside the
 local base. Check live origin and reconcile the local base before reviewing.
 The tracking ref may be stale. The fast-forward gate still uses the local base.
 
-Publication checks the live default branch and head at origin independently
-of the fetch-tracking ref. If local refs moved, inspect the local branches.
-If live origin changed, fetch and inspect it before retrying. A retry checks
-the exact accepted head before it continues with publication.
+Local merge uses the same recorded default branch as inspection. With
+`auto_push` on, it verifies that branch is still the live default before moving
+local refs. Publication independently checks the live default and head again.
+If the default changed, verify the new default, refresh the recorded
+`refs/remotes/origin/HEAD` (for a fetch origin that matches the push destination,
+use `git fetch origin` and `git remote set-head origin --auto`), then inspect
+again. If local refs moved, inspect the local branches. If the live base tip
+changed, fetch and inspect it before retrying. A retry checks the exact accepted
+head before it continues with publication.
 
 ```bash
 agent-box workflow land PARENT inspect    # derived refs and blockers
