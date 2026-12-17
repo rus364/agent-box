@@ -1,6 +1,7 @@
 """Opt-in real CLI smoke with disposable Git, tracker, forge and model fixtures."""
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,6 +18,7 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parent.parent
 PROVIDERS = ("agy", "claude", "codex", "mcode")
+PUBLIC_LAUNCH = ("agy", "claude")
 STAGES = ("claim", "delegate", "validate", "review", "sync", "finish", "land")
 TASK = """## Goal
 
@@ -30,6 +32,7 @@ KEY = "synthetic-only"
 REFERENCE = "Sample reference: total.txt lists the complete total."
 PROMPT = b"Run the seven approved stages of the disposable garden project."
 CHECK_CONTENTS = 'from pathlib import Path; assert Path("total.txt").read_bytes() == b"14\\n"'
+STAGE_COMMAND = "python3 ../stage.py"
 
 
 class SmokeError(RuntimeError):
@@ -127,7 +130,7 @@ def fixture_home(home=None):
 def fixture_cli(home, args):
     require(Path.cwd() == home / "repo", "Workflow CLI must run in the fixture checkout")
     isolated_paths(home)
-    from agent_box import cli, git_workflow, github_workflow, runtime
+    from agent_box import agy, cli, external_launch, git_workflow, github_workflow, runtime
     from agent_box.tracker.github import GitHubAdapter
 
     def local_gh(repo, *command, json_output=False):
@@ -170,20 +173,49 @@ def fixture_cli(home, args):
             return info
         raise SmokeError("Unexpected fixture forge command")
 
+    external_settings = agy.external_settings
+
+    def fixture_agy_settings(model):
+        # The bundled CLI reads the command grant from the external overlay.
+        return external_settings(model) | {"permissions": {"allow": [f"command({STAGE_COMMAND})"]}}
+
+    fixture_permissions = (patch.object(agy, "external_settings", fixture_agy_settings)
+                           if args[:3] == ["_external", "fixture", "agy"] else nullcontext())
     with (
+        fixture_permissions,
         patch.object(GitHubAdapter, "repository", lambda self: "octo/app"),
         patch.object(git_workflow, "github_origin", lambda repo: "octo/app"),
         patch.object(github_workflow, "gh", local_gh),
         patch.object(runtime, "helper", lambda container=None: launch_script("_cli")),
+        patch.object(external_launch, "SESSION_TEMP_ROOT", home / "tmp"),
     ):
         sys.argv[1:] = args
         return cli.main()
 
 
+def stage_environment(home, settings):
+    from agent_box.external_launch import BASELINE_ENV
+    from agent_box.sessions import SESSION_MARKERS
+
+    env = fixture_env(home, Path(settings["state"]), settings["search"])
+    env.update({name: os.environ[name] for name in SESSION_MARKERS.values() if os.environ.get(name)})
+    if settings["coordinator"] in PUBLIC_LAUNCH:
+        # Require the child CLI's launcher handoffs. The seed and saved settings
+        # would let workflow commands appear to work after a dropped snapshot.
+        for name, directory in (("AGENT_BOX_RUNTIME_CONFIG", home / "state/runtime/tracker/sessions"),
+                                (BASELINE_ENV, home / "tmp")):
+            value = os.environ.get(name, "")
+            path = Path(value)
+            require(path.is_file() and path.resolve().is_relative_to(directory),
+                    f"Coordinator stage did not inherit the fixture {name}")
+            env[name] = value
+    return env
+
+
 def stage_step(home, stage):
     repo = home / "repo"
     settings = read_json(home / "smoke.json")
-    env = fixture_env(home, Path(settings["state"]), settings["search"])
+    env = stage_environment(home, settings)
     stages = home / "stages"
     prior = stages.read_text().split() if stages.exists() else []
     require(prior + [stage] == list(STAGES[:len(prior) + 1]), "Unexpected stage order")
@@ -213,10 +245,24 @@ def stage_step(home, stage):
         wf("begin")
         require(tracker("get", "--no-comments")["state"] == "In progress", "Claim did not apply")
         report = wf("inspect", "--author", "fixture")
-        print("worker backend", report["execution"]["worker"].get("for_this_session"))
+        if settings["coordinator"] in PUBLIC_LAUNCH:
+            provider = report["session_provider"]
+            require(provider == settings["coordinator"],
+                    "Workflow inspect did not detect the coordinator's native CLI session")
+            require(report["configuration"]["source"] == {
+                "kind": "runtime", "path": env["AGENT_BOX_RUNTIME_CONFIG"],
+            }, "Workflow inspect did not use the launcher snapshot")
+            backend = report["execution"]["worker"].get("for_this_session")
+            require(backend == "managed", "Workflow inspect did not select a managed worker")
+            write_json(home / "session.json", {"provider": provider, "configuration": "runtime", "worker": backend})
     elif stage == "delegate":
-        wf("delegate", "--role", "worker", "--brief", str(home / "task.md"), "--write-path",
-           "total.txt", "--output", "reference")
+        result = wf("delegate", "--role", "worker", "--brief", str(home / "task.md"), "--write-path",
+                    "total.txt", "--output", "reference")
+        route = result.get("route", {})
+        require(route.get("provider") == ("claude" if settings["coordinator"] == "agy" else "agy")
+                and route.get("api_provider") == "fixture" and route.get("model") == "worker"
+                and result.get("failures") == [] and "response_path" in result,
+                "Delegate did not complete the configured managed worker without fallback")
         check_file()
     elif stage == "validate":
         check_file()
@@ -270,6 +316,8 @@ def command_failure(output):
 
 def stage_server(home):
     # Native Codex and MiniMax shell access is unnecessary for ordered stages.
+    settings = read_json(home / "smoke.json")
+    env = stage_environment(home, settings)
     for line in sys.stdin:
         request = json.loads(line)
         if "id" not in request:
@@ -287,11 +335,8 @@ def stage_server(home):
         elif method == "tools/call":
             step = request["params"]["arguments"]["step"]
             require(request["params"]["name"] == "stage" and step in STAGES, "Unknown stage tool call")
-            # MCP child processes may drop variables. Rebuild from the fixture's own settings.
-            settings = read_json(home / "smoke.json")
-            env = fixture_env(home, Path(settings["state"]), settings["search"])
             try:
-                process(launch_script("_stage", step), label=f"stage {step}", timeout=150,
+                process(launch_script("_stage", home, step), label=f"stage {step}", timeout=150,
                         env=env, cwd=home / "repo")
             except SmokeError as error:
                 result = dict(content=[dict(type="text", text=str(error))], isError=True)
@@ -323,7 +368,7 @@ class ModelFixture:
                         + (f": {failure.read_text()}" if failure.exists() else ""))
                 print("STAGE OK", STAGES[index - 1], flush=True)
             return [
-                ("Bash", {"command": f"python3 ../stage.py {stage}"})
+                ("Bash", {"command": f"{STAGE_COMMAND} {stage}"})
                 if self.coordinator in ("agy", "claude") else ("stage", {"step": stage})
                 for stage in STAGES
             ], "Steps finished."
@@ -432,7 +477,7 @@ class ModelFixture:
 
 
 def setup(home, env, roles, landing, url):
-    from agent_box import config, external_config, text_delivery
+    from agent_box import agy, config, external_config, runtime, text_delivery
     from agent_box.errors import AgentBoxError
     from agent_box.launch_options import parse_spec
 
@@ -463,7 +508,18 @@ def setup(home, env, roles, landing, url):
         text_delivery.require_store(settings)
     except AgentBoxError as exc:
         raise SmokeError(str(exc)) from None
-    config.save_config(settings)
+    options = read_json(home / "smoke.json")
+    if options["coordinator"] in PUBLIC_LAUNCH:
+        container = options["mode"] == "box"
+        if container and options["coordinator"] == "agy":
+            require(runtime.KEEPER_PATH.is_file(), "Box Antigravity launch requires the mounted launcher checkout")
+            require(agy.state_mounted(), "Box Antigravity launch requires a private writable .gemini bind mount")
+            settings._agy_state_mounted = True
+        # The fixture endpoints live inside the current namespace in both modes.
+        settings.box.network.mode = "host"
+        runtime.sync_tracker_runtime(settings, home / "seed", policy=True, container=container)
+    else:
+        config.save_config(settings)
 
     repo = home / "repo"
     repo.mkdir()
@@ -479,8 +535,8 @@ def setup(home, env, roles, landing, url):
     )
     (home / "pr.md").write_text("The sample garden has fourteen pots.")
     entry = home / "stage.py"
-    entry.write_text(f"import os, sys\ncommand = {launch_script('_stage')!r}\n"
-                     "os.execv(command[0], [*command, *sys.argv[1:]])\n")
+    entry.write_text(f"import os, sys\nfrom pathlib import Path\ncommand = {launch_script('_stage')!r}\n"
+                     "os.execv(command[0], [*command, str(Path(__file__).resolve().parent), *sys.argv[1:]])\n")
 
     git(repo, "init", "-q", "-b", "main", env=env)
     git(repo, "config", "user.name", "Demo", env=env)
@@ -495,19 +551,14 @@ def setup(home, env, roles, landing, url):
 
 
 def launch_coordinator(home, env, provider, executable, settings):
-    from agent_box import external_launch, paths
+    from agent_box import external_launch
 
-    private = home / "coordinator"
-    private.mkdir()
     if provider == "agy":
-        profile = paths.agy_settings_path()
-        profile.parent.mkdir(parents=True)
-        write_json(profile, {"permissions": {"allow": ["command(python3 ../stage.py)"]}})
         args = ["--output-format", "json", "-p", PROMPT.decode()]
     elif provider == "claude":
         args = ["-p", "--model", "actor", "--output-format", "json", "--no-session-persistence",
                 "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--permission-mode",
-                "dontAsk", "--safe-mode", "--tools", "Bash", "--allowedTools", "Bash(python3 ../stage.py:*)"]
+                "dontAsk", "--safe-mode", "--tools", "Bash", "--allowedTools", f"Bash({STAGE_COMMAND}:*)"]
     elif provider == "codex":
         server = launch_script("_mcp", home)
         args = ["exec", "--json", "--ephemeral", "--sandbox", "read-only", "--disable", "shell_tool",
@@ -517,6 +568,15 @@ def launch_coordinator(home, env, provider, executable, settings):
     else:
         args = ["exec", "--permission", "smart", "--no-ptc", "--input", "-", "--output-format", "json"]
 
+    if provider in PUBLIC_LAUNCH:
+        command = launch_script("_cli", "--host", "--no-tmux", "ext", "fixture", provider, *args)
+        environment = env | {"AGENT_BOX_RUNTIME_CONFIG": str(home / "seed/config.json")}
+        process(command, input="" if provider == "agy" else PROMPT.decode(), env=environment,
+                cwd=home / "repo", timeout=240, label=f"{provider} agent-box launch")
+        return
+
+    private = home / "coordinator"
+    private.mkdir()
     command, environment = external_launch.prepare([executable, *args], "fixture", provider, settings, private, env)
     if provider == "mcode":
         server = launch_script("_mcp", home)
@@ -528,7 +588,9 @@ def launch_coordinator(home, env, provider, executable, settings):
 
 def verify(fixture, env, repo_id, landing):
     home = fixture.home
-    require((home / "stages").read_text().split() == list(STAGES), "Incomplete stage sequence")
+    stages = home / "stages"
+    require(stages.is_file(), "Coordinator exited without completing any workflow stage")
+    require(stages.read_text().split() == list(STAGES), "Incomplete stage sequence")
     task = fixture.tracker.issues[(repo_id, 1)]
     require(task["status"] == "Done" and task["state"] == "CLOSED", "Fixture issue was not closed")
     require(len(task.get("comments", [])) == 1 and REFERENCE in task["body"],
@@ -548,6 +610,12 @@ def verify(fixture, env, repo_id, landing):
         require(read_json(home / "pr.json")["state"] == "MERGED", "Fixture PR was not merged")
     print("ROUTES", " ".join(f"{key}={value}" for key, value in fixture.roles.items() if key != "scout"),
           f"review={review['verdict']} tracker=Done/CLOSED head={head}", flush=True)
+    if fixture.coordinator in PUBLIC_LAUNCH:
+        session = read_json(home / "session.json")
+        require(not (home / "agent-config/config.json").exists(), "Fixture launch wrote a saved host configuration")
+        print("LAUNCH", " ".join(f"{key}={value}" for key, value in session.items()), flush=True)
+    else:
+        print("TRANSPORT", fixture.coordinator, flush=True)
 
 
 def run_fixture(home):
@@ -590,14 +658,31 @@ def run_fixture(home):
     print("VERIFIED", options["mode"], landing, actor, flush=True)
 
 
+def box_agy_home(home):
+    def private(directory):
+        return (directory.is_dir() and directory.resolve() == directory
+                and directory.stat().st_uid == os.getuid() and not directory.stat().st_mode & 0o077)
+
+    gemini = home / ".gemini"
+    require(home.parent == Path("/tmp") and home.name.startswith("ab-flow-")
+            and private(home) and private(gemini) and set(home.iterdir()) == {gemini}
+            and not any(gemini.iterdir()), "--agy-home requires a private fixture directory with only an empty .gemini mount")
+    return home
+
+
 def main(argv):
     if argv and argv[0] in ("_fixture", "_cli", "_stage", "_mcp"):
         action, *args = argv
-        home = fixture_home(Path(args[0]) if action == "_mcp" else None)
+        if action in ("_mcp", "_stage"):
+            require(args, "Internal helper requires a fixture directory")
+            home = fixture_home(Path(args.pop(0)))
+        else:
+            home = fixture_home()
         if action == "_fixture":
             return run_fixture(home)
         if action == "_cli":
             return fixture_cli(home, args)
+        isolated_paths(home)
         if action == "_stage":
             require(len(args) == 1 and args[0] in STAGES, "Unknown fixture stage")
             try:
@@ -619,6 +704,8 @@ def main(argv):
                         help="Antigravity coordinator only, default agy")
     parser.add_argument("--work-store", type=Path,
                         help="Empty private bind mount for disposable workflow state in box mode")
+    parser.add_argument("--agy-home", type=Path,
+                        help="Private home bind with an empty writable .gemini bind for an agy box coordinator")
     args = parser.parse_args(argv)
     if not args.run:
         parser.error("--run is required to execute the smoke")
@@ -628,11 +715,15 @@ def main(argv):
         parser.error("--mode box must run inside the disposable Podman box and --mode host outside it")
     if (args.mode == "box") != (args.work_store is not None):
         parser.error("--work-store is required in box mode and uses the empty disposable bind mount")
+    if (args.mode == "box" and args.coordinator == "agy") != (args.agy_home is not None):
+        parser.error("--agy-home is required for an agy box coordinator")
 
     # Anchor lookup before changing working directories. Child processes receive only
     # the private fixture inputs, including a PATH chosen by the caller.
     search = os.pathsep.join(str(Path(entry).absolute()) for entry in os.get_exec_path())
-    with tempfile.TemporaryDirectory(prefix="ab-flow-", dir="/tmp") as directory:
+    home_context = (nullcontext(box_agy_home(args.agy_home)) if args.agy_home else
+                    tempfile.TemporaryDirectory(prefix="ab-flow-", dir="/tmp"))
+    with home_context as directory:
         home = Path(directory)
         state = home / "workflow"
         if args.work_store is not None:

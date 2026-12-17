@@ -2,8 +2,8 @@
 
 Start with [Antigravity sign-in and workspace state](../usage.md#antigravity-cli).
 Use `agent-box agy` in a rootless workspace box or `agent-box --host agy`
-with the installed host CLI. `--host agy` inside a managed box still uses the
-box binary and requires its workspace state for built-in billing.
+with the installed host CLI. `--host agy` inside a managed box uses the bundled
+binary and requires the Antigravity state mount for conversations.
 
 ## Orchestration in Antigravity
 
@@ -34,7 +34,9 @@ When another coordinator issues a native worker handoff, it checks that the
 checkout is available at issuance. Only that coordinator observes the
 worker's completion. Wait for the native worker to finish before issuing
 another write, including a managed launch. For checkout-wide exclusion across
-coordinator sessions, use managed workers in all of those sessions.
+coordinator sessions, use managed workers in every session. They must resolve
+the same checkout path and share the underlying `WORKFLOW_STATE` directory
+selected by `AGENT_BOX_WORKFLOW_STATE`.
 
 **Assigned worker, scout, reviewer or sync.** All `agy` candidates run in a
 separate managed CLI process in both modes. Agent-box installs no native
@@ -129,11 +131,15 @@ version, environment and account.
 | [Pick model, effort and speed](workflow.md#models-and-routing) | Catalog, manual ID, supported effort/speed | Catalog, manual ID, supported effort/speed | Bundled suggestions, model effort, `inherit` speed | `agy models` or manual ID, with `none` through `max` as supported and `inherit` speed. Use `default` when the ID encodes effort. | `test_model_catalog`, `test_launch_options` and the real single pin/pair probe above. Managed aliases and Orchestrator are excluded. A catalog listing alone supplies no runtime or billing evidence. |
 | [Route by tier, pins, reserve or vendor weight](workflow.md#models-and-routing) | Built-in/vendor reserve and weighted routing | Same | Token Plan windows. API billing has no reserve. | Gemini/third-party OAuth pools. API-key routes have no subscription reserve. Set the `agy` or named vendor weight. | `test_routing`, `test_launch_options`, `test_agy_usage` and `test_agy_workflow` cover precedence, pool selection, eligible weights and scoped fallback. Live exhaustion and weighted scheduling remain unverified. |
 | [Delegate implementation or research](workflow.md#roles) | Eligible native profile or managed | Same | Managed worker and eligible [native scout](minimax.md#native-scout) or managed scout | Managed worker and scout, with `--write-path` for each worker grant | Both directions below. Real Antigravity scout on a host account and scoped fixture checks. Native Antigravity role delivery remains unverified. |
-| [Keep one writer and enforce role scope](workflow.md#roles) | Coordinator serializes native writers. Managed workers hold the work lock. | Same | Scoped managed workers hold the lock. Scouts are read-only. | Scoped managed workers hold the lock. Scouts and reviewers are read-only. Sync has scoped tracker tools. | Native issuance checks availability only. An active native worker is invisible to a second workflow session. `test_agy_workflow` and `test_workflow_delegate` cover denied writes, managed overlap and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
+| [Keep one writer and enforce role scope](workflow.md#roles) | Coordinator serializes native writers. Managed workers hold the work lock. | Same | Scoped managed workers hold the lock. Scouts are read-only. | Scoped managed workers hold the lock. Scouts and reviewers are read-only. Sync has scoped tracker tools. | Cross-session exclusion requires the same resolved checkout path and underlying `WORKFLOW_STATE`. Native issuance checks availability only. An active native worker is invisible to a second workflow session. `test_agy_workflow` and `test_workflow_delegate` cover denied writes, managed overlap and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
 | [Get a fresh independent review](workflow.md#review) | Eligible fresh native or separate managed reviewer | Same, with automatic memories disabled for owned reviewer profiles | Configured managed reviewer | Assigned `agy` reviewers run managed. An Antigravity coordinator uses a configured managed reviewer for local review. | Real binaries consumed review evidence and produced fixture-driven `PASS` in both modes below. `test_agy_workflow` and `test_workflow_review` cover denied/incomplete results and review acceptance. Live Antigravity model judgment remains unverified. |
 | [Require staged final review](workflow.md#final-reviewer) | Ordinary PASS advances to the configured final reviewer unless already given by that reviewer | Same | Same, with a managed final reviewer when selected | Same, with a separate managed Antigravity final reviewer when selected | Regression tests cover the second verdict, stale head and fork rejection, local guarded merge and PR fork verification. The mixed-provider fixture below checks one managed review per run. A two-stage run using each real CLI remains unverified. |
 | [Use GitHub cloud review](workflow.md#cloud-review-in-the-pull-request) | `@claude review` or configured `@codex review` | Same | Same cloud reviewer choices | Same cloud reviewer choices. Use `workflow review TASK --managed` to request configured local review for the PR. | `test_github_workflow` covers cloud review. The PR evidence below used local managed reviewers and a simulated forge. The cloud bot choices are Claude and Codex. Live cloud verdicts remain unverified in these runs. |
 | [Run Plan sync](workflow.md#plan-sync) | Managed | Eligible native profile or managed | Managed | Managed, with assigned tracker reads and updates | Sync ran in both directions below against a fixture tracker. Codex- and MiniMax-coordinated runs each verified one description edit and one comment. `test_agy_workflow` and `test_provider_runner` cover scope and tool error boundaries. Live sync with a real tracker was outside the probes. |
+| [Use the review budget](workflow.md#verdicts-and-acceptance) | `workflow review-budget` for native, managed or cloud review | Same | Same for managed or cloud review | Same for managed or cloud review | `test_workflow_review` verifies the shared policy. Verdicts spend the per-task budget, two consecutive failures stop further review, and an explicit extension preserves the prior acceptance. The smoke records one normal verdict per run. Budget exhaustion with real CLIs remains unverified. |
+| [Approve the validated head](workflow.md#verdicts-and-acceptance) | `workflow approve` with a human's decision | Same | Same | Same | `test_local_workflow` verifies the explicit approval expires after a new commit. `test_github_workflow` verifies a human GitHub approval applies to its exact reviewed head and that successful validation is still required. Explicit human approval was outside the mixed smoke. |
+| [Reconcile a result](workflow.md#review) | `workflow review-result` and `workflow sync --reconcile` | Same, including native sync receipts | Same | Same for managed review and sync receipts | `test_workflow_review` verifies managed review receipts survive interruption and cannot overwrite a newer round. `test_plan_sync` verifies conflicting or uncertain tracker writes need checked recovery and cannot credit a newer head. Interrupted real CLI review or sync recovery was outside the smoke. |
+| [Read paged assignments and results](workflow.md#text-delivery) | Native handoff and bounded managed delivery | Same | Native scout handoff and verified paged child answer, plus managed delivery | Bounded managed delivery through scoped tools | Mixed reviewers below read through `END OF TEXT` and observed the diff addition. `test_workflow_text_delivery` verifies refusal before launch and reference delivery with saved originals. `test_text_delivery` verifies lossless paging and bounded reads. Oversized CLI responses remain unverified in the smoke. |
 | [Pause and resume task work](workflow.md#stopping-and-resuming-work) | `workflow pause` and `workflow resume` | Same | Same | Same | Shared workflow tests cover local-only and remote checkpoints, unchanged lifecycle, clean base checkout and exact-head resume from the same checkout or a fresh clone. This is task resumption. Native conversation recovery has separate evidence above. A pause/resume run driven by each real CLI remains unverified. |
 | [Land locally or through GitHub](workflow.md#landing) | `workflow land TASK merge` and `ab-pr` for GitHub | Same | Same | Same | Reviewed HEAD reached bare origin and the fixture tracker closed in both modes. See `test_local_workflow` and `test_github_workflow`. Public PR, public push and live CI or branch protection remain unverified. |
 
@@ -176,13 +182,25 @@ agent-box `33ade1a` also verified one tracker description edit each.
 | Codex | Antigravity | Separate Codex | Antigravity | `63935eb` | `395fce8` | `9224044` | `9dc5f40` |
 | MiniMax | Antigravity | Separate Codex | Antigravity | `23064ba` | `cace486` | `bdd15c5` | `8dca499` |
 
-The commit IDs identify the heads in the disposable runs. These runs verify
-workflow transport, scope, acceptance and landing with scripted decisions.
-Live provider judgment, public GitHub PR integration and account billing remain
-unverified for these mixed-provider paths.
+The commit IDs identify the heads from the direct CLI transport fixture.
+Those runs verify workflow transport, scope, acceptance and landing with
+scripted decisions. Live provider judgment, public GitHub PR integration
+and account billing remain unverified for these mixed-provider paths.
 [Mixed workflow record](https://github.com/rus364/agent-box/issues/124#issuecomment-7794365013),
 [rootless and PR record](https://github.com/rus364/agent-box/issues/124#issuecomment-7795742817),
 [Codex and MiniMax coordinator record](https://github.com/rus364/agent-box/issues/153#issuecomment-7798057725).
+
+The launcher reruns below verified actual Antigravity and Claude session
+identity from their tool processes. All ten runs printed `LAUNCH` with
+`configuration=runtime` and `worker=managed`. Each run applied the independent
+fixture `PASS`, made one sync description edit and journal comment, and closed
+the tracker issue after the reviewed head reached the bare origin.
+
+| Coordinator | Independent reviewer | Host local | Host simulated PR | Rootless local | Rootless simulated PR |
+| --- | --- | --- | --- | --- | --- |
+| Antigravity | Separate Antigravity | `c773da3` | `ca38006` | `ea63e60` | `64ca78a` |
+| Antigravity | MiniMax | — | `068df30` | — | `6bd5b09` |
+| Claude | Codex | `9916b14` | `01c1fd3` | `c047dd5` | `a7ee4e1` |
 
 #### Reproduce with disposable fixtures
 
@@ -202,9 +220,16 @@ by default and supports `--reviewer mcode` for the alternate route. The
 script creates private temporary state, profiles and Git repositories. It
 uses synthetic credentials, loopback model and tracker responses, and
 process-local forge stubs backed by a bare file origin. The selected CLI
-drives the seven stages from claim through landing. Success prints
-`VERIFIED` with the launch mode, landing path and coordinator after the
-reviewed head reaches the origin and the tracker closes.
+drives the seven stages from claim through landing. Antigravity and Claude
+start through `agent-box --host --no-tmux ext fixture` with a private rendered
+seed. Antigravity's fixture overlay grants `command(python3 ../stage.py)`.
+Each stage must inherit the new snapshot and named API baseline.
+`workflow inspect` must detect the CLI's own session marker, read the runtime
+configuration and select a managed worker. `LAUNCH` records these checks.
+Codex and MiniMax drive the independent MCP transport fixture and print
+`TRANSPORT`. Those runs make no launcher or MCP session identity claim.
+Every run verifies the managed worker's returned provider and model, then
+prints `VERIFIED` after the reviewed head reaches the origin and the tracker closes.
 
 For the rootless check, use a locally built agent-box image with all four
 CLIs present. The example uses the image tag from the verification runs.
@@ -212,24 +237,29 @@ Run from the checkout root.
 
 ```bash
 (
-  work_store=$(mktemp -d)
-  trap 'rm -rf -- "$work_store"' EXIT
+  set -e
+  fixture=$(mktemp -d)
+  trap 'rm -rf -- "$fixture"' EXIT
+  mkdir -m 700 "$fixture/workflow" "$fixture/home" "$fixture/gemini"
   podman run --rm --pull=never --network none --userns=keep-id \
     -v "$PWD/agent_box:/usr/local/lib/agent-box/agent_box:ro" \
     -v "$PWD/tests:/usr/local/lib/agent-box/tests:ro" \
-    -v "$work_store:/workstore:rw" \
+    -v "$fixture/workflow:/workstore:rw" \
+    -v "$fixture/home:/tmp/ab-flow-agy:rw" \
+    -v "$fixture/gemini:/tmp/ab-flow-agy/.gemini:rw" \
     -w /usr/local/lib/agent-box \
     localhost/agent-box-124:lab \
     python3 tests/smoke_mixed_workflow.py --run --mode box --coordinator agy \
-    --landing github --work-store /workstore
+    --landing github --work-store /workstore --agy-home /tmp/ab-flow-agy
 )
 ```
 
-Repeat with each coordinator and landing path to cover the main table.
-The store is an empty private disk-backed bind for workflow state and review
-receipts. The shell removes it after the container exits.
-The container has only loopback networking. Both modes exercise real CLI
-tool calls and Git while provider responses and the PR server are scripted.
+Repeat with each coordinator and landing path to cover the main table. Reserve
+the two home mounts and `--agy-home` for the Antigravity coordinator. It uses
+the nested `--host` path, the bundled binary and a private `.gemini` mount.
+The dedicated workflow bind holds workflow state and review receipts. The
+shell removes the fixture files after the container exits. The container has
+only loopback networking.
 
 ### Repeat focused checks
 

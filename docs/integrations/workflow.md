@@ -188,7 +188,10 @@ available at issuance and releases it when the handoff returns. Agent-box
 does not track the native worker after handoff, so a second session cannot
 detect it through the workflow. The coordinator serializes native work through
 completion. Choose managed workers for process-enforced exclusion between
-workflow operations. All assigned Antigravity roles run managed.
+workflow operations. Participating sessions must resolve the same checkout
+path and share the same underlying workflow state directory (`WORKFLOW_STATE`,
+selected by `AGENT_BOX_WORKFLOW_STATE`). Separate state stores use separate
+locks. All assigned Antigravity roles run managed.
 
 ## Models and routing
 
