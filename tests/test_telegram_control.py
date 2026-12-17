@@ -1,6 +1,7 @@
 """Exercise Telegram control without live credentials, network or user tmux."""
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
+import html
 import json
 from pathlib import Path
 import shutil
@@ -22,7 +23,7 @@ class TelegramControlTests(unittest.TestCase):
         self.service = notify_service.Service()
         self.api = mock.Mock(return_value={"ok": True, "result": {"message_id": 71}})
         self.bot = control.Bot(self.service, "fake", -101, 202, "", request=self.api)
-        self.service.bots[("fake", -101, 202, "")] = self.bot
+        self.service.bots["fake"] = self.bot
         self.message_id = 100
         self.one = self.registration("one")
         self.two = self.registration("two")
@@ -112,6 +113,96 @@ class TelegramControlTests(unittest.TestCase):
                 self.service.handle_control(peer, None)
                 peer.sendall.assert_called_once_with(b"1")
             start.assert_called_once_with(self.service.registrations["4" * 64])
+
+    def test_one_poller_keeps_its_proxy_across_launches(self):
+        """Different outbound proxies still allow one bot to list both sessions."""
+        self.service.bots.clear()
+        self.one.proxy = "http://first"
+        self.two.proxy = "http://second"
+        with mock.patch.object(control.Bot, "start") as start, self.service.lock:
+            self.service.start_bot(self.one)
+            self.service.start_bot(self.two)
+        start.assert_called_once()
+        bot = self.service.bots["fake"]
+        polls = 0
+
+        def request(_token, method, body, *, proxy, timeout):
+            nonlocal polls
+            self.assertEqual(proxy, self.one.proxy)
+            if method == "getUpdates":
+                polls += 1
+                self.assertLessEqual(polls, 2)
+                if body["offset"] == -1:
+                    return {"result": []}
+                self.assertEqual(bot.entries(), [self.one, self.two])
+                return {"result": [self.update("/sessions", date=int(time.time()) + 2)]}
+            self.assertEqual(method, "sendMessage")
+            for entry in (self.one, self.two):
+                self.assertIn(entry.control_marker[:12], body["text"])
+            self.service.stopped.set()
+            return {"result": {"message_id": 71}}
+
+        bot.request = request
+        bot.poll()
+
+    def test_conflicting_identity_suspends_polling_until_one_identity_remains(self):
+        """An in-flight update cannot act during a conflict, and the new identity discards backlog."""
+        queued = self.update("/help", date=int(time.time()) + 2)
+        conflict = replace(self.two, credentials=("fake", "-102"), control_user=203)
+        offsets = []
+
+        def request(_token, method, body, **_kwargs):
+            self.assertEqual(method, "getUpdates")
+            offsets.append(body["offset"])
+            if len(offsets) == 1:
+                return {"result": []}
+            if len(offsets) == 2:
+                with self.service.lock:
+                    self.service.registrations["conflict"] = conflict
+                    self.service.start_bot(conflict)
+                self.assertEqual(self.bot.entries(), [])
+                return {"result": [queued]}
+            self.assertEqual((self.bot.chat, self.bot.user), (-102, 203))
+            self.service.stopped.set()
+            return {"result": []}
+
+        def wait(_seconds):
+            with self.service.lock:
+                self.service._drop_registration("one")
+                self.service._drop_registration("two")
+
+        self.bot.request = request
+        with (mock.patch.object(self.service.stopped, "wait", side_effect=wait),
+              mock.patch.object(self.bot, "handle") as handle):
+            self.bot.poll()
+        self.assertEqual(offsets, [-1, 0, -1])
+        handle.assert_not_called()
+
+    def test_sessions_pages_are_bounded_and_list_targets_that_can_be_selected(self):
+        """Paging exposes sessions beyond the first twenty without probing every pane."""
+        entries = [self.one, self.two, *(self.registration(str(i)) for i in range(3, 22))]
+        with mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as fields:
+            self.handle("/sessions")
+            self.assertEqual(fields.call_count, 20)
+            page = self.api.call_args.args[2]["text"]
+            self.assertIn("Page 1 of 2 · /sessions 2", page)
+            self.assertNotIn(entries[-1].control_marker[:12], page)
+            fields.reset_mock()
+
+            self.handle("/sessions 2")
+            fields.assert_called_once_with(entries[-1])
+            page = self.api.call_args.args[2]["text"]
+            self.assertIn("Page 2 of 2 · /sessions 1", page)
+            self.assertIn(entries[-1].control_marker[:12], page)
+            self.assertNotIn(self.one.control_marker[:12], page)
+            fields.reset_mock()
+
+            for number in ("0", "3", "-1", "9" * 5000):
+                self.handle("/sessions " + number)
+                self.assertIn("Choose a page", self.api.call_args.args[2]["text"])
+            fields.assert_not_called()
+            self.handle("/select " + entries[-1].control_marker[:12])
+            self.assertIs(self.bot.selected, entries[-1])
 
     def test_poll_discards_backlog_and_duplicate_updates(self):
         """Starting or reconnecting consumes the backlog without executing commands."""
@@ -339,6 +430,72 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertEqual(json.loads(hook.recv(1024)), expected)
                 self.assertEqual(hook.recv(1), b"")
 
+    def test_provider_remote_sessions_keep_screens_and_native_decisions_without_text(self):
+        """A phone turn may have no terminal activity for the completion guard to detect."""
+        self.one.origin = replace(self.one.origin, provider_remote=True)
+        self.bot.connected = True
+        screen = self.screen()
+        with (mock.patch.object(control, "pane_fields", return_value=screen.fields) as fields,
+              mock.patch.object(control, "capture", return_value=(screen, b"visible")),
+              mock.patch.object(control, "send_text") as send):
+            self.service.notice_receipt(self.one, "finished", 0, None, (time.monotonic(), 11))(11)
+            fields.assert_not_called()
+            self.assertIsNone(self.one.turn)
+            self.handle("/select " + self.one.control_marker[:12])
+            self.assertIs(self.bot.selected, self.one)
+            self.handle("/screen", reply=11)
+            self.assertIn("visible", self.api.call_args.args[2]["text"])
+            self.assertIn(html.escape(control.PROVIDER_REMOTE), self.api.call_args.args[2]["text"])
+            self.handle("text", reply=11)
+            self.handle("text", reply=71)
+            send.assert_not_called()
+
+            hook, peer = socket.socketpair()
+            with hook, peer:
+                hook.settimeout(1)
+                prompt = notify_service.Prompt(peer, "native-permission", time.monotonic() + 20)
+                self.one.prompt = prompt
+                self.service.notice_receipt(self.one, prompt.kind, 0, prompt, (time.monotonic(), 11))(12)
+                self.handle("/allow", reply=12)
+                self.assertEqual(json.loads(hook.recv(1024)), "allow")
+
+    def test_sender_downgrades_delayed_native_notices_without_duplicating_them(self):
+        """A native reply invitation requires a current hook and an origin receipt at send time."""
+        self.bot.connected = True
+        for case, kind, expected in (
+            ("expired", "native-permission", "Permission required in the terminal"),
+            ("canceled", "native-input", "Waiting for input in the terminal"),
+            ("turnover", "native-permission", "Permission required in the terminal"),
+            ("unavailable pane", "native-input", "Waiting for input in the terminal"),
+            ("no hook", "native-permission", "Permission required in the terminal"),
+            ("pending", "native-permission", "Reply /allow or /deny"),
+        ):
+            with self.subTest(case=case):
+                self.bot.receipts.clear()
+                hook, peer = socket.socketpair()
+                with hook, peer:
+                    now = time.monotonic()
+                    deadline = now - 1 if case == "expired" else now + 20
+                    prompt = None if case == "no hook" else notify_service.Prompt(peer, kind, deadline)
+                    self.one.prompt = prompt
+                    generation = self.one.generation
+                    self.service.deliveries.put((self.one, "claude", kind, "detail", "",
+                                                 generation, prompt, (now, int(time.time()))))
+                    self.service.deliveries.put(None)
+                    if case == "canceled":
+                        hook.close()
+                    if case == "turnover":
+                        self.one.prompt = None
+                        self.one.generation += 1
+                    with (mock.patch.object(control, "pane_fields", return_value=None if case == "unavailable pane"
+                                            else self.screen().fields),
+                          mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api):
+                        self.service.send_events()
+                    api.assert_called_once()
+                    self.assertIn(expected, api.call_args.args[2]["text"])
+                    receipt = self.bot.receipts.get(88)
+                    self.assertIs(receipt.prompt if receipt else None, prompt if case == "pending" else None)
+
     def test_local_screen_change_blocks_the_paste_commit(self):
         """Local activity after viewing a screen blocks the paste even with identical visible text."""
         screen = self.screen()
@@ -449,17 +606,18 @@ class TelegramControlTests(unittest.TestCase):
                         self.assertEqual(control.read_screen(self.one), screen)
 
                         (root / "input.redraw").touch()
-                        self.wait_screen(b"UPDATED")
+                        refreshed = self.wait_screen(b"UPDATED")
                         self.bot.selected = self.two
                         self.handle("stale direct reply", reply=11)
                         self.assertIn(control.REFRESH, self.api.call_args.args[2]["text"])
                         self.handle("/screen", reply=11)
-                        self.assertIn("Reply with text.", self.api.call_args.args[2]["text"])
+                        instruction = "Reply with text (one line only)." if refreshed.single_line_only else "Reply with text."
+                        self.assertIn(instruction, self.api.call_args.args[2]["text"])
                         self.assertIn("UPDATED", self.api.call_args.args[2]["text"])
                         self.handle("stale report part", reply=12)
                         self.assertFalse(output.exists())
                         value = '$(echo literal); "quoted" \\ paths'
-                        if screen.single_line_only:
+                        if refreshed.single_line_only:
                             self.handle(value + "\nsecond line", reply=71)
                             self.assertIn("with one line", self.api.call_args.args[2]["text"])
                             self.assertFalse(output.exists())

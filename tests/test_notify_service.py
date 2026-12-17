@@ -357,6 +357,7 @@ class NotificationServiceTests(unittest.TestCase):
 
         @contextmanager
         def registration(origin, _credentials, *, proxy):
+            self.assertTrue(origin.provider_remote)
             actions.append("register")
             yield fixture_route()
             actions.append("release")
@@ -383,7 +384,7 @@ class NotificationServiceTests(unittest.TestCase):
                   mock.patch.object(runtime.herdr, "recover_crash") as recover):
                 def launch():
                     return runtime.host_tmux_launch(Workspace(root, root), "claude", ["claude"], {},
-                                                    "/bin/tmux", herdr_key="a" * 32)
+                                                    "/bin/tmux", herdr_key="a" * 32, provider_remote=True)
                 recover.side_effect = lambda *_: launch()
                 self.assertEqual(launch(), 0)
         self.assertEqual(actions, ["register", "release", "retire", "register", "release"])

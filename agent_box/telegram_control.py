@@ -14,7 +14,6 @@ import time
 import unicodedata
 
 from . import host_podman, sessions
-from .config import telegram_id
 from .errors import AgentBoxError
 
 if TYPE_CHECKING:
@@ -24,13 +23,16 @@ PANE_MARKER = "@agent-box-telegram-pane"
 REPLY_AGE = 300
 UPDATE_AGE = 90
 MAX_RECEIPTS = 512
+SESSION_PAGE_SIZE = 20
 HELP = (
-    "/sessions lists enabled sessions. /select ID selects one. /status checks it. "
+    "/sessions lists enabled sessions. Use /sessions 2 for the next page if available. "
+    "/select ID selects one. /status checks it. "
     "/screen shows its current pane. Reply to a turn notice or its fresh screen to send text. "
     "Reply /allow or /deny to a Claude approval notice. Use the terminal for other dialogs."
 )
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
 REFRESH = "Reply /screen to the same notice or screen. Reply to the new screen when it says Reply with text."
+PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 
 
 # Numeric formats can be reused in tmux's final guard without parsing TUI content.
@@ -188,13 +190,17 @@ class Bot:
         with self.service.lock:
             return self.entries_locked()
 
+    def registrations_locked(self):
+        return [entry for entry in self.service.registrations.values()
+                if entry.control_marker and entry.credentials[0] == self.token]
+
+    @staticmethod
+    def identity(entry):
+        return int(entry.credentials[1]), entry.control_user
+
     def entries_locked(self):
-        entries = [entry for entry in self.service.registrations.values()
-                   if entry.control_marker and entry.credentials[0] == self.token]
-        # Configuration changes can overlap old and new launches. Suspend
-        # access until the bot again has exactly one registration policy.
-        if any((telegram_id(entry.credentials[1], chat=True), entry.control_user, entry.proxy)
-               != (self.chat, self.user, self.proxy) for entry in entries):
+        entries = self.registrations_locked()
+        if any(self.identity(entry) != (self.chat, self.user) for entry in entries):
             return []
         return entries
 
@@ -202,7 +208,7 @@ class Bot:
         return entry.generation == generation and any(entry is item for item in self.entries_locked())
 
     def turn_locked(self, entry, generation):
-        if self.current_locked(entry, generation) and entry.prompt is None:
+        if not entry.origin.provider_remote and self.current_locked(entry, generation) and entry.prompt is None:
             turn = entry.turn
             if turn and turn.expires > time.monotonic():
                 return turn
@@ -225,23 +231,32 @@ class Bot:
         return message_id if type(message_id) is int and message_id > 0 else None
 
     def poll(self):
-        key = (self.token, self.chat, self.user, self.proxy)
         offset = None
         started = 0
         try:
             while not self.service.stopped.is_set():
                 with self.service.lock:
-                    if not self.entries_locked():
-                        # An extant conflicting policy may become usable again.
+                    entries = self.registrations_locked()
+                    if not entries:
+                        # Release the token while holding the registration lock so
+                        # a new launch can start a poller after this one has stopped.
+                        if self.service.bots.get(self.token) is self:
+                            del self.service.bots[self.token]
+                        return
+                    identities = {self.identity(entry) for entry in entries}
+                    if len(identities) != 1:
                         self.connected = False
+                    else:
+                        identity, = identities
+                        if identity != (self.chat, self.user):
+                            self.chat, self.user = identity
+                            self.receipts.clear()
+                            self.selected = None
+                            self.last_message_id = 0
+                            self.connected = False
+                    if not self.connected:
                         offset = None
-                        if not any(entry.control_marker and entry.credentials[0] == self.token
-                                   and (telegram_id(entry.credentials[1], chat=True), entry.control_user, entry.proxy) == key[1:]
-                                   for entry in self.service.registrations.values()):
-                            if self.service.bots.get(key) is self:
-                                del self.service.bots[key]
-                            return
-                if not self.entries():
+                if len(identities) != 1:
                     self.service.stopped.wait(1)
                     continue
                 initializing = offset is None
@@ -252,17 +267,21 @@ class Bot:
                     "allowed_updates": ["message"],
                 }, proxy=self.proxy, timeout=7)
                 updates = payload.get("result") if payload else None
+                with self.service.lock:
+                    if not isinstance(updates, list):
+                        self.connected = False
+                    elif not self.entries_locked() or (not initializing and not self.connected):
+                        continue
+                    else:
+                        self.connected = True
                 if not isinstance(updates, list):
-                    self.connected = False
-                    offset = None
                     self.service.stopped.wait(2)
                     continue
                 if initializing:
                     started = int(time.time()) + 1
                     offset = 0
-                self.connected = True
                 for update in updates:
-                    if self.service.stopped.is_set() or not self.entries():
+                    if self.service.stopped.is_set() or not self.connected or not self.entries():
                         break
                     update_id = update.get("update_id") if isinstance(update, dict) else None
                     if type(update_id) is not int or update_id < offset:
@@ -273,8 +292,8 @@ class Bot:
         finally:
             with self.service.lock:
                 self.connected = False
-                if self.service.bots.get(key) is self:
-                    del self.service.bots[key]
+                if self.service.bots.get(self.token) is self:
+                    del self.service.bots[self.token]
 
     def handle(self, update, *, started):
         message = update.get("message")
@@ -311,13 +330,8 @@ class Bot:
 
         command, _, arg = value.strip().partition(" ")
         entries = self.entries()
-        if command == "/sessions" and not arg:
-            if not entries:
-                return
-            lines = [self.describe(entry) for entry in entries[:20]]
-            if len(entries) > 20:
-                lines.append("Showing the first 20 sessions.")
-            self.say("\n".join(lines)[:4000])
+        if command == "/sessions":
+            self.show_sessions(entries, arg.strip())
         elif command == "/select":
             entry = next((item for item in entries if item.control_marker[:12] == arg), None)
             if entry is None or not pane_fields(entry):
@@ -336,6 +350,22 @@ class Bot:
         else:
             self.say(HELP)
 
+    def show_sessions(self, entries, arg):
+        if not entries:
+            return
+        pages = (len(entries) + SESSION_PAGE_SIZE - 1) // SESSION_PAGE_SIZE
+        if arg and (len(arg) > len(str(pages)) or not arg.isascii() or not arg.isdecimal()
+                    or not 1 <= int(arg) <= pages):
+            self.say(f"Choose a page from 1 to {pages} with /sessions PAGE.")
+            return
+        page = int(arg) if arg else 1
+        start = (page - 1) * SESSION_PAGE_SIZE
+        lines = [self.describe(entry) for entry in entries[start:start + SESSION_PAGE_SIZE]]
+        if pages > 1:
+            navigation = [f"/sessions {n}" for n in (page - 1, page + 1) if 1 <= n <= pages]
+            lines.append(f"Page {page} of {pages} · " + " · ".join(navigation))
+        self.say("\n".join(lines))
+
     def describe(self, entry):
         from .notify_service import AGENTS
 
@@ -345,9 +375,10 @@ class Bot:
         status = "unavailable"
         if fields:
             status = "attached" if fields["session_attached"] != "0" else "detached"
-            if entry.prompt:
+            if (prompt := entry.prompt) and time.monotonic() < prompt.deadline:
                 status += " · Claude prompt"
-        label = "".join(ch for ch in origin.project if ch.isprintable())[:100]
+        # Keep twenty complete rows within Telegram's message limit.
+        label = "".join(ch for ch in origin.project if ch.isprintable())[:56]
         return f"{entry.control_marker[:12]}  {label} · {AGENTS[origin.agent]} · {mode} · {status}"
 
     def show(self, entry, *, generation=None):
@@ -375,7 +406,9 @@ class Bot:
         if len(body) > 3600:
             body = "…\n" + body[-3600:]
         note = "Input is unavailable for this screen. " + TERMINAL
-        if ready:
+        if entry.origin.provider_remote:
+            note = PROVIDER_REMOTE
+        elif ready:
             note = "Reply with text (one line only)." if screen.single_line_only else "Reply with text."
         if (message_id := self.say(f"{escape(note)}\n<pre>{escape(body or ' ')}</pre>", screen=True)):
             self.remember(message_id, Receipt(entry, generation, expires, screen if ready else None))
@@ -395,6 +428,9 @@ class Bot:
             return
         if receipt.prompt:
             self.answer_prompt(receipt, value)
+            return
+        if entry.origin.provider_remote:
+            self.say(PROVIDER_REMOTE)
             return
         if (value.lstrip().startswith(("/", "!")) or len(value) > 4096
                 or any(c != "\n" and unicodedata.category(c).startswith("C") for c in value)):

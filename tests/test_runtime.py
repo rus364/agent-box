@@ -1144,6 +1144,79 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
                         else:
                             runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options)
 
+    def test_host_and_box_mark_phone_control_on_the_notification_target(self):
+        """Record the launch policy without removing the pane's notification control grant."""
+        from contextlib import ExitStack, nullcontext
+        from agent_box import launch_options, project_config
+
+        root = Path(self._state_tmp.name) / "project"
+        root.mkdir()
+        workspace = Workspace(root, root)
+        cases = (
+            ("claude", False, [], [], False),
+            ("claude", True, [], [], True),
+            ("claude", True, ["--no-remote-control"], [], False),
+            ("claude", False, ["--no-remote-control"], ["--rc=mobile"], True),
+            ("claude", False, [], ["--", "--remote-control"], False),
+            ("codex", False, ["--remote-control"], [], True),
+            ("agy", False, [], ["--remote-control"], True),
+            ("agy", False, [], ["--remote-control=false"], False),
+        )
+        for host in (False, True):
+            for agent, enabled, flags, args, expected in cases:
+                config = Config()
+                getattr(config.agents, agent).remote_control = enabled
+                config.host.notifications = NotificationsConfig(
+                    enabled=True, telegram_token="fixture", telegram_chat_id="42",
+                    telegram_control=True, telegram_user_id="43",
+                )
+                options, rest = launch_options.parse([*flags, agent, *args])
+                with self.subTest(host=host, agent=agent, enabled=enabled, flags=flags, args=args), ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
+                    stack.enter_context(mock.patch.object(project_config, "load", return_value={}))
+                    stack.enter_context(mock.patch.object(runtime, "load_config", return_value=config))
+                    stack.enter_context(mock.patch.object(runtime, "resolved_workspace", return_value=workspace))
+                    stack.enter_context(
+                        mock.patch.object(runtime, "workspace_transition_lock", side_effect=nullcontext)
+                    )
+                    stack.enter_context(mock.patch.object(runtime.host_k3s, "inherit"))
+                    stack.enter_context(mock.patch.object(runtime.host_k3s, "reserve", return_value=None))
+                    stack.enter_context(mock.patch.object(runtime.host_podman, "require"))
+                    stack.enter_context(
+                        mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image")
+                    )
+                    stack.enter_context(mock.patch.object(runtime, "desktop_launch", return_value=None))
+                    stack.enter_context(mock.patch.object(runtime, "prepare_repository_guidance"))
+                    box = stack.enter_context(
+                        mock.patch.object(runtime, "launch_in_workspace_container", return_value=0)
+                    )
+                    stack.enter_context(mock.patch.object(runtime.TmuxSession, "finish", return_value=0))
+                    stack.enter_context(
+                        mock.patch.object(runtime.shutil, "which", side_effect=lambda name: f"/fixture/{name}")
+                    )
+                    stack.enter_context(mock.patch.object(runtime.agy, "executable", return_value="/fixture/agy"))
+                    stack.enter_context(mock.patch.object(runtime.agy_settings, "verify_workflow_permissions"))
+                    stack.enter_context(
+                        mock.patch.object(runtime.herdr, "codex_args", side_effect=lambda command, **_: command)
+                    )
+                    stack.enter_context(mock.patch.object(runtime.sys.stdin, "isatty", return_value=True))
+                    stack.enter_context(mock.patch.object(runtime.sys.stdout, "isatty", return_value=True))
+                    native = stack.enter_context(mock.patch.object(runtime, "host_tmux_launch", return_value=0))
+                    if host:
+                        self.assertEqual(runtime.host_main(agent, args, options), 0)
+                        call = native.call_args
+                        self.assertIs(call.kwargs["provider_remote"], expected)
+                        self.assertEqual(call.kwargs["notification_credentials"], ("fixture", "42", 43))
+                    else:
+                        with self.assertRaises(SystemExit) as exited:
+                            runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options)
+                        self.assertEqual(exited.exception.code, 0)
+                        with box.call_args.kwargs["prepare_notifications"]("1" * 64):
+                            call = runtime.notify_service.launch.call_args
+                            self.assertIs(call.args[0].provider_remote, expected)
+                            self.assertTrue(call.args[0].target)
+                            self.assertEqual(call.args[1], ("fixture", "42", 43))
+
     def test_box_marks_only_the_current_claude_safe_mode_session(self):
         """A shared workspace or tmux server may host safe-mode and ordinary Claude sessions together."""
         root = Path(self._state_tmp.name) / "workspace"

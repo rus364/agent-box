@@ -87,7 +87,11 @@ setting, including its bypass list. With that setting disabled, they use the
 launcher's `HTTPS_PROXY` and `NO_PROXY` (the lowercase variables take
 precedence). The launcher resolves whether to bypass the proxy for
 `api.telegram.org` and gives the service its choice privately. Other sessions
-and workspace environment overrides cannot change it.
+and workspace environment overrides cannot change a launch's delivery proxy.
+For session control, one poller serves each bot token and keeps the first
+control-enabled launch's proxy for the poller's lifetime. Launches with the same
+chat and user IDs can join through different delivery proxies. Conflicting chat
+or user IDs suspend control until only one identity remains.
 
 Every workspace box started from the host gets its own read-only event
 directory. It starts empty, so you can opt in on a later launch without
@@ -119,8 +123,9 @@ relaunching to adopt the new transport and clear the old notification environmen
    control-enabled sessions to revoke their grants after turning control off
    or changing the IDs. Use one poller per bot token.
 
-Send `/help` or `/sessions`. For example, send `/select 7e28d91c052a`
-with an ID from the list, then `/status` or `/screen`. A screen shows
+Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
+includes commands for adjacent pages, such as `/sessions 2`. Send
+`/select 7e28d91c052a` with an ID from the list, then `/status` or `/screen`. A screen shows
 visible pane text. Reply to a notification with `/screen` to see its origin
 without changing selection. A reply to any part of a recent report goes to
 that report's session, including when another session is selected.
@@ -132,22 +137,33 @@ and send your text as a reply to the new screen when it says **Reply with
 text**. This works for up to five minutes after a detached completion, while
 the original pane has had no local activity or newer turn. The pane must be
 detached, out of copy mode and accepting input. If tmux reports bracketed paste
-enabled, replies can span multiple lines. If tmux leaves the paste state
-unreported, as tmux 3.6 does, send a single line. If tmux reports bracketed
-paste disabled, enter text in the terminal. Each screen authorizes its own
-reply. Asking for a fresh frame replaces earlier text targets for that turn,
-and sending text consumes the turn.
+enabled, **Reply with text** accepts multiple lines. If tmux leaves the paste
+state unreported, as tmux 3.6 does, the screen says **Reply with text (one line
+only)**. If tmux reports bracketed paste disabled, enter text in the terminal.
+Each screen authorizes its own reply. Asking for a fresh frame replaces earlier
+text targets for that turn, and sending text consumes the turn.
 For an expired or used turn, local activity or an unsupported prompt, return
 to the terminal. Text starting with `/` or `!` is reserved for commands.
 Unquoted Telegram text shows help.
+
+Launches that request [provider Remote Control](remote-control.md), including
+Claude's native `--remote-control` or `--rc` and Antigravity's native
+`--remote-control`, allow selection, screen capture and eligible Claude hook
+responses. Send follow-up text through the provider app or the terminal. A
+phone can start a turn before tmux or the Stop hook reports any activity, so
+Telegram text stays disabled for that launch even if provider setup falls back
+to a local session. For Telegram text, relaunch with `--no-remote-control` and
+omit native remote-control flags. Keep provider phone control off in that session.
 
 When an eligible Claude hook reports a native permission request, reply
 `/allow` or `/deny` to that notice. Claude waits up to 35 seconds for that
 specific hook. A native Claude MCP form requesting one unconstrained string
 can receive a text reply in the same way. Complex forms, sign-in, choice
 menus and prompts with no supported native response need the terminal. The
-usual terminal dialog can continue when the hook times out. Use
-`agent-box attach`, `agent-box --host attach` or Herdr Desktop to return.
+usual terminal dialog can continue when the hook times out. If a queued notice
+reaches the sender after its hook has timed out or been canceled, respond in the
+terminal. Use `agent-box attach`, `agent-box --host attach` or Herdr Desktop to
+return.
 
 Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable

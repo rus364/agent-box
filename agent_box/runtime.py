@@ -4011,11 +4011,13 @@ def session_notifications(config, agent, rest, *, host_env=None):
     return credentials, notify_module.telegram_proxy(config.agents.proxy, env) if credentials else ""
 
 
-def notification_origin(workspace, agent, session=None, *, host_root=None, container="", executable=""):
+def notification_origin(workspace, agent, session=None, *, host_root=None, container="", executable="",
+                        provider_remote=False):
     return notify_service.Origin(
         agent, notify_module.notify_project(str(workspace.host_root)), workspace_identity(workspace),
         target=session.name if session else "", desktop=bool(session and desktop_session(session.name)),
         host_root=str(host_root.resolve()) if session and host_root else "", container=container, executable=executable,
+        provider_remote=provider_remote,
     )
 
 
@@ -4526,8 +4528,9 @@ def _runtime_main(
     if config.tracker.enabled or config.workflow.enabled:
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
-    remote = not api_provider and remote_control_invocation(agent, rest, options)
-    codex_remote = agent == "codex" and remote and config.agents.codex.remote_control
+    remote = (not api_provider and remote_control_invocation(agent, rest, options)
+              and getattr(config.agents, agent).remote_control)
+    codex_remote = agent == "codex" and remote
     scoped_git = fresh_codex and config.workflow.enabled
     agy_git = (agent == "agy" and apply_integrations and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
                and config.workflow.enabled
@@ -4613,7 +4616,8 @@ def _runtime_main(
         def prepare_notifications(container_id):
             executable = shutil.which("podman")
             origin = notification_origin(workspace, agent, session, container=container_id,
-                                         executable=str(Path(executable).resolve()) if executable else "")
+                                         executable=str(Path(executable).resolve()) if executable else "",
+                                         provider_remote=remote or native_remote_control_flag(agent, rest))
             with notify_service.launch(origin, credentials, proxy=notification_proxy) as grant:
                 notification_env.update(grant)
                 yield
@@ -6148,7 +6152,8 @@ def _host_main(
         if agent in {"mcode", "agy"}:
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
-        remote = not api_provider and remote_control_invocation(agent, rest, options)
+        remote = (not api_provider and remote_control_invocation(agent, rest, options)
+                  and getattr(config.agents, agent).remote_control)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
         if agent == "codex":
@@ -6156,7 +6161,7 @@ def _host_main(
             state = workspace.cwd / state
             roots = codex_workflow_storage(config, rest, workspace.cwd, state,
                                            default_state=workspace.cwd / local / "workflow", environ=env)
-            if roots and not (remote and config.agents.codex.remote_control):
+            if roots and not remote:
                 env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
@@ -6184,7 +6189,7 @@ def _host_main(
         codex_no_daemon = agent == "codex" and (
             herdr_terminal or codex_notification_session(config, rest, env, granted=bool(notifications))
         )
-        if codex_no_daemon and not api_provider and not (remote and config.agents.codex.remote_control):
+        if codex_no_daemon and not api_provider and not remote:
             command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
         if api_provider:
             command = external_command(command, agent, api_provider, container=False, codex_no_daemon=codex_no_daemon)
@@ -6192,10 +6197,11 @@ def _host_main(
             command = remote_control_command(command, agent, config, container=False, fallback_roots=roots,
                                              codex_no_daemon=codex_no_daemon,
                                              wait_for_connection=options.overrides.get("remote-control") is True)
+        provider_remote = remote or native_remote_control_flag(agent, rest)
         detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
         tmux = shutil.which("tmux") if detachable else None
         if (agent == "agy" and notifications and interactive_terminal(agent, rest)
-                and not (remote and config.agents.agy.remote_control) and not (herdr_terminal and tmux)):
+                and not remote and not (herdr_terminal and tmux)):
             command = [*helper(False), "_session", "agy", "--notify-only", *command]
         if detachable:
             if tmux is not None:
@@ -6220,7 +6226,7 @@ def _host_main(
                             return host_tmux_launch(workspace, agent, desktop_command, desktop_env, tmux, herdr_key=key,
                                                     before_start=prepare_recovery, on_started=commit_recovery,
                                                     api_provider=api_provider, notification_credentials=credentials,
-                                                    notification_proxy=notification_proxy)
+                                                    notification_proxy=notification_proxy, provider_remote=provider_remote)
                         except HerdrStateUnavailable as exc:
                             if herdr.recovering():
                                 raise
@@ -6229,7 +6235,8 @@ def _host_main(
                             env[herdr.HELPERS_ENV] = str(Path(tmux).resolve())
                 try:
                     return host_tmux_launch(workspace, agent, command, env, tmux, api_provider=api_provider,
-                                            notification_credentials=credentials, notification_proxy=notification_proxy)
+                                            notification_credentials=credentials, notification_proxy=notification_proxy,
+                                            provider_remote=provider_remote)
                 finally:
                     if herdr_terminal:
                         herdr.clear_status()
@@ -6277,6 +6284,17 @@ def remote_control_invocation(agent: str, rest: list[str], options: LaunchOption
         return True
     if options and options.overrides.get("remote-control"):
         warn(f"Remote Control is unavailable for {agent}. This session is local only.")
+    return False
+
+
+def native_remote_control_flag(agent: str, rest: list[str]) -> bool:
+    """Recognize phone control requested directly through the provider CLI."""
+    if agent == "agy":
+        return any(name == "remote-control" and value not in {"0", "f", "F", "false", "False", "FALSE"}
+                   for name, value in agy.native_options(rest))
+    if agent == "claude":
+        flags = rest[:rest.index("--")] if "--" in rest else rest
+        return any(arg.partition("=")[0] in {"--remote-control", "--rc"} for arg in flags)
     return False
 
 
@@ -6348,7 +6366,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
                      on_started=None, api_provider: str | None = None, notification_credentials=None,
-                     notification_proxy: str = "") -> int:
+                     notification_proxy: str = "", provider_remote: bool = False) -> int:
     from .paths import private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
@@ -6392,7 +6410,8 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     launch_finished = False
     notification = ExitStack()
     try:
-        origin = notification_origin(workspace, agent, session, host_root=root, executable=executable)
+        origin = notification_origin(workspace, agent, session, host_root=root, executable=executable,
+                                     provider_remote=provider_remote)
         if replacing and not inside_box():
             notify_service.retire_host_target(origin)
         grant = notification.enter_context(notify_service.launch(
