@@ -107,7 +107,11 @@ def _operate(args, root, config, adapter, task):
                 "review": statistics, "max_rounds": review.max_rounds}
     if reasons:
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))
-    url = gw.preflight_local_publication(root, base) if config.workflow.auto_push else None
+    reviewed_fork = saved.get("base_head") if staged else None
+    url = None
+    if config.workflow.auto_push:
+        url = gw.preflight_local_publication(root, base, accepted_head=None if integrated else task_head,
+                                             reviewed_fork=reviewed_fork)
     if gw.local_branch_head(root, branch) != task_head:
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
     if not integrated:
@@ -118,7 +122,7 @@ def _operate(args, root, config, adapter, task):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
     if gw.local_branch_head(root, base) != (base_head if integrated else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
-    publication = _publish(root, task, base, task_head, saved.get("base_head") if staged else None, url)
+    publication = _publish(root, task, base, task_head, reviewed_fork, url)
     adapter.set_state(task, "Done")
     return after_done({"task": task.id, "state": "Done",
                        "merge": {"base": base, "head": task_head}, "publication": publication},

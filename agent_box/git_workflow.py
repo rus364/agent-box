@@ -917,26 +917,8 @@ def _live_local_base(root, base, url):
     return state.branch_sha
 
 
-def preflight_local_publication(root, base):
-    """Confirm the recorded landing target before changing any local branch."""
-    url = push_destination(root)
-    _live_local_base(root, base, url)
-    if push_destination(root) != url:
-        raise AgentBoxError("Origin destination changed during local preflight; inspect the remote configuration")
-    return url
-
-
-def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None):
-    """Publish only the accepted fast-forward result, with no mutable source ref."""
-    require_clean(root)
-    git(root, "check-ref-format", f"refs/heads/{base}")
-    if current_branch(root) != base or local_branch_head(root, base) != accepted_head:
-        raise AgentBoxError("Local base must equal the exact accepted head before publication")
-    if _run(["git", "symbolic-ref", "-q", f"refs/heads/{base}"], cwd=root).returncode != 1:
-        raise AgentBoxError("Cannot publish a symbolic or unreadable local base ref")
-    url = push_destination(root)
-    if expected_url is not None and url != expected_url:
-        raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
+def _local_publication_state(root, base, url, accepted_head, reviewed_fork):
+    """Check the live tip and capture the corresponding local tracking state."""
     try:
         tracking = _tracking_snapshot(root, base, url)
     except AgentBoxError as exc:
@@ -953,6 +935,33 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
     if not _is_ancestor(root, live, accepted_head):
         raise AgentBoxError(f"Live origin base {base} at {live[:12]} is unknown or diverged."
                             + tracking_note + " Fetch origin and inspect it before retrying.")
+    return live, tracking
+
+
+def preflight_local_publication(root, base, *, accepted_head=None, reviewed_fork=None):
+    """Check the live destination before moving refs for a new integration."""
+    url = push_destination(root)
+    if accepted_head is None:
+        _live_local_base(root, base, url)
+    else:
+        _local_publication_state(root, base, url, accepted_head, reviewed_fork)
+    if push_destination(root) != url:
+        raise AgentBoxError("Origin destination changed during local preflight; inspect the remote configuration")
+    return url
+
+
+def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None):
+    """Publish only the accepted fast-forward result, with no mutable source ref."""
+    require_clean(root)
+    git(root, "check-ref-format", f"refs/heads/{base}")
+    if current_branch(root) != base or local_branch_head(root, base) != accepted_head:
+        raise AgentBoxError("Local base must equal the exact accepted head before publication")
+    if _run(["git", "symbolic-ref", "-q", f"refs/heads/{base}"], cwd=root).returncode != 1:
+        raise AgentBoxError("Cannot publish a symbolic or unreadable local base ref")
+    url = push_destination(root)
+    if expected_url is not None and url != expected_url:
+        raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
+    live, tracking = _local_publication_state(root, base, url, accepted_head, reviewed_fork)
     if local_branch_head(root, base) != accepted_head:
         raise AgentBoxError("Local base moved before publication; inspect the local branch")
     if push_destination(root) != url:

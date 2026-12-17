@@ -998,7 +998,7 @@ class LocalPushTests(LandingCase):
         github.assert_not_called()
 
     def test_staged_publication_refuses_changes_hidden_by_an_unpublished_local_base(self):
-        """The unpublished preceding commit is outside the locally validated scope."""
+        """An unpublished commit outside the validated scope must block before local integration."""
         older = self.remote_head()
         local_base = gw.head_sha(self.root)
         gw.git(self.root, "branch", "-f", "main", local_base)
@@ -1018,6 +1018,8 @@ class LocalPushTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "Origin's base differs from the reviewed fork"):
             self.operate("merge", saved=saved)
         self.assertEqual(self.remote_head(), older)
+        self.assertEqual(gw.local_branch_head(self.root, "main"), local_base)
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
         self.adapter.set_state.assert_not_called()
 
         gw.git(self.root, "push", "origin", f"{local_base}:refs/heads/main")
@@ -1316,12 +1318,13 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.git(origin, "show-ref"), before[-1])
 
     def test_live_default_change_and_unknown_remote_stop_before_done(self):
-        """A stale cached default or unseen remote commit is never authority to push."""
+        """An incompatible live base must block before changing the local base or checkout."""
         self.config.workflow.auto_push = True
         origin = Path(self.temporary.name) / "origin.git"
         gw.git(origin, "branch", "renamed", "main")
         gw.git(origin, "symbolic-ref", "HEAD", "refs/heads/renamed")
         before = self.remote_head()
+        local_base = gw.local_branch_head(self.root, "main")
         with self.assertRaisesRegex(AgentBoxError, "Live origin default branch is renamed; local landing targeted main"):
             self.operate("merge")
         self.assertEqual(self.remote_head(), before)
@@ -1334,10 +1337,14 @@ class LocalPushTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "Live origin base main .*unknown or diverged") as stale:
             self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
         self.assertIn("Local tracking ref refs/remotes/origin/main is stale or missing", str(stale.exception))
+        self.assertEqual(gw.local_branch_head(self.root, "main"), local_base)
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
         gw.git(self.root, "fetch", "origin")
         with self.assertRaisesRegex(AgentBoxError, "Live origin base main .*unknown or diverged") as fresh:
             self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
         self.assertNotIn("stale or missing", str(fresh.exception))
+        self.assertEqual(gw.local_branch_head(self.root, "main"), local_base)
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
         self.adapter.set_state.assert_not_called()
 
     def test_unique_push_url_and_chained_rewrite_safety(self):
