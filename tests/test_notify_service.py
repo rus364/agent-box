@@ -417,3 +417,13 @@ class NotificationServiceTests(unittest.TestCase):
             with notify_service.launch(notify_service.Origin("codex", "project", "id"), None) as env:
                 self.assertEqual(env, {})
         register.assert_not_called()
+
+    def test_prepare_empty_workspace_event_directory_skips_retirement(self):
+        """An opted-out box can relaunch while the idle notification service exits."""
+        with (TemporaryDirectory(prefix="ab-notify-") as tmp,
+              mock.patch.object(notify_service, "_control", side_effect=ConnectionResetError) as control):
+            directory = Path(tmp) / "events"
+            directory.mkdir(mode=0o700)
+            notify_service.prepare_workspace_event_directory(directory)
+            self.assertEqual(list(directory.iterdir()), [])
+        control.assert_not_called()

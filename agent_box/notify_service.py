@@ -113,6 +113,11 @@ def prepare_workspace_event_directory(directory):
         _check_event_directory(directory)
     else:
         return
+    event_socket = directory / SOCKET_NAME
+    try:
+        event_socket.lstat()
+    except FileNotFoundError:
+        return
     # The launcher holds the workspace transition lock. Retire old requests
     # before reusing the bind, even if the service hasn't observed the exit yet.
     try:
@@ -120,7 +125,7 @@ def prepare_workspace_event_directory(directory):
             raise AgentBoxError("host notification service could not retire the previous workspace box")
     except (FileNotFoundError, ConnectionRefusedError):
         pass
-    (directory / SOCKET_NAME).unlink(missing_ok=True)
+    event_socket.unlink(missing_ok=True)
 
 
 def control_path(root):
