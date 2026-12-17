@@ -527,7 +527,8 @@ def agy_usage_from_payload(obj):
 
 def _agy_snapshot(no_cache, allow_refresh):
     from .runtime import (
-        agent_proxy_environment, runtime_config_base, separate_agent_proxy, strip_unforwarded_agy_credentials,
+        PROVIDER_API_KEY_ENV, agent_proxy_environment, runtime_config_base, separate_agent_proxy,
+        strip_unforwarded_agy_credentials,
     )
 
     cached_windows, observed = [], 0
@@ -537,14 +538,17 @@ def _agy_snapshot(no_cache, allow_refresh):
         config = runtime_config_base()
         if bundled and not (getattr(config, "_agy_state_mounted", False) and agy.state_mounted()):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
-        assignments = config.box.env.overlay().set
         with separate_agent_proxy() as inherited:
             env = dict(os.environ)
+        if agy.native_model_provider() == "gemini":
+            if not agy.native_api_key(config, env, bundled=bundled):
+                raise AgentBoxError(agy.API_KEY_REQUIRED)
+            raise AgentBoxError("API-key billing has no Antigravity subscription quota")
         if bundled:
             strip_unforwarded_agy_credentials(config, env)
-        env = agy.native_environment(env | assignments)
-        if agy.api_key_billing(env):
-            raise AgentBoxError("API-key billing has no Antigravity subscription quota")
+        assignments = config.box.env.overlay(environ=env).set
+        env = agy.native_probe_environment(env)
+        env.update({name: assignments[name] for name in PROVIDER_API_KEY_ENV if name in assignments})
         identity = _agy_file_identity()
         cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else None
         if cache is not None:

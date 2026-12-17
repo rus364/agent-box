@@ -87,12 +87,18 @@ def _agy_models():
     if not executable:
         return []
     config = runtime.runtime_config_base()
-    env = agy.native_environment(builtin_environment(os.environ))
+    original = builtin_environment(os.environ)
     if bundled:
         agy.check_local_image_mounts()
         if not getattr(config, "_agy_state_mounted", False) or not agy.state_mounted():
             return []
-        runtime.strip_unforwarded_agy_credentials(config, env)
+        runtime.strip_unforwarded_agy_credentials(config, original)
+    key = None
+    if agy.native_model_provider() == "gemini":
+        key = agy.native_api_key(config, original, bundled=bundled)
+        if not key:
+            return []
+    env = agy.native_probe_environment(original)
     proxy = runtime.agent_proxy_environment(config, env)
     if env.pop(AGENT_PROXY_ACTIVE, None) == "1":
         for name in AGENT_PROXY_VARIABLES:
@@ -106,6 +112,8 @@ def _agy_models():
         version = agy.version_tuple(_probe([executable, "--version"], env=env, cwd=cwd).strip())
         if version is None or version < agy.MIN_VERSION:
             return []
+        if key:
+            env = env | {agy.API_KEY_ENV: key}
         output = _probe([executable, "models"], env=env, cwd=cwd, timeout=12)
     models = []
     for line in output.splitlines():

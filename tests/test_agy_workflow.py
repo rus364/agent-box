@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from agent_box import agy, agy_result, paths, provider_runner, workflow
 from agent_box.config import Config
+from agent_box.external_launch import BASELINE_ENV
 from agent_box.routing import select
 from test_external_config import agy_config
 
@@ -136,7 +137,7 @@ native = profile / "antigravity-cli"
 settings = json.loads((native / "settings.json").read_text())
 assert settings["permissions"]["allow"] == ["mcp(scope/*)"]
 assert "command(*)" in settings["permissions"]["deny"]
-assert not {"GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+assert not {"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "UNRELATED_SETTING",
             "ANTIGRAVITY_CONVERSATION_ID", "DBUS_SESSION_BUS_ADDRESS"} & os.environ.keys()
 model = "gemini-4-neon-low"
 expected_key = "fixture-gemini-key"
@@ -303,6 +304,44 @@ class AntigravityManagedTests(unittest.TestCase):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), self.assertRaises(provider_runner.ProviderFailure) as failure:
             provider_runner.run(self.route, "scout", self.repo, "no prompt", timeout=10)
         self.assertEqual((failure.exception.category, failure.exception.before_work), ("authentication", True))
+
+    def test_managed_gemini_uses_explicit_assignments_and_restored_grants(self):
+        """Only the built-in key reaches the isolated role, even when its parent uses a named endpoint."""
+        baseline = self.base / "api-baseline.json"
+        for bundled, saved, grants, prefix, restored, success in (
+            (False, "fixture-gemini-key", (), {}, {}, True),
+            (False, "stale-key", (), {"AGENT_BOX_ENV_GEMINI_API_KEY": "fixture-gemini-key"}, {}, True),
+            (False, None, (), {}, {}, False),
+            (False, "fixture-gemini-key", (), {"AGENT_BOX_ENV_GEMINI_API_KEY": ""}, {}, False),
+            (True, None, (), {}, {agy.API_KEY_ENV: "fixture-gemini-key"}, False),
+            (True, None, (agy.API_KEY_ENV,), {}, {agy.API_KEY_ENV: "fixture-gemini-key"}, True),
+        ):
+            config = Config()
+            config._agy_state_mounted = True
+            config._env_forward = grants
+            config.box.env.set = {"UNRELATED_SETTING": "private", agy.API_URL_ENV: "https://wrong.example"}
+            if saved is not None:
+                config.box.env.set[agy.API_KEY_ENV] = saved
+            baseline.write_text(json.dumps(restored))
+            with (self.subTest(bundled=bundled, saved=saved, grants=grants, prefix=prefix),
+                  patch("agent_box.config.effective_config", return_value=config),
+                  patch.object(agy, "in_managed_workspace", return_value=bundled),
+                  patch.object(agy, "INSTALL_ROOT", self.base),
+                  patch.object(agy, "check_local_image_mounts"),
+                  patch.object(agy, "state_mounted", return_value=True),
+                  patch.dict(os.environ, {BASELINE_ENV: str(baseline), agy.API_KEY_ENV: "named-key", **prefix})):
+                diagnostics = {}
+                if success:
+                    result = provider_runner.run(self.route, "scout", self.repo, "probe", timeout=10,
+                                                 diagnostics=diagnostics)
+                    self.assertEqual(result, "final <redacted credential>")
+                else:
+                    with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                        provider_runner.run(self.route, "scout", self.repo, "probe", timeout=10,
+                                            diagnostics=diagnostics)
+                    self.assertEqual((failure.exception.category, failure.exception.before_work),
+                                     ("authentication", True))
+                self.assertNotIn("fixture-gemini-key", json.dumps(diagnostics))
 
     def test_oauth_is_copied_without_modifying_native_files(self):
         """A provider refresh in the disposable profile must leave native files intact."""

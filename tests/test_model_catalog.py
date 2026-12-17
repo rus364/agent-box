@@ -11,8 +11,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
 
-from agent_box import model_catalog, runtime
+from agent_box import agy, model_catalog, paths, runtime
 from agent_box.config import AGENT_PROXY_FILE, AgentProxyConfig, Config
+from agent_box.external_launch import BASELINE_ENV
 
 
 def claude_response(models, **response_fields):
@@ -30,6 +31,7 @@ class CatalogTests(unittest.TestCase):
         self.home.mkdir()
         self.config = Config()
         self.enterContext(patch.object(runtime, "runtime_config_base", return_value=self.config))
+        self.enterContext(patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "agy-profile"))
         for target, value in (("CLAUDE_HOME", self.home), ("CODEX_HOME", self.root / "codex")):
             patcher = patch.object(model_catalog, target, value)
             patcher.start()
@@ -184,6 +186,50 @@ class CatalogTests(unittest.TestCase):
                     self._probe.side_effect = output
                     self.assertEqual(model_catalog.load_models("agy"), ())
                     self.assertEqual(self._probe.call_count, len(output))
+
+    def test_agy_catalog_uses_only_the_selected_native_billing(self):
+        """Saved, prefixed and granted keys select Gemini without carrying a gateway into the probe."""
+        settings = paths.agy_settings_path()
+        settings.parent.mkdir(parents=True)
+        baseline = self.root / "api-baseline.json"
+        baseline.write_text(json.dumps({agy.API_KEY_ENV: "restored-key"}))
+        self.config._agy_state_mounted = True
+        blocked = {agy.API_URL_ENV: "https://wrong.example", "GOOGLE_API_KEY": "wrong-key",
+                   "GOOGLE_GENAI_USE_VERTEXAI": "true", "AGENT_BOX_ENV_FIXTURE_SECRET": "unrelated"}
+        for bundled, provider, saved, grants, extra, expected in (
+            (False, "gemini", "saved-key", (), {}, "saved-key"),
+            (False, "gemini", "saved-key", (), {"AGENT_BOX_ENV_GEMINI_API_KEY": "prefix-key"}, "prefix-key"),
+            (False, "gemini", None, (), {BASELINE_ENV: str(baseline)}, "restored-key"),
+            (False, "gemini", "saved-key", (), {"AGENT_BOX_ENV_GEMINI_API_KEY": ""}, None),
+            (True, "gemini", None, (), {BASELINE_ENV: str(baseline)}, None),
+            (True, "gemini", None, (agy.API_KEY_ENV,), {BASELINE_ENV: str(baseline)}, "restored-key"),
+            (False, "antigravity", "saved-key", (), {BASELINE_ENV: str(baseline)}, None),
+            (False, "vertex", "saved-key", (), {}, None),
+        ):
+            self.config.box.env.set = {
+                "FIXTURE_SECRET": "unrelated", agy.API_URL_ENV: "https://saved-wrong.example",
+            }
+            if saved is not None:
+                self.config.box.env.set[agy.API_KEY_ENV] = saved
+            self.config._env_forward = grants
+            settings.write_text(json.dumps({"modelProvider": provider}))
+            with (self.subTest(bundled=bundled, provider=provider, saved=saved, grants=grants, extra=extra),
+                  patch.dict(os.environ, {**blocked, agy.API_KEY_ENV: "ambient-key", **extra}, clear=True),
+                  patch.object(agy, "in_managed_workspace", return_value=bundled),
+                  patch.object(agy, "executable", return_value="/fixture/agy"),
+                  patch.object(agy, "check_local_image_mounts"),
+                  patch.object(agy, "state_mounted", return_value=True)):
+                self._probe.reset_mock()
+                self._probe.side_effect = ["1.5.30", "gemini-test\tGemini"]
+                if expected is None and provider != "antigravity":
+                    self.assertEqual(model_catalog.load_models("agy"), ())
+                    self._probe.assert_not_called()
+                    continue
+                self.assertEqual(model_catalog.load_models("agy"), ("gemini-test",))
+                version, catalog = self._probe.call_args_list
+                self.assertNotIn(agy.API_KEY_ENV, version.kwargs["env"])
+                self.assertEqual(catalog.kwargs["env"].get(agy.API_KEY_ENV), expected)
+                self.assertTrue((blocked.keys() | {"FIXTURE_SECRET", BASELINE_ENV}).isdisjoint(catalog.kwargs["env"]))
 
     def test_agy_host_catalog_uses_current_proxy_in_place_of_parent_snapshot(self):
         """A saved proxy can reach the catalog and disabling it must remove stale credentials."""

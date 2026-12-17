@@ -21,6 +21,7 @@ EXTERNAL_EFFORTS = tuple(level for level in EFFORTS if level != "none")
 EXTERNAL_MODEL = "agent-box-external"
 API_KEY_ENV = "GEMINI_API_KEY"
 API_URL_ENV = "GOOGLE_GEMINI_BASE_URL"
+API_KEY_REQUIRED = "Antigravity Gemini API-key billing requires GEMINI_API_KEY; in a workspace forward it by name"
 STATE_UNAVAILABLE = ("This box has no Antigravity CLI state. Save active sessions, run agent-box stop on the host, "
                      "then create the box with agent-box agy or agent-box --agy-state shell.")
 
@@ -252,18 +253,37 @@ def workflow_git_args(args, directory):
     return ["--add-dir", flag, *args]
 
 
-def api_key_billing(environ=None):
+def native_model_provider():
     from .atomicio import parse_shared_json, read_shared_file
-    env = os.environ if environ is None else environ
-    if not env.get("GEMINI_API_KEY"):
-        return False
+
     path = paths.agy_settings_path()
     try:
         contents, _ = read_shared_file(path)
         data = parse_shared_json(contents) if contents is not None else {}
+        if not isinstance(data, dict):
+            raise ValueError
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read Antigravity billing mode from {path}") from exc
-    return isinstance(data, dict) and data.get("modelProvider") == "gemini"
+    provider = data.get("modelProvider")
+    if provider not in (None, "antigravity", "gemini"):
+        raise AgentBoxError("Unsupported Antigravity modelProvider; select Google sign-in or Gemini API-key billing")
+    return provider
+
+
+def api_key_billing(environ=None):
+    env = os.environ if environ is None else environ
+    return bool(env.get(API_KEY_ENV)) and native_model_provider() == "gemini"
+
+
+def native_api_key(config, environment, *, bundled):
+    """Resolve only the Gemini key from the restored built-in environment."""
+    policy = config.box.env.overlay(environ=environment)
+    if API_KEY_ENV in policy.set:
+        return policy.set[API_KEY_ENV]
+    # Snapshots retain grant names, with the launch's winning value in env.
+    if bundled and API_KEY_ENV not in policy.forward and API_KEY_ENV not in getattr(config, "_env_forward", ()):
+        return None
+    return environment.get(API_KEY_ENV)
 
 
 def oauth_file_fingerprints(root):
@@ -282,7 +302,7 @@ def oauth_status_fingerprint(executable, environment):
 
     try:
         result = subprocess.run([executable, "login", "--status"],
-                                env=probe_environment(native_environment(environment)),
+                                env=probe_environment(native_probe_environment(environment)),
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
         status = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
@@ -295,6 +315,14 @@ def oauth_status_fingerprint(executable, environment):
 def native_environment(environment):
     """Match the passwd-derived account used for agent-box's integration files."""
     return {**environment, "HOME": str(paths.HOST_HOME)}
+
+
+def native_probe_environment(environment):
+    from .config import ENV_PREFIX
+
+    # Billing probes use the native account or an explicitly resolved Gemini key.
+    return native_environment({name: value for name, value in environment.items()
+                               if not (api_environment_name(name) or name.startswith(ENV_PREFIX))})
 
 
 def login_environment(args, environ):
@@ -362,15 +390,12 @@ def external_arguments(args):
     switches = {"p", "print", "prompt", "json", "sandbox", "dangerously-skip-permissions",
                 "disable-slash-commands", "no-browser"}
     selected, clean = {}, []
-    print_mode = False
     options = iter(args)
     for arg in options:
         if arg == "--":
             clean.extend((arg, *options))
             break
         if not arg.startswith("-") or arg == "-":
-            if arg in COMMANDS:
-                raise AgentBoxError("Antigravity ext launches conversations only. Use -- before literal prompt text.")
             clean.append(arg)
             continue
         name, equal, value = arg.removeprefix("--" if arg.startswith("--") else "-").partition("=")
@@ -386,12 +411,14 @@ def external_arguments(args):
             else:
                 clean.append(f"--{name}={value}")
         elif name in switches:
-            print_mode |= name in {"p", "print", "prompt"} and (not equal or value.lower() in {"1", "t", "true"})
             clean.append(arg)
         else:
             raise AgentBoxError("Unsupported Antigravity ext option. The connection owns billing and settings, "
                                 "and ext cannot resume another session or use Remote Control.")
-    return selected.get("model"), selected.get("effort"), clean, print_mode
+    call = invocation(clean)
+    if call.command is not None:
+        raise AgentBoxError("Antigravity ext launches conversations only. Use -- before literal prompt text.")
+    return selected.get("model"), selected.get("effort"), clean, call.batch
 
 
 def version_tuple(version):

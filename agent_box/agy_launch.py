@@ -106,8 +106,6 @@ def _redact_auth(data, redactions):
 
 
 def _billing(profile, original, env, config, bundled, redactions):
-    from .runtime import AGY_API_KEY_ENV, strip_unforwarded_agy_credentials
-
     source = paths.CONTAINER_AGY_ROOT
     settings = paths.agy_settings_path(source)
     destination = paths.agy_settings_path(profile).parent
@@ -135,14 +133,11 @@ def _billing(profile, original, env, config, bundled, redactions):
         raise ProviderFailure("Cannot safely read Antigravity billing settings or OAuth files",
                               "configuration", stage="preflight") from None
     if provider == "gemini":
-        admitted = dict(original)
-        if bundled:
-            strip_unforwarded_agy_credentials(config, admitted)
-        key = admitted.get(AGY_API_KEY_ENV)
+        key = agy.native_api_key(config, original, bundled=bundled)
         if not key:
-            raise ProviderFailure("Antigravity Gemini API-key billing requires GEMINI_API_KEY; "
-                                  "in a workspace forward it by name", "authentication", stage="preflight")
-        env[AGY_API_KEY_ENV] = key
+            raise ProviderFailure(agy.API_KEY_REQUIRED, "authentication", stage="preflight")
+        env[agy.API_KEY_ENV] = key
+        redactions.add(key)
     elif provider not in (None, "antigravity"):
         raise ProviderFailure("Unsupported Antigravity modelProvider in managed roles; "
                               "select Google sign-in or Gemini API-key billing", "configuration", stage="preflight")

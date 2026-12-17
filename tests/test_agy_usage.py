@@ -13,6 +13,7 @@ from unittest import mock
 
 from agent_box import agy, cli, config as config_module, herdr, launch_options, paths, project_config, runtime, statusline, usage
 from agent_box.config import AGENT_PROXY_FILE, Config, StatuslineConfig
+from agent_box.external_launch import BASELINE_ENV
 from agent_box.workspace import Workspace
 
 
@@ -179,19 +180,20 @@ class AgyUsageTests(unittest.TestCase):
         self.assertFalse(self.cache.exists())
 
     def test_live_usage_probes_require_a_grant_for_inherited_provider_keys_in_boxes(self):
-        """Login and quota subprocesses observe the same credential grants as bundled launches."""
+        """OAuth quota probes preserve credential grants and avoid inheriting a Gemini backend."""
         self.token.unlink()
         key, token, gemini = "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY"
-        inherited = {key: "parent-key", token: "parent-token", gemini: "parent-gemini"}
+        inherited = {key: "parent-key", token: "parent-token", gemini: "parent-gemini",
+                     agy.API_URL_ENV: "https://wrong.example"}
         account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
         for case, bundled, forward, rendered, saved, overrides, expected in (
             ("isolated by default", True, [], (), {}, {}, {}),
-            ("saved forwarding", True, [key, gemini], (), {}, {}, {key: "parent-key", gemini: "parent-gemini"}),
-            ("rendered forwarding", True, [], (token, gemini), {}, {}, {token: "parent-token", gemini: "parent-gemini"}),
+            ("saved forwarding", True, [key, gemini], (), {}, {}, {key: "parent-key"}),
+            ("rendered forwarding", True, [], (token, gemini), {}, {}, {token: "parent-token"}),
             ("explicit assignments", True, [], (), {key: "saved-key", token: "saved-token", gemini: "saved-gemini"},
              {"AGENT_BOX_ENV_GEMINI_API_KEY": "override-gemini"},
-             {key: "saved-key", token: "saved-token", gemini: "override-gemini"}),
-            ("native host", False, [], (), {}, {}, inherited),
+             {key: "saved-key", token: "saved-token"}),
+            ("native host", False, [], (), {}, {}, {key: "parent-key", token: "parent-token"}),
         ):
             config = Config()
             config._agy_state_mounted = True
@@ -222,8 +224,8 @@ class AgyUsageTests(unittest.TestCase):
             self.assertIn("API-key billing has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
 
     def test_box_subscription_billing_uses_only_the_forwarded_gemini_key(self):
-        """An inherited key cannot block live OAuth quota or its cache without an explicit grant."""
-        paths.agy_settings_path().write_text('{"modelProvider": "gemini"}')
+        """Explicit Gemini billing without a granted key cannot use cached or live OAuth quota."""
+        settings = paths.agy_settings_path()
         config = Config()
         config._agy_state_mounted = True
         with (mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}),
@@ -234,9 +236,32 @@ class AgyUsageTests(unittest.TestCase):
             self.assertEqual(usage.usage_snapshot("agy")["source"], "live")
             self.assertNotIn("GEMINI_API_KEY", run.call_args.kwargs["env"])
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["source"], "cache")
+            settings.write_text('{"modelProvider": "gemini"}')
+            for allow_refresh in (True, False):
+                snapshot = usage.usage_snapshot("agy", allow_refresh=allow_refresh)
+                self.assertEqual(snapshot["windows"], [])
+                self.assertIn("requires GEMINI_API_KEY", snapshot["error"])
             config._env_forward = ("GEMINI_API_KEY",)
             self.assertIn("API-key billing", usage.usage_snapshot("agy")["error"])
             run.assert_called_once()
+
+    def test_named_connection_cannot_supply_the_native_usage_key(self):
+        """The key on a named session cannot satisfy the built-in Gemini billing selection."""
+        paths.agy_settings_path().write_text('{"modelProvider": "gemini"}')
+        baseline = self.root / "api-baseline.json"
+        baseline.write_text("{}")
+
+        def builtin_snapshot(environment, provider, no_cache, allow_refresh):
+            self.assertNotIn(BASELINE_ENV, environment)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                return usage.usage_snapshot(provider, no_cache, allow_refresh=allow_refresh)
+
+        with (mock.patch.dict(os.environ, {BASELINE_ENV: str(baseline), agy.API_KEY_ENV: "named-key"}),
+              mock.patch.object(usage, "_builtin_snapshot", side_effect=builtin_snapshot),
+              mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):
+            self.assertIn("requires GEMINI_API_KEY", usage.usage_snapshot("agy")["error"])
+            baseline.write_text(json.dumps({agy.API_KEY_ENV: "built-in-key"}))
+            self.assertIn("has no Antigravity subscription quota", usage.usage_snapshot("agy")["error"])
 
     def test_box_usage_preserves_explicit_gemini_assignments_across_session_snapshots(self):
         """Native API-key billing must remain visible to usage after the launch overlay is discarded."""
@@ -327,8 +352,8 @@ class AgyUsageTests(unittest.TestCase):
                     [executable, "login", "--status"], [executable, "usage", "--json"],
                     [executable, "login", "--status"], [executable, "login", "--status"],
                 ])
-                for call in run.call_args_list:
-                    self.assertEqual(call.kwargs["env"]["PATH"], str(overlay_bin))
+                for call in run.call_args_list[:3]:
+                    self.assertEqual(call.kwargs["env"]["PATH"], str(host_bin))
         with (mock.patch.dict(os.environ, {"PATH": str(overlay_bin)}),
               mock.patch.object(usage.subprocess, "run", return_value=account) as run):
             environment = os.environ | {herdr.AGY_EXECUTABLE_ENV: str(host_bin / "agy")}

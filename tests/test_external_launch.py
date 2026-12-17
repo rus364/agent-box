@@ -83,12 +83,30 @@ class ExternalProcessTests(unittest.TestCase):
         config = agy_config()
         for args in (['-settings=other.json'], ['--remote-agent=x'], ['-remote-agent=x'], ['-resume', 'id'],
                      ['login'], ['logout'], ['models'], ['acp'], ['--project', 'project'],
+                     ['models', '--prompt'], ['--json', 'models'], ['--prompt=false', 'models'],
                      ['--model', 'first', '-model=second'], ['-effort=low', '--effort=high'], ['--effort', 'none'],
                      ['--model', 'https://other.example/actor'], ['--model', '../actor'], ['--model=']):
             with self.subTest(args=args), self.assertRaises(AgentBoxError):
                 ext.selected_model(config, 'lab', 'agy', args)
         with self.assertRaisesRegex(AgentBoxError, 'missing or disabled'):
             ext.selected_model(config, 'missing', 'agy', [])
+
+    def test_agy_named_launch_treats_command_names_as_print_prompts(self):
+        """An explicit prompt reaches the configured gateway even if it names a native command."""
+        config = agy_config()
+        with tempfile.TemporaryDirectory() as temp:
+            for args, expected in (
+                (['--prompt', '--output-format', 'stream-json', 'models'],
+                 ['--prompt', '--output-format=stream-json', 'models']),
+                (['-p', 'login'], ['-p', 'login']),
+                (['--', 'models'], ['--', 'models']),
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(ext.selected_model(config, 'lab', 'agy', args), 'actor')
+                    command, env = ext.prepare(['agy', *args], 'lab', 'agy', config, temp, {})
+                    self.assertEqual(command[-len(expected):], expected)
+                    self.assertEqual(env[agy.API_KEY_ENV], 'private-agy-key')
+                    self.assertEqual(env[agy.API_URL_ENV], 'https://api.example/gateway')
 
     def test_box_helpers_ignore_workspace_python_configuration(self):
         """Named credentials and session control must use the image interpreter."""
