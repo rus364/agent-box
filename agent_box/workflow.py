@@ -688,7 +688,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     stage = "tracker read"
                     current_task = adapter.get(task.id)
                     stage = "scope read"
-                    parent, info, child, base = resolve(root, adapter, current_task)
+                    parent, info, child, base = resolve(root, adapter, current_task, config=config)
                     branch = info["branch"] if current_task.id == parent.id else child["branch"]
                     if gw.current_branch(root) != branch:
                         record.update(status="blocked", changes=["branch"],
@@ -779,7 +779,7 @@ def applied_final_status(root, adapter, task, config, descriptor):
         return None
     with contextlib.suppress(AgentBoxError, TrackerError, OSError, ValueError):
         current = adapter.get(task.id)
-        parent, info, child, base = resolve(root, adapter, current)
+        parent, info, child, base = resolve(root, adapter, current, config=config)
         branch = info["branch"] if current.id == parent.id else child["branch"]
         if gw.current_branch(root) == branch:
             base = review_base(root, config, current, parent, info, base)
@@ -1114,13 +1114,15 @@ def configuration_summary(config):
             "engineering_language": config.workflow.languages().engineering}
 
 
-def resolve(root, adapter, task, *, allow_missing=False, offline=False):
+def resolve(root, adapter, task, *, config=None, allow_missing=False):
     """Branch and base for this task, read back out of Git rather than a record."""
     parent = root_task(task, adapter.get)
     branch = gw.task_branch(root, parent)
     if not branch and not allow_missing:
         raise AgentBoxError(f"No branch exists for parent task {parent.id}; run agent-box workflow begin {task.id}")
-    info = {"branch": branch, "base": gw.tracking_base(root) if offline else gw.default_base(root)}
+    # Local landing advances the recorded default, so acceptance uses that same branch.
+    select_base = gw.tracking_base if config and config.workflow.merge_mode == "local" else gw.default_base
+    info = {"branch": branch, "base": select_base(root)}
     if task.id == parent.id:
         return parent, info, {}, info["base"]
     child = gw.task_branch(root, task)
@@ -1311,8 +1313,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
 
 
 def _inspect(root, binding, adapter, task, config, authors):
-    parent, info, current, base = resolve(root, adapter, task, allow_missing=True,
-                                          offline=config.workflow.merge_mode == "local")
+    parent, info, current, base = resolve(root, adapter, task, config=config, allow_missing=True)
     tasks = tree(adapter, task)
     expected = current.get("branch") if task.id != parent.id else info["branch"]
     starts, mismatch, advisory = branch_context(root, task, parent, info, current, read_evidence(root, task))
@@ -2237,7 +2238,7 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
 
 def begin(root, adapter, task, resume, *, existing_only=False, config=None):
     gw.require_clean(root)
-    parent, info, current, _ = resolve(root, adapter, task, allow_missing=True)
+    parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
     if existing_only and (not existing or is_child and not current["branch"]):
@@ -2470,10 +2471,10 @@ def finish(root, config, adapter, task_id):
         if task.parent and task.state == "Done":
             # Finishing is idempotent: an integrated subtask has only its branch
             # left to release, and a repeat after that release must still answer.
-            parent, info, current, _ = resolve(root, adapter, task, allow_missing=True)
+            parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
             return {"task": task.id, "state": "Done", "parent_branch": info["branch"],
                     "cleanup": release_branch(root, config, task, current.get("branch"), info["branch"])}
-        parent, info, current, base = resolve(root, adapter, task)
+        parent, info, current, base = resolve(root, adapter, task, config=config)
         tasks = tree(adapter, task)
         # The checklist is the user's own gate, and landing is where it stands:
         # a check nobody can run from here would otherwise stop the subtask, its
@@ -2904,7 +2905,7 @@ def delegate(args, root, binding, adapter, config):
         elif name.endswith("/") and os.path.lexists(path):
             raise AgentBoxError(f"--write-path {name} does not name a directory")
     if args.role == "worker":
-        _, info, current, _ = resolve(root, adapter, task)
+        _, info, current, _ = resolve(root, adapter, task, config=config)
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
             raise AgentBoxError(f"Switch to task branch {branch} before delegating a worker")
@@ -3052,7 +3053,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     def round_evidence():
         gw.require_clean(root)
         if task.id != parent.id or config.workflow.merge_mode == "local":
-            _, latest, child, _ = resolve(root, adapter, task)
+            _, latest, child, _ = resolve(root, adapter, task, config=config)
             require_current_task_base(root, config, task, parent, latest, child)
         head, fork = gw.head_sha(root), gw.base_commit(root, base)
         if head != identity["head"] or scope_fingerprint(head, fork) != fingerprint:
@@ -3419,7 +3420,7 @@ def dispatch(args):
             from .plan_sync import schedule as sync
             result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "before")
         return result
-    parent, info, current, base = resolve(root, adapter, task)
+    parent, info, current, base = resolve(root, adapter, task, config=config)
     tasks = tree(adapter, task)
     if args.command in ("review", "approve", "validate"):
         require_current_task_base(root, config, task, parent, info, current)

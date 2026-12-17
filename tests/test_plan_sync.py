@@ -1137,19 +1137,25 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual((base / "description").read_bytes(), body.encode())
                 self.assertEqual((base / "journal").read_bytes(), journal.encode())
 
-    def test_codex_events_distinguish_failed_and_unfinished_scope_operations(self):
-        """The Codex final answer omits the status of its scoped calls."""
+    def test_codex_events_distinguish_unassigned_failed_and_unfinished_operations(self):
+        """A scope server name alone does not grant Codex access to a tool."""
+        from agent_box.role_tools import names
+
         tracker = {"type": "mcp_tool_call", "server": "scope", "tool": "tracker", "id": "first",
                    "arguments": {"task": "private-test-id"}}
         history = dict(tracker, tool="history", id="second")
+        save_file = dict(tracker, tool="save_file", id="third")
         rows = [{"type": "item.started", "item": tracker},
                 {"type": "item.started", "item": history},
+                {"type": "item.started", "item": save_file},
+                {"type": "item.completed", "item": dict(save_file, status="failed")},
                 {"type": "item.completed", "item": dict(tracker, status="failed")},
                 {"type": "item.completed", "item": {"type": "agent_message", "text": "Sync: UPDATED"}}]
         stream = io.BytesIO("".join(json.dumps(row) + "\n" for row in rows).encode())
-        diagnostic = provider_runner.codex_usage(stream)
+        diagnostic = provider_runner.codex_usage(stream, scope_tools=names("sync"))
         self.assertTrue(diagnostic["scope_failed"])
         self.assertEqual(diagnostic["provider_tool_issues"], [
+            {"category": "out_of_scope", "tool": "save_file"},
             {"category": "operation_failed", "tool": "tracker"},
             {"category": "operation_incomplete", "tool": "history"},
         ])
@@ -1163,16 +1169,25 @@ sys.exit(fixture["exit_code"])
                  ("tracker", dict(action="update", task="1", text=body, revision="r1")),
                  ("tracker", dict(action="get", task="1", canonical_id=True)),
                  ("tracker", dict(action="comment", task="1", text=journal)),
-                 ("unexpected-private-name", dict(argument="private-arguments"))]
-        with self.claude_sync_fixture(base, calls, "Sync: UPDATED", denied=(4,)) as launches:
+                 ("save_file", dict(entry="private-arguments", text="private content"))]
+        denials = [{"tool_name": "mcp__scope__save_file", "tool_input": {"entry": "private-arguments"}},
+                   {"tool_name": "mcp__scope__tracker", "tool_input": {"action": "private-action"}},
+                   {"tool_name": "unexpected-private-name"}]
+        with self.claude_sync_fixture(base, calls, "Sync: UPDATED", denied=(4,),
+                                      result_fields={"permission_denials": denials}) as launches:
             with self.assertRaisesRegex(AgentBoxError, "tool_outside_scope"):
                 self.run_workflow("sync", "1")
             saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(saved["status"], "ERROR")
             self.assertEqual(saved["confirmed_updates"], [{"task": "1", "comment": "73"}])
             self.assertEqual(saved["tool_diagnostics"][0]["code"], "tool_outside_scope")
-            self.assertNotIn("private-arguments", repr(saved))
-            self.assertNotIn("unexpected-private-name", repr(saved))
+            self.assertEqual(saved["provider_tool_issues"], [
+                {"category": "out_of_scope", "tool": "save_file"},
+                {"category": "permission_denied", "tool": "tracker"},
+                {"category": "out_of_scope"},
+            ])
+            for private in ("mcp__scope__", "private-arguments", "private-action", "unexpected-private-name"):
+                self.assertNotIn(private, repr(saved))
             self.assertEqual((base / "description").read_text(), body)
             self.assertEqual((base / "journal").read_text(), journal)
             self.report.write_text("Confirmed description and journal after rereading.\nSync: UPDATED\n")
@@ -1226,6 +1241,47 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual(result["confirmed_updates"], saved["confirmed_updates"])
                 self.assertEqual(len(launches), 1)
                 self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
+
+    def test_reconciliation_keeps_safe_tool_categories_from_surviving_provider_captures(self):
+        """After launcher loss, a saved success claim remains evidence until a coordinator reconciles it."""
+        confirmed = [{"task": "1", "comment": "73"}]
+        for provider, tracker_category in (("claude", "permission_denied"), ("codex", "operation_failed")):
+            with self.subTest(provider=provider):
+                capture = Path(self.directory.name) / f"agent-box-run-{provider}"
+                capture.mkdir(mode=0o700)
+                stdout = capture / "stdout"
+                if provider == "claude":
+                    report_path = stdout
+                    report_path.write_text(json.dumps({"result": "Sync: UPDATED", "permission_denials": [
+                        {"tool_name": "mcp__scope__" + tool, "tool_input": {"entry": "private-argument"}}
+                        for tool in ("save_file", "tracker")
+                    ]}))
+                else:
+                    report_path = capture / "result.json"
+                    report_path.write_text("Sync: UPDATED")
+                    stdout.write_text("".join(json.dumps({
+                        "type": "item.completed", "item": {
+                            "type": "mcp_tool_call", "server": "scope", "tool": tool, "status": "failed",
+                            "arguments": {"task": "private-argument"},
+                        },
+                    }) + "\n" for tool in ("save_file", "tracker")))
+                plan_sync.save(self.root, self.task, self.sync_scope, {
+                    "status": "RUNNING", "confirmed_updates": confirmed,
+                    "recovery": {"provider": provider, "report_path": str(report_path)},
+                    **({"report": "Earlier checkpoint\nSync: UPDATED"} if provider == "codex" else {}),
+                })
+                self.report.write_text("Reread and verified the existing journal.\nSync: UPDATED\n")
+                with patch.object(workflow, "execute") as launch:
+                    result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                launch.assert_not_called()
+                self.assertEqual(result["reconciliation"]["previous_status"], "RUNNING")
+                self.assertEqual(result["report"], "Earlier checkpoint\nSync: UPDATED" if provider == "codex" else "Sync: UPDATED")
+                self.assertEqual(result["confirmed_updates"], confirmed)
+                self.assertEqual(result["provider_tool_issues"], [
+                    {"category": "out_of_scope", "tool": "save_file"},
+                    {"category": tracker_category, "tool": "tracker"},
+                ])
+                self.assertNotIn("private-argument", repr(result))
 
     def test_saved_diagnostics_exclude_tracker_arguments_but_preserve_write_evidence(self):
         """Inspecting a saved failure keeps actionable codes and independent write receipts."""
@@ -1668,8 +1724,9 @@ sys.exit(fixture["exit_code"])
             if provider == "claude":
                 output.write(json.dumps(dict(result=report, permission_denials=[{"tool_name": "Bash"}])))
             elif provider == "codex":
-                item = dict(type="mcp_tool_call", server="scope", tool="tracker", status="failed")
-                output.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                for tool in ("save_file", "tracker"):
+                    item = dict(type="mcp_tool_call", server="scope", tool=tool, status="failed")
+                    output.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
                 codex_reply(output, report)
             else:
                 rows = events(model, report)
@@ -1692,6 +1749,11 @@ sys.exit(fixture["exit_code"])
                 self.assertFalse(caught.exception.before_work)
                 self.assertEqual(checkpoint["report"], report.replace(secret, "<redacted credential>"))
                 self.assertNotIn("Unverified work", str(caught.exception.diagnostic))
+                if provider == "codex":
+                    self.assertEqual(caught.exception.diagnostic["provider_tool_issues"], [
+                        {"category": "out_of_scope", "tool": "save_file"},
+                        {"category": "operation_failed", "tool": "tracker"},
+                    ])
 
     def test_failed_verification_keeps_redacted_partial_writes_pending_without_replay(self):
         """An unresolved scope read must leave the coordinator enough evidence to reconcile."""

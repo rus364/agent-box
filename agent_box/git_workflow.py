@@ -70,13 +70,15 @@ def offline_reads(enabled=True):
 
 
 def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10, *,
-         text: bool=True, stdout=subprocess.PIPE, offline=False) -> subprocess.CompletedProcess:
+         text: bool=True, stdout=subprocess.PIPE, offline=False, input=None) -> subprocess.CompletedProcess:
     env = {**os.environ, **ORIGINAL_OBJECTS, "GIT_TERMINAL_PROMPT": "0"}
     offline = offline or _OFFLINE_READS.get()
     if offline:
         env.update(_OFFLINE_ENV)
+        # Only git config honors this redirect. Inspection must see the config status uses.
+        env.pop("GIT_CONFIG", None)
     result = subprocess.run(args, cwd=str(cwd) if cwd else None, stdout=stdout, stderr=subprocess.PIPE,
-                            text=text, timeout=timeout, check=False, env=env)
+                            text=text, timeout=timeout, check=False, env=env, input=input)
     if offline and result.returncode:
         error = result.stderr if text else os.fsdecode(result.stderr)
         if match := _MISSING_OBJECT.search(error):
@@ -396,31 +398,82 @@ def private_patch_paths(read, head, blobs, *, span=None):
             yield from map(os.fsdecode, names)
 
 
-def _inspection_status_config(root):
-    # A stat refresh can compare worktree content using a configured clean or process filter.
-    filters = _run(["git", "config", "--null", "--name-only", "--get-regexp",
+def _worktree_read(root, config, *args, input=None):
+    result = _run(["git", "--no-optional-locks", "-c", "core.quotePath=false", *config, *args],
+                  cwd=root, text=False, input=input)
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", "backslashreplace").strip()[:1000]
+        raise AgentBoxError(f"Cannot inspect working tree: {detail}")
+    return result.stdout
+
+
+def _offline_worktree_changes(root, prefix=Path()):
+    # Keep status from entering submodules on its own. Each initialized worktree
+    # needs overrides derived from the filter configuration it actually uses.
+    config = ["-c", "core.fsmonitor=false"]
+    if prefix.parts:
+        config += ["--git-dir=.git", "--work-tree=."]
+    filters = _run(["git", *config, "config", "--null", "--name-only", "--get-regexp",
                     r"^filter\..*\.(clean|process)$"], cwd=root, text=False)
     if filters.returncode not in (0, 1):
         raise AgentBoxError("Cannot read Git filter configuration for offline inspection")
     sections = sorted({os.fsdecode(key).rsplit(".", 1)[0] for key in filters.stdout.split(b"\0") if key})
-    return ["-c", "core.fsmonitor=false", *(arg for section in sections
-            for setting in ("clean=", "process=", "required=false") for arg in ("-c", f"{section}.{setting}"))]
+    for section in sections:
+        # Git splits -c at the first equals sign, including one inside a subsection name.
+        if "=" in section:
+            raise AgentBoxError("Working tree cleanliness is unavailable offline for this Git filter configuration.")
+        for setting in ("clean=", "process=", "required=false"):
+            config += ["-c", f"{section}.{setting}"]
+    if sections:
+        # A raw comparison cannot establish cleanliness for a smudged file.
+        # diff-files also names stat changes that status could otherwise hide.
+        modified = _worktree_read(root, config, "diff-files", "--name-only", "-z", "--diff-filter=M",
+                                  "--ignore-submodules=all", "--no-ext-diff", "--no-textconv")
+        if modified:
+            drivers = {os.fsencode(section.removeprefix("filter.")) for section in sections}
+            attrs = _worktree_read(root, config, "check-attr", "-z", "--stdin", "filter", input=modified)
+            fields = attrs.split(b"\0")
+            for path, driver in zip(fields[::3], fields[2::3]):
+                if driver in drivers:
+                    filename = str(prefix / os.fsdecode(path))
+                    raise AgentBoxError(f"Working tree cleanliness is unavailable offline for {filename[:200]!r}. "
+                                        "A configured Git clean or process filter is needed to compare the file.")
+
+    output = _worktree_read(root, config, "status", "--porcelain=v1", "--untracked-files=all",
+                            "--ignore-submodules=dirty")
+    changes = output.decode("utf-8", "backslashreplace").removesuffix("\n").split("\n") if output else []
+    # The parent status still checks for changed gitlink commits. Inspect the
+    # indexed submodule worktrees explicitly for tracked and untracked changes.
+    index = _worktree_read(root, config, "ls-files", "--stage", "-z")
+    for entry in index.split(b"\0"):
+        if not entry.startswith(b"160000 "):
+            continue
+        header, _, name = entry.partition(b"\t")
+        if not header.endswith(b" 0"):
+            continue
+        relative = Path(os.fsdecode(name))
+        if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+            raise AgentBoxError("Cannot inspect working tree: invalid indexed submodule path")
+        child = root / relative
+        if child.is_dir() and child.resolve() == child and (child / ".git").exists():
+            if _offline_worktree_changes(child, prefix / relative):
+                # A v1 status reports dirt anywhere inside a submodule at its gitlink.
+                reported = str(relative) if relative.as_posix().isprintable() else repr(str(relative))
+                changes.append(f" M {reported}")
+    return changes
 
 
 def worktree_changes(root):
-    """Keep Git's quoted paths and XY columns; diagnostics must not refresh the index."""
+    """Report tracked and untracked changes without an index refresh on disk."""
     try:
-        config = _inspection_status_config(root) if _OFFLINE_READS.get() else []
-        result = _run(['git', '--no-optional-locks', '-c', 'core.quotePath=false', *config,
-                       'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'],
-                      cwd=root, text=False)
+        if _OFFLINE_READS.get():
+            return _offline_worktree_changes(Path(root).resolve())
+        output = _worktree_read(root, [], "status", "--porcelain=v1", "--untracked-files=all",
+                                "--ignore-submodules=none")
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot inspect working tree: {type(exc).__name__}") from None
-    if result.returncode:
-        detail = result.stderr.decode("utf-8", "backslashreplace").strip()[:1000]
-        raise AgentBoxError(f"Cannot inspect working tree: {detail}")
     # Preserve readable UTF-8 and XY columns even beside opaque path bytes.
-    output = result.stdout.decode("utf-8", "backslashreplace")
+    output = output.decode("utf-8", "backslashreplace")
     return output.removesuffix("\n").split("\n") if output else []
 
 

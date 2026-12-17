@@ -482,19 +482,69 @@ class LocalLandTests(LandingCase):
                 with self.assertRaisesRegex(AgentBoxError, "index file corrupt"):
                     self.dispatch(command)
 
-    def test_offline_status_does_not_run_a_configured_clean_filter(self):
-        """Inspection must not execute a filter while checking a modified tracked file."""
+    def test_offline_status_reports_unknown_cleanliness_for_a_smudged_file(self):
+        """A safe offline comparison cannot call a clean smudged worktree dirty."""
         attrs = self.root / ".gitattributes"
         attrs.write_text("change.py filter=example\n")
         gw.git(self.root, "add", ".gitattributes")
         gw.git(self.root, "commit", "-m", "configure an example filter attribute")
-        gw.git(self.root, "config", "filter.example.clean", "touch filter-ran && cat")
-        (self.root / "change.py").write_text("changed worktree content\n")
-        early = self.dispatch(["inspect", "7"])
-        self.assertFalse(early["acceptance"]["available"])
-        with self.assertRaisesRegex(AgentBoxError, "clean working tree"):
-            self.dispatch(["land", "7", "inspect"])
-        self.assertFalse((self.root / "filter-ran").exists())
+        gw.git(self.root, "config", "filter.example.clean", "touch .git/filter-ran && sed 's/9/1/'")
+        change = self.root / "change.py"
+        original = change.stat()
+        change.write_text("value = 9\n")
+        os.utime(change, ns=(original.st_atime_ns, original.st_mtime_ns - 2_000_000_000))
+        index = (self.root / ".git/index").read_bytes()
+        for command in (["inspect", "7"], ["land", "7", "inspect"]):
+            with self.assertRaisesRegex(AgentBoxError, "cleanliness is unavailable offline.*change.py"):
+                self.dispatch(command)
+        marker = self.root / ".git/filter-ran"
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.root / ".git/index").read_bytes(), index)
+
+        self.assertEqual(gw.worktree_changes(self.root), [])
+        self.assertTrue(marker.exists())
+
+    def test_offline_status_checks_nested_submodules_without_running_their_filters(self):
+        """A recursive status must use each worktree's filter overrides and still detect Git changes."""
+        sources = []
+        for name in ("nested-source", "module-source"):
+            directory = Path(self.temporary.name) / name
+            directory.mkdir()
+            sources.append(repository(directory, remote=False))
+        nested_source, module_source = sources
+        for name, content in ((".gitattributes", "filtered.txt filter=example\n"),
+                              ("filtered.txt", "canonical\n"), ("plain.txt", "tracked\n")):
+            (nested_source / name).write_text(content)
+        gw.git(nested_source, "add", ".")
+        gw.git(nested_source, "commit", "-m", "nested fixture")
+        gw.git(module_source, "-c", "protocol.file.allow=always", "submodule", "add", nested_source, "nested")
+        gw.git(module_source, "commit", "-am", "record nested module")
+        gw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", module_source, "module")
+        gw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
+        gw.git(self.root, "commit", "-am", "record module")
+
+        nested = self.root / "module/nested"
+        with gw.offline_reads():
+            self.assertEqual(gw.worktree_changes(self.root), [])
+            (nested / "plain.txt").write_text("unstaged tracked edit\n")
+            self.assertIn(" M module", gw.worktree_changes(self.root))
+            (nested / "plain.txt").write_text("tracked\n")
+            untracked = nested / "untracked.txt"
+            untracked.touch()
+            self.assertIn(" M module", gw.worktree_changes(self.root))
+            untracked.unlink()
+        gw.git(nested, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "commit", "--allow-empty", "-m", "advance nested commit")
+        with gw.offline_reads():
+            self.assertIn(" M module", gw.worktree_changes(self.root))
+
+        # Configuring only the process driver catches a nested repository that
+        # inherits the parent's options but has its own active filter.
+        gw.git(nested, "config", "filter.example.process", "touch filter-ran")
+        (nested / "filtered.txt").write_text("smudged content\n")
+        with gw.offline_reads(), self.assertRaisesRegex(AgentBoxError, "cleanliness is unavailable.*module/nested/filtered.txt"):
+            gw.worktree_changes(self.root)
+        self.assertFalse((nested / "filter-ran").exists())
 
     def test_fetched_base_work_warns_while_the_local_base_still_allows_landing(self):
         """A fetched origin advance is advisory across parent preflights until local main contains it."""
@@ -1145,6 +1195,41 @@ class LocalPushTests(LandingCase):
         self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
         self.assertEqual(self.remote_head(), gw.head_sha(self.root))
 
+
+    def test_local_acceptance_uses_the_inspected_base_after_live_default_drift(self):
+        """Validation, review and approval cover the base that local landing can actually advance."""
+        self.parent.state = "In progress"
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.review.models = [candidate("claude", "m", "high")]
+        gw.git(self.root, "switch", "-c", "trunk", "main")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "different live base")
+        gw.git(self.root, "push", "origin", "trunk")
+        origin = Path(self.temporary.name) / "origin.git"
+        gw.git(origin, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        gw.git(self.root, "switch", "ab/7-parent")
+        gw._DEFAULT_BASE.clear()
+        self.assertEqual(gw.default_base(self.root), "trunk")
+        self.assertEqual(gw.tracking_base(self.root), "main")
+
+        self.assertEqual(self.dispatch(["inspect", "7"])["base"], "main")
+        validated = self.dispatch(["validate", "7", "--", "true"])
+        self.assertEqual(validated["base_head"], gw.local_branch_head(self.root, "main"))
+        brief = Path(self.temporary.name) / "review-brief.md"
+        brief.write_text("Changes/reasons: task work. Risks: local base selection. Validation: true passed.\n")
+        report = {"report": answer(), "route": {"provider": "claude", "model": "m", "effort": "high", "tier": 1}}
+        with (patch.object(workflow, "candidates", side_effect=selected_route),
+              patch.object(workflow.shutil, "which", return_value="provider-cli"),
+              patch.object(workflow, "execute", return_value=report)):
+            review = self.dispatch(["review", "7", "--managed", "--brief", str(brief)])
+        self.assertEqual(review["scope"], validated["scope"])
+        self.assertEqual(review["reconciliation"]["status"], "applied")
+        approved = self.dispatch(["approve", "7", "--reason", "User accepted the local scope"])
+        self.assertEqual(approved["human_acceptance"]["scope"], validated["scope"])
+        self.assertEqual(self.dispatch(["finish", "7"])["state"], "In review")
+        self.parent.state = "In review"
+        inspected = self.dispatch(["land", "7", "inspect"])
+        self.assertEqual((inspected["base"], inspected["blockers"]), ("main", []))
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["merge"]["base"], "main")
 
     def test_fresh_landing_refuses_a_new_live_default_at_the_same_fork(self):
         """The reviewed fork cannot authorize a different branch, even when its tip is identical."""

@@ -372,10 +372,10 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             report = Path(reconcile_file).read_text()
             status = outcome(report, reconciliation=True)
             # The work lock also covers an outliving provider and its tracker writes.
-            if recovery := result.pop("recovery", None):
-                if "report" not in result and isinstance(recovery, dict):
-                    from .provider_runner import recovered_sync_report
-                    result.update(recovered_sync_report(recovery))
+            if isinstance(recovery := result.pop("recovery", None), dict):
+                from .provider_runner import recovered_sync_report
+                for key, value in recovered_sync_report(recovery).items():
+                    result.setdefault(key, value)
             # Retain the original head, report and diagnostics; recovery is not a new run.
             result["reconciliation"] = {"previous_status": result["status"], "report": report}
             if "record_error" in result:

@@ -46,8 +46,7 @@ def _operate(args, root, config, adapter, task):
                            evidence, integrated_local_evidence, read_evidence, review_reasons, resolve,
                            scope_fingerprint)
 
-    # Inspection and merge must name the same target even when origin changes its default.
-    parent, info, _, _ = resolve(root, adapter, task, offline=True)
+    parent, info, _, _ = resolve(root, adapter, task, config=config)
     if task.id != parent.id:
         raise AgentBoxError("Land the parent task after all subtasks are integrated")
     gw.require_clean(root)

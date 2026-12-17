@@ -649,7 +649,7 @@ def claude_initial_rejection(result):
             and usage.get("iterations", []) == [] and result.get("permission_denials", []) == [])
 
 
-def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None):
+def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None, scope_tools=None):
     """Read the final message from plain output or a provider's JSON envelope."""
     metadata = metadata if metadata is not None else {}
     if provider == "agy":
@@ -666,8 +666,11 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
     if isinstance(denials, list):
         for entry in denials[:20]:
             name = entry.get("tool_name") if isinstance(entry, dict) else None
-            kind = ("out_of_scope" if isinstance(name, str) and not name.startswith("mcp__scope__")
-                    else "permission_denied")
+            kind = "permission_denied"
+            if isinstance(name, str):
+                allowed = name in scope_tools if scope_tools is not None else name.startswith("mcp__scope__")
+                if not allowed:
+                    kind = "out_of_scope"
             note_tool_issue(metadata, kind, name)
     subtype = envelope.get("subtype")
     failed_envelope = (envelope.get("is_error") or
@@ -717,6 +720,8 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
 
 
 def _extract_sync_report(provider, output, *, metadata=None):
+    from .role_tools import names
+
     if len(output) > RESPONSE_LIMIT:
         return {}
     report = {}
@@ -728,13 +733,14 @@ def _extract_sync_report(provider, output, *, metadata=None):
     with contextlib.suppress(ValueError, ProviderFailure):
         # A denied Claude turn can still have a final answer. Its outcome
         # remains evidence only, even if it claims success.
-        retain(parse_result(provider, 0, output.decode("utf-8"), "", metadata=metadata, on_denied_report=retain))
+        retain(parse_result(provider, 0, output.decode("utf-8"), "", metadata=metadata,
+                            on_denied_report=retain, scope_tools=names("sync")))
     return report
 
 
 def recovered_sync_report(recovery):
     """Recover a final capture after the managed provider has stopped."""
-    from .role_tools import open_private_file
+    from .role_tools import names, open_private_file
 
     provider = recovery.get("provider")
     value = recovery.get("report_path")
@@ -744,9 +750,16 @@ def recovered_sync_report(recovery):
     expected = "stdout" if provider == "claude" else "result.json"
     if path.name != expected or not recovery_path(str(path.parent), "agent-box-run-"):
         return {}
+    recovered, diagnostics = {}, {}
     with contextlib.suppress(OSError, ValueError), open_private_file(path) as stream:
-        return _extract_sync_report(provider, stream.read(RESPONSE_LIMIT + 1))
-    return {}
+        recovered.update(_extract_sync_report(provider, stream.read(RESPONSE_LIMIT + 1), metadata=diagnostics))
+    if provider == "codex":
+        with contextlib.suppress(OSError, ValueError), open_private_file(path.with_name("stdout")) as stream:
+            if os.fstat(stream.fileno()).st_size <= CAPTURE_LIMIT:
+                diagnostics = codex_usage(stream, scope_tools=names("sync"))
+    if issues := diagnostics.get("provider_tool_issues"):
+        recovered["provider_tool_issues"] = issues
+    return recovered
 
 
 def failure_metadata(route, role):
@@ -1046,7 +1059,7 @@ def codex_initial_rejection(stream):
         return
 
 
-def codex_usage(stream):
+def codex_usage(stream, *, scope_tools=None):
     """The final text omits both turn counters and client-side tool failures."""
     totals = {}
     complete = True
@@ -1054,17 +1067,21 @@ def codex_usage(stream):
     for event in json_events(stream, RESPONSE_LIMIT):
         kind = event.get("type")
         item = event.get("item")
-        if kind in ("item.started", "item.completed") and isinstance(item, dict) and item.get("type") == "mcp_tool_call":
+        if (scope_tools is not None and kind in ("item.started", "item.completed")
+                and isinstance(item, dict) and item.get("type") == "mcp_tool_call"):
             index, name = item.get("id"), item.get("tool")
+            if kind == "item.completed" and isinstance(index, str):
+                active.pop(index, None)
             if item.get("server") != "scope":
                 note_tool_issue(issues, "out_of_scope")
+            elif not isinstance(name, str):
+                note_tool_issue(issues, "operation_incomplete")
+            elif f"mcp__scope__{name}" not in scope_tools:
+                note_tool_issue(issues, "out_of_scope", name)
             elif kind == "item.started" and isinstance(index, str):
                 active[index] = name
-            elif kind == "item.completed":
-                if isinstance(index, str):
-                    active.pop(index, None)
-                if item.get("status") == "failed":
-                    note_tool_issue(issues, "operation_failed", name)
+            elif kind == "item.completed" and item.get("status") == "failed":
+                note_tool_issue(issues, "operation_failed", name)
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
@@ -1321,7 +1338,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if size > RESPONSE_LIMIT:
                 invalid("response", "response exceeds 4 MiB limit")
             cleaned = clean_report(text) if confidential else text
-            on_sync_checkpoint({"report": cleaned})
+            checkpoint = {"report": cleaned}
+            if issues := metadata.get("provider_tool_issues"):
+                checkpoint["provider_tool_issues"] = issues
+            on_sync_checkpoint(checkpoint)
             report_saved = True
             return cleaned
 
@@ -1354,6 +1374,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         mini = route["provider"] == "mcode"
         private_profile = route["provider"] in SCOPED_PROVIDERS
         scoped = role_tools.uses_scope(route, role)
+        scope_tools = role_tools.names(role) if scoped else None
         listener = None
         assignment = route.get("assignment", {})
         summary = role == "scout" and assignment.get("pages_only")
@@ -1456,6 +1477,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         recovery = None
         with capture("stdout") as stdout, capture("stderr") as stderr:
+            counters = None
             try:
                 # The CLI runs in its own session, so a signal to this process
                 # alone would leave it spending unobserved; the default SIGTERM
@@ -1499,20 +1521,20 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             metadata.update(evidence)
                             if on_sync_checkpoint and evidence:
                                 on_sync_checkpoint(evidence)
-                if (route["provider"] == "codex" and process.returncode > 0
+                denial = None
+                if route["provider"] == "codex":
+                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools)
+                    metadata["usage"] = counters["usage"]
+                    if counters.get("scope_failed"):
+                        metadata["provider_tool_issues"] = counters["provider_tool_issues"]
+                        denial = "Codex reported a scoped tool failure; inspect effects"
+                if (route["provider"] == "codex" and not denial and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)
                     if category:
                         metadata["response_source"] = "stdout.turn.failed"
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
-                denial = None
-                if route["provider"] == "codex":
-                    counters = codex_usage(stdout.buffer)
-                    metadata["usage"] = counters["usage"]
-                    if scoped and counters.get("scope_failed"):
-                        metadata["provider_tool_issues"] = counters["provider_tool_issues"]
-                        denial = "Codex reported a scoped tool failure; inspect effects"
                 stderr.buffer.seek(0)
                 error = stderr.buffer.read(STDERR_LIMIT).decode("utf-8", errors="replace")
                 if mini:
@@ -1554,7 +1576,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         invalid("response", "response is not valid UTF-8")
                 report = output if antigravity else parse_result(
                     route["provider"], process.returncode, output, error, metadata=metadata,
-                    on_denied_report=checkpoint_report)
+                    on_denied_report=checkpoint_report, scope_tools=scope_tools)
                 if checkpoint_report:
                     report = checkpoint_report(report)
                 elif confidential:
@@ -1604,6 +1626,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
+                if (role == "sync" and route["provider"] == "codex" and counters is None
+                        and os.fstat(stdout.fileno()).st_size <= CAPTURE_LIMIT):
+                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools)
+                    if counters.get("scope_failed"):
+                        metadata["provider_tool_issues"] = counters["provider_tool_issues"]
                 if checkpoint_report and not report_saved:
                     # Keep any final answer available for reconciliation after capture cleanup.
                     with contextlib.suppress(AgentBoxError, OSError):
@@ -1615,6 +1642,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             recovered = _extract_sync_report("codex", codex_final_message(stdout.buffer))
                         elif recovery and not anonymous:
                             recovered = recovered_sync_report(recovery)
+                            if issues := recovered.get("provider_tool_issues"):
+                                metadata["provider_tool_issues"] = issues
                         else:
                             recovered = {}
                         if "report" in recovered:

@@ -684,9 +684,10 @@ the model process.
 An unsuccessful tracker read needs a successful retry before further writes.
 A denied tool call blocks further tracker writes in that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
-provider-reported operations outside the role, allowed operations that
-failed, and operations without a confirmed completion. Tool diagnostics carry
-allowlisted tool names, actions and codes. They exclude operation arguments,
+provider-reported operations outside the assigned tool catalog, allowed
+operations that failed or were denied, and operations without a confirmed
+completion. Diagnostics carry allowlisted tool names, actions and codes.
+They exclude operation arguments,
 including task references, and omit journal text, credentials and raw streams.
 Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
 records to find the affected tracker tasks. Use the canonical task ID
@@ -786,11 +787,15 @@ before marking the parent Done. Task branches are never pushed. There is no
 pull request, so every review round is local.
 
 Inspect before reviewing the parent. Both local inspect commands use the
-default branch recorded in `refs/remotes/origin/HEAD` and disable Git transport,
-including lazy fetch in partial clones. If Git reports a missing object,
-materialize it while online or use a complete clone, then inspect again.
-Statistics remain unavailable until Git can read the full diff and any
-incremental review range.
+default branch recorded in `refs/remotes/origin/HEAD`. Local validation, review,
+approval and finish use that same branch. Inspection disables Git transport,
+including lazy fetch in partial clones, and skips Git clean and process
+filters in the project and its submodules. If a filter is needed to determine
+whether a file is clean, inspection reports that uncertainty. Check the named
+file using your normal Git status command and preserve any changes before
+retrying. If Git reports a missing object, materialize it while online or use
+a complete clone, then inspect again. Statistics remain unavailable until Git
+can read the full diff and any incremental review range.
 
 A diverged base can have a clean integration preview or conflicts reported by
 path. The preview can be unavailable when Git reports external attributes,
